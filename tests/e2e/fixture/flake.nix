@@ -34,14 +34,21 @@
         '';
         moatShellHook = ''
           export NIX_MOAT_E2E_MOAT_HOOK="moat-hook-ok"
-          # Briefly delay server startup so the host-level end-to-end check can
-          # observe that entering the host devshell neither waits for readiness
-          # nor creates .nix-moat/.
-          sleep 5
+          # Let the host-level end-to-end check hold the server before it starts
+          # so it can deterministically verify that entering the host devshell
+          # neither waits for readiness nor creates or modifies .nix-moat/.
+          if [ -e "e2e-server-gate" ]; then
+            while [ ! -e "e2e-server-release" ]; do
+              sleep 0.1
+            done
+          fi
         '';
       };
     in
     {
+      packages.${system} = {
+        image = moat.image;
+      };
       devShells.${system} = {
         moat = moat.moatDevShell;
         host = moat.hostDevShell;

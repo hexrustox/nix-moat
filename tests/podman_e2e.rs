@@ -9,12 +9,12 @@
 
 use std::env;
 use std::fs::{self, Permissions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,6 +57,14 @@ impl TestWorkspace {
         }
         panic!("failed to create unique test workspace under {base:?}");
     }
+
+    fn moat_dir(&self) -> PathBuf {
+        self.project.join(".nix-moat")
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.moat_dir().join("server.sock")
+    }
 }
 
 impl Drop for TestWorkspace {
@@ -74,7 +82,28 @@ impl Drop for TestWorkspace {
 struct MoatInvocation {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    status: String,
+    status: i32,
+}
+
+struct BackgroundChild(Option<Child>);
+
+impl BackgroundChild {
+    fn wait(&mut self) -> ExitStatus {
+        self.0
+            .take()
+            .expect("background child should only be waited on once")
+            .wait()
+            .expect("background host moat invocation should finish")
+    }
+}
+
+impl Drop for BackgroundChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn container_name(project: &Path) -> String {
@@ -133,21 +162,17 @@ fn check_prerequisites() {
 fn require_command(name: &str, version_args: &[&str]) {
     let mut command = Command::new(name);
     command.args(version_args);
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) => panic!(
+    let output = command.output().unwrap_or_else(|error| {
+        panic!(
             "rootless Podman end-to-end check requires `{name}` on PATH; failed to run `{name} {}`: {error}",
             version_args.join(" ")
-        ),
-    };
-    assert!(
-        output.status.success(),
-        "rootless Podman end-to-end check requires a working `{name}`; `{name} {}` exited with {:?}; stdout: {:?}; stderr: {:?}",
-        version_args.join(" "),
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr)
+        )
+    });
+    let context = format!(
+        "rootless Podman end-to-end check requires a working `{name}`; `{name} {}`",
+        version_args.join(" ")
     );
+    assert_success(&output, &context);
 }
 
 fn materialize_project(workspace: &TestWorkspace) {
@@ -155,6 +180,11 @@ fn materialize_project(workspace: &TestWorkspace) {
     let fixture = repository.join("tests/e2e/fixture/flake.nix");
     fs::copy(&fixture, workspace.project.join("flake.nix"))
         .unwrap_or_else(|error| panic!("failed to copy fixture flake {fixture:?}: {error}"));
+    fs::write(
+        workspace.project.join(".gitignore"),
+        "e2e-server-gate\ne2e-server-release\n",
+    )
+    .expect("fixture .gitignore should be writable");
 
     let nix_moat_dir = workspace.project.join("nix-moat");
     fs::create_dir(&nix_moat_dir).expect("fixture nix-moat directory should be creatable");
@@ -255,10 +285,7 @@ fn nix_develop(project: &Path, shell: &str, command_args: &[&str]) -> Command {
     command
 }
 
-fn run_ok(command: &mut Command, context: &str) -> Output {
-    let output = command
-        .output()
-        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+fn assert_success(output: &Output, context: &str) {
     assert!(
         output.status.success(),
         "{context}; expected: exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
@@ -266,7 +293,61 @@ fn run_ok(command: &mut Command, context: &str) -> Output {
         output_text(&output.stdout),
         output_text(&output.stderr)
     );
+}
+
+fn run_ok(command: &mut Command, context: &str) -> Output {
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+    assert_success(&output, context);
     output
+}
+
+fn run_ok_with_timeout(command: &mut Command, timeout: Duration, context: &str) -> Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                child
+                    .stdout
+                    .take()
+                    .expect("timed command stdout should be piped")
+                    .read_to_end(&mut stdout)
+                    .unwrap_or_else(|error| panic!("{context}; failed to read stdout: {error}"));
+                child
+                    .stderr
+                    .take()
+                    .expect("timed command stderr should be piped")
+                    .read_to_end(&mut stderr)
+                    .unwrap_or_else(|error| panic!("{context}; failed to read stderr: {error}"));
+                let output = Output {
+                    status,
+                    stdout,
+                    stderr,
+                };
+                assert_success(&output, context);
+                return output;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{context}; timed out after {timeout:?} waiting for command");
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => panic!("{context}; failed to wait for command: {error}"),
+        }
+    }
 }
 
 fn run_with_stdin(command: &mut Command, input: &str, context: &str) -> Output {
@@ -330,6 +411,52 @@ fn assert_mode(path: &Path, expected: u32, context: &str) {
     );
 }
 
+fn snapshot_tree(root: &Path) -> Vec<String> {
+    let mut entries = Vec::new();
+    snapshot_entry(root, root, &mut entries);
+    entries.sort();
+    entries
+}
+
+fn snapshot_entry(root: &Path, path: &Path, entries: &mut Vec<String>) {
+    let relative = path
+        .strip_prefix(root)
+        .expect("snapshot path should be under root");
+    let metadata = fs::symlink_metadata(path)
+        .unwrap_or_else(|error| panic!("failed to inspect snapshot path {path:?}: {error}"));
+    let mode = metadata.permissions().mode() & 0o777;
+    let file_type = metadata.file_type();
+    if file_type.is_dir() {
+        entries.push(format!("dir:{mode:o}:{}", relative.display()));
+        let mut children = fs::read_dir(path)
+            .unwrap_or_else(|error| panic!("failed to read snapshot directory {path:?}: {error}"))
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|error| {
+                        panic!("failed to read entry in snapshot directory {path:?}: {error}")
+                    })
+                    .path()
+            })
+            .collect::<Vec<_>>();
+        children.sort();
+        for child in children {
+            snapshot_entry(root, &child, entries);
+        }
+    } else if file_type.is_file() {
+        let contents = fs::read(path)
+            .unwrap_or_else(|error| panic!("failed to read snapshot file {path:?}: {error}"));
+        entries.push(format!("file:{mode:o}:{}:{contents:?}", relative.display()));
+    } else if file_type.is_socket() {
+        entries.push(format!(
+            "socket:{mode:o}:{}:{}",
+            relative.display(),
+            metadata.ino()
+        ));
+    } else {
+        entries.push(format!("other:{mode:o}:{}", relative.display()));
+    }
+}
+
 fn podman(args: &[&str]) -> Output {
     Command::new("podman")
         .args(args)
@@ -339,14 +466,7 @@ fn podman(args: &[&str]) -> Output {
 
 fn podman_ok(args: &[&str], context: &str) -> Output {
     let output = podman(args);
-    assert!(
-        output.status.success(),
-        "{context}; expected: `podman {}` exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-        args.join(" "),
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr)
-    );
+    assert_success(&output, &format!("{context}; `podman {}`", args.join(" ")));
     output
 }
 
@@ -389,17 +509,22 @@ fn wait_for_log_line(container: &str, expected: &str, timeout: Duration) -> Stri
 fn wait_for_server_ready(container: &str, socket: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        match UnixStream::connect(socket) {
-            Ok(stream) => {
-                drop(stream);
-                return;
+        let socket_private = fs::symlink_metadata(socket).is_ok_and(|metadata| {
+            metadata.file_type().is_socket() && metadata.permissions().mode() & 0o777 == 0o600
+        });
+        if socket_private {
+            match UnixStream::connect(socket) {
+                Ok(stream) => {
+                    drop(stream);
+                    return;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => panic!("failed to probe moat server socket {socket:?}: {error}"),
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                ) => {}
-            Err(error) => panic!("failed to probe moat server socket {socket:?}: {error}"),
         }
 
         let running = podman_inspect(container, "{{.State.Running}}");
@@ -443,21 +568,18 @@ fn run_moat_in_host_shell(
     );
     let mut command = nix_develop(&workspace.project, HOST_SHELL, &["sh", "-c", &script]);
     let context = format!("host devshell moat invocation `{capture_name}` should succeed");
-    let output = if let Some(input) = stdin {
-        run_with_stdin(&mut command, input, &context)
+    if let Some(input) = stdin {
+        let output = run_with_stdin(&mut command, input, &context);
+        assert_success(&output, &context);
     } else {
-        run_ok(&mut command, &context)
-    };
-    assert!(
-        output.status.success(),
-        "{context}; expected: exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr)
-    );
+        run_ok(&mut command, &context);
+    }
 
-    let status = fs::read_to_string(&status_path)
+    let status_text = fs::read_to_string(&status_path)
         .unwrap_or_else(|error| panic!("failed to read moat status {status_path:?}: {error}"));
+    let status = status_text.trim().parse::<i32>().unwrap_or_else(|error| {
+        panic!("failed to parse moat exit status from {status_path:?}: {error}; actual: {status_text:?}")
+    });
     let stdout = fs::read(&stdout_path)
         .unwrap_or_else(|error| panic!("failed to read moat stdout {stdout_path:?}: {error}"));
     let stderr = fs::read(&stderr_path)
@@ -469,8 +591,8 @@ fn run_moat_in_host_shell(
     }
 }
 
-fn spawn_moat_in_host(workspace: &TestWorkspace, moat_args: &[&str]) -> Child {
-    Command::new("nix")
+fn spawn_moat_in_host(workspace: &TestWorkspace, moat_args: &[&str]) -> BackgroundChild {
+    let child = Command::new("nix")
         .current_dir(&workspace.project)
         .args(["develop", ".#host", "--command", "moat"])
         .args(moat_args)
@@ -478,11 +600,13 @@ fn spawn_moat_in_host(workspace: &TestWorkspace, moat_args: &[&str]) -> Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("background host moat invocation should spawn")
+        .expect("background host moat invocation should spawn");
+    BackgroundChild(Some(child))
 }
 
-fn assert_container_spec(workspace: &TestWorkspace, project: &str) {
+fn assert_container_spec(workspace: &TestWorkspace) {
     let container = &workspace.container;
+    let project = path_text(&workspace.project);
     assert_eq!(
         podman_inspect(container, "{{.HostConfig.Init}}"),
         "true",
@@ -528,9 +652,20 @@ fn assert_container_spec(workspace: &TestWorkspace, project: &str) {
         "container must not expose published ports; container: {container}"
     );
     let image_name = podman_inspect(container, "{{.ImageName}}");
+    let mut eval_command = Command::new("nix");
+    eval_command.current_dir(&workspace.project).args([
+        "eval",
+        "--raw",
+        ".#packages.x86_64-linux.image.imageTag",
+    ]);
+    let expected_tag_output = run_ok(
+        &mut eval_command,
+        "fixture pinned image tag should be evaluable",
+    );
+    let expected_image_suffix = format!("nix-moat:{}", output_text(&expected_tag_output.stdout));
     assert!(
-        image_name.contains("nix-moat:"),
-        "container must use the pinned nix-moat image; container: {container}; expected ImageName containing \"nix-moat:\"; actual: {image_name:?}"
+        image_name.ends_with(&expected_image_suffix),
+        "container must use the fixture's pinned nix-moat image; container: {container}; expected ImageName ending with {expected_image_suffix:?}; actual: {image_name:?}"
     );
     podman_ok(
         &["image", "exists", image_name.as_str()],
@@ -572,10 +707,13 @@ printf 'cwd=%s\n' "$(pwd -P)"
 command -v moat-e2e-host-tool >/dev/null || { printf '%s\n' 'missing host package tool' >&2; exit 1; }
 if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell unexpectedly exposes moat package tool' >&2; exit 1; fi
 "#;
+    fs::write(workspace.project.join("e2e-server-gate"), "")
+        .expect("server gate should be writable");
     let mut command = nix_develop(&workspace.project, HOST_SHELL, &["sh", "-c", host_script]);
-    let output = run_ok(
+    let output = run_ok_with_timeout(
         &mut command,
-        "entering fixture host devshell with no pre-existing container should succeed",
+        SERVER_READY_TIMEOUT,
+        "entering fixture host devshell with no pre-existing container should succeed without waiting for server readiness",
     );
     let stdout = output_text(&output.stdout);
     assert_has_line(
@@ -599,7 +737,7 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         "host devshell command must run from the project root",
     );
 
-    let moat_dir = workspace.project.join(".nix-moat");
+    let moat_dir = workspace.moat_dir();
     assert!(
         !moat_dir.exists(),
         "host shellHook must not create .nix-moat/ and must not wait for server readiness; expected: .nix-moat absent immediately after host devshell entry; actual: path exists at {moat_dir:?}"
@@ -616,9 +754,11 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         "newly created moat container must be running; container: {}",
         workspace.container
     );
-    assert_container_spec(workspace, &project);
+    assert_container_spec(workspace);
 
-    let socket = moat_dir.join("server.sock");
+    fs::write(workspace.project.join("e2e-server-release"), "")
+        .expect("server release should be writable");
+    let socket = workspace.socket();
     wait_for_server_ready(&workspace.container, &socket, SERVER_READY_TIMEOUT);
     assert_server_created_files(&moat_dir, &socket);
 
@@ -633,12 +773,6 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         "server-created .nix-moat/ must be self-ignored and keep git status clean; expected: empty status; actual: {status_text:?}"
     );
     container_id
-}
-
-fn verify_moat_commands(workspace: &TestWorkspace) {
-    verify_failing_command(workspace);
-    verify_stdin_is_dev_null(workspace);
-    verify_argv_is_not_shell_interpreted(workspace);
 }
 
 fn verify_failing_command(workspace: &TestWorkspace) {
@@ -656,7 +790,7 @@ exit 7
     let invocation =
         run_moat_in_host_shell(workspace, "failing", &["sh", "-c", child_script], None);
     assert_eq!(
-        invocation.status, "0",
+        invocation.status, 0,
         "moat client must exit 0 even when the forwarded child exits nonzero; expected status: 0; actual: {:?}",
         invocation.status
     );
@@ -727,7 +861,7 @@ fn verify_stdin_is_dev_null(workspace: &TestWorkspace) {
         Some("host-input\n"),
     );
     assert_eq!(
-        stdin_invocation.status, "0",
+        stdin_invocation.status, 0,
         "moat client should exit 0 for stdin probe; expected: 0; actual: {:?}",
         stdin_invocation.status
     );
@@ -758,7 +892,7 @@ fn verify_argv_is_not_shell_interpreted(workspace: &TestWorkspace) {
         None,
     );
     assert_eq!(
-        literal_invocation.status, "0",
+        literal_invocation.status, 0,
         "moat client should exit 0 for literal argv probe; expected: 0; actual: {:?}",
         literal_invocation.status
     );
@@ -791,7 +925,7 @@ fn verify_sequential_queue(workspace: &TestWorkspace) {
         &[
             "sh",
             "-c",
-            "printf 'queue-a-start\\n'; sleep 2; printf 'queue-a-end\\n'",
+            "printf 'queue-a-start\\n'; sleep 10; printf 'queue-a-end\\n'",
         ],
     );
     wait_for_log_line(
@@ -807,13 +941,11 @@ fn verify_sequential_queue(workspace: &TestWorkspace) {
         None,
     );
     assert_eq!(
-        second.status, "0",
+        second.status, 0,
         "queued moat client should exit 0; expected: 0; actual: {:?}",
         second.status
     );
-    let first_status = first
-        .wait()
-        .expect("first background host moat invocation should finish");
+    let first_status = first.wait();
     assert!(
         first_status.success(),
         "first background host moat invocation should exit 0; expected: exit status 0; actual: {first_status:?}"
@@ -842,11 +974,12 @@ fn verify_sequential_queue(workspace: &TestWorkspace) {
 }
 
 fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
-    let moat_dir = workspace.project.join(".nix-moat");
+    let moat_dir = workspace.moat_dir();
     let sentinel = moat_dir.join("host-sentinel");
     fs::write(&sentinel, "keep\n").expect("sentinel should be writable");
     fs::set_permissions(&sentinel, Permissions::from_mode(0o600))
         .expect("sentinel should be chmod-able");
+    let before_reuse = snapshot_tree(&moat_dir);
 
     let host_script = "printf 'host-hook=%s\\n' \"$NIX_MOAT_E2E_HOST_HOOK\"";
     let mut command = nix_develop(&workspace.project, HOST_SHELL, &["sh", "-c", host_script]);
@@ -870,15 +1003,10 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         "reused container must remain running; container: {}",
         workspace.container
     );
+    let after_reuse = snapshot_tree(&moat_dir);
     assert_eq!(
-        fs::read_to_string(&sentinel).expect("sentinel should remain readable"),
-        "keep\n",
-        "host shellHook must not modify .nix-moat/ when reusing a running container; sentinel content changed"
-    );
-    assert_mode(
-        &sentinel,
-        0o600,
-        "host shellHook must not modify .nix-moat/ when reusing a running container",
+        after_reuse, before_reuse,
+        "host shellHook must not create or modify anything in .nix-moat/ when reusing a running container; expected snapshot: {before_reuse:?}; actual snapshot: {after_reuse:?}"
     );
 
     podman_ok(
@@ -892,6 +1020,8 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         workspace.container
     );
     fs::remove_dir_all(&moat_dir).expect("removing .nix-moat/ while stopped should succeed");
+    fs::remove_file(workspace.project.join("e2e-server-release"))
+        .expect("removing server release before restart should succeed");
 
     let mut command = nix_develop(
         &workspace.project,
@@ -922,7 +1052,9 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         "stopped container must be running after host devshell entry; container: {}",
         workspace.container
     );
-    let socket = moat_dir.join("server.sock");
+    fs::write(workspace.project.join("e2e-server-release"), "")
+        .expect("server release should be writable");
+    let socket = workspace.socket();
     wait_for_server_ready(&workspace.container, &socket, SERVER_READY_TIMEOUT);
     assert_server_created_files(&moat_dir, &socket);
 }
@@ -937,12 +1069,15 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         "container must be removed after manual teardown; expected missing: {}",
         workspace.container
     );
-    let moat_dir = workspace.project.join(".nix-moat");
-    let socket = moat_dir.join("server.sock");
+    let moat_dir = workspace.moat_dir();
+    let socket = workspace.socket();
     assert!(
         socket.exists(),
         "manual teardown must leave .nix-moat/server.sock for the next server to replace; expected: {socket:?} exists"
     );
+    let before_recreation = snapshot_tree(&moat_dir);
+    fs::remove_file(workspace.project.join("e2e-server-release"))
+        .expect("removing server release before recreation should succeed");
 
     let mut command = nix_develop(
         &workspace.project,
@@ -974,11 +1109,14 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         "recreated container must be running; container: {}",
         workspace.container
     );
-    assert!(
-        socket.exists(),
-        "host shellHook must not modify .nix-moat/; expected stale socket {socket:?} to remain immediately after host devshell entry"
+    let after_recreation = snapshot_tree(&moat_dir);
+    assert_eq!(
+        after_recreation, before_recreation,
+        "host shellHook must not modify .nix-moat/ when recreating a container; expected snapshot: {before_recreation:?}; actual snapshot: {after_recreation:?}"
     );
 
+    fs::write(workspace.project.join("e2e-server-release"), "")
+        .expect("server release should be writable");
     wait_for_server_ready(&workspace.container, &socket, SERVER_READY_TIMEOUT);
     assert_server_created_files(&moat_dir, &socket);
     let invocation = run_moat_in_host_shell(
@@ -988,7 +1126,7 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         None,
     );
     assert_eq!(
-        invocation.status, "0",
+        invocation.status, 0,
         "moat client should work against recreated container; expected: 0; actual: {:?}",
         invocation.status
     );
@@ -1017,13 +1155,18 @@ fn rootless_podman_end_to_end_moat_flow() {
         workspace.container
     );
     assert!(
-        !workspace.project.join(".nix-moat").exists(),
+        !workspace.moat_dir().exists(),
         "disposable project should not start with .nix-moat/; expected absent: {:?}",
-        workspace.project.join(".nix-moat")
+        workspace.moat_dir()
     );
 
+    // The calls below are one end-to-end workflow: create the fixture
+    // container and server, exercise forwarding and queueing, then cover
+    // container reuse, restart, and manual teardown/recreation.
     let container_id = verify_first_host_entry(&workspace);
-    verify_moat_commands(&workspace);
+    verify_failing_command(&workspace);
+    verify_stdin_is_dev_null(&workspace);
+    verify_argv_is_not_shell_interpreted(&workspace);
     verify_sequential_queue(&workspace);
     verify_reuse_and_restart(&workspace, &container_id);
     verify_recreation(&workspace, &container_id);
