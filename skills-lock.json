@@ -132,6 +132,13 @@
       "skillPath": "skills/productivity/writing-for-agents/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
+    },
+    "writing-tests": {
+      "commit": "6538b2d7a5e1754c2219f75632d2ba3868b1872b",
+      "computedHash": "ef4d7ffff56f4d5b1324289f6814699f7902fe36aa6e164e5650e2f694dcefa8",
+      "skillPath": "skills/writing-tests/SKILL.md",
+      "source": "hexrustox/skills",
+      "sourceType": "github"
     }
   },
   "version": 2

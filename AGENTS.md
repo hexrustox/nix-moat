@@ -14,6 +14,10 @@ No CI or pre-commit hooks. Run before finishing:
 
 When writing Rust code, load the `rust-best-practices` skill.
 
+## Testing
+
+When writing tests in a TDD cycle, load the `writing-tests` skill.
+
 ## User-managed files
 
 `.agents/skills/` and `skills-lock.json` are user-managed.
