@@ -10,7 +10,14 @@
 
   outputs =
     { flake-parts, ... }@inputs:
+    let
+      nixMoat = import ./lib { src = ./.; };
+    in
     flake-parts.lib.mkFlake { inherit inputs; } {
+      flake.lib = {
+        inherit (nixMoat) mkMoat;
+      };
+
       perSystem =
         {
           system,
@@ -23,89 +30,12 @@
               inputs.rust-overlay.overlays.default
             ];
           };
-          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-          nixConfig = ''
-            experimental-features = nix-command flakes
-            sandbox = false
-            build-users-group =
-          '';
-          buildMoatBinary =
-            name: description:
-            pkgs.rustPlatform.buildRustPackage {
-              pname = name;
-              inherit version;
-              # Exclude the host devshell's clang/mold linker configuration from the
-              # Nix build, which uses the standard Nix toolchain instead.
-              src = pkgs.lib.fileset.toSource {
-                root = ./.;
-                fileset = pkgs.lib.fileset.unions [
-                  ./Cargo.lock
-                  ./Cargo.toml
-                  ./src
-                  ./tests
-                ];
-              };
-              cargoLock = {
-                lockFile = ./Cargo.lock;
-              };
-              cargoBuildFlags = [
-                "--bin"
-                name
-              ];
-              doCheck = false;
-              meta = {
-                inherit description;
-                mainProgram = name;
-              };
-            };
-          image = pkgs.dockerTools.buildImage {
-            name = "nix-moat";
-            # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
-            copyToRoot = with pkgs; [
-              bash
-              coreutils
-              dockerTools.binSh
-              dockerTools.caCertificates
-              dockerTools.fakeNss
-              dockerTools.usrBinEnv
-              gitMinimal
-              nix
-            ];
-            includeNixDB = true;
-            config = {
-              Cmd = [
-                "/bin/nix"
-                "develop"
-                ".#moat"
-                "--command"
-                "moat-server"
-              ];
-              Env = [
-                "HOME=/root"
-                "NIX_CONFIG=${nixConfig}"
-                "PATH=/bin"
-                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
-              ];
-              WorkingDir = "/";
-            };
-            extraCommands = ''
-              chmod u+w etc
-              mkdir -p etc/nix root tmp
-              cat > etc/nix/nix.conf <<EOF
-              ${nixConfig}EOF
-              chmod 1777 tmp
-              chmod 700 root
-            '';
-            meta = {
-              description = "Pinned Nix OCI image with minimal bootstrap tools for moat containers";
-            };
-          };
+          packages = nixMoat.mkPackages pkgs;
         in
         {
           packages = {
-            inherit image;
-            moat = buildMoatBinary "moat" "Client forwarding commands to a project's moat server";
-            moat-server = buildMoatBinary "moat-server" "Server running commands forwarded by the moat client";
+            inherit (packages) image moat;
+            moat-server = packages.moat-server;
           };
           devShells = {
             default = pkgs.mkShellNoCC {
