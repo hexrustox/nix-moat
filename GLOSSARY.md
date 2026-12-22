@@ -1,0 +1,77 @@
+# nix-moat
+
+nix-moat isolates a project's development commands in a persistent, per-project rootless Podman environment while keeping a **host devshell** as the entry point.
+
+## Language
+
+### Core concepts
+
+**Moat**:
+A project's isolated execution environment, consisting of its **moat container** and the **moat devshell**, **moat server**, and project commands running inside it. Each **project root** has its own moat.
+_Avoid_: Sandbox, devcontainer, container environment
+
+**Host**:
+The developer's machine and environment outside a **moat container**. The host supplies Podman and the developer's initial **host devshell**.
+_Avoid_: Outer system, base environment
+
+**Moat container**:
+The persistent rootless Podman container that holds a project's **moat**. It survives **host devshell** entries and is removed only by **manual teardown**.
+_Avoid_: Pod, VM, sandbox
+
+### Devshells and processes
+
+**Host devshell**:
+The devshell entered on the **host** for a project. It exports the **project root** and **moat container** name, ensures the container is running, and provides the **moat client**.
+_Avoid_: Outer shell, wrapper shell
+
+**Moat devshell**:
+The project devshell exposed as `devShells.<system>.moat` and run inside the **moat container**. It provides the **moat server** and the project's **moat packages**.
+_Avoid_: Inner devshell, container shell
+
+**Moat client**:
+The `moat` executable in the **host devshell**. It is a pure forwarder of command arguments to the **moat server**; it forwards no input, output, TTY state, or child exit status.
+_Avoid_: CLI, wrapper, proxy
+
+**Moat server**:
+The foreground process running inside the **moat container** from the **moat devshell**. It receives commands from the **moat client** and executes them sequentially in the **project root** with the **moat devshell**'s environment.
+_Avoid_: Daemon, agent, runner
+
+**Forwarded command**:
+A command sent by the **moat client** to the **moat server**, which executes it directly without a shell in the **moat container**. Its input is closed, and its output and exit status remain in the container rather than returning to the **host**.
+_Avoid_: Request, job, task
+
+### Project identity
+
+**Project root**:
+The canonical absolute path of the nearest ancestor directory containing `flake.nix`, resolved upward from the current directory with symlinks followed. It determines a project's **project id** and is the only host path mounted into the **moat container**.
+_Avoid_: Workspace, repo root, project directory
+
+**Project id**:
+The identifier derived from a project's canonical **project root** that distinguishes projects and checkouts. It determines the name of the **moat container**.
+_Avoid_: Hash, slug, project key
+
+**Moat image**:
+The pinned, Nix-built OCI image used to create a **moat container**. It provides Nix and minimal bootstrap tools but none of the project's **moat packages** or source.
+_Avoid_: Base image, Docker image, container image
+
+### Configuration and lifecycle
+
+**Host packages**:
+The packages passed to `mkMoat` as `hostPackages` and made available only in the **host devshell**.
+_Avoid_: System packages, local tools
+
+**Moat packages**:
+The packages passed to `mkMoat` as `moatPackages` and made available only in the **moat devshell** inside the **moat container**.
+_Avoid_: Container packages, runtime tools
+
+**Host shellHook** (`hostShellHook`):
+Optional project-provided setup commands that run in the **host devshell** after nix-moat's managed host setup.
+_Avoid_: Host hook, post-start script
+
+**Moat shellHook** (`moatShellHook`):
+Optional project-provided setup commands that run in the **moat devshell** before the **moat server** starts, so their exported environment is inherited by the server and its commands.
+_Avoid_: Moat hook, startup hook
+
+**Manual teardown**:
+The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It is the only supported way for changes to the **moat image**, **moat devshell**, `flake.lock`, or nix-moat to take effect.
+_Avoid_: Reset, rebuild, cleanup
