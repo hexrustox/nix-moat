@@ -299,7 +299,7 @@ fn command_failure(context: &str, output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.trim();
     if detail.is_empty() {
-        format!("{context} (podman/nix-store {})", output.status)
+        format!("{context} ({})", output.status)
     } else {
         format!("{context}: {detail}")
     }
@@ -346,6 +346,8 @@ fn sha256_hex(data: &[u8]) -> String {
     output
 }
 
+// The crate intentionally has no dependencies, so the project id uses a
+// self-contained SHA-256 implementation instead of `sha256sum` or a crate.
 const SHA256_INITIAL: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
