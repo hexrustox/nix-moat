@@ -1,0 +1,29 @@
+# AGENTS.md
+
+## Checks
+
+No CI or pre-commit hooks. Run before finishing:
+
+- `cargo fmt --check`
+- `cargo clippy --all-targets --all-features --locked -- -D warnings` — workspace lints are only `warn`, so `-D warnings` enforces them.
+- `cargo test --locked`
+- `typos`
+- `nixfmt --check flake.nix` when Nix files change; the flake defines no `nix fmt` output.
+
+## Rust
+
+When writing Rust code, load the `rust-best-practices` skill.
+
+## User-managed files
+
+`.agents/skills/` and `skills-lock.json` are user-managed.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues for `hexrustox/nix-moat`. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` + `docs/adr/` at repo root). See `docs/agents/domain.md`.
