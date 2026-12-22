@@ -90,14 +90,6 @@ The default Rust test pass runs the compiled client/server integration tests wit
 cargo test --locked
 ```
 
-The rootless Podman end-to-end check is ignored by default because it needs real Nix, Git, `sha256sum`, network/substituters, and a working rootless Podman installation. Run it explicitly:
-
-```sh
-cargo test --test podman_e2e --locked -- --ignored --nocapture
-```
-
-It materializes a disposable fixture project and container, exercises the fixture host and moat devshells, image loading, container creation/reuse/restart, persistence of container-local state, drift requiring manual teardown, recreation, separate project roots, hooks, socket creation, and `moat` command forwarding, and removes the temporary projects and containers even on failure. It fails with a clear message when prerequisites are missing.
-
 ### Manual full-container smoke
 
 Run this from a disposable consuming project directory:
