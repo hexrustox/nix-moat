@@ -8,7 +8,7 @@ let
     build-users-group =
   '';
 
-  packagesFor =
+  mkPackages =
     pkgs:
     let
       source = pkgs.lib.fileset.toSource {
@@ -92,7 +92,7 @@ let
     };
 in
 {
-  mkPackages = packagesFor;
+  inherit mkPackages;
 
   mkMoat =
     {
@@ -103,40 +103,41 @@ in
       moatShellHook ? "",
     }:
     let
-      packages = packagesFor pkgs;
+      packages = mkPackages pkgs;
       imageRef = "${imageName}:${packages.image.imageTag}";
       imagePathArg = pkgs.lib.escapeShellArg "${packages.image}";
       imageRefArg = pkgs.lib.escapeShellArg imageRef;
 
       managedHostShellHook = ''
+        __nix_moat_fail() {
+          printf '%s\n' "nix-moat: $*" >&2
+          exit 1
+        }
+
         __nix_moat_ensure_container() {
           local container="$NIX_MOAT_CONTAINER"
           local exists_status running
 
           if podman container exists "$container" >/dev/null; then
             if ! running="$(podman inspect --format '{{.State.Running}}' "$container")"; then
-              printf '%s\n' "nix-moat: failed to inspect container '$container'" >&2
-              exit 1
+              __nix_moat_fail "failed to inspect container '$container'"
             fi
             if [ "$running" = "true" ]; then
               return 0
             fi
             if ! podman start "$container" >/dev/null; then
-              printf '%s\n' "nix-moat: failed to start existing container '$container'" >&2
-              exit 1
+              __nix_moat_fail "failed to start existing container '$container'"
             fi
             return 0
           else
             exists_status=$?
             if [ "$exists_status" -ne 1 ]; then
-              printf '%s\n' "nix-moat: failed to check whether container '$container' exists (podman exited $exists_status)" >&2
-              exit 1
+              __nix_moat_fail "failed to check whether container '$container' exists (podman exited $exists_status)"
             fi
           fi
 
           if ! podman load -i ${imagePathArg} >/dev/null; then
-            printf '%s\n' "nix-moat: failed to load pinned image ${imageRefArg} into Podman" >&2
-            exit 1
+            __nix_moat_fail "failed to load pinned image ${imageRefArg} into Podman"
           fi
           if ! podman create \
             --name "$container" \
@@ -145,26 +146,22 @@ in
             --volume "$NIX_MOAT_PROJECT_ROOT:$NIX_MOAT_PROJECT_ROOT:rw" \
             ${imageRefArg} \
             /bin/nix develop .#moat --command moat-server >/dev/null; then
-            printf '%s\n' "nix-moat: failed to create container '$container' from image ${imageRefArg}" >&2
-            exit 1
+            __nix_moat_fail "failed to create container '$container' from image ${imageRefArg}"
           fi
           if ! podman start "$container" >/dev/null; then
-            printf '%s\n' "nix-moat: failed to start newly created container '$container'" >&2
-            exit 1
+            __nix_moat_fail "failed to start newly created container '$container'"
           fi
         }
 
         if ! __nix_moat_project_root="$(pwd -P)"; then
-          printf '%s\n' "nix-moat: failed to resolve the current directory" >&2
-          exit 1
+          __nix_moat_fail "failed to resolve the current directory"
         fi
         while :; do
           if [ -f "$__nix_moat_project_root/flake.nix" ]; then
             break
           fi
           if [ "$__nix_moat_project_root" = "/" ]; then
-            printf '%s\n' "nix-moat: could not find a flake.nix in '$PWD' or any parent directory" >&2
-            exit 1
+            __nix_moat_fail "could not find a flake.nix in '$PWD' or any parent directory"
           fi
           __nix_moat_project_root="''${__nix_moat_project_root%/*}"
           if [ -z "$__nix_moat_project_root" ]; then
@@ -175,24 +172,21 @@ in
         unset __nix_moat_project_root
 
         if ! command -v sha256sum >/dev/null 2>&1; then
-          printf '%s\n' "nix-moat: 'sha256sum' is required on PATH to compute the project id" >&2
-          exit 1
+          __nix_moat_fail "'sha256sum' is required on PATH to compute the project id"
         fi
         if ! __nix_moat_hash="$(printf '%s' "$NIX_MOAT_PROJECT_ROOT" | sha256sum)"; then
-          printf '%s\n' "nix-moat: failed to compute the project id from '$NIX_MOAT_PROJECT_ROOT'" >&2
-          exit 1
+          __nix_moat_fail "failed to compute the project id from '$NIX_MOAT_PROJECT_ROOT'"
         fi
         __nix_moat_id="''${__nix_moat_hash:0:12}"
         export NIX_MOAT_CONTAINER="nix-moat-''${__nix_moat_id}"
         unset __nix_moat_hash __nix_moat_id
 
         if ! command -v podman >/dev/null 2>&1; then
-          printf '%s\n' "nix-moat: system podman is required on PATH, but 'podman' was not found" >&2
-          exit 1
+          __nix_moat_fail "system podman is required on PATH, but 'podman' was not found"
         fi
 
         __nix_moat_ensure_container
-        unset -f __nix_moat_ensure_container
+        unset -f __nix_moat_ensure_container __nix_moat_fail
       '';
 
       hostShell =

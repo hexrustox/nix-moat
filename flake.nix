@@ -34,8 +34,7 @@
         in
         {
           packages = {
-            inherit (packages) image moat;
-            moat-server = packages.moat-server;
+            inherit (packages) image moat moat-server;
           };
           devShells = {
             default = pkgs.mkShellNoCC {
