@@ -96,18 +96,34 @@ The rootless Podman end-to-end check is ignored by default because it needs real
 cargo test --test podman_e2e --locked -- --ignored --nocapture
 ```
 
-It materializes a disposable fixture project and container, exercises the fixture host and moat devshells, container creation/reuse/restart/recreation, hooks, socket creation, and `moat` command forwarding, and removes the project and container even on failure. It fails with a clear message when prerequisites are missing.
+It materializes a disposable fixture project and container, exercises the fixture host and moat devshells, image loading, container creation/reuse/restart, persistence of container-local state, drift requiring manual teardown, recreation, separate project roots, hooks, socket creation, and `moat` command forwarding, and removes the temporary projects and containers even on failure. It fails with a clear message when prerequisites are missing.
 
-For a manual smoke in a disposable consuming project:
+### Manual full-container smoke
 
-1. Enter the host devshell and confirm the container exists and `.nix-moat/` appears once the server starts:
+Run this in a disposable consuming project from its host devshell:
+
+1. Enter the host devshell for the first time and confirm the moat container exists and `.nix-moat/` appears once the moat server starts:
    ```sh
+   nix develop
    podman ps --filter "name=$NIX_MOAT_CONTAINER"
    ls -la .nix-moat
    ```
-2. Forward a command and inspect the container logs:
+2. Invoke a command from the host devshell and check the container logs:
    ```sh
    moat sh -c 'pwd; echo smoke'
    podman logs "$NIX_MOAT_CONTAINER"
    ```
-3. Tear down the disposable moat with `podman rm -f "$NIX_MOAT_CONTAINER"`.
+   The command output and the moat server's command/exit log lines should appear in the logs.
+3. Tear down the moat container manually:
+   ```sh
+   podman rm -f "$NIX_MOAT_CONTAINER"
+   ```
+   Leave `.nix-moat/` in place; the next moat server start cleans up and reuses it.
+4. Re-enter the host devshell, confirm a fresh container was created, and repeat the forwarded command and log check:
+   ```sh
+   nix develop
+   podman inspect --format '{{.Id}}' "$NIX_MOAT_CONTAINER"
+   moat sh -c 'pwd; echo smoke-after-recreate'
+   podman logs "$NIX_MOAT_CONTAINER"
+   ```
+   The new container ID should differ from the one removed in step 3.

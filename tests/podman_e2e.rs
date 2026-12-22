@@ -26,6 +26,8 @@ struct TestWorkspace {
     root: PathBuf,
     project: PathBuf,
     container: String,
+    podman_wrapper_dir: PathBuf,
+    podman_log: PathBuf,
 }
 
 impl TestWorkspace {
@@ -45,10 +47,17 @@ impl TestWorkspace {
                     let project =
                         fs::canonicalize(&project).expect("test project should be canonicalizable");
                     let container = container_name(&project);
+                    let podman_wrapper_dir = root.join("podman-bin");
+                    let podman_log = root.join("podman.log");
+                    fs::create_dir(&podman_wrapper_dir)
+                        .expect("podman wrapper directory should be creatable");
+                    write_podman_wrapper(&podman_wrapper_dir, &podman_log);
                     return Self {
                         root,
                         project,
                         container,
+                        podman_wrapper_dir,
+                        podman_log,
                     };
                 }
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -65,6 +74,16 @@ impl TestWorkspace {
     fn socket(&self) -> PathBuf {
         self.moat_dir().join("server.sock")
     }
+
+    fn reset_podman_log(&self) {
+        fs::write(&self.podman_log, "").unwrap_or_else(|error| {
+            panic!("failed to reset podman log {:?}: {error}", self.podman_log)
+        });
+    }
+
+    fn podman_log(&self) -> String {
+        fs::read_to_string(&self.podman_log).unwrap_or_default()
+    }
 }
 
 impl Drop for TestWorkspace {
@@ -76,6 +95,44 @@ impl Drop for TestWorkspace {
             .stderr(Stdio::null())
             .status();
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct SecondaryProject {
+    project: PathBuf,
+    container: String,
+}
+
+impl SecondaryProject {
+    fn new(workspace: &TestWorkspace, name: &str) -> Self {
+        let project = workspace.root.join(name);
+        fs::create_dir(&project).unwrap_or_else(|error| {
+            panic!("secondary project directory {project:?} should be creatable: {error}")
+        });
+        let project =
+            fs::canonicalize(&project).expect("secondary project should be canonicalizable");
+        materialize_fixture(&project);
+        let container = container_name(&project);
+        Self { project, container }
+    }
+
+    fn moat_dir(&self) -> PathBuf {
+        self.project.join(".nix-moat")
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.moat_dir().join("server.sock")
+    }
+}
+
+impl Drop for SecondaryProject {
+    fn drop(&mut self) {
+        let _ = Command::new("podman")
+            .args(["rm", "-f", &self.container])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -176,17 +233,21 @@ fn require_command(name: &str, version_args: &[&str]) {
 }
 
 fn materialize_project(workspace: &TestWorkspace) {
+    materialize_fixture(&workspace.project);
+}
+
+fn materialize_fixture(project: &Path) {
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture = repository.join("tests/e2e/fixture/flake.nix");
-    fs::copy(&fixture, workspace.project.join("flake.nix"))
+    fs::copy(&fixture, project.join("flake.nix"))
         .unwrap_or_else(|error| panic!("failed to copy fixture flake {fixture:?}: {error}"));
     fs::write(
-        workspace.project.join(".gitignore"),
+        project.join(".gitignore"),
         "e2e-server-gate\ne2e-server-release\n",
     )
     .expect("fixture .gitignore should be writable");
 
-    let nix_moat_dir = workspace.project.join("nix-moat");
+    let nix_moat_dir = project.join("nix-moat");
     fs::create_dir(&nix_moat_dir).expect("fixture nix-moat directory should be creatable");
     for entry in [
         "Cargo.toml",
@@ -200,43 +261,41 @@ fn materialize_project(workspace: &TestWorkspace) {
         copy_recursive(&repository.join(entry), &nix_moat_dir.join(entry));
     }
 
-    run_git(workspace, &["init", "-q"], "git init should succeed");
+    run_git(project, &["init", "-q"], "git init should succeed");
     run_git(
-        workspace,
+        project,
         &["config", "user.email", "e2e@example.invalid"],
         "git config user.email should succeed",
     );
     run_git(
-        workspace,
+        project,
         &["config", "user.name", "nix-moat e2e"],
         "git config user.name should succeed",
     );
     run_git(
-        workspace,
+        project,
         &["add", "-A"],
         "git add for fixture files should succeed",
     );
     run_git(
-        workspace,
+        project,
         &["commit", "-q", "-m", "fixture"],
         "initial fixture commit should succeed",
     );
 
     let mut lock_command = Command::new("nix");
-    lock_command
-        .current_dir(&workspace.project)
-        .args(["flake", "lock"]);
+    lock_command.current_dir(project).args(["flake", "lock"]);
     run_ok(
         &mut lock_command,
         "fixture flake.lock should be generated from the local nix-moat input",
     );
     run_git(
-        workspace,
+        project,
         &["add", "flake.lock"],
         "git add for fixture flake.lock should succeed",
     );
     run_git(
-        workspace,
+        project,
         &["commit", "-q", "-m", "lock"],
         "fixture lock commit should succeed",
     );
@@ -268,13 +327,18 @@ fn copy_recursive(source: &Path, destination: &Path) {
     }
 }
 
-fn run_git(workspace: &TestWorkspace, args: &[&str], context: &str) -> Output {
+fn run_git(project: &Path, args: &[&str], context: &str) -> Output {
     let mut command = Command::new("git");
-    command.current_dir(&workspace.project).args(args);
+    command.current_dir(project).args(args);
     run_ok(&mut command, context)
 }
 
-fn nix_develop(project: &Path, shell: &str, command_args: &[&str]) -> Command {
+fn nix_develop(
+    workspace: &TestWorkspace,
+    project: &Path,
+    shell: &str,
+    command_args: &[&str],
+) -> Command {
     let mut command = Command::new("nix");
     command
         .current_dir(project)
@@ -282,7 +346,41 @@ fn nix_develop(project: &Path, shell: &str, command_args: &[&str]) -> Command {
         .arg(format!(".#{shell}"))
         .arg("--command")
         .args(command_args);
+    with_podman_wrapper(workspace, &mut command);
     command
+}
+
+fn find_executable_on_path(name: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths).find_map(|directory| {
+        let candidate = directory.join(name);
+        let metadata = fs::metadata(&candidate).ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+    })
+}
+
+fn write_podman_wrapper(wrapper_dir: &Path, log: &Path) {
+    let real_podman = find_executable_on_path("podman")
+        .expect("real podman executable should be discoverable on PATH");
+    let wrapper = wrapper_dir.join("podman");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real_podman} \"$@\"\n",
+        log = shell_quote(path_text(log)),
+        real_podman = shell_quote(path_text(&real_podman)),
+    );
+    fs::write(&wrapper, script)
+        .unwrap_or_else(|error| panic!("failed to write podman wrapper {wrapper:?}: {error}"));
+    fs::set_permissions(&wrapper, Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("failed to chmod podman wrapper {wrapper:?}: {error}"));
+}
+
+fn with_podman_wrapper(workspace: &TestWorkspace, command: &mut Command) {
+    let mut paths = vec![workspace.podman_wrapper_dir.clone()];
+    if let Some(path) = env::var_os("PATH") {
+        paths.extend(env::split_paths(&path));
+    }
+    let path = env::join_paths(paths).expect("podman wrapper PATH should be joinable");
+    command.env("PATH", path);
 }
 
 fn assert_success(output: &Output, context: &str) {
@@ -491,6 +589,37 @@ fn podman_logs(container: &str) -> String {
     )
 }
 
+fn podman_image_loaded(image_ref: &str) -> bool {
+    podman(&["image", "exists", image_ref]).status.success()
+        || podman(&["image", "exists", &format!("localhost/{image_ref}")])
+            .status
+            .success()
+}
+
+fn podman_subcommand_count(workspace: &TestWorkspace, subcommand: &str) -> usize {
+    let prefix = format!("{subcommand} ");
+    workspace
+        .podman_log()
+        .lines()
+        .filter(|line| *line == subcommand || line.starts_with(&prefix))
+        .count()
+}
+
+fn assert_podman_subcommand_count(
+    workspace: &TestWorkspace,
+    subcommand: &str,
+    expected: usize,
+    context: &str,
+) {
+    let actual = podman_subcommand_count(workspace, subcommand);
+    assert_eq!(
+        actual,
+        expected,
+        "{context}; expected podman `{subcommand}` calls: {expected}; actual: {actual}; podman log: {:?}",
+        workspace.podman_log()
+    );
+}
+
 fn wait_for_log_line(container: &str, expected: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
@@ -545,6 +674,7 @@ fn wait_for_server_ready(container: &str, socket: &Path, timeout: Duration) {
 
 fn run_moat_in_host_shell(
     workspace: &TestWorkspace,
+    project: &Path,
     capture_name: &str,
     moat_args: &[&str],
     stdin: Option<&str>,
@@ -566,7 +696,7 @@ fn run_moat_in_host_shell(
         stderr = shell_quote(path_text(&stderr_path)),
         status = shell_quote(path_text(&status_path)),
     );
-    let mut command = nix_develop(&workspace.project, HOST_SHELL, &["sh", "-c", &script]);
+    let mut command = nix_develop(workspace, project, HOST_SHELL, &["sh", "-c", &script]);
     let context = format!("host devshell moat invocation `{capture_name}` should succeed");
     if let Some(input) = stdin {
         let output = run_with_stdin(&mut command, input, &context);
@@ -592,10 +722,11 @@ fn run_moat_in_host_shell(
 }
 
 fn spawn_moat_in_host(workspace: &TestWorkspace, moat_args: &[&str]) -> BackgroundChild {
-    let child = Command::new("nix")
-        .current_dir(&workspace.project)
-        .args(["develop", ".#host", "--command", "moat"])
-        .args(moat_args)
+    let mut command_args = Vec::with_capacity(moat_args.len() + 1);
+    command_args.push("moat");
+    command_args.extend_from_slice(moat_args);
+    let mut command = nix_develop(workspace, &workspace.project, HOST_SHELL, &command_args);
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -604,9 +735,22 @@ fn spawn_moat_in_host(workspace: &TestWorkspace, moat_args: &[&str]) -> Backgrou
     BackgroundChild(Some(child))
 }
 
-fn assert_container_spec(workspace: &TestWorkspace) {
-    let container = &workspace.container;
-    let project = path_text(&workspace.project);
+fn expected_image_ref(project: &Path) -> String {
+    let mut eval_command = Command::new("nix");
+    eval_command.current_dir(project).args([
+        "eval",
+        "--raw",
+        ".#packages.x86_64-linux.image.imageTag",
+    ]);
+    let expected_tag_output = run_ok(
+        &mut eval_command,
+        "fixture pinned image tag should be evaluable",
+    );
+    format!("nix-moat:{}", output_text(&expected_tag_output.stdout))
+}
+
+fn assert_container_spec(project: &Path, container: &str) {
+    let project_path = path_text(project);
     assert_eq!(
         podman_inspect(container, "{{.HostConfig.Init}}"),
         "true",
@@ -619,7 +763,7 @@ fn assert_container_spec(workspace: &TestWorkspace) {
     );
     assert_eq!(
         podman_inspect(container, "{{.Config.WorkingDir}}"),
-        project,
+        project_path,
         "container working directory must be the canonical project root; container: {container}"
     );
     let mounts = podman_inspect(
@@ -628,8 +772,8 @@ fn assert_container_spec(workspace: &TestWorkspace) {
     );
     assert_eq!(
         mounts,
-        format!("bind|{project}|{project}|true"),
-        "container must mount only the project root read-write at the same absolute path; container: {container}; expected: bind|{project}|{project}|true; actual: {mounts:?}"
+        format!("bind|{project_path}|{project_path}|true"),
+        "container must mount only the project root read-write at the same absolute path; container: {container}; expected: bind|{project_path}|{project_path}|true; actual: {mounts:?}"
     );
     assert_eq!(
         podman_inspect(container, "{{len .HostConfig.Devices}}"),
@@ -652,20 +796,10 @@ fn assert_container_spec(workspace: &TestWorkspace) {
         "container must not expose published ports; container: {container}"
     );
     let image_name = podman_inspect(container, "{{.ImageName}}");
-    let mut eval_command = Command::new("nix");
-    eval_command.current_dir(&workspace.project).args([
-        "eval",
-        "--raw",
-        ".#packages.x86_64-linux.image.imageTag",
-    ]);
-    let expected_tag_output = run_ok(
-        &mut eval_command,
-        "fixture pinned image tag should be evaluable",
-    );
-    let expected_image_suffix = format!("nix-moat:{}", output_text(&expected_tag_output.stdout));
+    let expected_image_ref = expected_image_ref(project);
     assert!(
-        image_name.ends_with(&expected_image_suffix),
-        "container must use the fixture's pinned nix-moat image; container: {container}; expected ImageName ending with {expected_image_suffix:?}; actual: {image_name:?}"
+        image_name.ends_with(&expected_image_ref),
+        "container must use the fixture's pinned nix-moat image; container: {container}; expected ImageName ending with {expected_image_ref:?}; actual: {image_name:?}"
     );
     podman_ok(
         &["image", "exists", image_name.as_str()],
@@ -709,11 +843,35 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
 "#;
     fs::write(workspace.project.join("e2e-server-gate"), "")
         .expect("server gate should be writable");
-    let mut command = nix_develop(&workspace.project, HOST_SHELL, &["sh", "-c", host_script]);
+    workspace.reset_podman_log();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", host_script],
+    );
     let output = run_ok_with_timeout(
         &mut command,
         SERVER_READY_TIMEOUT,
         "entering fixture host devshell with no pre-existing container should succeed without waiting for server readiness",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        1,
+        "first host devshell entry should load the pinned image",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        1,
+        "first host devshell entry should create the moat container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "first host devshell entry should start the newly created moat container",
     );
     let stdout = output_text(&output.stdout);
     assert_has_line(
@@ -754,7 +912,7 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         "newly created moat container must be running; container: {}",
         workspace.container
     );
-    assert_container_spec(workspace);
+    assert_container_spec(&workspace.project, &workspace.container);
 
     fs::write(workspace.project.join("e2e-server-release"), "")
         .expect("server release should be writable");
@@ -787,8 +945,13 @@ printf 'child-out\n'
 printf 'child-err\n' >&2
 exit 7
 "#;
-    let invocation =
-        run_moat_in_host_shell(workspace, "failing", &["sh", "-c", child_script], None);
+    let invocation = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        "failing",
+        &["sh", "-c", child_script],
+        None,
+    );
     assert_eq!(
         invocation.status, 0,
         "moat client must exit 0 even when the forwarded child exits nonzero; expected status: 0; actual: {:?}",
@@ -856,6 +1019,7 @@ fn verify_stdin_is_dev_null(workspace: &TestWorkspace) {
     let stdin_script = "if read -r line; then printf 'stdin-received=%s\\n' \"$line\"; else printf 'stdin-eof\\n'; fi";
     let stdin_invocation = run_moat_in_host_shell(
         workspace,
+        &workspace.project,
         "stdin",
         &["sh", "-c", stdin_script],
         Some("host-input\n"),
@@ -887,6 +1051,7 @@ fn verify_stdin_is_dev_null(workspace: &TestWorkspace) {
 fn verify_argv_is_not_shell_interpreted(workspace: &TestWorkspace) {
     let literal_invocation = run_moat_in_host_shell(
         workspace,
+        &workspace.project,
         "literal",
         &["echo", "literal; echo $HOME > shell-injection-marker"],
         None,
@@ -936,6 +1101,7 @@ fn verify_sequential_queue(workspace: &TestWorkspace) {
 
     let second = run_moat_in_host_shell(
         workspace,
+        &workspace.project,
         "queue-b",
         &["sh", "-c", "printf 'queue-b\\n'"],
         None,
@@ -981,8 +1147,46 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         .expect("sentinel should be chmod-able");
     let before_reuse = snapshot_tree(&moat_dir);
 
+    verify_running_container_reuse(workspace, container_id, &moat_dir, &before_reuse);
+    verify_stopped_container_restart(workspace, container_id, &moat_dir);
+}
+
+fn verify_running_container_reuse(
+    workspace: &TestWorkspace,
+    container_id: &str,
+    moat_dir: &Path,
+    before_reuse: &[String],
+) {
+    let state_write = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        "state-write",
+        &[
+            "sh",
+            "-c",
+            "printf 'container-state-preserved\\n' > /nix-moat-e2e-state; printf 'state-written\\n'",
+        ],
+        None,
+    );
+    assert_eq!(
+        state_write.status, 0,
+        "moat client should write container-local state; expected: 0; actual: {:?}",
+        state_write.status
+    );
+    wait_for_log_line(
+        &workspace.container,
+        "state-written",
+        Duration::from_secs(30),
+    );
+
+    workspace.reset_podman_log();
     let host_script = "printf 'host-hook=%s\\n' \"$NIX_MOAT_E2E_HOST_HOOK\"";
-    let mut command = nix_develop(&workspace.project, HOST_SHELL, &["sh", "-c", host_script]);
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", host_script],
+    );
     let output = run_ok(
         &mut command,
         "entering host devshell with a running container should succeed",
@@ -991,6 +1195,24 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         &output_text(&output.stdout),
         "host-hook=host-hook-ok",
         "hostShellHook should still run when reusing a running container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        0,
+        "re-entering the host devshell with a running container must skip image loading",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        0,
+        "re-entering the host devshell with a running container must not create another container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        0,
+        "re-entering the host devshell with a running container must not start or restart it",
     );
     assert_eq!(
         podman_inspect(&workspace.container, "{{.Id}}"),
@@ -1003,12 +1225,19 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         "reused container must remain running; container: {}",
         workspace.container
     );
-    let after_reuse = snapshot_tree(&moat_dir);
+    let after_reuse = snapshot_tree(moat_dir);
     assert_eq!(
-        after_reuse, before_reuse,
+        after_reuse.as_slice(),
+        before_reuse,
         "host shellHook must not create or modify anything in .nix-moat/ when reusing a running container; expected snapshot: {before_reuse:?}; actual snapshot: {after_reuse:?}"
     );
+}
 
+fn verify_stopped_container_restart(
+    workspace: &TestWorkspace,
+    container_id: &str,
+    moat_dir: &Path,
+) {
     podman_ok(
         &["stop", "--time", "2", &workspace.container],
         "stopping the moat container should succeed",
@@ -1019,11 +1248,13 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         "container should be stopped before testing restart; container: {}",
         workspace.container
     );
-    fs::remove_dir_all(&moat_dir).expect("removing .nix-moat/ while stopped should succeed");
+    fs::remove_dir_all(moat_dir).expect("removing .nix-moat/ while stopped should succeed");
     fs::remove_file(workspace.project.join("e2e-server-release"))
         .expect("removing server release before restart should succeed");
 
+    workspace.reset_podman_log();
     let mut command = nix_develop(
+        workspace,
         &workspace.project,
         HOST_SHELL,
         &["sh", "-c", "printf 'started\\n'"],
@@ -1036,6 +1267,24 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         &output_text(&output.stdout),
         "started",
         "host devshell command should run after starting the stopped container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        0,
+        "starting a stopped container must skip image loading",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        0,
+        "starting a stopped container must not create or recreate it",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "starting a stopped container should start the existing container once",
     );
     assert!(
         !moat_dir.exists(),
@@ -1056,10 +1305,242 @@ fn verify_reuse_and_restart(workspace: &TestWorkspace, container_id: &str) {
         .expect("server release should be writable");
     let socket = workspace.socket();
     wait_for_server_ready(&workspace.container, &socket, SERVER_READY_TIMEOUT);
-    assert_server_created_files(&moat_dir, &socket);
+    assert_server_created_files(moat_dir, &socket);
+
+    let state_read = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        "state-read",
+        &["sh", "-c", "cat /nix-moat-e2e-state"],
+        None,
+    );
+    assert_eq!(
+        state_read.status, 0,
+        "moat client should read container-local state after restart; expected: 0; actual: {:?}",
+        state_read.status
+    );
+    wait_for_log_line(
+        &workspace.container,
+        "container-state-preserved",
+        Duration::from_secs(30),
+    );
 }
 
-fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
+fn apply_drift(workspace: &TestWorkspace) {
+    let project = &workspace.project;
+    let flake_path = project.join("flake.nix");
+    let flake = fs::read_to_string(&flake_path)
+        .unwrap_or_else(|error| panic!("failed to read fixture flake {flake_path:?}: {error}"));
+    let old_hook = r#"export NIX_MOAT_E2E_MOAT_HOOK="moat-hook-ok""#;
+    let new_hook = r#"export NIX_MOAT_E2E_MOAT_HOOK="moat-hook-drifted""#;
+    let old_tool = r"printf 'moat-tool\n'";
+    let new_tool = r"printf 'moat-tool-drifted\n'";
+    let drifted_flake = flake
+        .replace(old_hook, new_hook)
+        .replace(old_tool, new_tool);
+    assert!(
+        drifted_flake.contains(new_hook)
+            && !drifted_flake.contains(old_hook)
+            && drifted_flake.contains(new_tool)
+            && !drifted_flake.contains(old_tool),
+        "precondition: fixture flake must contain the expected moat hook and package snippets; actual flake: {flake:?}"
+    );
+    fs::write(&flake_path, drifted_flake).unwrap_or_else(|error| {
+        panic!("failed to write drifted fixture flake {flake_path:?}: {error}")
+    });
+
+    let nix_moat_lib_path = project.join("nix-moat/lib/default.nix");
+    let nix_moat_lib = fs::read_to_string(&nix_moat_lib_path).unwrap_or_else(|error| {
+        panic!("failed to read nix-moat input {nix_moat_lib_path:?}: {error}")
+    });
+    let old_env = r#""SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt""#;
+    let new_env = r#""SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+            "NIX_MOAT_E2E_IMAGE_DRIFT=drifted""#;
+    let drifted_lib = nix_moat_lib.replace(old_env, new_env);
+    assert_ne!(
+        drifted_lib, nix_moat_lib,
+        "precondition: nix-moat image configuration must contain the expected CA certificate environment entry"
+    );
+    fs::write(&nix_moat_lib_path, drifted_lib).unwrap_or_else(|error| {
+        panic!("failed to write drifted nix-moat input {nix_moat_lib_path:?}: {error}")
+    });
+
+    run_git(
+        project,
+        &["add", "-A"],
+        "git add for drift changes should succeed",
+    );
+    run_git(
+        project,
+        &["commit", "-q", "-m", "drift fixture and nix-moat input"],
+        "drift commit should succeed",
+    );
+
+    let lock_path = project.join("flake.lock");
+    let old_lock = fs::read_to_string(&lock_path)
+        .unwrap_or_else(|error| panic!("failed to read fixture lock {lock_path:?}: {error}"));
+    let new_lock = format!("{old_lock}\n");
+    fs::write(&lock_path, &new_lock).unwrap_or_else(|error| {
+        panic!("failed to write drifted fixture lock {lock_path:?}: {error}")
+    });
+    assert_ne!(
+        new_lock, old_lock,
+        "precondition: drifting flake.lock must change the lock file"
+    );
+    run_git(
+        project,
+        &["add", "flake.lock"],
+        "git add for drifted flake.lock should succeed",
+    );
+    run_git(
+        project,
+        &["commit", "-q", "-m", "drift lock"],
+        "drift lock commit should succeed",
+    );
+}
+
+fn verify_changes_require_manual_teardown(workspace: &TestWorkspace, container_id: &str) -> String {
+    let previous_image_ref = expected_image_ref(&workspace.project);
+    let old_image_name = podman_inspect(&workspace.container, "{{.ImageName}}");
+    assert!(
+        old_image_name.ends_with(&previous_image_ref),
+        "precondition: existing container must use the current pinned image; expected ImageName ending with {previous_image_ref:?}; actual: {old_image_name:?}"
+    );
+
+    apply_drift(workspace);
+    let new_image_ref = expected_image_ref(&workspace.project);
+    assert_ne!(
+        previous_image_ref, new_image_ref,
+        "precondition: drifting the image configuration must produce a new image tag"
+    );
+    assert!(
+        !podman_image_loaded(&new_image_ref),
+        "precondition: drifted image {new_image_ref:?} must not be loaded before host devshell re-entry"
+    );
+
+    verify_drift_reentry(workspace, container_id, &old_image_name, &new_image_ref);
+    verify_unchanged_after_drift(workspace);
+    new_image_ref
+}
+
+fn verify_drift_reentry(
+    workspace: &TestWorkspace,
+    container_id: &str,
+    old_image_name: &str,
+    new_image_ref: &str,
+) {
+    workspace.reset_podman_log();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", "printf 'host-entry-after-drift\\n'"],
+    );
+    let output = run_ok(
+        &mut command,
+        "entering host devshell after fixture and image drift with an existing container should succeed",
+    );
+    assert_has_line(
+        &output_text(&output.stdout),
+        "host-entry-after-drift",
+        "host devshell command should run after drift re-entry",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        0,
+        "drift re-entry with an existing container must skip image loading",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        0,
+        "drift re-entry with an existing container must not create another container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        0,
+        "drift re-entry with a running container must not start or restart it",
+    );
+    assert_eq!(
+        podman_inspect(&workspace.container, "{{.Id}}"),
+        container_id,
+        "changing the moat devshell, flake.lock, image, and nix-moat input must not recreate the existing container; expected container id: {container_id}"
+    );
+    assert_eq!(
+        podman_inspect(&workspace.container, "{{.State.Running}}"),
+        "true",
+        "existing container must remain running after drift re-entry; container: {}",
+        workspace.container
+    );
+    assert_eq!(
+        podman_inspect(&workspace.container, "{{.ImageName}}"),
+        old_image_name,
+        "existing container must keep its original image after drift re-entry; container: {}",
+        workspace.container
+    );
+    assert!(
+        !podman_image_loaded(new_image_ref),
+        "drift re-entry with an existing container must not load the new image {new_image_ref:?}; podman log: {:?}",
+        workspace.podman_log()
+    );
+}
+
+fn verify_unchanged_after_drift(workspace: &TestWorkspace) {
+    let invocation = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        "drift-before-teardown",
+        &[
+            "sh",
+            "-c",
+            r#"printf 'drift-hook=%s\n' "$NIX_MOAT_E2E_MOAT_HOOK"; printf 'image-drift=%s\n' "${NIX_MOAT_E2E_IMAGE_DRIFT:-missing}"; printf 'drift-tool='; moat-e2e-moat-tool"#,
+        ],
+        None,
+    );
+    assert_eq!(
+        invocation.status, 0,
+        "moat client should work against the unchanged container after drift; expected: 0; actual: {:?}",
+        invocation.status
+    );
+    let logs = wait_for_log_line(
+        &workspace.container,
+        "drift-hook=moat-hook-ok",
+        Duration::from_secs(30),
+    );
+    assert_has_line(
+        &logs,
+        "image-drift=missing",
+        "existing container must keep its original image environment until manual teardown",
+    );
+    assert_has_line(
+        &logs,
+        "drift-tool=moat-tool",
+        "existing container must keep its original moat devshell packages until manual teardown",
+    );
+    assert_no_line(
+        &logs,
+        "drift-hook=moat-hook-drifted",
+        "drift changes to the moat devshell must not take effect without manual teardown",
+    );
+    assert_no_line(
+        &logs,
+        "image-drift=drifted",
+        "drift changes to the image must not take effect without manual teardown",
+    );
+    assert_no_line(
+        &logs,
+        "drift-tool=moat-tool-drifted",
+        "drift changes to the moat devshell packages must not take effect without manual teardown",
+    );
+}
+
+fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str, new_image_ref: &str) {
+    let moat_dir = workspace.moat_dir();
+    let teardown_sentinel = moat_dir.join("teardown-sentinel");
+    fs::write(&teardown_sentinel, "keep-for-next-server\n")
+        .expect("teardown sentinel should be writable");
     podman_ok(
         &["rm", "-f", &workspace.container],
         "manual podman rm -f teardown should succeed",
@@ -1069,17 +1550,52 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         "container must be removed after manual teardown; expected missing: {}",
         workspace.container
     );
-    let moat_dir = workspace.moat_dir();
     let socket = workspace.socket();
     assert!(
         socket.exists(),
         "manual teardown must leave .nix-moat/server.sock for the next server to replace; expected: {socket:?} exists"
     );
+    assert!(
+        teardown_sentinel.exists(),
+        "manual teardown must leave .nix-moat/ for the next server; expected: {teardown_sentinel:?} exists"
+    );
     let before_recreation = snapshot_tree(&moat_dir);
     fs::remove_file(workspace.project.join("e2e-server-release"))
         .expect("removing server release before recreation should succeed");
 
+    verify_recreated_container_start(
+        workspace,
+        old_container_id,
+        new_image_ref,
+        &moat_dir,
+        &before_recreation,
+    );
+
+    fs::write(workspace.project.join("e2e-server-release"), "")
+        .expect("server release should be writable");
+    wait_for_server_ready(&workspace.container, &socket, SERVER_READY_TIMEOUT);
+    assert_server_created_files(&moat_dir, &socket);
+    let sentinel_contents = fs::read_to_string(&teardown_sentinel).unwrap_or_else(|error| {
+        panic!("failed to read teardown sentinel {teardown_sentinel:?}: {error}")
+    });
+    assert_eq!(
+        sentinel_contents, "keep-for-next-server\n",
+        "next moat server must reuse the teardown-left .nix-moat/ contents; path: {teardown_sentinel:?}"
+    );
+
+    verify_recreated_command(workspace);
+}
+
+fn verify_recreated_container_start(
+    workspace: &TestWorkspace,
+    old_container_id: &str,
+    new_image_ref: &str,
+    moat_dir: &Path,
+    before_recreation: &[String],
+) {
+    workspace.reset_podman_log();
     let mut command = nix_develop(
+        workspace,
         &workspace.project,
         HOST_SHELL,
         &["sh", "-c", "printf 'recreated\\n'"],
@@ -1092,6 +1608,24 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         &output_text(&output.stdout),
         "recreated",
         "host devshell command should run after recreating the container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        1,
+        "manual teardown and re-entry should load the pinned image again",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        1,
+        "manual teardown and re-entry should create a fresh container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "manual teardown and re-entry should start the fresh container",
     );
     assert!(
         container_exists(&workspace.container),
@@ -1109,20 +1643,29 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         "recreated container must be running; container: {}",
         workspace.container
     );
-    let after_recreation = snapshot_tree(&moat_dir);
+    assert_container_spec(&workspace.project, &workspace.container);
+    assert!(
+        podman_image_loaded(new_image_ref),
+        "recreated container's new pinned image {new_image_ref:?} must be loaded into Podman"
+    );
+    let after_recreation = snapshot_tree(moat_dir);
     assert_eq!(
-        after_recreation, before_recreation,
+        after_recreation.as_slice(),
+        before_recreation,
         "host shellHook must not modify .nix-moat/ when recreating a container; expected snapshot: {before_recreation:?}; actual snapshot: {after_recreation:?}"
     );
+}
 
-    fs::write(workspace.project.join("e2e-server-release"), "")
-        .expect("server release should be writable");
-    wait_for_server_ready(&workspace.container, &socket, SERVER_READY_TIMEOUT);
-    assert_server_created_files(&moat_dir, &socket);
+fn verify_recreated_command(workspace: &TestWorkspace) {
     let invocation = run_moat_in_host_shell(
         workspace,
+        &workspace.project,
         "recreated-command",
-        &["sh", "-c", "printf 'recreated-command\\n'"],
+        &[
+            "sh",
+            "-c",
+            r#"printf 'recreated-command\n'; printf 'drift-hook=%s\n' "$NIX_MOAT_E2E_MOAT_HOOK"; printf 'image-drift=%s\n' "${NIX_MOAT_E2E_IMAGE_DRIFT:-missing}"; printf 'drift-tool='; moat-e2e-moat-tool"#,
+        ],
         None,
     );
     assert_eq!(
@@ -1139,6 +1682,182 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str) {
         &logs,
         "recreated-command",
         "command should run through recreated container server",
+    );
+    assert_has_line(
+        &logs,
+        "drift-hook=moat-hook-drifted",
+        "moat devshell changes must take effect after manual teardown and re-entry",
+    );
+    assert_has_line(
+        &logs,
+        "image-drift=drifted",
+        "image changes must take effect after manual teardown and re-entry",
+    );
+    assert_has_line(
+        &logs,
+        "drift-tool=moat-tool-drifted",
+        "moat devshell package changes must take effect after manual teardown and re-entry",
+    );
+}
+
+fn verify_separate_project_roots(workspace: &TestWorkspace) {
+    let main_container_id = podman_inspect(&workspace.container, "{{.Id}}");
+    let secondary = SecondaryProject::new(workspace, "secondary-project");
+    assert_ne!(
+        secondary.container, workspace.container,
+        "separate project roots must produce separate container names; actual: both are {}",
+        workspace.container
+    );
+    assert!(
+        !container_exists(&secondary.container),
+        "precondition: secondary project should not start with a pre-existing container; unexpected container: {}",
+        secondary.container
+    );
+
+    verify_secondary_project_first_entry(workspace, &secondary, &main_container_id);
+
+    let socket = secondary.socket();
+    wait_for_server_ready(&secondary.container, &socket, SERVER_READY_TIMEOUT);
+    assert_server_created_files(&secondary.moat_dir(), &socket);
+
+    verify_separate_project_commands(workspace, &secondary, &main_container_id);
+
+    let secondary_container = secondary.container.clone();
+    drop(secondary);
+    assert!(
+        !container_exists(&secondary_container),
+        "dropping the secondary project must remove its container; expected missing: {secondary_container}"
+    );
+}
+
+fn verify_secondary_project_first_entry(
+    workspace: &TestWorkspace,
+    secondary: &SecondaryProject,
+    main_container_id: &str,
+) {
+    workspace.reset_podman_log();
+    let mut command = nix_develop(
+        workspace,
+        &secondary.project,
+        HOST_SHELL,
+        &[
+            "sh",
+            "-c",
+            r#"printf 'secondary-root=%s\n' "$NIX_MOAT_PROJECT_ROOT""#,
+        ],
+    );
+    let output = run_ok(
+        &mut command,
+        "entering host devshell for a separate project root should create its own container",
+    );
+    assert_has_line(
+        &output_text(&output.stdout),
+        &format!("secondary-root={}", path_text(&secondary.project)),
+        "secondary host devshell must export its own canonical project root",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        1,
+        "creating a separate project's first container should load the pinned image",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        1,
+        "creating a separate project's first container should create one container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "creating a separate project's first container should start it once",
+    );
+    assert!(
+        container_exists(&secondary.container),
+        "separate project root must have its own container; expected exists: {}",
+        secondary.container
+    );
+    let secondary_container_id = podman_inspect(&secondary.container, "{{.Id}}");
+    assert_ne!(
+        secondary_container_id, main_container_id,
+        "separate project roots must receive different containers; expected id different from main container {main_container_id}; actual: {secondary_container_id}"
+    );
+    assert_eq!(
+        podman_inspect(&secondary.container, "{{.State.Running}}"),
+        "true",
+        "secondary project container must be running; container: {}",
+        secondary.container
+    );
+    assert_container_spec(&secondary.project, &secondary.container);
+}
+
+fn verify_separate_project_commands(
+    workspace: &TestWorkspace,
+    secondary: &SecondaryProject,
+    main_container_id: &str,
+) {
+    let secondary_invocation = run_moat_in_host_shell(
+        workspace,
+        &secondary.project,
+        "secondary-command",
+        &["sh", "-c", "printf 'secondary-command-output\\n'"],
+        None,
+    );
+    assert_eq!(
+        secondary_invocation.status, 0,
+        "moat client should work in separate project root; expected: 0; actual: {:?}",
+        secondary_invocation.status
+    );
+    let secondary_logs = wait_for_log_line(
+        &secondary.container,
+        "secondary-command-output",
+        Duration::from_secs(30),
+    );
+    assert_has_line(
+        &secondary_logs,
+        "secondary-command-output",
+        "separate project command should run in its own container",
+    );
+    let main_logs = podman_logs(&workspace.container);
+    assert_no_line(
+        &main_logs,
+        "secondary-command-output",
+        "separate project command must not appear in the other project's container logs",
+    );
+
+    assert_eq!(
+        podman_inspect(&workspace.container, "{{.Id}}"),
+        main_container_id,
+        "running a separate project must not replace the main project's container"
+    );
+    assert_eq!(
+        podman_inspect(&workspace.container, "{{.State.Running}}"),
+        "true",
+        "main project container must remain running while separate project runs; container: {}",
+        workspace.container
+    );
+    let main_invocation = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        "main-after-secondary",
+        &["sh", "-c", "printf 'main-still-works\\n'"],
+        None,
+    );
+    assert_eq!(
+        main_invocation.status, 0,
+        "moat client should still work in the main project after running a separate project; expected: 0; actual: {:?}",
+        main_invocation.status
+    );
+    let main_logs = wait_for_log_line(
+        &workspace.container,
+        "main-still-works",
+        Duration::from_secs(30),
+    );
+    assert_has_line(
+        &main_logs,
+        "main-still-works",
+        "main project command should run after a separate project runs",
     );
 }
 
@@ -1162,12 +1881,15 @@ fn rootless_podman_end_to_end_moat_flow() {
 
     // The calls below are one end-to-end workflow: create the fixture
     // container and server, exercise forwarding and queueing, then cover
-    // container reuse, restart, and manual teardown/recreation.
+    // container reuse, restart with state preservation, drift requiring
+    // manual teardown, recreation, and separate project roots.
     let container_id = verify_first_host_entry(&workspace);
     verify_failing_command(&workspace);
     verify_stdin_is_dev_null(&workspace);
     verify_argv_is_not_shell_interpreted(&workspace);
     verify_sequential_queue(&workspace);
     verify_reuse_and_restart(&workspace, &container_id);
-    verify_recreation(&workspace, &container_id);
+    let new_image_ref = verify_changes_require_manual_teardown(&workspace, &container_id);
+    verify_recreation(&workspace, &container_id, &new_image_ref);
+    verify_separate_project_roots(&workspace);
 }
