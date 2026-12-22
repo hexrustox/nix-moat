@@ -86,17 +86,9 @@ pub fn write_request<W: Write>(writer: &mut W, args: &[OsString]) -> io::Result<
         total = total
             .checked_add(4)
             .and_then(|size| size.checked_add(bytes.len()))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
-                )
-            })?;
+            .ok_or_else(oversized_request_error)?;
         if total > MAX_REQUEST_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
-            ));
+            return Err(oversized_request_error());
         }
         lengths.push(length);
     }
@@ -107,6 +99,13 @@ pub fn write_request<W: Write>(writer: &mut W, args: &[OsString]) -> io::Result<
         writer.write_all(arg.as_bytes())?;
     }
     writer.flush()
+}
+
+fn oversized_request_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
+    )
 }
 
 fn read_count<R: Read>(reader: &mut R) -> Result<Option<[u8; 4]>, RequestError> {
@@ -172,11 +171,5 @@ impl std::error::Error for RequestError {
             Self::Io(error) => Some(error),
             Self::Malformed(_) | Self::Truncated | Self::Oversized => None,
         }
-    }
-}
-
-impl From<io::Error> for RequestError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
     }
 }

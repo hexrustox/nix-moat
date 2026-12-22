@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use nix_moat::protocol;
+use nix_moat::{MOAT_DIR, SOCKET_PATH, protocol};
 
 fn main() -> ExitCode {
     match run() {
@@ -23,19 +23,19 @@ fn main() -> ExitCode {
 }
 
 fn run() -> io::Result<()> {
-    let moat_dir = Path::new(".nix-moat");
+    let moat_dir = Path::new(MOAT_DIR);
     ensure_moat_dir(moat_dir)?;
     ensure_gitignore(&moat_dir.join(".gitignore"))?;
 
-    let socket_path = moat_dir.join("server.sock");
-    match fs::remove_file(&socket_path) {
+    let socket_path = Path::new(SOCKET_PATH);
+    match fs::remove_file(socket_path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
 
-    let listener = UnixListener::bind(&socket_path)?;
-    fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
+    let listener = UnixListener::bind(socket_path)?;
+    fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
 
     loop {
         match listener.accept() {
@@ -54,6 +54,7 @@ fn ensure_moat_dir(path: &Path) -> io::Result<()> {
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             if fs::metadata(path)?.is_dir() {
+                fs::set_permissions(path, Permissions::from_mode(0o700))?;
                 Ok(())
             } else {
                 Err(io::Error::new(
@@ -98,10 +99,13 @@ fn handle_connection(stream: &mut UnixStream) {
 
 fn execute_command(argv: &[Vec<u8>]) {
     log_command(argv);
+    let Some((program, arguments)) = argv.split_first() else {
+        log(format_args!("cannot execute empty command"));
+        return;
+    };
 
-    let program = OsStr::from_bytes(&argv[0]);
-    let mut command = Command::new(program);
-    for argument in &argv[1..] {
+    let mut command = Command::new(OsStr::from_bytes(program));
+    for argument in arguments {
         command.arg(OsStr::from_bytes(argument));
     }
     command

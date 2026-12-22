@@ -7,9 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nix_moat::protocol;
-
-const SOCKET_PATH: &str = ".nix-moat/server.sock";
+use nix_moat::{SOCKET_PATH, protocol};
 
 fn main() -> ExitCode {
     let command: Vec<OsString> = env::args_os().skip(1).collect();

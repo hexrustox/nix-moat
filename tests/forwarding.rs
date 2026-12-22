@@ -369,10 +369,12 @@ fn server_creates_private_moat_directory_gitignore_and_socket() {
     );
     assert_mode(&server.socket, 0o600, "server socket must be private");
 
+    let actual_root_gitignore =
+        fs::read_to_string(&root_gitignore).expect("root .gitignore should remain readable");
+    let expected_root_gitignore = "keep-root-gitignore\n";
     assert_eq!(
-        fs::read_to_string(&root_gitignore).expect("root .gitignore should remain readable"),
-        "keep-root-gitignore\n",
-        "server must not modify the project root .gitignore"
+        actual_root_gitignore, expected_root_gitignore,
+        "server must not modify the project root .gitignore; path: {root_gitignore:?}; expected: {expected_root_gitignore:?}; actual: {actual_root_gitignore:?}"
     );
     assert!(
         server.stderr_text().is_empty(),
@@ -417,6 +419,27 @@ fn client_without_project_root_prints_error_and_exits_nonzero() {
         &output.stderr,
         "NIX_MOAT_PROJECT_ROOT",
         "missing environment variable error must name NIX_MOAT_PROJECT_ROOT",
+    );
+}
+
+#[test]
+fn client_with_nonexistent_project_root_prints_error_and_exits_nonzero() {
+    let workspace = TempWorkspace::new();
+    let missing_root = workspace.path().join("does-not-exist");
+
+    let output = client(&missing_root)
+        .arg("anything")
+        .output()
+        .expect("moat client should run");
+
+    assert_failure(
+        &output,
+        &format!("moat with nonexistent project root {missing_root:?} must fail"),
+    );
+    assert_contains(
+        &output.stderr,
+        "change working directory",
+        "chdir failure must be reported on stderr",
     );
 }
 
@@ -491,43 +514,68 @@ fn client_delivers_command_and_exits_zero_when_child_exits_nonzero() {
 }
 
 #[test]
-fn client_treats_help_and_version_arguments_as_commands() {
+fn client_forwards_help_argument_as_command() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
     let server = Server::start(&root);
 
-    for argument in ["--help", "--version"] {
-        let output = client(&root)
-            .arg(argument)
-            .output()
-            .expect("moat client should run");
-        assert_success(
-            &output,
-            &format!("moat must forward {argument} to the server as a command"),
-        );
-        assert!(
-            output.stdout.is_empty() && output.stderr.is_empty(),
-            "client must not implement {argument} itself; stdout: {:?}, stderr: {:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
+    let output = client(&root)
+        .arg("--help")
+        .output()
+        .expect("moat client should run");
+    assert_success(
+        &output,
+        "input: --help; moat must forward it to the server as a command",
+    );
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "input: --help; client must not implement help itself; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let server_stderr = server.stderr_bytes();
     assert_contains(
         &server_stderr,
         "command: --help",
-        "--help must be logged as a forwarded command",
-    );
-    assert_contains(
-        &server_stderr,
-        "command: --version",
-        "--version must be logged as a forwarded command",
+        "input: --help; --help must be logged as a forwarded command",
     );
     assert_contains(
         &server_stderr,
         "failed to spawn command",
-        "forwarded --help/--version commands must reach spawn",
+        "input: --help; forwarded --help command must reach spawn",
+    );
+}
+
+#[test]
+fn client_forwards_version_argument_as_command() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let server = Server::start(&root);
+
+    let output = client(&root)
+        .arg("--version")
+        .output()
+        .expect("moat client should run");
+    assert_success(
+        &output,
+        "input: --version; moat must forward it to the server as a command",
+    );
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "input: --version; client must not implement version itself; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let server_stderr = server.stderr_bytes();
+    assert_contains(
+        &server_stderr,
+        "command: --version",
+        "input: --version; --version must be logged as a forwarded command",
+    );
+    assert_contains(
+        &server_stderr,
+        "failed to spawn command",
+        "input: --version; forwarded --version command must reach spawn",
     );
 }
 
@@ -719,13 +767,16 @@ fn server_logs_spawn_failure_and_continues_serving() {
     let script = write_script(&root, "after-failure", "printf 'after\\n'");
     let server = Server::start(&root);
 
+    // Workflow: log the spawn failure, then confirm the server still serves a later command.
     let missing_output = client(&root)
         .arg(&missing)
         .output()
         .expect("moat client should run");
     assert_success(
         &missing_output,
-        "client must exit zero when server fails to spawn the command",
+        &format!(
+            "input: missing command {missing:?}; client must exit zero when server fails to spawn it"
+        ),
     );
 
     let after_output = client(&root)
@@ -734,7 +785,7 @@ fn server_logs_spawn_failure_and_continues_serving() {
         .expect("moat client should run");
     assert_success(
         &after_output,
-        "server must keep serving after spawn failure",
+        &format!("input: script {script:?}; server must keep serving after spawn failure"),
     );
     assert_contains(
         &server.stderr_bytes(),
@@ -760,19 +811,29 @@ fn server_replaces_stale_socket_and_preserves_existing_gitignore_content() {
     let stale_listener =
         UnixListener::bind(&stale_socket).expect("test should create stale socket file");
     drop(stale_listener);
+    let stale_metadata = fs::symlink_metadata(&stale_socket);
     assert!(
-        stale_socket.exists(),
-        "precondition: stale socket path {stale_socket:?} should exist before server starts"
+        stale_metadata.is_ok(),
+        "precondition: expected stale socket path {stale_socket:?} to exist; actual: {stale_metadata:?}"
     );
 
+    // Workflow: starting the server replaces the stale socket and serves a command.
     let server = Server::start(&root);
+    assert_mode(
+        &moat_dir,
+        0o700,
+        "existing moat directory must be tightened to private mode",
+    );
     let script = write_script(&root, "after-stale", "printf 'stale-replaced\\n'");
     let output = client(&root)
         .arg(&script)
         .output()
         .expect("moat client should run");
 
-    assert_success(&output, "server must replace the stale socket and serve");
+    assert_success(
+        &output,
+        &format!("input: script {script:?}; server must replace the stale socket and serve"),
+    );
     assert_contains(
         &server.stdout_bytes(),
         "stale-replaced\n",
@@ -808,7 +869,7 @@ fn server_and_client_use_relative_socket_for_long_project_root_paths() {
     let root_length = root.as_os_str().as_bytes().len();
     assert!(
         root_length > 108,
-        "precondition: project root path must exceed Unix socket path limit; actual length: {root_length}"
+        "precondition: expected project root path length > 108; actual length: {root_length}"
     );
     let script = write_script(&root, "long-path", "printf 'long-ok\\n'");
 
@@ -830,16 +891,17 @@ fn server_and_client_use_relative_socket_for_long_project_root_paths() {
 }
 
 #[test]
-fn server_rejects_malformed_truncated_and_oversized_requests_without_stopping() {
+fn server_handles_empty_connections_harmlessly() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
-    let script = write_script(&root, "still-alive", "printf 'still-alive\\n'");
+    let script = write_script(&root, "after-empty", "printf 'after-empty\\n'");
     let server = Server::start(&root);
 
+    // Workflow: send clean/EOF connections, verify no error logs, then serve a command.
     let empty_response = raw_exchange(&root, b"");
     assert!(
         empty_response.is_empty(),
-        "server must not send a response for an empty connection; actual: {empty_response:?}"
+        "input: empty EOF connection; expected: no response bytes; actual: {empty_response:?}"
     );
     {
         let stream = UnixStream::connect(&server.socket).expect("empty probe should connect");
@@ -847,17 +909,72 @@ fn server_rejects_malformed_truncated_and_oversized_requests_without_stopping() 
     }
     assert!(
         server.stderr_bytes().is_empty(),
-        "empty connections must not log errors; actual stderr: {:?}",
+        "input: empty connections; expected: no error logs; actual stderr: {:?}",
         server.stderr_text()
     );
 
+    let output = client(&root)
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+    assert_success(
+        &output,
+        "input: valid command; server must serve after empty connections",
+    );
+    assert_contains(
+        &server.stdout_bytes(),
+        "after-empty\n",
+        "input: valid command; server must execute after empty connections",
+    );
+}
+
+#[test]
+fn server_rejects_malformed_request_without_stopping() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "after-malformed", "printf 'after-malformed\\n'");
+    let server = Server::start(&root);
+
+    // Workflow: reject a zero-argument frame, then verify the server still serves.
     let zero_count_request = encode_request(Vec::<Vec<u8>>::new());
     let zero_response = raw_exchange(&root, &zero_count_request);
     assert!(
         zero_response.is_empty(),
-        "server must not send a response for malformed request; actual: {zero_response:?}"
+        "input: zero-count request {zero_count_request:?}; expected: no response bytes; actual: {zero_response:?}"
     );
 
+    let server_stderr = server.stderr_bytes();
+    let malformed_count = count_occurrences(&server_stderr, b"malformed request");
+    assert_eq!(
+        malformed_count,
+        1,
+        "input: zero-count request; expected malformed log count: 1; actual: {malformed_count}; stderr: {:?}",
+        String::from_utf8_lossy(&server_stderr)
+    );
+
+    let output = client(&root)
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+    assert_success(
+        &output,
+        "input: valid command; server must still serve after malformed request",
+    );
+    assert_contains(
+        &server.stdout_bytes(),
+        "after-malformed\n",
+        "input: valid command; server must execute after malformed request",
+    );
+}
+
+#[test]
+fn server_rejects_truncated_requests_without_stopping() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "after-truncated", "printf 'after-truncated\\n'");
+    let server = Server::start(&root);
+
+    // Workflow: reject a partial count and a partial argument body, then verify service.
     let partial_count = 1_u32.to_le_bytes();
     raw_exchange(&root, &partial_count[..2]);
 
@@ -867,6 +984,38 @@ fn server_rejects_malformed_truncated_and_oversized_requests_without_stopping() 
     truncated_body.extend_from_slice(b"ab");
     raw_exchange(&root, &truncated_body);
 
+    let server_stderr = server.stderr_bytes();
+    let truncated_count = count_occurrences(&server_stderr, b"truncated request");
+    assert_eq!(
+        truncated_count,
+        2,
+        "input: partial count plus partial body; expected truncated log count: 2; actual: {truncated_count}; stderr: {:?}",
+        String::from_utf8_lossy(&server_stderr)
+    );
+
+    let output = client(&root)
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+    assert_success(
+        &output,
+        "input: valid command; server must still serve after truncated requests",
+    );
+    assert_contains(
+        &server.stdout_bytes(),
+        "after-truncated\n",
+        "input: valid command; server must execute after truncated requests",
+    );
+}
+
+#[test]
+fn server_rejects_oversized_requests_without_stopping() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "after-oversized", "printf 'after-oversized\\n'");
+    let server = Server::start(&root);
+
+    // Workflow: reject an oversized argument length and oversized arg count, then serve.
     let mut oversized_argument = Vec::new();
     oversized_argument.extend_from_slice(&1_u32.to_le_bytes());
     oversized_argument.extend_from_slice(
@@ -878,22 +1027,11 @@ fn server_rejects_malformed_truncated_and_oversized_requests_without_stopping() 
     raw_exchange(&root, &u32::MAX.to_le_bytes());
 
     let server_stderr = server.stderr_bytes();
+    let oversized_count = count_occurrences(&server_stderr, b"oversized request");
     assert_eq!(
-        count_occurrences(&server_stderr, b"malformed request"),
-        1,
-        "zero argument count must be logged as malformed once; actual stderr: {:?}",
-        String::from_utf8_lossy(&server_stderr)
-    );
-    assert_eq!(
-        count_occurrences(&server_stderr, b"truncated request"),
+        oversized_count,
         2,
-        "partial count and truncated body must each log truncation; actual stderr: {:?}",
-        String::from_utf8_lossy(&server_stderr)
-    );
-    assert_eq!(
-        count_occurrences(&server_stderr, b"oversized request"),
-        2,
-        "oversized argument length and count must each log oversize; actual stderr: {:?}",
+        "input: oversized argument length plus oversized count; expected oversized log count: 2; actual: {oversized_count}; stderr: {:?}",
         String::from_utf8_lossy(&server_stderr)
     );
 
@@ -901,11 +1039,14 @@ fn server_rejects_malformed_truncated_and_oversized_requests_without_stopping() 
         .arg(&script)
         .output()
         .expect("moat client should run");
-    assert_success(&output, "server must still serve after rejected requests");
+    assert_success(
+        &output,
+        "input: valid command; server must still serve after oversized requests",
+    );
     assert_contains(
         &server.stdout_bytes(),
-        "still-alive\n",
-        "valid command must run after rejected requests",
+        "after-oversized\n",
+        "input: valid command; server must execute after oversized requests",
     );
 }
 
@@ -924,7 +1065,7 @@ fn server_accepts_valid_raw_request_below_one_mebibyte_cap() {
     let request_size = request.len();
     assert!(
         request_size < 1_048_576 && request_size > 800_000,
-        "precondition: request should be below but near 1 MiB cap; actual size: {request_size}"
+        "precondition: expected request size in (800_000, 1_048_576); actual: {request_size}"
     );
 
     let response = raw_exchange(&root, &request);
@@ -969,6 +1110,7 @@ fn server_runs_clients_sequentially_and_client_waits_for_child_exit() {
         Stdio::null(),
     );
 
+    // Workflow: hold the first command, queue the second client, then release first.
     let mut first = client(&root)
         .arg(&first_script)
         .stdout(Stdio::piped())
@@ -976,12 +1118,12 @@ fn server_runs_clients_sequentially_and_client_waits_for_child_exit() {
         .spawn()
         .expect("first client should spawn");
     wait_for_path(&hold, "first command should start and create hold marker");
+    let first_early_status = first
+        .try_wait()
+        .expect("first client status should be readable");
     assert!(
-        first
-            .try_wait()
-            .expect("first client status should be readable")
-            .is_none(),
-        "first client must not exit while its child is still running"
+        first_early_status.is_none(),
+        "input: gate not released at {gate:?}; expected: first client still running (None); actual: {first_early_status:?}"
     );
 
     let mut second = client(&root)
@@ -990,18 +1132,21 @@ fn server_runs_clients_sequentially_and_client_waits_for_child_exit() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("second client should spawn");
+    // A concurrent server would execute the second command and create this marker while
+    // the first still holds the gate; observe a bounded window so it can misbehave.
     let backlog_deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < backlog_deadline {
+        let second_started_exists = second_started.exists();
         assert!(
-            !second_started.exists(),
-            "second command must not run while first command is still running"
+            !second_started_exists,
+            "input: first command holding gate {gate:?}; expected second marker {second_started:?} absent; actual: {second_started_exists}"
         );
+        let second_early_status = second
+            .try_wait()
+            .expect("second client status should be readable");
         assert!(
-            second
-                .try_wait()
-                .expect("second client status should be readable")
-                .is_none(),
-            "second client must keep waiting while first command holds the server"
+            second_early_status.is_none(),
+            "input: first command still holding gate {gate:?}; expected second client running (None); actual: {second_early_status:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -1013,24 +1158,34 @@ fn server_runs_clients_sequentially_and_client_waits_for_child_exit() {
     let second_output = second
         .wait_with_output()
         .expect("second client should finish");
-    assert_success(&first_output, "first client must exit zero after delivery");
+    assert_success(
+        &first_output,
+        &format!(
+            "input: first script {first_script:?}; first client must exit zero after delivery"
+        ),
+    );
     assert_success(
         &second_output,
-        "second client must exit zero after delivery",
+        &format!(
+            "input: second script {second_script:?}; second client must exit zero after delivery"
+        ),
     );
+    let second_started_exists = second_started.exists();
     assert!(
-        second_started.exists(),
-        "second command must run once first command completes"
+        second_started_exists,
+        "input: after releasing gate {gate:?}; expected second marker {second_started:?} exists; actual: {second_started_exists}"
     );
 
     let stdout = server.stdout_bytes();
-    let first_position = find_subslice(&stdout, b"first-end\n")
-        .unwrap_or_else(|| panic!("first command output missing from server stdout: {stdout:?}"));
-    let second_position = find_subslice(&stdout, b"second-end\n")
-        .unwrap_or_else(|| panic!("second command output missing from server stdout: {stdout:?}"));
+    let first_position = find_subslice(&stdout, b"first-end\n").unwrap_or_else(|| {
+        panic!("input: server stdout; expected substring 'first-end\\n'; actual: {stdout:?}")
+    });
+    let second_position = find_subslice(&stdout, b"second-end\n").unwrap_or_else(|| {
+        panic!("input: server stdout; expected substring 'second-end\\n'; actual: {stdout:?}")
+    });
     assert!(
         first_position < second_position,
-        "first command must finish before second command starts; actual stdout: {:?}",
+        "input: concurrent clients; expected first-end position < second-end position; actual positions: first={first_position}, second={second_position}; stdout: {:?}",
         String::from_utf8_lossy(&stdout)
     );
 }
@@ -1064,6 +1219,7 @@ fn server_keeps_running_child_after_client_disconnects() {
         Stdio::null(),
     );
 
+    // Workflow: send a request, drop the requesting client, then verify the child still completes.
     let request = encode_request([wait_script.as_os_str().as_bytes().to_vec()]);
     {
         let mut stream =
@@ -1073,9 +1229,10 @@ fn server_keeps_running_child_after_client_disconnects() {
             .expect("raw client should send complete request");
     }
     wait_for_path(&started, "server must start child after receiving request");
+    let finished_before_gate = finished.exists();
     assert!(
-        !finished.exists(),
-        "precondition: child should still be waiting for gate"
+        !finished_before_gate,
+        "input: gate {gate:?} not released; expected finished marker {finished:?} absent; actual exists: {finished_before_gate}"
     );
 
     fs::write(&gate, "go").expect("test should release child gate");
@@ -1095,11 +1252,14 @@ fn server_keeps_running_child_after_client_disconnects() {
         .expect("moat client should run");
     assert_success(
         &output,
-        "server must still accept new commands after disconnect",
+        &format!(
+            "input: next script {next_script:?}; server must still accept new commands after disconnect"
+        ),
     );
+    let next_exists = next.exists();
     assert!(
-        next.exists(),
-        "next command should run after disconnected client's child completes"
+        next_exists,
+        "input: next script {next_script:?}; expected marker {next:?} exists after server close; actual: {next_exists}"
     );
 }
 
@@ -1123,6 +1283,7 @@ fn project_roots_are_isolated_from_each_other() {
     let server_a = Server::start_with(&root_a, &[("MOAT_ENV", "A")], Stdio::null());
     let server_b = Server::start_with(&root_b, &[("MOAT_ENV", "B")], Stdio::null());
 
+    // Workflow: run commands in two roots and verify their cwd/env/side effects stay separate.
     let output_a = client(&root_a)
         .arg(&script_a)
         .output()
@@ -1132,31 +1293,43 @@ fn project_roots_are_isolated_from_each_other() {
         .output()
         .expect("client for root B should run");
 
-    assert_success(&output_a, "root A command should succeed");
-    assert_success(&output_b, "root B command should succeed");
+    assert_success(
+        &output_a,
+        &format!("input: script {script_a:?} in root {root_a:?}; root A command should succeed"),
+    );
+    assert_success(
+        &output_b,
+        &format!("input: script {script_b:?} in root {root_b:?}; root B command should succeed"),
+    );
     let canonical_a = fs::canonicalize(&root_a).expect("root A should canonicalize");
     let canonical_b = fs::canonicalize(&root_b).expect("root B should canonicalize");
     let expected_a = format!("{}\nA\n", canonical_a.display());
     let expected_b = format!("{}\nB\n", canonical_b.display());
+    let actual_a = server_a.stdout_bytes();
+    let actual_b = server_b.stdout_bytes();
     assert_eq!(
-        server_a.stdout_bytes(),
+        actual_a,
         expected_a.as_bytes(),
-        "server A must run with root A cwd and env A; actual: {:?}",
-        String::from_utf8_lossy(&server_a.stdout_bytes())
+        "input: root A {root_a:?}; expected server A stdout: {expected_a:?}; actual: {:?}",
+        String::from_utf8_lossy(&actual_a)
     );
     assert_eq!(
-        server_b.stdout_bytes(),
+        actual_b,
         expected_b.as_bytes(),
-        "server B must run with root B cwd and env B; actual: {:?}",
-        String::from_utf8_lossy(&server_b.stdout_bytes())
+        "input: root B {root_b:?}; expected server B stdout: {expected_b:?}; actual: {:?}",
+        String::from_utf8_lossy(&actual_b)
     );
+    let a_marker_in_a = root_a.join("marker-a").exists();
+    let a_marker_in_b = root_b.join("marker-a").exists();
     assert!(
-        root_a.join("marker-a").exists() && !root_b.join("marker-a").exists(),
-        "root A command must only write relative marker into root A"
+        a_marker_in_a && !a_marker_in_b,
+        "input: root A command; expected marker-a only in root A ({a_marker_in_a}) and absent from root B ({a_marker_in_b})"
     );
+    let b_marker_in_b = root_b.join("marker-b").exists();
+    let b_marker_in_a = root_a.join("marker-b").exists();
     assert!(
-        root_b.join("marker-b").exists() && !root_a.join("marker-b").exists(),
-        "root B command must only write relative marker into root B"
+        b_marker_in_b && !b_marker_in_a,
+        "input: root B command; expected marker-b only in root B ({b_marker_in_b}) and absent from root A ({b_marker_in_a})"
     );
 }
 
@@ -1168,30 +1341,49 @@ fn client_send_failure_exits_nonzero() {
     fs::create_dir(&moat_dir).expect("test should create .nix-moat");
     let listener = UnixListener::bind(moat_dir.join("server.sock"))
         .expect("dummy listener should bind socket");
-    let accept_thread = thread::spawn(move || {
-        let (stream, _address) = listener
-            .accept()
-            .expect("dummy listener should accept client");
-        drop(stream);
-    });
+    listener
+        .set_nonblocking(true)
+        .expect("dummy listener should become nonblocking");
 
     let mut command = client(&root);
     command.arg("send-failure-command");
-    for _ in 0..26 {
+    for _ in 0..31 {
         command.arg(OsString::from("x".repeat(32 * 1024)));
     }
-    let output = command.output().expect("moat client should run");
-    accept_thread
-        .join()
-        .expect("dummy accept thread should not panic");
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+
+    // Workflow: accept client then immediately close peer, forcing the large send to fail.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let peer = loop {
+        match listener.accept() {
+            Ok((stream, _address)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let timed_out = Instant::now() >= deadline;
+                assert!(
+                    !timed_out,
+                    "precondition: expected client connection to dummy listener within 10s; actual: timed out"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("dummy listener failed to accept client: {error}"),
+        }
+    };
+    drop(peer);
+    let output = child
+        .wait_with_output()
+        .expect("moat client should finish after send failure");
 
     assert_failure(
         &output,
-        "client must exit nonzero when sending request fails",
+        "input: peer closed during request send; client must exit nonzero when sending fails",
     );
     assert_contains(
         &output.stderr,
         "failed to send",
-        "send failure must be reported on stderr",
+        "input: peer closed during request send; send failure must be reported on stderr",
     );
 }
