@@ -7,6 +7,7 @@
 //! cargo test --test podman_e2e -- --ignored --nocapture
 //! ```
 
+use std::cell::RefCell;
 use std::env;
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Read, Write};
@@ -26,8 +27,11 @@ struct TestWorkspace {
     root: PathBuf,
     project: PathBuf,
     container: String,
-    podman_wrapper_dir: PathBuf,
+    wrapper_dir: PathBuf,
     podman_log: PathBuf,
+    nix_store_log: PathBuf,
+    images_to_remove: RefCell<Vec<String>>,
+    nix_paths_to_delete: RefCell<Vec<String>>,
 }
 
 impl TestWorkspace {
@@ -47,17 +51,23 @@ impl TestWorkspace {
                     let project =
                         fs::canonicalize(&project).expect("test project should be canonicalizable");
                     let container = container_name(&project);
-                    let podman_wrapper_dir = root.join("podman-bin");
+                    let wrapper_dir = root.join("bin");
                     let podman_log = root.join("podman.log");
-                    fs::create_dir(&podman_wrapper_dir)
-                        .expect("podman wrapper directory should be creatable");
-                    write_podman_wrapper(&podman_wrapper_dir, &podman_log);
+                    let nix_store_log = root.join("nix-store.log");
+                    fs::create_dir(&wrapper_dir).expect("wrapper directory should be creatable");
+                    fs::write(&podman_log, "").expect("podman log should be creatable");
+                    fs::write(&nix_store_log, "").expect("nix-store log should be creatable");
+                    write_tool_wrapper(&wrapper_dir, "podman", &podman_log);
+                    write_tool_wrapper(&wrapper_dir, "nix-store", &nix_store_log);
                     return Self {
                         root,
                         project,
                         container,
-                        podman_wrapper_dir,
+                        wrapper_dir,
                         podman_log,
+                        nix_store_log,
+                        images_to_remove: RefCell::new(Vec::new()),
+                        nix_paths_to_delete: RefCell::new(Vec::new()),
                     };
                 }
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -82,18 +92,62 @@ impl TestWorkspace {
     }
 
     fn podman_log(&self) -> String {
-        fs::read_to_string(&self.podman_log).unwrap_or_default()
+        fs::read_to_string(&self.podman_log).unwrap_or_else(|error| {
+            panic!("failed to read podman log {:?}: {error}", self.podman_log)
+        })
+    }
+
+    fn reset_nix_store_log(&self) {
+        fs::write(&self.nix_store_log, "").unwrap_or_else(|error| {
+            panic!(
+                "failed to reset nix-store log {:?}: {error}",
+                self.nix_store_log
+            )
+        });
+    }
+
+    fn nix_store_log(&self) -> String {
+        fs::read_to_string(&self.nix_store_log).unwrap_or_else(|error| {
+            panic!(
+                "failed to read nix-store log {:?}: {error}",
+                self.nix_store_log
+            )
+        })
+    }
+
+    fn reset_tool_logs(&self) {
+        self.reset_podman_log();
+        self.reset_nix_store_log();
+    }
+
+    fn track_image_cleanup(&self, image_ref: &str, nix_image_path: &str) {
+        if !podman_image_loaded(image_ref) {
+            self.images_to_remove
+                .borrow_mut()
+                .push(image_ref.to_owned());
+        }
+        if !Path::new(nix_image_path).exists() {
+            self.nix_paths_to_delete
+                .borrow_mut()
+                .push(nix_image_path.to_owned());
+        }
     }
 }
 
 impl Drop for TestWorkspace {
     fn drop(&mut self) {
-        let _ = Command::new("podman")
-            .args(["rm", "-f", &self.container])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        remove_container(&self.container);
+        for image_ref in self.images_to_remove.borrow().iter() {
+            remove_podman_image(image_ref);
+        }
+        for nix_path in self.nix_paths_to_delete.borrow().iter() {
+            let _ = Command::new("nix-store")
+                .args(["--delete", nix_path])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -127,12 +181,30 @@ impl SecondaryProject {
 
 impl Drop for SecondaryProject {
     fn drop(&mut self) {
-        let _ = Command::new("podman")
-            .args(["rm", "-f", &self.container])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        remove_container(&self.container);
+    }
+}
+
+fn remove_container(container: &str) {
+    let _ = Command::new("podman")
+        .args(["rm", "-f", container])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn remove_podman_image(image_ref: &str) {
+    let local_ref = format!("localhost/{image_ref}");
+    for reference in [image_ref, local_ref.as_str()] {
+        if podman_image_loaded(reference) {
+            let _ = Command::new("podman")
+                .args(["rmi", reference])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -199,6 +271,7 @@ fn container_name(project: &Path) -> String {
 
 fn check_prerequisites() {
     require_command("nix", &["--version"]);
+    require_command("nix-store", &["--version"]);
     require_command("git", &["--version"]);
     require_command("sha256sum", &["--version"]);
     require_command("podman", &["--version"]);
@@ -230,10 +303,6 @@ fn require_command(name: &str, version_args: &[&str]) {
         version_args.join(" ")
     );
     assert_success(&output, &context);
-}
-
-fn materialize_project(workspace: &TestWorkspace) {
-    materialize_fixture(&workspace.project);
 }
 
 fn materialize_fixture(project: &Path) {
@@ -359,27 +428,27 @@ fn find_executable_on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn write_podman_wrapper(wrapper_dir: &Path, log: &Path) {
-    let real_podman = find_executable_on_path("podman")
-        .expect("real podman executable should be discoverable on PATH");
-    let wrapper = wrapper_dir.join("podman");
+fn write_tool_wrapper(wrapper_dir: &Path, tool: &str, log: &Path) {
+    let real_tool = find_executable_on_path(tool)
+        .unwrap_or_else(|| panic!("real `{tool}` executable should be discoverable on PATH"));
+    let wrapper = wrapper_dir.join(tool);
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real_podman} \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real_tool} \"$@\"\n",
         log = shell_quote(path_text(log)),
-        real_podman = shell_quote(path_text(&real_podman)),
+        real_tool = shell_quote(path_text(&real_tool)),
     );
     fs::write(&wrapper, script)
-        .unwrap_or_else(|error| panic!("failed to write podman wrapper {wrapper:?}: {error}"));
+        .unwrap_or_else(|error| panic!("failed to write `{tool}` wrapper {wrapper:?}: {error}"));
     fs::set_permissions(&wrapper, Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("failed to chmod podman wrapper {wrapper:?}: {error}"));
+        .unwrap_or_else(|error| panic!("failed to chmod `{tool}` wrapper {wrapper:?}: {error}"));
 }
 
 fn with_podman_wrapper(workspace: &TestWorkspace, command: &mut Command) {
-    let mut paths = vec![workspace.podman_wrapper_dir.clone()];
+    let mut paths = vec![workspace.wrapper_dir.clone()];
     if let Some(path) = env::var_os("PATH") {
         paths.extend(env::split_paths(&path));
     }
-    let path = env::join_paths(paths).expect("podman wrapper PATH should be joinable");
+    let path = env::join_paths(paths).expect("tool wrapper PATH should be joinable");
     command.env("PATH", path);
 }
 
@@ -620,6 +689,42 @@ fn assert_podman_subcommand_count(
     );
 }
 
+fn assert_podman_lifecycle(
+    workspace: &TestWorkspace,
+    expected_load: usize,
+    expected_create: usize,
+    expected_start: usize,
+    context: &str,
+) {
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        expected_load,
+        &format!("{context}: image load count"),
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        expected_create,
+        &format!("{context}: container create count"),
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        expected_start,
+        &format!("{context}: container start count"),
+    );
+}
+
+fn assert_nix_store_invocation_count(workspace: &TestWorkspace, expected: usize, context: &str) {
+    let log = workspace.nix_store_log();
+    let actual = log.lines().count();
+    assert_eq!(
+        actual, expected,
+        "{context}; expected nix-store invocations: {expected}; actual: {actual}; nix-store log: {log:?}"
+    );
+}
+
 fn wait_for_log_line(container: &str, expected: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {
@@ -749,6 +854,24 @@ fn expected_image_ref(project: &Path) -> String {
     format!("nix-moat:{}", output_text(&expected_tag_output.stdout))
 }
 
+fn expected_image_output_path(project: &Path) -> String {
+    let mut eval_command = Command::new("nix");
+    eval_command
+        .current_dir(project)
+        .args(["eval", "--raw", ".#packages.x86_64-linux.image"]);
+    let output = run_ok(
+        &mut eval_command,
+        "fixture pinned image path should be evaluable",
+    );
+    output_text(&output.stdout)
+}
+
+struct DriftState {
+    reference: String,
+    path: String,
+    marker: String,
+}
+
 fn assert_container_spec(project: &Path, container: &str) {
     let project_path = path_text(project);
     assert_eq!(
@@ -843,7 +966,10 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
 "#;
     fs::write(workspace.project.join("e2e-server-gate"), "")
         .expect("server gate should be writable");
-    workspace.reset_podman_log();
+    let initial_image_ref = expected_image_ref(&workspace.project);
+    let initial_image_path = expected_image_output_path(&workspace.project);
+    workspace.track_image_cleanup(&initial_image_ref, &initial_image_path);
+    workspace.reset_tool_logs();
     let mut command = nix_develop(
         workspace,
         &workspace.project,
@@ -855,23 +981,21 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         SERVER_READY_TIMEOUT,
         "entering fixture host devshell with no pre-existing container should succeed without waiting for server readiness",
     );
-    assert_podman_subcommand_count(
+    assert_podman_lifecycle(
         workspace,
-        "load",
         1,
-        "first host devshell entry should load the pinned image",
+        1,
+        1,
+        "first host devshell entry should load the pinned image, create the moat container, and start it",
     );
-    assert_podman_subcommand_count(
+    assert_nix_store_invocation_count(
         workspace,
-        "create",
         1,
-        "first host devshell entry should create the moat container",
+        "first host devshell entry should realize the pinned image before loading it",
     );
-    assert_podman_subcommand_count(
-        workspace,
-        "start",
-        1,
-        "first host devshell entry should start the newly created moat container",
+    assert!(
+        Path::new(&initial_image_path).exists(),
+        "first host devshell entry must realize the pinned image; expected path exists: {initial_image_path:?}; actual: missing"
     );
     let stdout = output_text(&output.stdout);
     assert_has_line(
@@ -905,11 +1029,11 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         "host shellHook must create the moat container; expected container exists: {}; actual: missing",
         workspace.container
     );
-    let container_id = podman_inspect(&workspace.container, "{{.Id}}");
+    let initial_container_id = podman_inspect(&workspace.container, "{{.Id}}");
+    let initial_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "true",
-        "newly created moat container must be running; container: {}",
+        initial_running, "true",
+        "newly created moat container must be running; container: {}; expected running: true; actual running: {initial_running}",
         workspace.container
     );
     assert_container_spec(&workspace.project, &workspace.container);
@@ -930,7 +1054,7 @@ if command -v moat-e2e-moat-tool >/dev/null; then printf '%s\n' 'host devshell u
         status_text.trim().is_empty(),
         "server-created .nix-moat/ must be self-ignored and keep git status clean; expected: empty status; actual: {status_text:?}"
     );
-    container_id
+    initial_container_id
 }
 
 fn verify_failing_command(workspace: &TestWorkspace) {
@@ -1179,7 +1303,7 @@ fn verify_running_container_reuse(
         Duration::from_secs(30),
     );
 
-    workspace.reset_podman_log();
+    workspace.reset_tool_logs();
     let host_script = "printf 'host-hook=%s\\n' \"$NIX_MOAT_E2E_HOST_HOOK\"";
     let mut command = nix_develop(
         workspace,
@@ -1196,33 +1320,27 @@ fn verify_running_container_reuse(
         "host-hook=host-hook-ok",
         "hostShellHook should still run when reusing a running container",
     );
-    assert_podman_subcommand_count(
+    assert_podman_lifecycle(
         workspace,
-        "load",
         0,
-        "re-entering the host devshell with a running container must skip image loading",
+        0,
+        0,
+        "re-entering the host devshell with a running container must skip image and container lifecycle work",
     );
-    assert_podman_subcommand_count(
+    assert_nix_store_invocation_count(
         workspace,
-        "create",
         0,
-        "re-entering the host devshell with a running container must not create another container",
+        "re-entering the host devshell with a running container must not realize image work",
     );
-    assert_podman_subcommand_count(
-        workspace,
-        "start",
-        0,
-        "re-entering the host devshell with a running container must not start or restart it",
-    );
+    let actual_container_id = podman_inspect(&workspace.container, "{{.Id}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.Id}}"),
-        container_id,
-        "re-entering host devshell with a running container must reuse it; expected container id: {container_id}"
+        actual_container_id, container_id,
+        "re-entering host devshell with a running container must reuse it; expected container id: {container_id}; actual container id: {actual_container_id}"
     );
+    let actual_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "true",
-        "reused container must remain running; container: {}",
+        actual_running, "true",
+        "reused container must remain running; container: {}; expected running: true; actual running: {actual_running}",
         workspace.container
     );
     let after_reuse = snapshot_tree(moat_dir);
@@ -1242,17 +1360,17 @@ fn verify_stopped_container_restart(
         &["stop", "--time", "2", &workspace.container],
         "stopping the moat container should succeed",
     );
+    let stopped_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "false",
-        "container should be stopped before testing restart; container: {}",
+        stopped_running, "false",
+        "container should be stopped before testing restart; container: {}; expected running: false; actual running: {stopped_running}",
         workspace.container
     );
     fs::remove_dir_all(moat_dir).expect("removing .nix-moat/ while stopped should succeed");
     fs::remove_file(workspace.project.join("e2e-server-release"))
         .expect("removing server release before restart should succeed");
 
-    workspace.reset_podman_log();
+    workspace.reset_tool_logs();
     let mut command = nix_develop(
         workspace,
         &workspace.project,
@@ -1268,37 +1386,31 @@ fn verify_stopped_container_restart(
         "started",
         "host devshell command should run after starting the stopped container",
     );
-    assert_podman_subcommand_count(
+    assert_podman_lifecycle(
         workspace,
-        "load",
         0,
-        "starting a stopped container must skip image loading",
-    );
-    assert_podman_subcommand_count(
-        workspace,
-        "create",
         0,
-        "starting a stopped container must not create or recreate it",
-    );
-    assert_podman_subcommand_count(
-        workspace,
-        "start",
         1,
-        "starting a stopped container should start the existing container once",
+        "starting a stopped container must skip image loading and container creation, starting it exactly once",
+    );
+    assert_nix_store_invocation_count(
+        workspace,
+        0,
+        "starting a stopped container must not realize image work",
     );
     assert!(
         !moat_dir.exists(),
         "host shellHook must not create .nix-moat/ when starting a stopped container; expected: .nix-moat absent immediately after host devshell entry; actual: path exists at {moat_dir:?}"
     );
+    let actual_container_id = podman_inspect(&workspace.container, "{{.Id}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.Id}}"),
-        container_id,
-        "starting a stopped container must preserve the container; expected container id: {container_id}"
+        actual_container_id, container_id,
+        "starting a stopped container must preserve the container; expected container id: {container_id}; actual container id: {actual_container_id}"
     );
+    let actual_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "true",
-        "stopped container must be running after host devshell entry; container: {}",
+        actual_running, "true",
+        "stopped container must be running after host devshell entry; container: {}; expected running: true; actual running: {actual_running}",
         workspace.container
     );
     fs::write(workspace.project.join("e2e-server-release"), "")
@@ -1326,7 +1438,7 @@ fn verify_stopped_container_restart(
     );
 }
 
-fn apply_drift(workspace: &TestWorkspace) {
+fn apply_drift(workspace: &TestWorkspace, image_drift: &str) {
     let project = &workspace.project;
     let flake_path = project.join("flake.nix");
     let flake = fs::read_to_string(&flake_path)
@@ -1335,31 +1447,52 @@ fn apply_drift(workspace: &TestWorkspace) {
     let new_hook = r#"export NIX_MOAT_E2E_MOAT_HOOK="moat-hook-drifted""#;
     let old_tool = r"printf 'moat-tool\n'";
     let new_tool = r"printf 'moat-tool-drifted\n'";
+    let old_input = r#"    nix-moat.url = "path:./nix-moat";"#;
+    let new_input = r#"    drift.url = "path:./drift-flake";
+    nix-moat.url = "path:./nix-moat";"#;
     let drifted_flake = flake
         .replace(old_hook, new_hook)
-        .replace(old_tool, new_tool);
+        .replace(old_tool, new_tool)
+        .replace(old_input, new_input);
     assert!(
         drifted_flake.contains(new_hook)
             && !drifted_flake.contains(old_hook)
             && drifted_flake.contains(new_tool)
-            && !drifted_flake.contains(old_tool),
-        "precondition: fixture flake must contain the expected moat hook and package snippets; actual flake: {flake:?}"
+            && !drifted_flake.contains(old_tool)
+            && drifted_flake.contains(new_input),
+        "precondition: fixture flake must contain the expected moat hook, package, and input snippets; expected to replace {old_hook:?}, {old_tool:?}, and {old_input:?}; actual flake: {flake:?}"
     );
     fs::write(&flake_path, drifted_flake).unwrap_or_else(|error| {
         panic!("failed to write drifted fixture flake {flake_path:?}: {error}")
     });
+
+    let drift_flake_dir = project.join("drift-flake");
+    fs::create_dir(&drift_flake_dir)
+        .unwrap_or_else(|error| panic!("failed to create {drift_flake_dir:?}: {error}"));
+    fs::write(
+        drift_flake_dir.join("flake.nix"),
+        "{ outputs = { self }: { }; }\n",
+    )
+    .expect("drift flake should be writable");
 
     let nix_moat_lib_path = project.join("nix-moat/lib/default.nix");
     let nix_moat_lib = fs::read_to_string(&nix_moat_lib_path).unwrap_or_else(|error| {
         panic!("failed to read nix-moat input {nix_moat_lib_path:?}: {error}")
     });
     let old_env = r#""SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt""#;
-    let new_env = r#""SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
-            "NIX_MOAT_E2E_IMAGE_DRIFT=drifted""#;
-    let drifted_lib = nix_moat_lib.replace(old_env, new_env);
-    assert_ne!(
-        drifted_lib, nix_moat_lib,
-        "precondition: nix-moat image configuration must contain the expected CA certificate environment entry"
+    let new_env = format!(
+        "\"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\"\n            \"NIX_MOAT_E2E_IMAGE_DRIFT={image_drift}\""
+    );
+    let old_shell_hook = "shellHook = moatShellHook;";
+    let new_shell_hook = "shellHook = \"export NIX_MOAT_E2E_INPUT_DRIFT=nix-moat-input-drifted\\n\" + moatShellHook;";
+    let drifted_lib = nix_moat_lib
+        .replace(old_env, &new_env)
+        .replace(old_shell_hook, new_shell_hook);
+    assert!(
+        drifted_lib.contains(image_drift)
+            && drifted_lib.contains(new_shell_hook)
+            && !drifted_lib.contains(old_shell_hook),
+        "precondition: nix-moat image and moatDevShell configuration must contain the expected snippets; expected to replace {old_env:?} with image drift {image_drift:?} and {old_shell_hook:?}; actual nix-moat input: {nix_moat_lib:?}"
     );
     fs::write(&nix_moat_lib_path, drifted_lib).unwrap_or_else(|error| {
         panic!("failed to write drifted nix-moat input {nix_moat_lib_path:?}: {error}")
@@ -1379,13 +1512,18 @@ fn apply_drift(workspace: &TestWorkspace) {
     let lock_path = project.join("flake.lock");
     let old_lock = fs::read_to_string(&lock_path)
         .unwrap_or_else(|error| panic!("failed to read fixture lock {lock_path:?}: {error}"));
-    let new_lock = format!("{old_lock}\n");
-    fs::write(&lock_path, &new_lock).unwrap_or_else(|error| {
-        panic!("failed to write drifted fixture lock {lock_path:?}: {error}")
+    let mut lock_command = Command::new("nix");
+    lock_command.current_dir(project).args(["flake", "lock"]);
+    run_ok(
+        &mut lock_command,
+        "fixture flake.lock should gain the drifted input after drift",
+    );
+    let new_lock = fs::read_to_string(&lock_path).unwrap_or_else(|error| {
+        panic!("failed to read drifted fixture lock {lock_path:?}: {error}")
     });
-    assert_ne!(
-        new_lock, old_lock,
-        "precondition: drifting flake.lock must change the lock file"
+    assert!(
+        new_lock != old_lock && new_lock.contains("./drift-flake"),
+        "precondition: drifting flake.lock must record the new input; expected lock different from {old_lock:?} and containing \"./drift-flake\"; actual: {new_lock:?}"
     );
     run_git(
         project,
@@ -1399,7 +1537,10 @@ fn apply_drift(workspace: &TestWorkspace) {
     );
 }
 
-fn verify_changes_require_manual_teardown(workspace: &TestWorkspace, container_id: &str) -> String {
+fn verify_changes_require_manual_teardown(
+    workspace: &TestWorkspace,
+    container_id: &str,
+) -> DriftState {
     let previous_image_ref = expected_image_ref(&workspace.project);
     let old_image_name = podman_inspect(&workspace.container, "{{.ImageName}}");
     assert!(
@@ -1407,29 +1548,41 @@ fn verify_changes_require_manual_teardown(workspace: &TestWorkspace, container_i
         "precondition: existing container must use the current pinned image; expected ImageName ending with {previous_image_ref:?}; actual: {old_image_name:?}"
     );
 
-    apply_drift(workspace);
+    let image_drift = format!("drifted-{}", workspace.container);
+    apply_drift(workspace, &image_drift);
     let new_image_ref = expected_image_ref(&workspace.project);
+    let new_image_path = expected_image_output_path(&workspace.project);
     assert_ne!(
         previous_image_ref, new_image_ref,
-        "precondition: drifting the image configuration must produce a new image tag"
+        "precondition: drifting the image configuration must produce a new image tag; expected tag different from {previous_image_ref:?}; actual tag: {new_image_ref:?}"
     );
+    workspace.track_image_cleanup(&new_image_ref, &new_image_path);
     assert!(
         !podman_image_loaded(&new_image_ref),
-        "precondition: drifted image {new_image_ref:?} must not be loaded before host devshell re-entry"
+        "precondition: drifted image {new_image_ref:?} must not be loaded into Podman before host devshell re-entry; expected loaded: false; actual loaded: true"
     );
+    assert!(
+        !Path::new(&new_image_path).exists(),
+        "precondition: drifted image output must not exist in the Nix store before host devshell re-entry; expected absent: {new_image_path:?}; actual: exists"
+    );
+    let state = DriftState {
+        reference: new_image_ref,
+        path: new_image_path,
+        marker: image_drift,
+    };
 
-    verify_drift_reentry(workspace, container_id, &old_image_name, &new_image_ref);
-    verify_unchanged_after_drift(workspace);
-    new_image_ref
+    verify_drift_reentry(workspace, container_id, &old_image_name, &state);
+    verify_unchanged_after_drift(workspace, &state.marker);
+    state
 }
 
 fn verify_drift_reentry(
     workspace: &TestWorkspace,
     container_id: &str,
     old_image_name: &str,
-    new_image_ref: &str,
+    state: &DriftState,
 ) {
-    workspace.reset_podman_log();
+    workspace.reset_tool_logs();
     let mut command = nix_develop(
         workspace,
         &workspace.project,
@@ -1445,49 +1598,50 @@ fn verify_drift_reentry(
         "host-entry-after-drift",
         "host devshell command should run after drift re-entry",
     );
-    assert_podman_subcommand_count(
+    assert_podman_lifecycle(
         workspace,
-        "load",
         0,
-        "drift re-entry with an existing container must skip image loading",
+        0,
+        0,
+        "drift re-entry with an existing container must skip image and container lifecycle work",
     );
-    assert_podman_subcommand_count(
+    assert_nix_store_invocation_count(
         workspace,
-        "create",
         0,
-        "drift re-entry with an existing container must not create another container",
+        "drift re-entry with an existing container must not realize image work",
     );
-    assert_podman_subcommand_count(
-        workspace,
-        "start",
-        0,
-        "drift re-entry with a running container must not start or restart it",
-    );
+    let actual_container_id = podman_inspect(&workspace.container, "{{.Id}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.Id}}"),
-        container_id,
-        "changing the moat devshell, flake.lock, image, and nix-moat input must not recreate the existing container; expected container id: {container_id}"
+        actual_container_id, container_id,
+        "changing the moat devshell, flake.lock, image, and nix-moat input must not recreate the existing container; expected container id: {container_id}; actual container id: {actual_container_id}"
     );
+    let actual_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "true",
-        "existing container must remain running after drift re-entry; container: {}",
+        actual_running, "true",
+        "existing container must remain running after drift re-entry; container: {}; expected running: true; actual running: {actual_running}",
         workspace.container
     );
+    let actual_image_name = podman_inspect(&workspace.container, "{{.ImageName}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.ImageName}}"),
-        old_image_name,
-        "existing container must keep its original image after drift re-entry; container: {}",
+        actual_image_name, old_image_name,
+        "existing container must keep its original image after drift re-entry; container: {}; expected ImageName: {old_image_name}; actual ImageName: {actual_image_name}",
         workspace.container
     );
     assert!(
-        !podman_image_loaded(new_image_ref),
-        "drift re-entry with an existing container must not load the new image {new_image_ref:?}; podman log: {:?}",
+        !podman_image_loaded(&state.reference),
+        "drift re-entry with an existing container must not load the new image; expected loaded: false for {:?}; actual loaded: true; podman log: {:?}",
+        state.reference,
         workspace.podman_log()
+    );
+    assert!(
+        !Path::new(&state.path).exists(),
+        "drift re-entry with an existing container must not build the new image; expected absent path: {:?}; actual: exists; nix-store log: {:?}",
+        state.path,
+        workspace.nix_store_log()
     );
 }
 
-fn verify_unchanged_after_drift(workspace: &TestWorkspace) {
+fn verify_unchanged_after_drift(workspace: &TestWorkspace, image_drift: &str) {
     let invocation = run_moat_in_host_shell(
         workspace,
         &workspace.project,
@@ -1495,7 +1649,7 @@ fn verify_unchanged_after_drift(workspace: &TestWorkspace) {
         &[
             "sh",
             "-c",
-            r#"printf 'drift-hook=%s\n' "$NIX_MOAT_E2E_MOAT_HOOK"; printf 'image-drift=%s\n' "${NIX_MOAT_E2E_IMAGE_DRIFT:-missing}"; printf 'drift-tool='; moat-e2e-moat-tool"#,
+            r#"printf 'drift-hook=%s\n' "$NIX_MOAT_E2E_MOAT_HOOK"; printf 'image-drift=%s\n' "${NIX_MOAT_E2E_IMAGE_DRIFT:-missing}"; printf 'input-drift=%s\n' "${NIX_MOAT_E2E_INPUT_DRIFT:-missing}"; printf 'drift-tool='; moat-e2e-moat-tool"#,
         ],
         None,
     );
@@ -1516,6 +1670,11 @@ fn verify_unchanged_after_drift(workspace: &TestWorkspace) {
     );
     assert_has_line(
         &logs,
+        "input-drift=missing",
+        "existing container must keep its original nix-moat input environment until manual teardown",
+    );
+    assert_has_line(
+        &logs,
         "drift-tool=moat-tool",
         "existing container must keep its original moat devshell packages until manual teardown",
     );
@@ -1526,8 +1685,13 @@ fn verify_unchanged_after_drift(workspace: &TestWorkspace) {
     );
     assert_no_line(
         &logs,
-        "image-drift=drifted",
+        &format!("image-drift={image_drift}"),
         "drift changes to the image must not take effect without manual teardown",
+    );
+    assert_no_line(
+        &logs,
+        "input-drift=nix-moat-input-drifted",
+        "drift changes to the nix-moat input must not take effect without manual teardown",
     );
     assert_no_line(
         &logs,
@@ -1536,7 +1700,7 @@ fn verify_unchanged_after_drift(workspace: &TestWorkspace) {
     );
 }
 
-fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str, new_image_ref: &str) {
+fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str, state: &DriftState) {
     let moat_dir = workspace.moat_dir();
     let teardown_sentinel = moat_dir.join("teardown-sentinel");
     fs::write(&teardown_sentinel, "keep-for-next-server\n")
@@ -1547,17 +1711,17 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str, new_imag
     );
     assert!(
         !container_exists(&workspace.container),
-        "container must be removed after manual teardown; expected missing: {}",
+        "container must be removed after manual teardown; expected missing: {}; actual: container still exists",
         workspace.container
     );
     let socket = workspace.socket();
     assert!(
         socket.exists(),
-        "manual teardown must leave .nix-moat/server.sock for the next server to replace; expected: {socket:?} exists"
+        "manual teardown must leave .nix-moat/server.sock for the next server to replace; expected: {socket:?} exists; actual: missing"
     );
     assert!(
         teardown_sentinel.exists(),
-        "manual teardown must leave .nix-moat/ for the next server; expected: {teardown_sentinel:?} exists"
+        "manual teardown must leave .nix-moat/ for the next server; expected: {teardown_sentinel:?} exists; actual: missing"
     );
     let before_recreation = snapshot_tree(&moat_dir);
     fs::remove_file(workspace.project.join("e2e-server-release"))
@@ -1566,7 +1730,7 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str, new_imag
     verify_recreated_container_start(
         workspace,
         old_container_id,
-        new_image_ref,
+        state,
         &moat_dir,
         &before_recreation,
     );
@@ -1580,20 +1744,20 @@ fn verify_recreation(workspace: &TestWorkspace, old_container_id: &str, new_imag
     });
     assert_eq!(
         sentinel_contents, "keep-for-next-server\n",
-        "next moat server must reuse the teardown-left .nix-moat/ contents; path: {teardown_sentinel:?}"
+        "next moat server must reuse the teardown-left .nix-moat/ contents; path: {teardown_sentinel:?}; expected: \"keep-for-next-server\\n\"; actual: {sentinel_contents:?}"
     );
 
-    verify_recreated_command(workspace);
+    verify_recreated_command(workspace, &state.marker);
 }
 
 fn verify_recreated_container_start(
     workspace: &TestWorkspace,
     old_container_id: &str,
-    new_image_ref: &str,
+    state: &DriftState,
     moat_dir: &Path,
     before_recreation: &[String],
 ) {
-    workspace.reset_podman_log();
+    workspace.reset_tool_logs();
     let mut command = nix_develop(
         workspace,
         &workspace.project,
@@ -1609,44 +1773,44 @@ fn verify_recreated_container_start(
         "recreated",
         "host devshell command should run after recreating the container",
     );
-    assert_podman_subcommand_count(
+    assert_podman_lifecycle(
         workspace,
-        "load",
         1,
-        "manual teardown and re-entry should load the pinned image again",
+        1,
+        1,
+        "manual teardown and re-entry should realize, load, create, and start the fresh container",
     );
-    assert_podman_subcommand_count(
+    assert_nix_store_invocation_count(
         workspace,
-        "create",
         1,
-        "manual teardown and re-entry should create a fresh container",
+        "manual teardown and re-entry should realize the pinned image again",
     );
-    assert_podman_subcommand_count(
-        workspace,
-        "start",
-        1,
-        "manual teardown and re-entry should start the fresh container",
+    assert!(
+        Path::new(&state.path).exists(),
+        "manual teardown and re-entry must realize the drifted image; expected path exists: {:?}; actual: missing",
+        state.path
     );
     assert!(
         container_exists(&workspace.container),
-        "host shellHook must create a new container after manual teardown; expected container exists: {}",
+        "host shellHook must create a new container after manual teardown; expected container exists: {}; actual: missing",
         workspace.container
     );
     let new_container_id = podman_inspect(&workspace.container, "{{.Id}}");
     assert_ne!(
         new_container_id, old_container_id,
-        "manual teardown and host re-entry must create a new container; expected: id different from {old_container_id}; actual: {new_container_id}"
+        "manual teardown and host re-entry must create a new container; expected id different from {old_container_id}; actual id: {new_container_id}"
     );
+    let actual_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "true",
-        "recreated container must be running; container: {}",
+        actual_running, "true",
+        "recreated container must be running; container: {}; expected running: true; actual running: {actual_running}",
         workspace.container
     );
     assert_container_spec(&workspace.project, &workspace.container);
     assert!(
-        podman_image_loaded(new_image_ref),
-        "recreated container's new pinned image {new_image_ref:?} must be loaded into Podman"
+        podman_image_loaded(&state.reference),
+        "recreated container's new pinned image must be loaded into Podman; expected loaded: true for {:?}; actual loaded: false",
+        state.reference
     );
     let after_recreation = snapshot_tree(moat_dir);
     assert_eq!(
@@ -1656,7 +1820,7 @@ fn verify_recreated_container_start(
     );
 }
 
-fn verify_recreated_command(workspace: &TestWorkspace) {
+fn verify_recreated_command(workspace: &TestWorkspace, image_drift: &str) {
     let invocation = run_moat_in_host_shell(
         workspace,
         &workspace.project,
@@ -1664,7 +1828,7 @@ fn verify_recreated_command(workspace: &TestWorkspace) {
         &[
             "sh",
             "-c",
-            r#"printf 'recreated-command\n'; printf 'drift-hook=%s\n' "$NIX_MOAT_E2E_MOAT_HOOK"; printf 'image-drift=%s\n' "${NIX_MOAT_E2E_IMAGE_DRIFT:-missing}"; printf 'drift-tool='; moat-e2e-moat-tool"#,
+            r#"printf 'recreated-command\n'; printf 'drift-hook=%s\n' "$NIX_MOAT_E2E_MOAT_HOOK"; printf 'image-drift=%s\n' "${NIX_MOAT_E2E_IMAGE_DRIFT:-missing}"; printf 'input-drift=%s\n' "${NIX_MOAT_E2E_INPUT_DRIFT:-missing}"; printf 'drift-tool='; moat-e2e-moat-tool"#,
         ],
         None,
     );
@@ -1690,8 +1854,13 @@ fn verify_recreated_command(workspace: &TestWorkspace) {
     );
     assert_has_line(
         &logs,
-        "image-drift=drifted",
+        &format!("image-drift={image_drift}"),
         "image changes must take effect after manual teardown and re-entry",
+    );
+    assert_has_line(
+        &logs,
+        "input-drift=nix-moat-input-drifted",
+        "nix-moat input changes must take effect after manual teardown and re-entry",
     );
     assert_has_line(
         &logs,
@@ -1710,7 +1879,7 @@ fn verify_separate_project_roots(workspace: &TestWorkspace) {
     );
     assert!(
         !container_exists(&secondary.container),
-        "precondition: secondary project should not start with a pre-existing container; unexpected container: {}",
+        "precondition: secondary project should not start with a pre-existing container; expected missing: {}; actual: container exists",
         secondary.container
     );
 
@@ -1726,7 +1895,7 @@ fn verify_separate_project_roots(workspace: &TestWorkspace) {
     drop(secondary);
     assert!(
         !container_exists(&secondary_container),
-        "dropping the secondary project must remove its container; expected missing: {secondary_container}"
+        "dropping the secondary project must remove its container; expected missing: {secondary_container}; actual: container exists"
     );
 }
 
@@ -1735,7 +1904,7 @@ fn verify_secondary_project_first_entry(
     secondary: &SecondaryProject,
     main_container_id: &str,
 ) {
-    workspace.reset_podman_log();
+    workspace.reset_tool_logs();
     let mut command = nix_develop(
         workspace,
         &secondary.project,
@@ -1755,27 +1924,21 @@ fn verify_secondary_project_first_entry(
         &format!("secondary-root={}", path_text(&secondary.project)),
         "secondary host devshell must export its own canonical project root",
     );
-    assert_podman_subcommand_count(
+    assert_podman_lifecycle(
         workspace,
-        "load",
         1,
-        "creating a separate project's first container should load the pinned image",
+        1,
+        1,
+        "creating a separate project's first container should load the pinned image, create one container, and start it once",
     );
-    assert_podman_subcommand_count(
+    assert_nix_store_invocation_count(
         workspace,
-        "create",
         1,
-        "creating a separate project's first container should create one container",
-    );
-    assert_podman_subcommand_count(
-        workspace,
-        "start",
-        1,
-        "creating a separate project's first container should start it once",
+        "creating a separate project's first container should realize the pinned image",
     );
     assert!(
         container_exists(&secondary.container),
-        "separate project root must have its own container; expected exists: {}",
+        "separate project root must have its own container; expected exists: {}; actual: missing",
         secondary.container
     );
     let secondary_container_id = podman_inspect(&secondary.container, "{{.Id}}");
@@ -1783,10 +1946,10 @@ fn verify_secondary_project_first_entry(
         secondary_container_id, main_container_id,
         "separate project roots must receive different containers; expected id different from main container {main_container_id}; actual: {secondary_container_id}"
     );
+    let actual_running = podman_inspect(&secondary.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&secondary.container, "{{.State.Running}}"),
-        "true",
-        "secondary project container must be running; container: {}",
+        actual_running, "true",
+        "secondary project container must be running; container: {}; expected running: true; actual running: {actual_running}",
         secondary.container
     );
     assert_container_spec(&secondary.project, &secondary.container);
@@ -1826,15 +1989,15 @@ fn verify_separate_project_commands(
         "separate project command must not appear in the other project's container logs",
     );
 
+    let actual_main_id = podman_inspect(&workspace.container, "{{.Id}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.Id}}"),
-        main_container_id,
-        "running a separate project must not replace the main project's container"
+        actual_main_id, main_container_id,
+        "running a separate project must not replace the main project's container; expected id: {main_container_id}; actual id: {actual_main_id}"
     );
+    let actual_running = podman_inspect(&workspace.container, "{{.State.Running}}");
     assert_eq!(
-        podman_inspect(&workspace.container, "{{.State.Running}}"),
-        "true",
-        "main project container must remain running while separate project runs; container: {}",
+        actual_running, "true",
+        "main project container must remain running while separate project runs; container: {}; expected running: true; actual running: {actual_running}",
         workspace.container
     );
     let main_invocation = run_moat_in_host_shell(
@@ -1866,7 +2029,7 @@ fn verify_separate_project_commands(
 fn rootless_podman_end_to_end_moat_flow() {
     check_prerequisites();
     let workspace = TestWorkspace::new();
-    materialize_project(&workspace);
+    materialize_fixture(&workspace.project);
 
     assert!(
         !container_exists(&workspace.container),
@@ -1889,7 +2052,7 @@ fn rootless_podman_end_to_end_moat_flow() {
     verify_argv_is_not_shell_interpreted(&workspace);
     verify_sequential_queue(&workspace);
     verify_reuse_and_restart(&workspace, &container_id);
-    let new_image_ref = verify_changes_require_manual_teardown(&workspace, &container_id);
-    verify_recreation(&workspace, &container_id, &new_image_ref);
+    let drift = verify_changes_require_manual_teardown(&workspace, &container_id);
+    verify_recreation(&workspace, &container_id, &drift);
     verify_separate_project_roots(&workspace);
 }

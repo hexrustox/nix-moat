@@ -112,7 +112,10 @@ in
     let
       packages = mkPackages pkgs;
       imageRef = "${imageName}:${packages.image.imageTag}";
-      imagePathArg = pkgs.lib.escapeShellArg "${packages.image}";
+      imagePath = builtins.unsafeDiscardStringContext "${packages.image}";
+      imageDrvPath = builtins.unsafeDiscardStringContext packages.image.drvPath;
+      imagePathArg = pkgs.lib.escapeShellArg imagePath;
+      imageDrvArg = pkgs.lib.escapeShellArg imageDrvPath;
       imageRefArg = pkgs.lib.escapeShellArg imageRef;
 
       managedHostShellHook = ''
@@ -143,6 +146,12 @@ in
             fi
           fi
 
+          if ! command -v nix-store >/dev/null 2>&1; then
+            __nix_moat_fail "'nix-store' is required on PATH to realize the pinned image ${imageRefArg}"
+          fi
+          if ! nix-store --realise ${imageDrvArg} >/dev/null; then
+            __nix_moat_fail "failed to realize pinned image ${imageRefArg} from ${imageDrvArg}"
+          fi
           if ! podman load -i ${imagePathArg} >/dev/null; then
             __nix_moat_fail "failed to load pinned image ${imageRefArg} into Podman"
           fi

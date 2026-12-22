@@ -49,9 +49,9 @@ Entering the host devshell:
 - Computes the project id as the first 12 hexadecimal characters of the SHA-256 hash of that canonical path and exports:
   - `NIX_MOAT_PROJECT_ROOT` — the canonical project root.
   - `NIX_MOAT_CONTAINER` — the container name `nix-moat-<id>`.
-- Requires the system `podman` executable on `PATH` (nix-moat does not bundle Podman) and reports a clear error if image loading, container creation, or container start fails.
-- If the container is running, leaves it untouched. If it is stopped, starts it, preserving its state. If it does not exist, loads the pinned image and creates and starts a detached container with Podman `--init`, without `--rm`, with its working directory at the canonical project root and only the project root bind-mounted read-write at the same absolute path. It uses default rootless user-namespace mapping and default rootless outbound networking, with no host networking and no published ports.
-- Returns once Podman accepts the image-load/create/start operations; it does not wait for the moat server to become ready.
+- Requires the system `podman` executable on `PATH` (nix-moat does not bundle Podman) and reports a clear error if image realization, image loading, container creation, or container start fails. It uses the host `nix-store` executable to realize the pinned image only when creating a container.
+- If the container is running, leaves it untouched and performs no image or container work. If it is stopped, starts it, preserving its state without loading or realizing the image. If it does not exist, realizes and loads the pinned image and creates and starts a detached container with Podman `--init`, without `--rm`, with its working directory at the canonical project root and only the project root bind-mounted read-write at the same absolute path. It uses default rootless user-namespace mapping and default rootless outbound networking, with no host networking and no published ports.
+- Returns once Podman accepts the image-realize/load/create/start operations; it does not wait for the moat server to become ready.
 - Never creates, modifies, or inspects `.nix-moat/`. That directory belongs to the moat server.
 
 The optional `hostShellHook` runs after this managed setup, with `NIX_MOAT_*` available and the container requested to start.
@@ -100,14 +100,16 @@ It materializes a disposable fixture project and container, exercises the fixtur
 
 ### Manual full-container smoke
 
-Run this in a disposable consuming project from its host devshell:
+Run this from a disposable consuming project directory:
 
 1. Enter the host devshell for the first time and confirm the moat container exists and `.nix-moat/` appears once the moat server starts:
    ```sh
    nix develop
    podman ps --filter "name=$NIX_MOAT_CONTAINER"
+   podman inspect --format '{{.Id}}' "$NIX_MOAT_CONTAINER"
    ls -la .nix-moat
    ```
+   Record the container ID printed by `podman inspect`.
 2. Invoke a command from the host devshell and check the container logs:
    ```sh
    moat sh -c 'pwd; echo smoke'
@@ -119,11 +121,12 @@ Run this in a disposable consuming project from its host devshell:
    podman rm -f "$NIX_MOAT_CONTAINER"
    ```
    Leave `.nix-moat/` in place; the next moat server start cleans up and reuses it.
-4. Re-enter the host devshell, confirm a fresh container was created, and repeat the forwarded command and log check:
+4. Exit the host devshell, re-enter it from the project directory, and confirm a fresh container was created:
    ```sh
+   exit
    nix develop
    podman inspect --format '{{.Id}}' "$NIX_MOAT_CONTAINER"
    moat sh -c 'pwd; echo smoke-after-recreate'
    podman logs "$NIX_MOAT_CONTAINER"
    ```
-   The new container ID should differ from the one removed in step 3.
+   The new container ID should differ from the one recorded in step 1.
