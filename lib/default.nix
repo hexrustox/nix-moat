@@ -49,7 +49,8 @@ let
           };
         };
       moat = buildMoatBinary "moat" "Client forwarding commands to a project's moat server";
-      moatServer = buildMoatBinary "moat-server" "Server running commands forwarded by the moat client";
+      moat-server = buildMoatBinary "moat-server" "Server running commands forwarded by the moat client";
+      moat-ctl = buildMoatBinary "moat-ctl" "Host-side lifecycle manager for a project's moat container";
       image = pkgs.dockerTools.buildImage {
         name = imageName;
         # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
@@ -94,8 +95,12 @@ let
       };
     in
     {
-      inherit image moat;
-      moat-server = moatServer;
+      inherit
+        image
+        moat
+        moat-ctl
+        moat-server
+        ;
     };
 in
 {
@@ -119,90 +124,15 @@ in
       imageRefArg = pkgs.lib.escapeShellArg imageRef;
 
       managedHostShellHook = ''
-        __nix_moat_fail() {
-          printf '%s\n' "nix-moat: $*" >&2
+        if ! __nix_moat_ctl_assignments="$(moat-ctl \
+          --image-ref ${imageRefArg} \
+          --image-path ${imagePathArg} \
+          --image-drv ${imageDrvArg}
+        )"; then
           exit 1
-        }
-
-        __nix_moat_ensure_container() {
-          local container="$NIX_MOAT_CONTAINER"
-          local exists_status running
-
-          if podman container exists "$container" >/dev/null; then
-            if ! running="$(podman inspect --format '{{.State.Running}}' "$container")"; then
-              __nix_moat_fail "failed to inspect container '$container'"
-            fi
-            if [ "$running" = "true" ]; then
-              return 0
-            fi
-            if ! podman start "$container" >/dev/null; then
-              __nix_moat_fail "failed to start existing container '$container'"
-            fi
-            return 0
-          else
-            exists_status=$?
-            if [ "$exists_status" -ne 1 ]; then
-              __nix_moat_fail "failed to check whether container '$container' exists (podman exited $exists_status)"
-            fi
-          fi
-
-          if ! command -v nix-store >/dev/null 2>&1; then
-            __nix_moat_fail "'nix-store' is required on PATH to realize the pinned image ${imageRefArg}"
-          fi
-          if ! nix-store --realise ${imageDrvArg} >/dev/null; then
-            __nix_moat_fail "failed to realize pinned image ${imageRefArg} from ${imageDrvArg}"
-          fi
-          if ! podman load -i ${imagePathArg} >/dev/null; then
-            __nix_moat_fail "failed to load pinned image ${imageRefArg} into Podman"
-          fi
-          if ! podman create \
-            --name "$container" \
-            --init \
-            --workdir "$NIX_MOAT_PROJECT_ROOT" \
-            --volume "$NIX_MOAT_PROJECT_ROOT:$NIX_MOAT_PROJECT_ROOT:rw" \
-            ${imageRefArg} \
-            /bin/nix develop .#moat --command moat-server >/dev/null; then
-            __nix_moat_fail "failed to create container '$container' from image ${imageRefArg}"
-          fi
-          if ! podman start "$container" >/dev/null; then
-            __nix_moat_fail "failed to start newly created container '$container'"
-          fi
-        }
-
-        if ! __nix_moat_project_root="$(pwd -P)"; then
-          __nix_moat_fail "failed to resolve the current directory"
         fi
-        while :; do
-          if [ -f "$__nix_moat_project_root/flake.nix" ]; then
-            break
-          fi
-          if [ "$__nix_moat_project_root" = "/" ]; then
-            __nix_moat_fail "could not find a flake.nix in '$PWD' or any parent directory"
-          fi
-          __nix_moat_project_root="''${__nix_moat_project_root%/*}"
-          if [ -z "$__nix_moat_project_root" ]; then
-            __nix_moat_project_root="/"
-          fi
-        done
-        export NIX_MOAT_PROJECT_ROOT="$__nix_moat_project_root"
-        unset __nix_moat_project_root
-
-        if ! command -v sha256sum >/dev/null 2>&1; then
-          __nix_moat_fail "'sha256sum' is required on PATH to compute the project id"
-        fi
-        if ! __nix_moat_hash="$(printf '%s' "$NIX_MOAT_PROJECT_ROOT" | sha256sum)"; then
-          __nix_moat_fail "failed to compute the project id from '$NIX_MOAT_PROJECT_ROOT'"
-        fi
-        __nix_moat_id="''${__nix_moat_hash:0:12}"
-        export NIX_MOAT_CONTAINER="nix-moat-''${__nix_moat_id}"
-        unset __nix_moat_hash __nix_moat_id
-
-        if ! command -v podman >/dev/null 2>&1; then
-          __nix_moat_fail "system podman is required on PATH, but 'podman' was not found"
-        fi
-
-        __nix_moat_ensure_container
-        unset -f __nix_moat_ensure_container __nix_moat_fail
+        eval "$__nix_moat_ctl_assignments"
+        unset __nix_moat_ctl_assignments
       '';
 
       hostShell =
@@ -211,7 +141,11 @@ in
     {
       inherit (packages) image;
       hostDevShell = pkgs.mkShellNoCC {
-        packages = [ packages.moat ] ++ hostPackages;
+        packages = [
+          packages.moat
+          packages.moat-ctl
+        ]
+        ++ hostPackages;
         shellHook = hostShell;
       };
       moatDevShell = pkgs.mkShellNoCC {
