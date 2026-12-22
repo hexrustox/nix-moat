@@ -23,9 +23,14 @@
               inputs.rust-overlay.overlays.default
             ];
           };
-          version = "0.1.0";
+          version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+          nixConfig = ''
+            experimental-features = nix-command flakes
+            sandbox = false
+            build-users-group =
+          '';
           buildMoatBinary =
-            name:
+            name: description:
             pkgs.rustPlatform.buildRustPackage {
               pname = name;
               inherit version;
@@ -49,11 +54,7 @@
               ];
               doCheck = false;
               meta = {
-                description =
-                  if name == "moat" then
-                    "Client forwarding commands to a project's moat server"
-                  else
-                    "Server running commands forwarded by the moat client";
+                inherit description;
                 mainProgram = name;
               };
             };
@@ -62,13 +63,12 @@
             # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
             copyToRoot = with pkgs; [
               bash
-              cacert
               coreutils
               dockerTools.binSh
               dockerTools.caCertificates
               dockerTools.fakeNss
               dockerTools.usrBinEnv
-              git
+              gitMinimal
               nix
             ];
             includeNixDB = true;
@@ -82,7 +82,7 @@
               ];
               Env = [
                 "HOME=/root"
-                "NIX_CONFIG=experimental-features = nix-command flakes\nsandbox = false\nbuild-users-group ="
+                "NIX_CONFIG=${nixConfig}"
                 "PATH=/bin"
                 "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
               ];
@@ -91,11 +91,8 @@
             extraCommands = ''
               chmod u+w etc
               mkdir -p etc/nix root tmp
-              cat > etc/nix/nix.conf <<'EOF'
-              experimental-features = nix-command flakes
-              sandbox = false
-              build-users-group =
-              EOF
+              cat > etc/nix/nix.conf <<EOF
+              ${nixConfig}EOF
               chmod 1777 tmp
               chmod 700 root
             '';
@@ -107,8 +104,8 @@
         {
           packages = {
             inherit image;
-            moat = buildMoatBinary "moat";
-            moat-server = buildMoatBinary "moat-server";
+            moat = buildMoatBinary "moat" "Client forwarding commands to a project's moat server";
+            moat-server = buildMoatBinary "moat-server" "Server running commands forwarded by the moat client";
           };
           devShells = {
             default = pkgs.mkShellNoCC {
