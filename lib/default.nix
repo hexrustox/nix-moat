@@ -35,6 +35,13 @@ let
             "--bin"
             name
           ];
+          # Keep Cargo's home inside the build directory. Inside the moat
+          # container Nix runs with sandboxing disabled, so Cargo would
+          # otherwise create /homeless-shelter on the container root and Nix
+          # would reject subsequent builds.
+          preBuild = ''
+            export CARGO_HOME="$NIX_BUILD_TOP/cargo-home"
+          '';
           doCheck = false;
           meta = {
             inherit description;
