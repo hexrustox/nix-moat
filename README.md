@@ -81,3 +81,33 @@ Changes to the moat devshell, `flake.lock`, the image, or nix-moat only take eff
 Removing the container does not remove `.nix-moat/`. Leave it in place: the next moat server start cleans up the stale socket and reuses or updates its self-ignoring `.gitignore` (`*`).
 
 For non-git or path flakes, exclude `.nix-moat/` from Nix source copies so the socket is not copied into the Nix store.
+
+## Testing
+
+The default Rust test pass runs the compiled client/server integration tests without Nix or Podman:
+
+```sh
+cargo test --locked
+```
+
+The rootless Podman end-to-end check is ignored by default because it needs real Nix, Git, `sha256sum`, network/substituters, and a working rootless Podman installation. Run it explicitly:
+
+```sh
+cargo test --test podman_e2e --locked -- --ignored --nocapture
+```
+
+It materializes a disposable fixture project and container, exercises the fixture host and moat devshells, container creation/reuse/restart/recreation, hooks, socket creation, and `moat` command forwarding, and removes the project and container even on failure. It fails with a clear message when prerequisites are missing.
+
+For a manual smoke in a disposable consuming project:
+
+1. Enter the host devshell and confirm the container exists and `.nix-moat/` appears once the server starts:
+   ```sh
+   podman ps --filter "name=$NIX_MOAT_CONTAINER"
+   ls -la .nix-moat
+   ```
+2. Forward a command and inspect the container logs:
+   ```sh
+   moat sh -c 'pwd; echo smoke'
+   podman logs "$NIX_MOAT_CONTAINER"
+   ```
+3. Tear down the disposable moat with `podman rm -f "$NIX_MOAT_CONTAINER"`.
