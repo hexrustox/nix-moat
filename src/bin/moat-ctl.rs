@@ -11,17 +11,14 @@ use std::process::{Command, ExitCode, Output, Stdio};
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    WATCH_FILE_FLAG, command_failure,
+    command_failure,
+    ctl_config::{CTL_CONFIG_ENV, CtlConfig},
     fingerprint::Fingerprint,
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     watch_files::watch_files_fingerprint,
 };
 
-const IMAGE_REF_FLAG: &str = "--image-ref";
-const IMAGE_PATH_FLAG: &str = "--image-path";
-const IMAGE_DRV_FLAG: &str = "--image-drv";
-const PODMAN_CREATE_OPTION_FLAG: &str = "--podman-create-option";
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
 const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
@@ -56,7 +53,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let config = parse_args()?;
+    let config = parse_config()?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let fingerprints = Fingerprints {
@@ -87,61 +84,28 @@ fn build_launcher_config(
     LauncherConfig::new(watch_files_fingerprint.to_owned(), watch_files)
 }
 
-fn parse_args() -> Result<Config, String> {
-    let mut arguments = env::args_os().skip(1);
-    let mut image_ref: Option<OsString> = None;
-    let mut image_path: Option<OsString> = None;
-    let mut image_drv: Option<OsString> = None;
-    let mut watch_files = Vec::new();
-    let mut podman_create_options = Vec::new();
+fn parse_config() -> Result<Config, String> {
+    let value = env::var_os(CTL_CONFIG_ENV)
+        .ok_or_else(|| format!("missing required {CTL_CONFIG_ENV} environment variable"))?;
+    let config = CtlConfig::parse(value.as_bytes())?;
 
-    while let Some(argument) = arguments.next() {
-        let flag = argument
-            .to_str()
-            .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
-        if flag == WATCH_FILE_FLAG {
-            watch_files.push(next_value(&mut arguments, flag)?);
-            continue;
-        }
-        if flag == PODMAN_CREATE_OPTION_FLAG {
-            podman_create_options.push(next_value(&mut arguments, flag)?);
-            continue;
-        }
-        let slot = match flag {
-            IMAGE_REF_FLAG => &mut image_ref,
-            IMAGE_PATH_FLAG => &mut image_path,
-            IMAGE_DRV_FLAG => &mut image_drv,
-            _ => return Err(format!("unrecognized argument '{flag}'")),
-        };
-        if slot.is_some() {
-            return Err(format!("argument '{flag}' was provided more than once"));
-        }
-        *slot = Some(next_value(&mut arguments, flag)?);
+    // SAFETY: `moat-ctl` is single-threaded while reading its startup
+    // configuration, so no other code accesses the process environment.
+    unsafe {
+        env::remove_var(CTL_CONFIG_ENV);
     }
 
-    let image_ref =
-        image_ref.ok_or_else(|| format!("missing required argument '{IMAGE_REF_FLAG}'"))?;
-    let image_path =
-        image_path.ok_or_else(|| format!("missing required argument '{IMAGE_PATH_FLAG}'"))?;
-    let image_drv =
-        image_drv.ok_or_else(|| format!("missing required argument '{IMAGE_DRV_FLAG}'"))?;
-
     Ok(Config {
-        reference: image_ref,
-        store_path: PathBuf::from(image_path),
-        derivation: image_drv,
-        watch_files,
-        podman_create_options,
+        reference: OsString::from(config.image_ref()),
+        store_path: PathBuf::from(config.image_path()),
+        derivation: OsString::from(config.image_drv()),
+        watch_files: config.watch_files().iter().map(OsString::from).collect(),
+        podman_create_options: config
+            .podman_create_options()
+            .iter()
+            .map(OsString::from)
+            .collect(),
     })
-}
-
-fn next_value<I>(arguments: &mut I, flag: &str) -> Result<OsString, String>
-where
-    I: Iterator<Item = OsString>,
-{
-    arguments
-        .next()
-        .ok_or_else(|| format!("argument '{flag}' requires a value"))
 }
 
 fn validate_podman_create_options(options: &[OsString]) -> Result<(), String> {

@@ -117,23 +117,20 @@ in
       packages = mkPackages pkgs;
       imageRef = "${imageName}:${packages.image.imageTag}";
       imagePath = builtins.unsafeDiscardStringContext "${packages.image}";
-      imageDrvPath = builtins.unsafeDiscardStringContext packages.image.drvPath;
-      imagePathArg = pkgs.lib.escapeShellArg imagePath;
-      imageDrvArg = pkgs.lib.escapeShellArg imageDrvPath;
-      imageRefArg = pkgs.lib.escapeShellArg imageRef;
-      watchFileArgs = pkgs.lib.concatMapStrings (
-        watchFile: " --watch-file ${pkgs.lib.escapeShellArg watchFile}"
-      ) watchFiles;
-      podmanCreateOptionArgs = pkgs.lib.concatMapStrings (
-        option: " --podman-create-option ${pkgs.lib.escapeShellArg option}"
-      ) podmanCreateOptions;
+      imageDrv = builtins.unsafeDiscardStringContext packages.image.drvPath;
+      lifecycleConfig = builtins.toJSON {
+        inherit
+          imageRef
+          imagePath
+          imageDrv
+          watchFiles
+          podmanCreateOptions
+          ;
+      };
 
       managedHostShellHook = ''
-        if ! __nix_moat_ctl_assignments="$(moat-ctl \
-          --image-ref ${imageRefArg} \
-          --image-path ${imagePathArg} \
-          --image-drv ${imageDrvArg}${watchFileArgs}${podmanCreateOptionArgs}
-        )"; then
+        export NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
+        if ! __nix_moat_ctl_assignments="$(moat-ctl)"; then
           exit 1
         fi
         eval "$__nix_moat_ctl_assignments"

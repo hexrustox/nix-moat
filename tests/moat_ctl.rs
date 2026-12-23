@@ -4,8 +4,9 @@
 //! `nix-store` executables first on `PATH`, recording every invocation in logs.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -32,6 +33,8 @@ struct Workspace {
     state_dir: PathBuf,
     podman_log: PathBuf,
     nix_store_log: PathBuf,
+    podman_env_log: PathBuf,
+    nix_store_env_log: PathBuf,
 }
 
 impl Workspace {
@@ -52,8 +55,16 @@ impl Workspace {
                     fs::create_dir(&state_dir).expect("podman state directory should be writable");
                     let podman_log = root.join("podman.log");
                     let nix_store_log = root.join("nix-store.log");
-                    fs::write(&podman_log, "").expect("podman log should be creatable");
-                    fs::write(&nix_store_log, "").expect("nix-store log should be creatable");
+                    let podman_env_log = root.join("podman-env.log");
+                    let nix_store_env_log = root.join("nix-store-env.log");
+                    for path in [
+                        &podman_log,
+                        &nix_store_log,
+                        &podman_env_log,
+                        &nix_store_env_log,
+                    ] {
+                        fs::write(path, "").expect("test log should be creatable");
+                    }
                     write_script(&fake_bin, "podman", FAKE_PODMAN_SCRIPT);
                     write_script(&fake_bin, "nix-store", fake_nix_store_script());
                     return Self {
@@ -62,6 +73,8 @@ impl Workspace {
                         state_dir,
                         podman_log,
                         nix_store_log,
+                        podman_env_log,
+                        nix_store_env_log,
                     };
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -83,19 +96,47 @@ impl Workspace {
     }
 
     fn command(&self, cwd: &Path) -> Command {
+        self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[])
+    }
+
+    fn command_with_config(
+        &self,
+        cwd: &Path,
+        image_ref: &str,
+        image_path: &str,
+        image_drv: &str,
+        watch_files: &[&str],
+        podman_create_options: &[&str],
+    ) -> Command {
         let mut command = self.base_command(cwd);
-        command.args(image_args());
+        command.env(
+            "NIX_MOAT_CTL_CONFIG",
+            ctl_config_json(
+                image_ref,
+                image_path,
+                image_drv,
+                watch_files,
+                podman_create_options,
+            ),
+        );
         command
     }
 
     fn base_command(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(MOAT_CTL_BIN);
+        self.base_command_with_program(Path::new(MOAT_CTL_BIN), cwd)
+    }
+
+    fn base_command_with_program(&self, program: &Path, cwd: &Path) -> Command {
+        let mut command = Command::new(program);
         command
             .current_dir(cwd)
             .env("FAKE_PODMAN_STATE", &self.state_dir)
             .env("FAKE_PODMAN_LOG", &self.podman_log)
             .env("FAKE_NIX_STORE_LOG", &self.nix_store_log)
-            .env_remove("NIX_MOAT_LAUNCHER_CONFIG");
+            .env("FAKE_PODMAN_ENV_LOG", &self.podman_env_log)
+            .env("FAKE_NIX_STORE_ENV_LOG", &self.nix_store_env_log)
+            .env_remove("NIX_MOAT_LAUNCHER_CONFIG")
+            .env_remove("NIX_MOAT_CTL_CONFIG");
         let mut paths = vec![self.fake_bin.clone()];
         if let Some(path) = env::var_os("PATH") {
             paths.extend(env::split_paths(&path));
@@ -114,37 +155,26 @@ impl Workspace {
         image_path: &str,
         image_drv: &str,
     ) -> Command {
-        let mut command = self.base_command(cwd);
-        command.args([
-            "--image-ref",
-            image_ref,
-            "--image-path",
-            image_path,
-            "--image-drv",
-            image_drv,
-        ]);
-        command
+        self.command_with_config(cwd, image_ref, image_path, image_drv, &[], &[])
     }
 
     fn command_with_watch_files(&self, cwd: &Path, watch_files: &[&str]) -> Command {
-        let mut command = self.command(cwd);
-        for watch_file in watch_files {
-            command.arg("--watch-file").arg(watch_file);
-        }
-        command
+        self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[])
     }
 
     fn command_with_podman_create_options(&self, cwd: &Path, options: &[&str]) -> Command {
-        let mut command = self.command(cwd);
-        for option in options {
-            command.arg("--podman-create-option").arg(option);
-        }
-        command
+        self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], options)
     }
 
     fn clear_logs(&self) {
-        fs::write(&self.podman_log, "").expect("podman log should be truncatable");
-        fs::write(&self.nix_store_log, "").expect("nix-store log should be truncatable");
+        for path in [
+            &self.podman_log,
+            &self.nix_store_log,
+            &self.podman_env_log,
+            &self.nix_store_env_log,
+        ] {
+            fs::write(path, "").expect("test log should be truncatable");
+        }
     }
 
     fn podman_calls(&self) -> Vec<Vec<String>> {
@@ -153,6 +183,27 @@ impl Workspace {
 
     fn nix_store_calls(&self) -> Vec<Vec<String>> {
         parse_calls(&fs::read(&self.nix_store_log).expect("nix-store log should be readable"))
+    }
+
+    fn assert_children_did_not_inherit_ctl_config(&self, context: &str) {
+        for (process, path) in [
+            ("podman", &self.podman_env_log),
+            ("nix-store", &self.nix_store_env_log),
+        ] {
+            let contents = fs::read_to_string(path).unwrap_or_else(|error| {
+                panic!("{context}: {process} env log should be readable: {error}")
+            });
+            assert!(
+                !contents.is_empty(),
+                "{context}: {process} should have been invoked and recorded its environment"
+            );
+            for line in contents.lines() {
+                assert_eq!(
+                    line, "ctl-config=<unset>",
+                    "{context}: {process} must not inherit NIX_MOAT_CTL_CONFIG; actual log: {contents:?}"
+                );
+            }
+        }
     }
 
     fn set_container_running(&self, name: &str, running: bool) {
@@ -237,17 +288,6 @@ impl Drop for Workspace {
     }
 }
 
-fn image_args() -> Vec<&'static str> {
-    vec![
-        "--image-ref",
-        IMAGE_REF,
-        "--image-path",
-        IMAGE_PATH,
-        "--image-drv",
-        IMAGE_DRV,
-    ]
-}
-
 fn shell_path() -> PathBuf {
     if let Some(paths) = env::var_os("PATH") {
         for directory in env::split_paths(&paths) {
@@ -274,6 +314,9 @@ fn write_script(directory: &Path, name: &str, body: &str) {
 
 const FAKE_PODMAN_SCRIPT: &str = r#"
 set -u
+if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
+  printf 'ctl-config=%s\n' "${NIX_MOAT_CTL_CONFIG-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
+fi
 printf 'CALL\n' >> "$FAKE_PODMAN_LOG"
 for arg in "$@"; do
   printf '%s\n' "$arg" >> "$FAKE_PODMAN_LOG"
@@ -423,6 +466,9 @@ esac
 fn fake_nix_store_script() -> &'static str {
     r#"
 set -u
+if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
+  printf 'ctl-config=%s\n' "${NIX_MOAT_CTL_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+fi
 printf 'CALL\n' >> "$FAKE_NIX_STORE_LOG"
 for arg in "$@"; do
   printf '%s\n' "$arg" >> "$FAKE_NIX_STORE_LOG"
@@ -2540,4 +2586,490 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         "fresh container must use the changed image reference; actual create args: {create:?}"
     );
     cache.assert_intact("fresh container with changed image after manual teardown");
+}
+
+fn ctl_config_json(
+    image_ref: &str,
+    image_path: &str,
+    image_drv: &str,
+    watch_files: &[&str],
+    podman_create_options: &[&str],
+) -> String {
+    serde_json::json!({
+        "imageRef": image_ref,
+        "imagePath": image_path,
+        "imageDrv": image_drv,
+        "watchFiles": watch_files,
+        "podmanCreateOptions": podman_create_options,
+    })
+    .to_string()
+}
+
+type InvalidCtlConfigCase = (&'static str, OsString, &'static str);
+
+fn base_ctl_config_value() -> serde_json::Value {
+    serde_json::json!({
+        "imageRef": IMAGE_REF,
+        "imagePath": IMAGE_PATH,
+        "imageDrv": IMAGE_DRV,
+        "watchFiles": [],
+        "podmanCreateOptions": [],
+    })
+}
+
+fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
+    vec![
+        ("malformed JSON", OsString::from("{"), "NIX_MOAT_CTL_CONFIG"),
+        (
+            "non-JSON",
+            OsString::from("not json"),
+            "NIX_MOAT_CTL_CONFIG",
+        ),
+        (
+            "non-object JSON",
+            OsString::from("[]"),
+            "NIX_MOAT_CTL_CONFIG",
+        ),
+        (
+            "duplicate imageRef field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"podmanCreateOptions":[]}}"#
+            )),
+            "imageRef",
+        ),
+        (
+            "duplicate watchFiles field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"podmanCreateOptions":[]}}"#
+            )),
+            "watchFiles",
+        ),
+        (
+            "unknown field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"podmanCreateOptions":[],"extra":true}}"#
+            )),
+            "extra",
+        ),
+        (
+            "trailing data",
+            OsString::from(format!(
+                "{} {{}}",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[])
+            )),
+            "trailing",
+        ),
+        (
+            "malformed UTF-8",
+            OsString::from_vec(b"{\"imageRef\":\"\xff\"}".to_vec()),
+            "UTF-8",
+        ),
+    ]
+}
+
+fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = Vec::new();
+
+    for field in [
+        "imageRef",
+        "imagePath",
+        "imageDrv",
+        "watchFiles",
+        "podmanCreateOptions",
+    ] {
+        let mut value = base_ctl_config_value();
+        value
+            .as_object_mut()
+            .expect("base config should be an object")
+            .remove(field);
+        cases.push(("missing field", OsString::from(value.to_string()), field));
+    }
+
+    for (label, field, invalid_value) in [
+        ("wrong imageRef type", "imageRef", serde_json::json!(1)),
+        ("wrong imagePath type", "imagePath", serde_json::json!(true)),
+        ("wrong imageDrv type", "imageDrv", serde_json::json!(null)),
+        (
+            "non-array watchFiles",
+            "watchFiles",
+            serde_json::json!("flake.lock"),
+        ),
+        (
+            "wrong watchFiles entry type",
+            "watchFiles",
+            serde_json::json!([1]),
+        ),
+        (
+            "non-array podmanCreateOptions",
+            "podmanCreateOptions",
+            serde_json::json!("--rm"),
+        ),
+        (
+            "wrong podmanCreateOptions entry type",
+            "podmanCreateOptions",
+            serde_json::json!([true]),
+        ),
+        ("empty imageRef", "imageRef", serde_json::json!("")),
+        ("empty imagePath", "imagePath", serde_json::json!("")),
+        ("empty imageDrv", "imageDrv", serde_json::json!("")),
+        (
+            "empty watchFiles entry",
+            "watchFiles",
+            serde_json::json!([""]),
+        ),
+        (
+            "empty podmanCreateOptions entry",
+            "podmanCreateOptions",
+            serde_json::json!([""]),
+        ),
+    ] {
+        let mut value = base_ctl_config_value();
+        value[field] = invalid_value;
+        cases.push((label, OsString::from(value.to_string()), field));
+    }
+
+    cases
+}
+
+fn invalid_ctl_config_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = invalid_ctl_config_syntax_cases();
+    cases.extend(invalid_ctl_config_schema_cases());
+    cases
+}
+
+#[test]
+fn missing_ctl_config_fails_even_with_command_line_arguments() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .base_command(&project)
+        .args([
+            "--image-ref",
+            IMAGE_REF,
+            "--image-path",
+            IMAGE_PATH,
+            "--image-drv",
+            IMAGE_DRV,
+        ])
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "missing NIX_MOAT_CTL_CONFIG must fail even when old flags are passed",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("NIX_MOAT_CTL_CONFIG"),
+        "missing configuration error must name NIX_MOAT_CTL_CONFIG; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "missing configuration must fail before invoking podman or nix-store; podman: {:?}, nix-store: {:?}",
+        workspace.podman_calls(),
+        workspace.nix_store_calls()
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "missing configuration must fail before any filesystem or cache action"
+    );
+}
+
+#[test]
+fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
+    for (label, value, expected_detail) in invalid_ctl_config_cases() {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let output = workspace
+            .base_command(&project)
+            .env("NIX_MOAT_CTL_CONFIG", &value)
+            .output()
+            .expect("moat-ctl should run");
+
+        assert_failure(&output, &format!("{label} must fail startup"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("NIX_MOAT_CTL_CONFIG") && stderr.contains(expected_detail),
+            "{label} error must name NIX_MOAT_CTL_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
+        );
+        assert!(
+            workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+            "{label} must fail before invoking podman or nix-store; podman: {:?}, nix-store: {:?}",
+            workspace.podman_calls(),
+            workspace.nix_store_calls()
+        );
+        assert!(
+            !project.join(".nix-moat").exists(),
+            "{label} must fail before creating or modifying .nix-moat"
+        );
+        assert!(
+            fs::read_dir(&workspace.state_dir)
+                .expect("state directory should be readable")
+                .next()
+                .is_none(),
+            "{label} must fail before touching container state"
+        );
+    }
+}
+
+#[test]
+fn invalid_ctl_config_preserves_existing_cache() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let cache = seed_devshell_cache(&project);
+    let output = workspace
+        .base_command(&project)
+        .env("NIX_MOAT_CTL_CONFIG", "{")
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "malformed configuration must fail setup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("NIX_MOAT_CTL_CONFIG"),
+        "malformed configuration error must name NIX_MOAT_CTL_CONFIG; actual: {stderr:?}"
+    );
+    cache.assert_intact("malformed configuration failure");
+    assert!(
+        workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "malformed configuration must not invoke podman or nix-store"
+    );
+}
+
+#[test]
+fn moat_ctl_ignores_command_line_arguments() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let output = workspace
+        .command(&project)
+        .args([
+            "--image-ref",
+            "ignored-image",
+            "--image-path",
+            "/ignored/image",
+            "--image-drv",
+            "/ignored/image.drv",
+            "--watch-file",
+            "missing-watch-file",
+            "--podman-create-option",
+            "--rm",
+            "positional",
+        ])
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "moat-ctl must ignore command-line arguments and use environment configuration",
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", IMAGE_DRV])],
+        "ignored arguments must not replace the configured image derivation"
+    );
+    let create = workspace
+        .podman_calls()
+        .into_iter()
+        .find(|call| call.first().is_some_and(|arg| arg == "create"))
+        .expect("fresh entry must create a container");
+    assert!(
+        create.contains(&IMAGE_REF.to_owned()) && !create.contains(&"ignored-image".to_owned()),
+        "create must use the image reference from NIX_MOAT_CTL_CONFIG; actual: {create:?}"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(EMPTY_WATCH_FILES_FINGERPRINT.to_owned()),
+        "ignored --watch-file arguments must not enter the watch-files fingerprint"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(launcher_config_json(EMPTY_WATCH_FILES_FINGERPRINT, &[])),
+        "ignored --watch-file arguments must not enter the launcher configuration"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
+        "ignored --podman-create-option arguments must not enter the options fingerprint"
+    );
+}
+
+#[test]
+fn child_processes_never_inherit_ctl_config() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "fresh entry with environment configuration should succeed",
+    );
+    workspace.assert_children_did_not_inherit_ctl_config("fresh entry");
+}
+
+#[test]
+fn manual_invocations_reuse_exported_config_and_refresh_on_reentry() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    let first_config = ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]);
+    let second_config = ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &["flake.lock"], &[]);
+    let script = r#"
+set -eu
+moat_ctl=$1
+first=$2
+second=$3
+export NIX_MOAT_CTL_CONFIG="$first"
+"$moat_ctl" >/dev/null
+if [ "$NIX_MOAT_CTL_CONFIG" != "$first" ]; then
+  printf 'parent config changed after first invocation\n' >&2
+  exit 1
+fi
+export NIX_MOAT_CTL_CONFIG="$second"
+"$moat_ctl" >/dev/null
+if [ "$NIX_MOAT_CTL_CONFIG" != "$second" ]; then
+  printf 'parent config changed after second invocation\n' >&2
+  exit 1
+fi
+"#;
+    let output = workspace
+        .base_command_with_program(&shell_path(), &project)
+        .args([
+            "-c",
+            script,
+            "sh",
+            MOAT_CTL_BIN,
+            &first_config,
+            &second_config,
+        ])
+        .output()
+        .expect("shell script should run");
+
+    assert_success(
+        &output,
+        "exported NIX_MOAT_CTL_CONFIG must survive moat-ctl invocations and be refreshed by re-exporting",
+    );
+    let create_count = workspace
+        .podman_calls()
+        .into_iter()
+        .filter(|call| call.first().is_some_and(|arg| arg == "create"))
+        .count();
+    assert_eq!(
+        create_count,
+        2,
+        "re-exporting refreshed configuration with a new watch file must recreate the container; calls: {:?}",
+        workspace.podman_calls()
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(fingerprint.clone()),
+        "second manual invocation must use the refreshed watch-files configuration"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(launcher_config_json(&fingerprint, &["flake.lock"])),
+        "second manual invocation must create the container with the refreshed launcher configuration"
+    );
+    workspace.assert_children_did_not_inherit_ctl_config("manual invocations");
+}
+
+#[test]
+fn ctl_config_serializes_special_characters_safely() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let image_ref = "nix-moat:test \"quoted\" back\\slash naïve";
+    let image_path = "/nix/store/1111 path with spaces \"quotes\" and 'single' naïve/image";
+    let image_drv = "/nix/store/2222-drv \"quoted\" back\\slash naïve/image.drv";
+    let watch_files = [
+        "spaced name.lock",
+        "quoted \"name\".lock",
+        "back\\slash.lock",
+        "naïve-日本語.lock",
+    ];
+    for (index, watch_file) in watch_files.iter().enumerate() {
+        fs::write(project.join(watch_file), format!("content-{index}")).unwrap_or_else(|error| {
+            panic!("watch file {watch_file:?} should be writable: {error}")
+        });
+    }
+    let options = [
+        "--env",
+        "MESSAGE=quoted \"value\" back\\slash naïve",
+        "--add-host",
+        "example.test:127.0.0.1",
+    ];
+    let expected_watch_fingerprint = expected_watch_files_fingerprint(&[
+        ("back\\slash.lock", Some("content-2")),
+        ("naïve-日本語.lock", Some("content-3")),
+        ("quoted \"name\".lock", Some("content-1")),
+        ("spaced name.lock", Some("content-0")),
+    ]);
+    let expected_options_fingerprint = expected_options_fingerprint(&options);
+
+    let output = workspace
+        .command_with_config(
+            &project,
+            image_ref,
+            image_path,
+            image_drv,
+            &watch_files,
+            &options,
+        )
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "JSON-special values in NIX_MOAT_CTL_CONFIG should be accepted safely",
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", image_drv])],
+        "image derivation with JSON-special characters must be passed verbatim to nix-store"
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .any(|call| call == &string_args(&["load", "-i", image_path])),
+        "image path with JSON-special characters must be passed verbatim to podman load; calls: {:?}",
+        workspace.podman_calls()
+    );
+    let create = workspace
+        .podman_calls()
+        .into_iter()
+        .find(|call| call.first().is_some_and(|arg| arg == "create"))
+        .expect("fresh entry must create a container");
+    assert!(create.contains(&image_ref.to_owned()));
+    for option in options {
+        assert!(
+            create.contains(&option.to_owned()),
+            "create must forward option {option:?} verbatim; actual: {create:?}"
+        );
+    }
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(expected_watch_fingerprint.clone()),
+        "special-character watch files must fingerprint normally"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(expected_options_fingerprint),
+        "special-character options must fingerprint normally"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(launcher_config_json(
+            &expected_watch_fingerprint,
+            &watch_files
+        )),
+        "container environment must preserve the special-character watch files in order"
+    );
 }

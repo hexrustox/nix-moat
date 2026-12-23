@@ -14,9 +14,6 @@ pub const MOAT_DIR: &str = ".nix-moat";
 /// Path to the Unix domain socket, relative to the project root.
 pub const SOCKET_PATH: &str = ".nix-moat/server.sock";
 
-/// Host lifecycle-manager flag naming each configured watch file.
-pub const WATCH_FILE_FLAG: &str = "--watch-file";
-
 /// Creates the private `.nix-moat` runtime directory or tightens an existing one.
 ///
 /// # Errors
@@ -94,6 +91,7 @@ pub fn command_failure(context: &str, output: &Output) -> String {
     }
 }
 
+pub mod ctl_config;
 pub mod fingerprint;
 pub mod launcher_config;
 pub mod protocol;
