@@ -8,14 +8,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 
-use digest_io::HashWriter;
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    WATCH_FILES_FINGERPRINT_FLAG, command_failure, hex_encode, watch_files::watch_files_fingerprint,
+    WATCH_FILES_FINGERPRINT_FLAG, command_failure, fingerprint::Fingerprint, hex_encode,
+    watch_files::watch_files_fingerprint,
 };
-
-type FingerprintWriter = HashWriter<Sha256, io::Sink>;
 
 const IMAGE_REF_FLAG: &str = "--image-ref";
 const IMAGE_PATH_FLAG: &str = "--image-path";
@@ -146,31 +144,14 @@ fn validate_podman_create_options(options: &[OsString]) -> Result<(), String> {
 }
 
 fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, String> {
-    let mut writer = FingerprintWriter::new(io::sink());
+    let mut fingerprint = Fingerprint::new();
     let count = u32::try_from(options.len())
         .map_err(|_| "too many podman create options to fingerprint".to_owned())?;
-    write_bytes(&mut writer, &count.to_le_bytes())?;
+    fingerprint.write_bytes(&count.to_le_bytes())?;
     for option in options {
-        write_length_prefixed(&mut writer, option.as_bytes())?;
+        fingerprint.write_length_prefixed(option.as_bytes())?;
     }
-    Ok(fingerprint_hex(writer))
-}
-
-fn write_length_prefixed(writer: &mut FingerprintWriter, bytes: &[u8]) -> Result<(), String> {
-    let length =
-        u32::try_from(bytes.len()).map_err(|_| "fingerprint entry is too large".to_owned())?;
-    write_bytes(writer, &length.to_le_bytes())?;
-    write_bytes(writer, bytes)
-}
-
-fn write_bytes(writer: &mut FingerprintWriter, bytes: &[u8]) -> Result<(), String> {
-    writer
-        .write_all(bytes)
-        .map_err(|error| format!("failed to update fingerprint: {error}"))
-}
-
-fn fingerprint_hex(writer: FingerprintWriter) -> String {
-    hex_encode(&writer.finalize())
+    Ok(fingerprint.finish())
 }
 
 fn discover_project_root() -> Result<PathBuf, String> {

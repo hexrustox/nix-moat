@@ -2,16 +2,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
-use digest_io::HashWriter;
-use sha2::Sha256;
-
-use crate::hex_encode;
-
-type FingerprintWriter = HashWriter<Sha256, io::Sink>;
+use crate::fingerprint::Fingerprint;
 
 /// Validates and normalizes configured watch-file paths.
 ///
@@ -49,12 +44,12 @@ pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, Str
 pub fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<String, String> {
     let watch_files = normalize_watch_files(configured)?;
 
-    let mut writer = FingerprintWriter::new(io::sink());
+    let mut fingerprint = Fingerprint::new();
     for watch_file in watch_files {
-        fingerprint_watch_file(root, watch_file, &mut writer)?;
+        fingerprint_watch_file(root, watch_file, &mut fingerprint)?;
     }
 
-    Ok(fingerprint_hex(writer))
+    Ok(fingerprint.finish())
 }
 
 fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
@@ -86,14 +81,14 @@ fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
 fn fingerprint_watch_file(
     root: &Path,
     configured: &OsStr,
-    writer: &mut FingerprintWriter,
+    fingerprint: &mut Fingerprint,
 ) -> Result<(), String> {
     let display = configured.to_string_lossy();
     let full_path = root.join(configured);
     let metadata = match fs::metadata(&full_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_missing_watch_file(writer, configured)?;
+            write_missing_watch_file(fingerprint, configured)?;
             return Ok(());
         }
         Err(error) => {
@@ -114,17 +109,17 @@ fn fingerprint_watch_file(
     let file = match File::open(&full_path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_missing_watch_file(writer, configured)?;
+            write_missing_watch_file(fingerprint, configured)?;
             return Ok(());
         }
         Err(error) => return Err(format!("failed to read watch file '{display}': {error}")),
     };
 
-    write_length_prefixed(writer, configured.as_bytes())?;
-    write_bytes(writer, &[1])?;
-    write_bytes(writer, &length.to_le_bytes())?;
+    fingerprint.write_length_prefixed(configured.as_bytes())?;
+    fingerprint.write_bytes(&[1])?;
+    fingerprint.write_bytes(&length.to_le_bytes())?;
     let mut limited = file.take(u64::from(length) + 1);
-    let copied = io::copy(&mut limited, writer)
+    let copied = io::copy(&mut limited, fingerprint)
         .map_err(|error| format!("failed to read watch file '{display}': {error}"))?;
     if copied != u64::from(length) {
         return Err(format!("watch file '{display}' changed while being read"));
@@ -133,26 +128,9 @@ fn fingerprint_watch_file(
 }
 
 fn write_missing_watch_file(
-    writer: &mut FingerprintWriter,
+    fingerprint: &mut Fingerprint,
     configured: &OsStr,
 ) -> Result<(), String> {
-    write_length_prefixed(writer, configured.as_bytes())?;
-    write_bytes(writer, &[0])
-}
-
-fn write_length_prefixed(writer: &mut FingerprintWriter, bytes: &[u8]) -> Result<(), String> {
-    let length =
-        u32::try_from(bytes.len()).map_err(|_| "fingerprint entry is too large".to_owned())?;
-    write_bytes(writer, &length.to_le_bytes())?;
-    write_bytes(writer, bytes)
-}
-
-fn write_bytes(writer: &mut FingerprintWriter, bytes: &[u8]) -> Result<(), String> {
-    writer
-        .write_all(bytes)
-        .map_err(|error| format!("failed to update fingerprint: {error}"))
-}
-
-fn fingerprint_hex(writer: FingerprintWriter) -> String {
-    hex_encode(&writer.finalize())
+    fingerprint.write_length_prefixed(configured.as_bytes())?;
+    fingerprint.write_bytes(&[0])
 }
