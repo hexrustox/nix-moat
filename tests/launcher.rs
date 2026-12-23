@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod common;
+
+use common::expected_watch_files_fingerprint;
+
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
 const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
@@ -543,57 +547,6 @@ fn string_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("sha256sum should spawn");
-    {
-        child
-            .stdin
-            .as_mut()
-            .expect("sha256sum stdin should be piped")
-            .write_all(bytes)
-            .expect("sha256sum input should be writable");
-    }
-    let output = child.wait_with_output().expect("sha256sum should finish");
-    assert_success(&output, "sha256sum should hash test input");
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace()
-        .next()
-        .expect("sha256sum should print a digest")
-        .to_owned()
-}
-
-fn expected_watch_files_fingerprint(entries: &[(&str, Option<&str>)]) -> String {
-    let mut data = Vec::new();
-    for (path, content) in entries {
-        let path_bytes = path.as_bytes();
-        data.extend_from_slice(
-            &u32::try_from(path_bytes.len())
-                .expect("test path should fit in u32")
-                .to_le_bytes(),
-        );
-        data.extend_from_slice(path_bytes);
-        match content {
-            Some(content) => {
-                data.push(1);
-                let content_bytes = content.as_bytes();
-                data.extend_from_slice(
-                    &u32::try_from(content_bytes.len())
-                        .expect("test content should fit in u32")
-                        .to_le_bytes(),
-                );
-                data.extend_from_slice(content_bytes);
-            }
-            None => data.push(0),
-        }
-    }
-    sha256_hex(&data)
-}
-
 fn assert_success(output: &Output, context: &str) {
     assert!(
         output.status.success(),
@@ -892,6 +845,67 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
         entries,
         vec![".gitignore".to_owned()],
         "failed generation must clean up staging files; actual entries: {entries:?}"
+    );
+}
+
+#[test]
+fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let output = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_FAIL_PRINT_DEV_ENV", "1")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(&output, "failed nix print-dev-env must fail startup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("nix print-dev-env") && stderr.contains("fake nix print-dev-env failure"),
+        "print-dev-env failure must report the command and tool stderr; actual: {stderr:?}"
+    );
+    assert_eq!(
+        workspace.archive_calls().len(),
+        1,
+        "snapshot creation should succeed before print-dev-env fails; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "failed print-dev-env must be attempted exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+        "failed print-dev-env must not run moatShellHook or start moat-server"
+    );
+    let moat_dir = workspace.project.join(".nix-moat");
+    assert!(
+        !moat_dir.join("metadata").exists()
+            && !moat_dir.join("env.sh").exists()
+            && !moat_dir.join("closure-paths").exists()
+            && !moat_dir.join("profile.export").exists(),
+        "failed print-dev-env must leave no published cache files"
+    );
+    let entries: Vec<_> = fs::read_dir(&moat_dir)
+        .expect(".nix-moat should be readable")
+        .map(|entry| {
+            entry
+                .expect("entry should be readable")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![".gitignore".to_owned()],
+        "failed print-dev-env must discard staging files; actual entries: {entries:?}"
     );
 }
 
@@ -2003,7 +2017,7 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
             .ok()
             .as_deref()
             == Some("live-lock"),
-        "launcher must leave the live worktree unchanged on mismatch"
+        "launcher must leave the live project root unchanged on mismatch"
     );
     let moat_dir = workspace.project.join(".nix-moat");
     let entries: Vec<_> = fs::read_dir(&moat_dir)
@@ -2064,7 +2078,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
 
     assert_failure(
         &second,
-        "mismatched snapshot must fail even when the live worktree matches the authoritative fingerprint",
+        "mismatched snapshot must fail even when the live project root matches the authoritative fingerprint",
     );
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(
@@ -2081,10 +2095,11 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
         "mismatched snapshot must not run moatShellHook or start moat-server"
     );
     for (file, expected) in published_files.iter().zip(&before) {
+        let actual =
+            fs::read(moat_dir.join(file)).expect("published cache file should be readable");
         assert_eq!(
-            fs::read(moat_dir.join(file)).expect("published cache file should be readable"),
-            *expected,
-            "mismatch must preserve published cache file {file}"
+            actual, *expected,
+            "mismatch must preserve published cache file {file}; expected: {expected:?}, actual: {actual:?}"
         );
     }
     let mut entries: Vec<_> = fs::read_dir(&moat_dir)
@@ -2204,9 +2219,12 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
         "matching snapshot must be evaluated once; actual calls: {:?}",
         workspace.nix_calls()
     );
-    let installable = print_calls[0]
-        .get(3)
-        .expect("print-dev-env must pass an installable");
+    let installable = print_calls[0].get(3).unwrap_or_else(|| {
+        panic!(
+            "print-dev-env must pass an installable after `--profile <path>`; actual: {:?}",
+            print_calls[0]
+        )
+    });
     assert!(
         installable.starts_with(&workspace.snapshot_root.display().to_string())
             && installable.ends_with("#moat"),
@@ -2232,7 +2250,7 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
 }
 
 #[test]
-fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_worktree() {
+fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_root() {
     for (label, initial_lock) in [("missing", None), ("stale", Some("stale-lock"))] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
@@ -2271,12 +2289,11 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_worktree
             workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
             "{label} lock failure must not run moatShellHook or start moat-server"
         );
+        let live_lock = fs::read_to_string(workspace.project.join("flake.lock")).ok();
         assert_eq!(
-            fs::read_to_string(workspace.project.join("flake.lock"))
-                .ok()
-                .as_deref(),
+            live_lock.as_deref(),
             initial_lock,
-            "{label} lock failure must not create or update the live lock file"
+            "{label} lock failure must not create or update the live lock file; expected: {initial_lock:?}, actual: {live_lock:?}"
         );
         let snapshot_entries: Vec<_> = fs::read_dir(&workspace.snapshot_root)
             .expect("snapshot directory should be readable")

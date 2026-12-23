@@ -8,8 +8,12 @@ use std::fs::{self, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod common;
+
+use common::{expected_watch_files_fingerprint, sha256_hex};
 
 const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 const IMAGE_REF: &str = "nix-moat:test-image";
@@ -474,58 +478,6 @@ fn assert_failure(output: &Output, context: &str) {
     );
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("sha256sum should spawn");
-    {
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .expect("sha256sum stdin should be piped")
-            .write_all(bytes)
-            .expect("sha256sum input should be writable");
-    }
-    let output = child.wait_with_output().expect("sha256sum should finish");
-    assert_success(&output, "sha256sum should hash test input");
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace()
-        .next()
-        .expect("sha256sum should print a digest")
-        .to_owned()
-}
-
-fn expected_watch_files_fingerprint(entries: &[(&str, Option<&str>)]) -> String {
-    let mut data = Vec::new();
-    for (path, content) in entries {
-        let path_bytes = path.as_bytes();
-        data.extend_from_slice(
-            &u32::try_from(path_bytes.len())
-                .expect("test path should fit in u32")
-                .to_le_bytes(),
-        );
-        data.extend_from_slice(path_bytes);
-        match content {
-            Some(content) => {
-                data.push(1);
-                let content_bytes = content.as_bytes();
-                data.extend_from_slice(
-                    &u32::try_from(content_bytes.len())
-                        .expect("test content should fit in u32")
-                        .to_le_bytes(),
-                );
-                data.extend_from_slice(content_bytes);
-            }
-            None => data.push(0),
-        }
-    }
-    sha256_hex(&data)
-}
-
 fn expected_options_fingerprint(options: &[&str]) -> String {
     let mut data = Vec::new();
     let count = u32::try_from(options.len()).expect("test option count should fit in u32");
@@ -716,16 +668,6 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
         "launcher command must pass the current computed watch-files fingerprint; actual create args: {create:?}"
     );
     assert_eq!(
-        create.get(launcher_index + 3).map(String::as_str),
-        Some("--watch-file"),
-        "launcher command must pass each configured watch file; actual create args: {create:?}"
-    );
-    assert_eq!(
-        create.get(launcher_index + 4).map(String::as_str),
-        Some("flake.lock"),
-        "launcher command must pass the configured watch file path; actual create args: {create:?}"
-    );
-    assert_eq!(
         workspace.container_label(&container),
         Some(fingerprint),
         "created container label must match the fingerprint passed to the launcher"
@@ -768,7 +710,7 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         &create[launcher_index + 1..],
         &[
             "--watch-files-fingerprint".to_owned(),
-            expected,
+            expected.clone(),
             "--watch-file".to_owned(),
             "b.lock".to_owned(),
             "--watch-file".to_owned(),
@@ -776,14 +718,12 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
             "--watch-file".to_owned(),
             "a.lock".to_owned(),
         ],
-        "launcher command must receive the authoritative fingerprint followed by every configured watch file"
+        "launcher command must receive the authoritative fingerprint followed by every configured watch file; actual: {:?}",
+        &create[launcher_index + 1..]
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(expected_watch_files_fingerprint(&[
-            ("a.lock", Some("alpha")),
-            ("b.lock", Some("bravo")),
-        ])),
+        Some(expected),
         "container label must record the normalized fingerprint"
     );
 }

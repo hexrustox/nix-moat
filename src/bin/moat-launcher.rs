@@ -90,8 +90,13 @@ fn run() -> Result<(), String> {
 
     let staging = StagingDir::create(&moat_dir)?;
     let snapshot = create_evaluation_snapshot(&root)?;
-    let verified_fingerprint = verify_snapshot_fingerprint(&snapshot, &config)?;
-    let profile_target = generate_cache(&root, &snapshot, staging.path(), &verified_fingerprint)?;
+    verify_snapshot_fingerprint(&snapshot, &config)?;
+    let profile_target = generate_cache(
+        &root,
+        &snapshot,
+        staging.path(),
+        &config.watch_files_fingerprint,
+    )?;
     publish_cache(&root, &moat_dir, staging.path(), &profile_target)?;
     drop(staging);
     exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
@@ -288,9 +293,7 @@ fn parse_args() -> Result<Config, String> {
             .to_str()
             .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
         if flag == WATCH_FILE_FLAG {
-            let value = arguments
-                .next()
-                .ok_or_else(|| format!("argument '{flag}' requires a value"))?;
+            let value = next_value(&mut arguments, flag)?;
             watch_files.push(value);
             continue;
         }
@@ -300,9 +303,7 @@ fn parse_args() -> Result<Config, String> {
         if watch_files_fingerprint.is_some() {
             return Err(format!("argument '{flag}' was provided more than once"));
         }
-        let value = arguments
-            .next()
-            .ok_or_else(|| format!("argument '{flag}' requires a value"))?;
+        let value = next_value(&mut arguments, flag)?;
         let value = value
             .into_string()
             .map_err(|_| format!("argument '{flag}' must be valid UTF-8"))?;
@@ -320,6 +321,15 @@ fn parse_args() -> Result<Config, String> {
         watch_files_fingerprint,
         watch_files,
     })
+}
+
+fn next_value<I>(arguments: &mut I, flag: &str) -> Result<OsString, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    arguments
+        .next()
+        .ok_or_else(|| format!("argument '{flag}' requires a value"))
 }
 
 struct StagingDir {
@@ -407,7 +417,7 @@ fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
     Ok(snapshot)
 }
 
-fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<String, String> {
+fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<(), String> {
     let fingerprint = watch_files_fingerprint(snapshot, &config.watch_files).map_err(|error| {
         format!(
             "failed to fingerprint evaluation snapshot '{}': {error}; moat-server was not started",
@@ -420,8 +430,10 @@ fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<Strin
             config.watch_files_fingerprint, fingerprint
         ));
     }
-    Ok(fingerprint)
+    Ok(())
 }
+
+const MALFORMED_ARCHIVE_JSON: &str = "nix flake archive returned malformed JSON";
 
 fn parse_flake_archive_path(json: &str) -> Result<PathBuf, String> {
     let mut parser = JsonParser {
@@ -480,7 +492,7 @@ impl JsonParser<'_> {
         if self.consume(expected) {
             Ok(())
         } else {
-            Err("nix flake archive returned malformed JSON".to_owned())
+            Err(MALFORMED_ARCHIVE_JSON.to_owned())
         }
     }
 
@@ -496,14 +508,14 @@ impl JsonParser<'_> {
         loop {
             let byte = self
                 .peek()
-                .ok_or_else(|| "nix flake archive returned malformed JSON".to_owned())?;
+                .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
             self.index += 1;
             match byte {
                 b'"' => return Ok(output),
                 b'\\' => {
                     let escaped = self
                         .peek()
-                        .ok_or_else(|| "nix flake archive returned malformed JSON".to_owned())?;
+                        .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
                     self.index += 1;
                     match escaped {
                         b'"' => output.push('"'),
@@ -522,27 +534,25 @@ impl JsonParser<'_> {
                     }
                 }
                 byte if byte < 0x20 => {
-                    return Err("nix flake archive returned malformed JSON".to_owned());
+                    return Err(MALFORMED_ARCHIVE_JSON.to_owned());
                 }
                 byte => {
                     if byte < 0x80 {
                         output.push(char::from(byte));
                     } else {
                         let start = self.index - 1;
-                        let width = utf8_width(byte).ok_or_else(|| {
-                            "nix flake archive returned malformed JSON".to_owned()
-                        })?;
+                        let width =
+                            utf8_width(byte).ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
                         let end = start + width;
-                        let bytes = self.bytes.get(start..end).ok_or_else(|| {
-                            "nix flake archive returned malformed JSON".to_owned()
-                        })?;
+                        let bytes = self
+                            .bytes
+                            .get(start..end)
+                            .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
                         let character = std::str::from_utf8(bytes)
-                            .map_err(|_| "nix flake archive returned malformed JSON".to_owned())?
+                            .map_err(|_| MALFORMED_ARCHIVE_JSON.to_owned())?
                             .chars()
                             .next()
-                            .ok_or_else(|| {
-                                "nix flake archive returned malformed JSON".to_owned()
-                            })?;
+                            .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
                         output.push(character);
                         self.index = end;
                     }
@@ -606,14 +616,14 @@ impl JsonParser<'_> {
             Some(b't') => self.skip_literal(b"true"),
             Some(b'f') => self.skip_literal(b"false"),
             Some(b'n') => self.skip_literal(b"null"),
-            _ => Err("nix flake archive returned malformed JSON".to_owned()),
+            _ => Err(MALFORMED_ARCHIVE_JSON.to_owned()),
         }
     }
 
     fn skip_literal(&mut self, literal: &[u8]) -> Result<(), String> {
         let bytes = self.bytes.get(self.index..self.index + literal.len());
         if bytes != Some(literal) {
-            return Err("nix flake archive returned malformed JSON".to_owned());
+            return Err(MALFORMED_ARCHIVE_JSON.to_owned());
         }
         self.index += literal.len();
         Ok(())
