@@ -489,6 +489,28 @@ case "$1" in
     mkdir -p -- "$FAKE_PROFILE_TARGET" || fail "failed to import profile target"
     printf '%s\n' "$FAKE_PROFILE_TARGET"
     ;;
+  --add)
+    if [ "${FAKE_NIX_STORE_FAIL_ADD:-0}" = "1" ]; then
+      fail "fake nix-store add failure"
+    fi
+    shift
+    if [ $# -ne 1 ]; then
+      fail "unexpected add args: $*"
+    fi
+    mkdir -p "$FAKE_SNAPSHOT_ROOT"
+    add_counter_file="$FAKE_SNAPSHOT_ROOT/add-counter"
+    add_count=0
+    if [ -f "$add_counter_file" ]; then
+      add_count=$(cat "$add_counter_file")
+    fi
+    add_count=$((add_count + 1))
+    printf '%s\n' "$add_count" > "$add_counter_file"
+    added_snapshot="$FAKE_SNAPSHOT_ROOT/store-$add_count"
+    rm -rf "$added_snapshot"
+    mkdir -p "$added_snapshot"
+    cp -a "$1/." "$added_snapshot/"
+    printf '%s\n' "$added_snapshot"
+    ;;
   --add-root)
     if [ "${FAKE_NIX_STORE_FAIL_ADD_ROOT:-0}" = "1" ] || { [ "${FAKE_NIX_STORE_FAIL_ADD_ROOT_ONCE:-0}" = "1" ] && [ ! -e "${FAKE_NIX_STORE_LOG}.add-root-failed" ]; }; then
       : > "${FAKE_NIX_STORE_LOG}.add-root-failed"
@@ -2354,7 +2376,7 @@ fn ignored_watch_file_omitted_from_flake_source_is_copied_into_snapshot() {
 }
 
 #[test]
-fn snapshot_watch_file_contents_are_fingerprinted_instead_of_live_worktree_contents() {
+fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_contents() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("ignored.lock"), "live-content")
@@ -2387,7 +2409,7 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_live_worktree_conte
     assert_eq!(
         fs::read_to_string(workspace.snapshot_root.join("snapshot-1/ignored.lock")).ok(),
         Some("snapshot-content".to_owned()),
-        "snapshot fingerprinting must use the snapshot's copy without overwriting it from the live worktree"
+        "snapshot fingerprinting must use the snapshot's copy without overwriting it from the project root"
     );
     assert!(
         workspace.print_dev_env_calls().is_empty(),
@@ -2527,5 +2549,62 @@ fn nested_ignored_watch_file_is_copied_with_missing_parent_directories() {
         1,
         "nested watch file matching the authoritative fingerprint must be evaluated once; actual calls: {:?}",
         workspace.nix_calls()
+    );
+}
+
+#[test]
+fn read_only_flake_source_is_copied_and_reimported_with_ignored_watch_file() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    fs::write(workspace.project.join("ignored.lock"), "ignored-content")
+        .expect("ignored watch file should be writable");
+    let fingerprint =
+        expected_watch_files_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &["ignored.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .env(
+            "FAKE_NIX_SNAPSHOT_HOOK",
+            "rm -f ignored.lock && chmod 555 .",
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    let snapshot = workspace.snapshot_root.join("snapshot-1");
+    let _ = fs::set_permissions(&snapshot, Permissions::from_mode(0o755));
+    assert_success(
+        &output,
+        "read-only flake source should be copied and reimported with omitted watch files",
+    );
+    let imported = workspace.snapshot_root.join("store-1");
+    assert_eq!(
+        fs::read_to_string(imported.join("ignored.lock")).ok(),
+        Some("ignored-content".to_owned()),
+        "reimported evaluation snapshot must contain the ignored watch file contents"
+    );
+    let print_calls = workspace.print_dev_env_calls();
+    assert_eq!(
+        print_calls.len(),
+        1,
+        "reimported evaluation snapshot must be evaluated exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    let installable = print_calls[0]
+        .get(3)
+        .expect("print-dev-env must pass an installable");
+    assert!(
+        installable.starts_with(&workspace.snapshot_root.display().to_string())
+            && installable.ends_with("#moat"),
+        "reimported snapshot must be evaluated through its immutable store path; actual: {installable:?}"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "reimported evaluation snapshot must start moat-server"
     );
 }

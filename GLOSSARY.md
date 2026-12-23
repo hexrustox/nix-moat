@@ -37,7 +37,7 @@ The project-scoped cached **moat devshell** environment under `.nix-moat/`, incl
 _Avoid_: Devshell snapshot, environment blob, Nix store cache
 
 **Evaluation snapshot**:
-An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss. The **moat launcher** computes the **watch-files fingerprint** from this snapshot before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint.
+An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss, containing Nix's normal flake source copy plus every configured **watch file** from the **project root**. The **moat launcher** computes the **watch-files fingerprint** from this snapshot before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint.
 _Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:

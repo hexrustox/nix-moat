@@ -90,8 +90,7 @@ fn run() -> Result<(), String> {
     }
 
     let staging = StagingDir::create(&moat_dir)?;
-    let snapshot = create_evaluation_snapshot(&root)?;
-    copy_watch_files_into_snapshot(&root, &snapshot, &config.watch_files)?;
+    let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staging.path())?;
     verify_snapshot_fingerprint(&snapshot, &config)?;
     let profile_target = generate_cache(
         &root,
@@ -404,7 +403,35 @@ fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
     let stdout = std::str::from_utf8(&output.stdout)
         .map_err(|_| "nix flake archive returned non-UTF-8 output".to_owned())?;
     let snapshot = parse_flake_archive_path(stdout)?;
-    let metadata = fs::metadata(&snapshot).map_err(|error| {
+    validate_snapshot_directory(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn prepare_evaluation_snapshot(
+    root: &Path,
+    watch_files: &[OsString],
+    staging: &Path,
+) -> Result<PathBuf, String> {
+    let archived = create_evaluation_snapshot(root)?;
+    let archived_metadata = fs::metadata(&archived).map_err(|error| {
+        format!(
+            "failed to inspect evaluation snapshot '{}': {error}",
+            archived.display()
+        )
+    })?;
+    if !archived_metadata.permissions().readonly() {
+        copy_watch_files_into_snapshot(root, &archived, watch_files)?;
+        return Ok(archived);
+    }
+
+    let staged = staging.join("snapshot");
+    copy_snapshot_tree(&archived, &staged)?;
+    copy_watch_files_into_snapshot(root, &staged, watch_files)?;
+    import_evaluation_snapshot(root, &staged)
+}
+
+fn validate_snapshot_directory(snapshot: &Path) -> Result<(), String> {
+    let metadata = fs::metadata(snapshot).map_err(|error| {
         format!(
             "evaluation snapshot '{}' is unavailable: {error}",
             snapshot.display()
@@ -416,6 +443,98 @@ fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
             snapshot.display()
         ));
     }
+    Ok(())
+}
+
+fn copy_snapshot_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source).map_err(|error| {
+        format!(
+            "failed to inspect evaluation snapshot entry '{}': {error}",
+            source.display()
+        )
+    })?;
+    let file_type = metadata.file_type();
+    if file_type.is_dir() {
+        fs::create_dir(destination).map_err(|error| {
+            format!(
+                "failed to create staged evaluation snapshot directory '{}': {error}",
+                destination.display()
+            )
+        })?;
+        let entries = fs::read_dir(source).map_err(|error| {
+            format!(
+                "failed to read evaluation snapshot directory '{}': {error}",
+                source.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "failed to read evaluation snapshot directory '{}': {error}",
+                    source.display()
+                )
+            })?;
+            copy_snapshot_tree(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(permissions.mode() | 0o700);
+        fs::set_permissions(destination, permissions).map_err(|error| {
+            format!(
+                "failed to make staged evaluation snapshot directory '{}' writable: {error}",
+                destination.display()
+            )
+        })?;
+    } else if file_type.is_symlink() {
+        let target = fs::read_link(source).map_err(|error| {
+            format!(
+                "failed to read evaluation snapshot symlink '{}': {error}",
+                source.display()
+            )
+        })?;
+        std::os::unix::fs::symlink(&target, destination).map_err(|error| {
+            format!(
+                "failed to copy evaluation snapshot symlink '{}': {error}",
+                source.display()
+            )
+        })?;
+    } else if file_type.is_file() {
+        fs::copy(source, destination).map_err(|error| {
+            format!(
+                "failed to copy evaluation snapshot file '{}': {error}",
+                source.display()
+            )
+        })?;
+    } else {
+        return Err(format!(
+            "evaluation snapshot entry '{}' has an unsupported file type",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+fn import_evaluation_snapshot(root: &Path, staged: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("nix-store")
+        .arg("--add")
+        .arg(staged)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| tool_spawn_error("nix-store", "import the evaluation snapshot", &error))?;
+    if !output.status.success() {
+        return Err(command_failure(
+            "nix-store --add failed while importing the evaluation snapshot",
+            &output,
+        ));
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "nix-store --add returned non-UTF-8 output".to_owned())?;
+    let path = stdout.trim();
+    if path.is_empty() || path.contains(['\n', '\r']) {
+        return Err("nix-store --add returned an invalid evaluation snapshot path".to_owned());
+    }
+    let snapshot = PathBuf::from(path);
+    validate_snapshot_directory(&snapshot)?;
     Ok(snapshot)
 }
 
@@ -441,7 +560,9 @@ fn copy_watch_file_into_snapshot(
     let metadata = match fs::metadata(&source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            remove_snapshot_watch_file(&destination, &display)?;
+            // A watch file missing from the project root must also be absent from
+            // the snapshot so it fingerprints with the missing-file encoding.
+            remove_snapshot_watch_file(&destination, watch_file)?;
             return Ok(());
         }
         Err(error) => {
@@ -456,6 +577,8 @@ fn copy_watch_file_into_snapshot(
     }
 
     match fs::symlink_metadata(&destination) {
+        // Keep the snapshot's existing copy rather than overwriting it from the
+        // project root: the snapshot's own bytes are the fingerprint input.
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -474,7 +597,7 @@ fn copy_watch_file_into_snapshot(
     match fs::copy(&source, &destination) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            remove_snapshot_watch_file(&destination, &display)
+            remove_snapshot_watch_file(&destination, watch_file)
         }
         Err(error) => Err(format!(
             "failed to copy watch file '{display}' into evaluation snapshot '{}': {error}",
@@ -483,15 +606,18 @@ fn copy_watch_file_into_snapshot(
     }
 }
 
-fn remove_snapshot_watch_file(destination: &Path, display: &str) -> Result<(), String> {
+fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<(), String> {
     let result = match fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(destination),
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir(destination),
         Ok(_) => fs::remove_file(destination),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => Err(error),
     };
     result.map_err(|error| {
-        format!("failed to remove missing watch file '{display}' from evaluation snapshot: {error}")
+        format!(
+            "failed to remove stale snapshot watch file '{}': {error}",
+            watch_file.to_string_lossy()
+        )
     })
 }
 
