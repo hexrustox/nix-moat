@@ -81,11 +81,11 @@ Extra Podman options passed as individual argv tokens when creating a **moat con
 _Avoid_: Podman flags, extra args, container options
 
 **Watch-files fingerprint**:
-A digest of the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current. It ignores ordering and exact duplicate paths.
+A fixed-length value derived from the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current. It ignores ordering and exact duplicate paths.
 _Avoid_: Watch hash, file checksum
 
 **options fingerprint**:
-A digest of the configured **Podman creation options** in order, stored on a **moat container** to determine whether it is current.
+A fixed-length value derived from the configured **Podman creation options** in order, stored on a **moat container** to determine whether it is current.
 _Avoid_: Option hash, config hash
 
 **Manual teardown**:

@@ -8,7 +8,7 @@ Entering a **host devshell** automatically replaces a project's **moat container
 - **Watch the whole project tree or other inputs automatically.** Rejected because ordinary source edits should not discard container state; projects opt in by listing specific **watch files**.
 - **Use a single combined fingerprint.** Rejected so each source of staleness is tracked independently and containers with either label missing are treated as stale.
 - **Treat watch-file order or exact duplicates as significant.** Rejected because ordering and exact duplicate path strings do not change which files and contents are watched; paths are sorted by raw bytes and exact duplicates are removed, while `./a` and `a` remain distinct paths.
-- **Sort or deduplicate Podman creation options.** Rejected because Podman option order can change behavior, so options are hashed in configured order and reordering triggers recreation.
+- **Sort or deduplicate Podman creation options.** Rejected because Podman option order can change behavior, so options are fingerprinted in configured order and reordering triggers recreation.
 - **Allow `--name`, `--rm`, and `--replace`.** Rejected, including `--flag=value` forms, because they conflict with nix-moat's managed container identity, persistence, and stop-remove-recreate flow.
 
 ## Consequences

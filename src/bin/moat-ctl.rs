@@ -18,7 +18,7 @@ const IMAGE_PATH_FLAG: &str = "--image-path";
 const IMAGE_DRV_FLAG: &str = "--image-drv";
 const WATCH_FILE_FLAG: &str = "--watch-file";
 const PODMAN_CREATE_OPTION_FLAG: &str = "--podman-create-option";
-const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-hash";
+const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 
 struct Config {
@@ -165,7 +165,7 @@ fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<Strin
 
     let mut writer = FingerprintWriter::new(io::sink());
     for watch_file in watch_files {
-        hash_watch_file(root, watch_file, &mut writer)?;
+        fingerprint_watch_file(root, watch_file, &mut writer)?;
     }
 
     Ok(fingerprint_hex(writer))
@@ -197,7 +197,7 @@ fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
     Ok(())
 }
 
-fn hash_watch_file(
+fn fingerprint_watch_file(
     root: &Path,
     configured: &OsStr,
     writer: &mut FingerprintWriter,
@@ -224,7 +224,7 @@ fn hash_watch_file(
         u32::try_from(metadata.len()).map_err(|_| "fingerprint entry is too large".to_owned())?;
 
     // Open before writing the entry header so a file that disappears between
-    // metadata inspection and opening is still hashed as missing.
+    // metadata inspection and opening is still fingerprinted as missing.
     let file = match File::open(&full_path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

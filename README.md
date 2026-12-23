@@ -53,9 +53,9 @@ The moat devshell must be exposed as `devShells.<system>.moat`: the container st
 `watchFiles` is a list of project-root-relative paths whose content and existence determine whether the moat container is current:
 
 - Absolute paths and paths that lexically escape the project root via `..` are rejected with a clear error. `./a` and `a` remain distinct path strings.
-- Missing files and broken symlinks are allowed and contribute an existence value of `0`, so their later creation or removal makes the container stale. Symlinks are followed and their target's content is hashed.
+- Missing files and broken symlinks are allowed and contribute an existence value of `0`, so their later creation or removal makes the container stale. Symlinks are followed and their target's content is fingerprinted.
 - Directories, non-regular files, and unreadable paths fail setup clearly.
-- Watch-file order and exact duplicate path strings are ignored: paths are sorted by raw bytes and exact duplicates are removed before hashing. Only path, existence, and content are fingerprinted, not metadata such as permissions or timestamps.
+- Watch-file order and exact duplicate path strings are ignored: paths are sorted by raw bytes and exact duplicates are removed before fingerprinting. Only path, existence, and content are fingerprinted, not metadata such as permissions or timestamps.
 
 `podmanCreateOptions` is a list of extra Podman options for container creation. Each element is exactly one argv token and is passed directly to Podman without shell splitting, so values containing spaces stay intact. Options are forwarded verbatim in configured order without sorting or deduplication, and their order is part of the fingerprint. The options `--name`, `--rm`, and `--replace` are rejected, including `--flag=value` forms, because nix-moat manages container identity, persistence, and replacement; all other Podman create options are allowed.
 
@@ -68,11 +68,11 @@ The nix-moat flake also exposes `packages.<system>.moat`, `packages.<system>.moa
 Entering the host devshell:
 
 - Finds the canonical project root by walking upward from the current directory to the nearest `flake.nix`, resolving symlinks. It fails clearly if no `flake.nix` exists.
-- Computes the project id as the first 12 hexadecimal characters of the SHA-256 hash of that canonical path. The moat container is named `nix-moat-<sanitized-basename>-<project id>`. Basename sanitization preserves ASCII letters, digits, `_`, `.`, and `-`, replaces other characters with `-`, trims leading non-alphanumeric characters, and falls back to `project` when nothing remains.
+- Computes the project id as the first 12 hexadecimal characters of the SHA-256 digest of that canonical path. The moat container is named `nix-moat-<sanitized-basename>-<project id>`. Basename sanitization preserves ASCII letters, digits, `_`, `.`, and `-`, replaces other characters with `-`, trims leading non-alphanumeric characters, and falls back to `project` when nothing remains.
 - Exports:
   - `NIX_MOAT_PROJECT_ROOT` — the canonical project root.
   - `NIX_MOAT_CONTAINER` — the moat container name.
-- Computes the **watch-files fingerprint** and **options fingerprint** as full 64-character lowercase SHA-256 hex digests. Each created container carries them in the labels `nix-moat.watch-files-hash` and `nix-moat.options-fingerprint`.
+- Computes the **watch-files fingerprint** and **options fingerprint** as full 64-character lowercase SHA-256 hex digests. Each created container carries them in the labels `nix-moat.watch-files-fingerprint` and `nix-moat.options-fingerprint`.
 - Inspects an existing moat container's running state and both labels. If both labels are present and match the current fingerprints, a running container is left untouched and a stopped container is started, without realizing or loading the image. If the container does not exist, or either label is missing, empty, or mismatches, it stops the container if it is running, removes it, realizes and loads the pinned image, creates a fresh container with the current options and labels, and starts it. Stop and removal are checked separately; a failure aborts before creation. Automatic recreation discards the previous container's state.
 - Requires the system `podman` executable on `PATH` (nix-moat does not bundle Podman) and the host `nix-store` executable when creating or recreating a container. It reports clear `nix-moat:`-prefixed errors and fails setup if Podman, `nix-store`, image realization, image loading, inspection, stopping, removal, creation, or starting fails.
 - Creates containers with Podman `create` in this argument order: managed base flags `--name <container> --init --workdir <project root> --volume <project root>:<project root>:rw`; consumer `podmanCreateOptions` verbatim in configured order; managed `--label` flags for both fingerprints; then the image reference and `/bin/nix develop .#moat --command moat-server`. Consumer options can override configurable base settings where Podman allows it, but the managed labels and image reference come after them so consumer options cannot shadow them. Containers are created without `--rm`; unless overridden by `podmanCreateOptions`, they use default rootless user-namespace mapping and default rootless outbound networking, with no host networking and no published ports.
@@ -130,7 +130,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    echo "$NIX_MOAT_CONTAINER"
    podman ps --filter "name=$NIX_MOAT_CONTAINER"
    podman inspect --format '{{.Id}}' "$NIX_MOAT_CONTAINER"
-   podman inspect --format '{{index .Config.Labels "nix-moat.watch-files-hash"}}' "$NIX_MOAT_CONTAINER"
+   podman inspect --format '{{index .Config.Labels "nix-moat.watch-files-fingerprint"}}' "$NIX_MOAT_CONTAINER"
    podman inspect --format '{{index .Config.Labels "nix-moat.options-fingerprint"}}' "$NIX_MOAT_CONTAINER"
    ls -la .nix-moat
    ```
@@ -155,7 +155,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    exit
    nix develop
    podman inspect --format '{{.Id}}' "$NIX_MOAT_CONTAINER"
-   podman inspect --format '{{index .Config.Labels "nix-moat.watch-files-hash"}}' "$NIX_MOAT_CONTAINER"
+   podman inspect --format '{{index .Config.Labels "nix-moat.watch-files-fingerprint"}}' "$NIX_MOAT_CONTAINER"
    podman inspect --format '{{index .Config.Labels "nix-moat.options-fingerprint"}}' "$NIX_MOAT_CONTAINER"
    ls -la .nix-moat
    moat sh -c 'pwd; echo smoke-after-watch-recreate'
