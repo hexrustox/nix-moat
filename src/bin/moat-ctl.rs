@@ -24,6 +24,11 @@ struct Config {
     podman_create_options: Vec<OsString>,
 }
 
+struct Fingerprints {
+    watch_files: String,
+    options: String,
+}
+
 impl Config {
     fn image_ref(&self) -> String {
         self.reference.to_string_lossy().into_owned()
@@ -44,16 +49,12 @@ fn run() -> Result<(), String> {
     let config = parse_args()?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
-    let watch_files_hash = watch_files_fingerprint(&root, &config.watch_files)?;
-    let options_fingerprint = options_fingerprint(&config.podman_create_options)?;
+    let fingerprints = Fingerprints {
+        watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
+        options: podman_create_options_fingerprint(&config.podman_create_options)?,
+    };
     let container = container_name(&root);
-    ensure_container(
-        &config,
-        &root,
-        &container,
-        &watch_files_hash,
-        &options_fingerprint,
-    )?;
+    ensure_container(&config, &root, &container, &fingerprints)?;
     print_assignments(&root, &container)
 }
 
@@ -134,7 +135,7 @@ fn validate_podman_create_options(options: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-fn options_fingerprint(options: &[OsString]) -> Result<String, String> {
+fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, String> {
     let mut fingerprinted = Vec::new();
     let count = u32::try_from(options.len())
         .map_err(|_| "too many podman create options to fingerprint".to_owned())?;
@@ -289,8 +290,7 @@ fn ensure_container(
     config: &Config,
     root: &Path,
     container: &str,
-    watch_files_hash: &str,
-    options_fingerprint: &str,
+    fingerprints: &Fingerprints,
 ) -> Result<(), String> {
     let exists = podman(&[
         OsStr::new("container"),
@@ -298,13 +298,7 @@ fn ensure_container(
         OsStr::new(container),
     ])?;
     if exists.status.success() {
-        return ensure_existing_container(
-            config,
-            root,
-            container,
-            watch_files_hash,
-            options_fingerprint,
-        );
+        return ensure_existing_container(config, root, container, fingerprints);
     }
     if exists.status.code() != Some(1) {
         return Err(format!(
@@ -313,38 +307,24 @@ fn ensure_container(
         ));
     }
 
-    create_container(
-        config,
-        root,
-        container,
-        watch_files_hash,
-        options_fingerprint,
-    )
+    create_container(config, root, container, fingerprints)
 }
 
 fn ensure_existing_container(
     config: &Config,
     root: &Path,
     container: &str,
-    watch_files_hash: &str,
-    options_fingerprint: &str,
+    fingerprints: &Fingerprints,
 ) -> Result<(), String> {
     let running = inspect_running(container)?;
-    let current_watch_hash = inspect_label(container, WATCH_FILES_LABEL)?;
-    let current_options_fingerprint = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-    if current_watch_hash != watch_files_hash || current_options_fingerprint != options_fingerprint
-    {
+    let current_watch_files = inspect_label(container, WATCH_FILES_LABEL)?;
+    let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
+    if current_watch_files != fingerprints.watch_files || current_options != fingerprints.options {
         if running {
             stop_container(container)?;
         }
         remove_container(container)?;
-        return create_container(
-            config,
-            root,
-            container,
-            watch_files_hash,
-            options_fingerprint,
-        );
+        return create_container(config, root, container, fingerprints);
     }
 
     if running {
@@ -414,15 +394,14 @@ fn create_container(
     config: &Config,
     root: &Path,
     container: &str,
-    watch_files_hash: &str,
-    options_fingerprint: &str,
+    fingerprints: &Fingerprints,
 ) -> Result<(), String> {
     realize_image(config)?;
     load_image(config)?;
 
     let volume = format!("{}:{}:rw", root.display(), root.display());
-    let watch_label = format!("{WATCH_FILES_LABEL}={watch_files_hash}");
-    let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
+    let watch_label = format!("{WATCH_FILES_LABEL}={}", fingerprints.watch_files);
+    let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
     let mut arguments = vec![
         OsStr::new("create"),
         OsStr::new("--name"),

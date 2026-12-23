@@ -152,9 +152,7 @@ impl Workspace {
     }
 
     fn set_current_container(&self, name: &str, running: bool, watch_hash: &str) {
-        self.set_container_running(name, running);
-        self.set_container_label(name, watch_hash);
-        self.set_options_fingerprint(name, EMPTY_OPTIONS_FINGERPRINT);
+        self.set_running_with_labels(name, running, watch_hash, EMPTY_OPTIONS_FINGERPRINT);
     }
 
     fn set_running_with_labels(
