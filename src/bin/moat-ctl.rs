@@ -18,6 +18,8 @@ const IMAGE_PATH_FLAG: &str = "--image-path";
 const IMAGE_DRV_FLAG: &str = "--image-drv";
 const WATCH_FILE_FLAG: &str = "--watch-file";
 const PODMAN_CREATE_OPTION_FLAG: &str = "--podman-create-option";
+const LAUNCHER_PATH: &str = "/bin/moat-launcher";
+const WATCH_FILES_FINGERPRINT_FLAG: &str = "--watch-files-fingerprint";
 const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 
@@ -470,11 +472,9 @@ fn create_container(
         OsStr::new("--label"),
         OsStr::new(&options_label),
         config.reference.as_os_str(),
-        OsStr::new("/bin/nix"),
-        OsStr::new("develop"),
-        OsStr::new(".#moat"),
-        OsStr::new("--command"),
-        OsStr::new("moat-server"),
+        OsStr::new(LAUNCHER_PATH),
+        OsStr::new(WATCH_FILES_FINGERPRINT_FLAG),
+        OsStr::new(&fingerprints.watch_files),
     ]);
     let create = podman(&arguments)?;
     if !create.status.success() {

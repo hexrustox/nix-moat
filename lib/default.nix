@@ -49,6 +49,7 @@ let
           };
         };
       moat = buildMoatBinary "moat" "Client forwarding commands to a project's moat server";
+      moat-launcher = buildMoatBinary "moat-launcher" "Launcher that generates the moat devshell cache and starts moat-server";
       moat-server = buildMoatBinary "moat-server" "Server running commands forwarded by the moat client";
       moat-ctl = buildMoatBinary "moat-ctl" "Host-side lifecycle manager for a project's moat container";
       image = pkgs.dockerTools.buildImage {
@@ -63,15 +64,12 @@ let
           dockerTools.usrBinEnv
           gitMinimal
           nix
+          moat-launcher
         ];
         includeNixDB = true;
         config = {
           Cmd = [
-            "/bin/nix"
-            "develop"
-            ".#moat"
-            "--command"
-            "moat-server"
+            "/bin/moat-launcher"
           ];
           Env = [
             "HOME=/root"
@@ -98,6 +96,7 @@ let
       inherit
         image
         moat
+        moat-launcher
         moat-ctl
         moat-server
         ;

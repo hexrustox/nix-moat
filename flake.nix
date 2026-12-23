@@ -38,6 +38,7 @@
               image
               moat
               moat-ctl
+              moat-launcher
               moat-server
               ;
           };

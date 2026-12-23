@@ -2,15 +2,15 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use nix_moat::{MOAT_DIR, SOCKET_PATH, protocol};
+use nix_moat::{MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir, protocol};
 
 fn main() -> ExitCode {
     match run() {
@@ -44,49 +44,6 @@ fn run() -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-}
-
-fn ensure_moat_dir(path: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {
-            fs::set_permissions(path, Permissions::from_mode(0o700))?;
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::metadata(path)?.is_dir() {
-                fs::set_permissions(path, Permissions::from_mode(0o700))?;
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    ".nix-moat exists but is not a directory",
-                ))
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn ensure_gitignore(path: &Path) -> io::Result<()> {
-    let existing = match fs::read(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-
-    if existing
-        .split(|byte| *byte == b'\n')
-        .any(|line| line == b"*" || line == b"*\r")
-    {
-        return Ok(());
-    }
-
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    if !existing.is_empty() && !existing.ends_with(b"\n") {
-        file.write_all(b"\n")?;
-    }
-    file.write_all(b"*\n")?;
-    Ok(())
 }
 
 fn handle_connection(stream: &mut UnixStream) {

@@ -564,11 +564,9 @@ fn expected_create_call(
     ]));
     args.extend(string_args(&[
         IMAGE_REF,
-        "/bin/nix",
-        "develop",
-        ".#moat",
-        "--command",
-        "moat-server",
+        "/bin/moat-launcher",
+        "--watch-files-fingerprint",
+        watch_files_fingerprint,
     ]));
     args
 }
@@ -635,6 +633,50 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
     assert!(
         !project.join(".nix-moat").exists(),
         "setup must never create or modify .nix-moat"
+    );
+}
+
+#[test]
+fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(&output, "fresh entry with a watch file should succeed");
+    let create = workspace
+        .podman_calls()
+        .into_iter()
+        .find(|call| call.first().is_some_and(|arg| arg == "create"))
+        .expect("fresh entry must create a container");
+    let launcher_index = create
+        .iter()
+        .position(|arg| arg == "/bin/moat-launcher")
+        .unwrap_or_else(|| panic!("create must select the launcher; actual args: {create:?}"));
+    assert_eq!(
+        create.get(launcher_index + 1).map(String::as_str),
+        Some("--watch-files-fingerprint"),
+        "launcher command must pass the watch-files fingerprint flag; actual create args: {create:?}"
+    );
+    assert_eq!(
+        create.get(launcher_index + 2).map(String::as_str),
+        Some(fingerprint.as_str()),
+        "launcher command must pass the current computed watch-files fingerprint; actual create args: {create:?}"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(fingerprint),
+        "created container label must match the fingerprint passed to the launcher"
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "moat-ctl must not read or modify .nix-moat while creating the container"
     );
 }
 
