@@ -15,13 +15,13 @@ The developer's machine and environment outside a **moat container**. The host s
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**. It survives **host devshell** entries and is removed only by **manual teardown**.
+The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **watch-files fingerprint** and **options fingerprint** match; otherwise it is replaced automatically, discarding its previous state, or removed by **manual teardown**.
 _Avoid_: Pod, VM, sandbox
 
 ### Devshells and processes
 
 **Host devshell**:
-The devshell entered on the **host** for a project. It exports the **project root** and **moat container** name, ensures the container is running, and provides the **moat client**.
+The devshell entered on the **host** for a project. Its managed lifecycle ensures the **moat container** is current and running, exports the **project root** and **moat container** name, and provides the **moat client** and `moat-ctl`.
 _Avoid_: Outer shell, wrapper shell
 
 **Moat devshell**:
@@ -47,7 +47,7 @@ The canonical absolute path of the nearest ancestor directory containing `flake.
 _Avoid_: Workspace, repo root, project directory
 
 **Project id**:
-The identifier derived from a project's canonical **project root** that distinguishes projects and checkouts. It determines the name of the **moat container**.
+The identifier derived from a project's canonical **project root** that distinguishes projects and checkouts. Together with the sanitized project root basename, it determines the name of the **moat container**.
 _Avoid_: Hash, slug, project key
 
 **Moat image**:
@@ -72,6 +72,22 @@ _Avoid_: Host hook, post-start script
 Optional project-provided setup commands that run in the **moat devshell** before the **moat server** starts, so their exported environment is inherited by the server and its commands.
 _Avoid_: Moat hook, startup hook
 
+**Watch files** (`watchFiles`):
+Project-root-relative paths whose content and existence determine whether a **moat container** is current.
+_Avoid_: Watched files, watch list, tracked files
+
+**Podman creation options** (`podmanCreateOptions`):
+Extra Podman options passed as individual argv tokens when creating a **moat container**, beyond nix-moat's managed creation flags.
+_Avoid_: Podman flags, extra args, container options
+
+**Watch-files fingerprint**:
+A digest of the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current. It ignores ordering and exact duplicate paths.
+_Avoid_: Watch hash, file checksum
+
+**options fingerprint**:
+A digest of the configured **Podman creation options** in order, stored on a **moat container** to determine whether it is current.
+_Avoid_: Option hash, config hash
+
 **Manual teardown**:
-The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It is the only supported way for changes to the **moat image**, **moat devshell**, `flake.lock`, or nix-moat to take effect.
+The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It is the escape hatch for changes not captured by **watch files** or **Podman creation options**, such as changes to the **moat image**, **moat devshell**, or nix-moat itself.
 _Avoid_: Reset, rebuild, cleanup
