@@ -1,4 +1,4 @@
-//! `moat-server` owns `.nix-moat/` in the project root and runs forwarded commands.
+//! `moat-server` owns the socket under `.nix-moat/` in the project root and runs forwarded commands.
 
 use std::ffi::OsStr;
 use std::fmt;

@@ -15,7 +15,7 @@ The developer's machine and environment outside a **moat container**. The host s
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **watch-files fingerprint** and **options fingerprint** match; otherwise it is replaced automatically, discarding its previous state, or removed by **manual teardown**.
+The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **watch-files fingerprint** and **options fingerprint** match; otherwise it is replaced automatically, discarding its previous container state while preserving the **moat devshell cache**, or removed by **manual teardown**.
 _Avoid_: Pod, VM, sandbox
 
 ### Devshells and processes
@@ -33,7 +33,7 @@ The `/bin/moat-launcher` process started inside the **moat container**. It owns 
 _Avoid_: Entrypoint, wrapper, cache manager
 
 **Moat devshell cache**:
-The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version and **watch-files fingerprint**. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. It survives **moat container** recreation and **manual teardown** while the **watch-files fingerprint** matches and is compatible, and deleting it under `.nix-moat/` forces regeneration on the next server start.
+The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version, **watch-files fingerprint**, profile target, and integrity checksums. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. Its files are preserved across **moat container** recreation and **manual teardown**; the **moat launcher** treats the cache as valid only while the format is compatible, the **watch-files fingerprint** matches, and the cache files are intact. Deleting it under `.nix-moat/` forces regeneration on the next server start.
 _Avoid_: Devshell snapshot, environment blob, Nix store cache
 
 **Moat client**:

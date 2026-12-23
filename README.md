@@ -50,7 +50,7 @@ The moat devshell must be exposed as `devShells.<system>.moat`: a new container 
 
 ### Configuration options
 
-`watchFiles` is a list of project-root-relative paths whose content and existence determine whether the moat container is current:
+`watchFiles` is a list of project-root-relative paths whose content and existence determine whether the moat container is current and whether the **moat devshell cache** applies:
 
 - Absolute paths and paths that lexically escape the project root via `..` are rejected with a clear error. `./a` and `a` remain distinct path strings.
 - Missing files and broken symlinks are allowed and contribute an existence value of `0`, so their later creation or removal makes the container stale. Symlinks are followed and their target's content is fingerprinted.
@@ -59,7 +59,7 @@ The moat devshell must be exposed as `devShells.<system>.moat`: a new container 
 
 `podmanCreateOptions` is a list of extra Podman options for container creation. Each element is exactly one argv token and is passed directly to Podman without shell splitting, so values containing spaces stay intact. Options are forwarded verbatim in configured order without sorting or deduplication, and their order is part of the fingerprint. The options `--name`, `--rm`, and `--replace` are rejected, including `--flag=value` forms, because nix-moat manages container identity, persistence, and replacement; all other Podman create options are allowed.
 
-The nix-moat flake also exposes `packages.<system>.moat`, `packages.<system>.moat-server`, `packages.<system>.moat-ctl`, and `packages.<system>.image` for `x86_64-linux`. Its own development devshell is host-only.
+The nix-moat flake also exposes `packages.<system>.moat`, `packages.<system>.moat-launcher`, `packages.<system>.moat-server`, `packages.<system>.moat-ctl`, and `packages.<system>.image` for `x86_64-linux`. Its own development devshell is host-only.
 
 `moat-ctl` owns the managed host devshell lifecycle. It is included in every project's host devshell alongside the moat client and can also be run directly with `--image-ref`, `--image-path`, `--image-drv`, repeated `--watch-file` arguments, and repeated `--podman-create-option` arguments. On success it prints safely shell-quoted `export NIX_MOAT_PROJECT_ROOT=...` and `export NIX_MOAT_CONTAINER=...` assignments; the generated shell hook evaluates them only after `moat-ctl` succeeds. It passes the current **watch-files fingerprint** to each newly created container so the **moat launcher** can compare it with the cache metadata. `moat-ctl` never reads or modifies `.nix-moat/`. On failure it reports `nix-moat:`-prefixed errors on stderr and exits non-zero, which fails host devshell setup.
 
@@ -78,7 +78,7 @@ Entering the host devshell:
 - Creates containers with Podman `create` in this argument order: managed base flags `--name <container> --init --workdir <project root> --volume <project root>:<project root>:rw`; consumer `podmanCreateOptions` verbatim in configured order; managed `--label` flags for both fingerprints; then the image reference and `/bin/moat-launcher --watch-files-fingerprint <watch-files fingerprint>`. Consumer options can override configurable base settings where Podman allows it, but the managed labels and image reference come after them so consumer options cannot shadow them. Containers are created without `--rm`; unless overridden by `podmanCreateOptions`, they use default rootless user-namespace mapping and default rootless outbound networking, with no host networking and no published ports.
 - Returns once Podman accepts the image-realize/load/create/start operations; it does not wait for the moat server to become ready.
 - Never creates, modifies, or inspects `.nix-moat/`. Inside the container, the **moat launcher** owns the **moat devshell cache** under that directory and the **moat server** owns its socket.
-- Does not modify existing containers to adopt the launcher; they keep their original command until **manual teardown** creates a fresh container.
+- Does not modify existing containers whose labels still match; they keep their original command until **manual teardown** creates a fresh container. Containers with missing or mismatched labels are recreated automatically with the launcher command.
 - Does not remove, rename, or migrate old-name `nix-moat-<project id>` containers; they are left untouched.
 
 The optional `hostShellHook` runs after this managed setup, with `NIX_MOAT_*` available and the container requested to start.
@@ -101,22 +101,22 @@ Automatic container freshness covers only the content and existence of `watchFil
 
 ### Moat devshell cache
 
-The **moat launcher** is the single owner of the project-scoped **moat devshell cache** inside the container. It maintains `.nix-moat/` with the generated environment script, closure path list, profile export, profile GC root, and cache metadata recording the format version, the **watch-files fingerprint** that produced the cache, the profile target, and integrity checksums. It ensures the private directory and its self-ignoring `.gitignore` (`*`) exist; the **moat server** separately owns `.nix-moat/server.sock`. `moat-ctl` never reads or modifies `.nix-moat/`.
+The **moat launcher** owns the project-scoped **moat devshell cache** inside the container. It maintains the cache files under `.nix-moat/`: the generated environment script, closure path list, profile export, profile GC root, and metadata recording the format version, the **watch-files fingerprint** that produced the cache, the profile target, and integrity checksums. Both the launcher and the **moat server** ensure the private directory and its self-ignoring `.gitignore` (`*`) exist; the **moat server** owns `.nix-moat/server.sock`. `moat-ctl` never reads or modifies `.nix-moat/`.
 
 On each container start, the launcher checks that the cache format is compatible, that its metadata records the **watch-files fingerprint** passed when the container was created, and that the cache files are present, parseable, and intact. On a cache hit it reuses the cached environment without invoking `nix print-dev-env`:
 
 - Missing Nix store closure paths are restored with `nix-store --realise` through the container's configured substituters.
 - A missing profile target is restored with `nix-store --import` from the cached profile export.
 - The profile GC root under `.nix-moat/` is re-registered when needed, so garbage collection cannot remove the environment in a fresh container.
-- When every path and profile is already present, no Nix store work is performed.
+- When every closure path, the profile target, and the GC root are already present and current, no Nix store work is performed.
 
 The launcher then sources the environment script in bash and replaces itself with `moat-server`. Sourcing the script runs `moatShellHook` once on every start, including cache hits.
 
-If the cache is missing, malformed, corrupt, from an incompatible format version, or has a mismatched **watch-files fingerprint**, or if restoring its closure paths or profile fails, the launcher falls back to regeneration. It runs `nix print-dev-env` for `.#moat` from the project root using the **moat image**'s Nix configuration, stages the environment script, closure list, profile export, and metadata, registers the profile GC root, and publishes the new cache with metadata last so an interrupted generation cannot appear valid. A failed generation exits non-zero and does not start `moat-server`.
+If the cache is missing, malformed, corrupt, from an incompatible format version, or has a mismatched **watch-files fingerprint**, or if restoring its closure paths, profile, or GC root fails, the launcher falls back to regeneration. It runs `nix print-dev-env` for `.#moat` from the project root using the **moat image**'s Nix configuration, stages the environment script, closure list, profile export, and metadata, registers the profile GC root, and publishes the new cache with metadata last so an interrupted generation cannot appear valid. A failed generation exits non-zero and does not start `moat-server`.
 
 Cache identity covers the **watch-files fingerprint**, cache format version, and cache integrity. Changing only the **moat image** or nix-moat version leaves a compatible cache intact; an incompatible format version triggers regeneration automatically. Freshness is not recomputed inside the launcher: a manually started container uses the fingerprint recorded when that container was created, while `moat-ctl` remains responsible for checking freshness on each host devshell entry.
 
-Restoration in a fresh container is best effort through configured substituters. Locally built **moat packages** may not be available from substituters, so `nix-store --realise` can fail and trigger regeneration with `nix print-dev-env` instead of a cache hit. Guaranteeing evaluation-free restoration for locally built packages is out of scope because nix-moat does not persist a project-scoped Nix store.
+Restoration in a fresh container is best effort through configured substituters. Locally built **moat packages**—and any other locally built package in the **moat devshell** closure, including nix-moat's `moat-server` when it is not available from a substituter—may not be restorable, so `nix-store --realise` can fail and trigger regeneration with `nix print-dev-env` instead of a cache hit. Guaranteeing evaluation-free restoration for locally built packages is out of scope because nix-moat does not persist a project-scoped Nix store.
 
 To discard and recreate the moat container manually from the host devshell and re-enter the host devshell:
 
@@ -135,7 +135,7 @@ exit
 nix develop
 ```
 
-The launcher recreates the cache and starts the server with a freshly generated environment. Deleting cache files while `moat-server` is running does not disturb the running process; the next server start regenerates the cache.
+The launcher recreates the cache and starts the server with a freshly generated environment. Deleting cache files while `moat-server` is running does not disturb the running process; the next server start validates what remains and regenerates or repairs the cache as needed.
 
 Old-name `nix-moat-<project id>` containers are not migrated, renamed, or removed by nix-moat. Remove them manually if you want to clean them up.
 
@@ -203,7 +203,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    podman logs "$NIX_MOAT_CONTAINER"
    ```
    The container ID, watch-files label, metadata fingerprint, and metadata inode/modification time should differ from step 3, the options label should be unchanged, `.nix-moat/` should still exist, and the command should still work. Record the new container ID and metadata identity.
-5. Add a Podman creation option (for example `"--env" "SMOKE=1"` to `podmanCreateOptions`), exit, and re-enter the host devshell to confirm automatic options recreation preserves the cache:
+5. Add a Podman creation option (for example `"--env" "SMOKE=1"` to `podmanCreateOptions`), exit, and re-enter the host devshell to confirm automatic options recreation and cache behavior:
    ```sh
    exit
    nix develop
@@ -215,7 +215,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    moat sh -c 'pwd; echo smoke-after-options-recreate'
    podman logs "$NIX_MOAT_CONTAINER"
    ```
-   The container ID and options label should change, the watch-files label should remain the same as in step 4, the environment should include `SMOKE=1`, the metadata inode/modification time should remain the same as in step 4, and the command should still work. Record the new container ID.
+   The container ID and options label should change, the watch-files label should remain the same as in step 4, the environment should include `SMOKE=1`, and the command should still work. The metadata inode/modification time should remain the same as in step 4 when all closure paths are available from configured substituters; it may change if the launcher falls back to regeneration for locally built closure paths such as `moat-server`. Record the new container ID.
 6. Confirm old-name containers are left untouched:
    ```sh
    old="nix-moat-$(printf '%s' "$NIX_MOAT_PROJECT_ROOT" | sha256sum | cut -c1-12)"
@@ -236,7 +236,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    stat -c '%i %Y' .nix-moat/metadata
    ```
    Leave `.nix-moat/` in place; manual teardown removes only the container, so the metadata inode/modification time should be unchanged.
-8. Exit the host devshell, re-enter it from the project directory, and confirm a fresh container reuses the preserved cache:
+8. Exit the host devshell, re-enter it from the project directory, and confirm a fresh container uses the preserved cache:
    ```sh
    exit
    nix develop
@@ -245,7 +245,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    moat sh -c 'pwd; echo smoke-after-manual-teardown'
    podman logs "$NIX_MOAT_CONTAINER"
    ```
-   The new container ID should differ from the container ID recorded in step 5, the metadata inode/modification time should still match step 7, and the command should work, confirming the fresh container restored the cached environment without refreshing the moat devshell.
+   The new container ID should differ from the container ID recorded in step 5, and the command should still work. The metadata inode/modification time should still match step 7 when every closure path is restorable from configured substituters, confirming a fresh-container cache hit; if the closure includes locally built paths such as `moat-server`, the launcher may regenerate the cache instead and refresh the moat devshell through the documented fallback.
 9. Add or change `moatShellHook` in the consuming project's `mkMoat` call without changing `watch-me.txt`, for example `moatShellHook = ''export SMOKE_HOOK=regenerated'';`. Stop the container, delete the cache under `.nix-moat/`, and re-enter the host devshell to confirm deleting the cache forces regeneration for a moat devshell change not covered by `watchFiles`:
    ```sh
    podman stop "$NIX_MOAT_CONTAINER"
