@@ -1,5 +1,7 @@
 # AGENTS.md
 
+nix-moat runs a project's Nix devshell tools inside a persistent, per-project rootless Podman container (the **moat container**). A project exposes a **host devshell** that starts the container and a **moat devshell** that runs the **moat server** inside it. The **moat client**, `moat`, forwards commands from the host devshell to the server.
+
 ## Checks
 
 No CI or pre-commit hooks. Run before finishing:
