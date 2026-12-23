@@ -570,6 +570,34 @@ mod tests {
     }
 
     #[test]
+    fn staged_cache_cleans_up_when_generation_fails() {
+        let temp = TempDir::new();
+        let cache = DevshellCache::new(&temp.path);
+
+        let result = fail_generation(&cache);
+
+        assert_eq!(
+            result.expect_err("generation should fail"),
+            "generation failed",
+            "generation failure must propagate its error"
+        );
+        let entries: Vec<_> = fs::read_dir(&temp.path)
+            .expect("cache directory should be readable")
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "generation failure must remove the staging directory; actual: {entries:?}"
+        );
+    }
+
+    fn fail_generation(cache: &DevshellCache) -> Result<(), String> {
+        let staged = cache.stage()?;
+        fs::write(staged.env_script_path(), b"partial")
+            .map_err(|error| format!("failed to write partial artifact: {error}"))?;
+        Err("generation failed".to_owned())
+    }
+
+    #[test]
     fn stage_creates_private_unique_directory_with_artifact_paths_and_cleans_up_on_drop() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -787,9 +815,9 @@ mod tests {
     fn publication_invalidates_old_metadata_before_replacing_artifacts() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
-        fs::remove_file(temp.path.join(CLOSURE_PATHS_FILE))
-            .expect("old closure paths should be removable");
-        fs::create_dir(temp.path.join(CLOSURE_PATHS_FILE))
+        fs::remove_file(temp.path.join(ENV_SCRIPT_FILE))
+            .expect("old environment script should be removable");
+        fs::create_dir(temp.path.join(ENV_SCRIPT_FILE))
             .expect("blocking directory should be creatable");
         let cache = DevshellCache::new(&temp.path);
         let staged = prepare_staged_cache(
@@ -806,7 +834,7 @@ mod tests {
             .expect_err("publication must fail when an artifact cannot be replaced");
 
         assert!(
-            error.contains("publish") && error.contains(CLOSURE_PATHS_FILE),
+            error.contains("publish") && error.contains(ENV_SCRIPT_FILE),
             "publication failure must identify the failed artifact; actual: {error:?}"
         );
         assert!(
@@ -814,11 +842,11 @@ mod tests {
             "metadata must be invalidated before artifact replacement begins"
         );
         assert_eq!(
-            fs::read_to_string(temp.path.join(ENV_SCRIPT_FILE))
+            fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE))
                 .ok()
                 .as_deref(),
-            Some("new environment script"),
-            "earlier artifacts must have been published before the failing artifact"
+            Some(format!("{CLOSURE_A}\n{CLOSURE_B}\n").as_str()),
+            "artifacts after the failing first artifact must remain untouched"
         );
     }
 
