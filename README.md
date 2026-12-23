@@ -75,7 +75,7 @@ Entering the host devshell:
 - Computes the **watch-files fingerprint** and **options fingerprint** as full 64-character lowercase SHA-256 hex digests. Each created container carries them in the labels `nix-moat.watch-files-hash` and `nix-moat.options-fingerprint`.
 - Inspects an existing moat container's running state and both labels. If both labels are present and match the current fingerprints, a running container is left untouched and a stopped container is started, without realizing or loading the image. If the container does not exist, or either label is missing, empty, or mismatches, it stops the container if it is running, removes it, realizes and loads the pinned image, creates a fresh container with the current options and labels, and starts it. Stop and removal are checked separately; a failure aborts before creation. Automatic recreation discards the previous container's state.
 - Requires the system `podman` executable on `PATH` (nix-moat does not bundle Podman) and the host `nix-store` executable when creating or recreating a container. It reports clear `nix-moat:`-prefixed errors and fails setup if Podman, `nix-store`, image realization, image loading, inspection, stopping, removal, creation, or starting fails.
-- Creates containers with Podman `create` in this argument order: managed base flags `--name <container> --init --workdir <project root> --volume <project root>:<project root>:rw`; consumer `podmanCreateOptions` verbatim in configured order; managed `--label` flags for both fingerprints; then the image reference and `/bin/nix develop .#moat --command moat-server`. Consumer options can override configurable base settings where Podman allows it, but the managed labels and image reference come after them so consumer options cannot shadow them. Containers are created without `--rm`, using default rootless user-namespace mapping and default rootless outbound networking, with no host networking and no published ports.
+- Creates containers with Podman `create` in this argument order: managed base flags `--name <container> --init --workdir <project root> --volume <project root>:<project root>:rw`; consumer `podmanCreateOptions` verbatim in configured order; managed `--label` flags for both fingerprints; then the image reference and `/bin/nix develop .#moat --command moat-server`. Consumer options can override configurable base settings where Podman allows it, but the managed labels and image reference come after them so consumer options cannot shadow them. Containers are created without `--rm`; unless overridden by `podmanCreateOptions`, they use default rootless user-namespace mapping and default rootless outbound networking, with no host networking and no published ports.
 - Returns once Podman accepts the image-realize/load/create/start operations; it does not wait for the moat server to become ready.
 - Never creates, modifies, or inspects `.nix-moat/`. That directory belongs to the moat server.
 - Does not remove, rename, or migrate old-name `nix-moat-<project id>` containers; they are left untouched.
@@ -96,7 +96,7 @@ podman logs "$NIX_MOAT_CONTAINER"
 
 The moat container persists across host devshell entries. On each entry, nix-moat compares the container's **watch-files fingerprint** and **options fingerprint** labels against the current configuration. If both match, the container is reused, starting it when stopped. If either is missing or mismatches, the container is stopped if running, removed, recreated from the pinned image and current options, and started. Automatic recreation discards the previous moat container's state, including installed tools, generated files, and other runtime changes.
 
-Automatically tracked changes are limited to the content and existence of `watchFiles` and the ordered `podmanCreateOptions` list. Reordering `watchFiles` or duplicating exact path strings does not trigger recreation; reordering `podmanCreateOptions` does. Changes not captured by either fingerprint—such as changes to the moat image, the moat devshell, `flake.lock` or other inputs unless listed in `watchFiles`, or nix-moat itself—still require manual teardown.
+Automatic freshness covers only the content and existence of `watchFiles` and the ordered `podmanCreateOptions` list. Reordering `watchFiles` or duplicating exact path strings does not trigger recreation; reordering `podmanCreateOptions` does. Changes not captured by either fingerprint—such as changes to the moat image, the moat devshell, `flake.lock` or other inputs unless listed in `watchFiles`, or nix-moat itself—still require manual teardown.
 
 To discard and recreate the moat manually from the host devshell and re-enter the host devshell:
 
@@ -149,7 +149,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    podman inspect --format '{{.Id}}' "$NIX_MOAT_CONTAINER"
    ```
    The container ID should match the one recorded in step 1.
-4. Change the watched file, exit, and re-enter the host devshell to confirm automatic watch-file recreation:
+4. Change `watch-me.txt`, exit, and re-enter the host devshell to confirm automatic watch-file recreation:
    ```sh
    echo changed >> watch-me.txt
    exit
@@ -169,7 +169,7 @@ Run this from a disposable consuming project directory whose `mkMoat` call inclu
    podman inspect --format '{{index .Config.Labels "nix-moat.options-fingerprint"}}' "$NIX_MOAT_CONTAINER"
    podman inspect --format '{{.Config.Env}}' "$NIX_MOAT_CONTAINER"
    ```
-   The container ID and options label should change, the watch-files label should remain the same as in step 4, and the environment should include `SMOKE=1`.
+   The container ID and options label should change, the watch-files label should remain the same as in step 4, and the environment should include `SMOKE=1`. Record the new container ID.
 6. Confirm old-name containers are left untouched:
    ```sh
    old="nix-moat-$(printf '%s' "$NIX_MOAT_PROJECT_ROOT" | sha256sum | cut -c1-12)"

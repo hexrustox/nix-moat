@@ -47,7 +47,7 @@ The canonical absolute path of the nearest ancestor directory containing `flake.
 _Avoid_: Workspace, repo root, project directory
 
 **Project id**:
-The identifier derived from a project's canonical **project root** that distinguishes projects and checkouts. Together with the sanitized project root basename, it determines the name of the **moat container**.
+The identifier derived from a project's canonical **project root** that distinguishes projects and checkouts. Together with the sanitized basename of the **project root**, it determines the name of the **moat container**.
 _Avoid_: Hash, slug, project key
 
 **Moat image**:
@@ -73,7 +73,7 @@ Optional project-provided setup commands that run in the **moat devshell** befor
 _Avoid_: Moat hook, startup hook
 
 **Watch files** (`watchFiles`):
-Project-root-relative paths whose content and existence determine whether a **moat container** is current.
+**Project-root**-relative paths whose content and existence determine whether a **moat container** is current.
 _Avoid_: Watched files, watch list, tracked files
 
 **Podman creation options** (`podmanCreateOptions`):
