@@ -17,6 +17,9 @@ pub const SOCKET_PATH: &str = ".nix-moat/server.sock";
 /// Argument through which `moat-ctl` passes the expected watch-files fingerprint to the launcher.
 pub const WATCH_FILES_FINGERPRINT_FLAG: &str = "--watch-files-fingerprint";
 
+/// Argument through which `moat-ctl` passes each configured watch file to the launcher.
+pub const WATCH_FILE_FLAG: &str = "--watch-file";
+
 /// Creates the private `.nix-moat` runtime directory or tightens an existing one.
 ///
 /// # Errors

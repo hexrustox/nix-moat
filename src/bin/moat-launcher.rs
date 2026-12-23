@@ -1,7 +1,7 @@
 //! `moat-launcher` reuses or generates the moat devshell cache and starts `moat-server`.
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
-    MOAT_DIR, WATCH_FILES_FINGERPRINT_FLAG, command_failure, ensure_gitignore, ensure_moat_dir,
-    hex_encode,
+    MOAT_DIR, WATCH_FILE_FLAG, WATCH_FILES_FINGERPRINT_FLAG, command_failure, ensure_gitignore,
+    ensure_moat_dir, hex_encode, watch_files::watch_files_fingerprint,
 };
 use sha2::{Digest, Sha256};
 
-const CACHE_FORMAT_VERSION: &str = "1";
+const CACHE_FORMAT_VERSION: &str = "2";
 const ENV_SCRIPT_FILE: &str = "env.sh";
 const CLOSURE_PATHS_FILE: &str = "closure-paths";
 const PROFILE_EXPORT_FILE: &str = "profile.export";
@@ -55,6 +55,7 @@ const CACHE_ARTIFACTS: [CacheArtifact; 3] = [
 
 struct Config {
     watch_files_fingerprint: String,
+    watch_files: Vec<OsString>,
 }
 
 fn main() -> ExitCode {
@@ -88,7 +89,9 @@ fn run() -> Result<(), String> {
     }
 
     let staging = StagingDir::create(&moat_dir)?;
-    let profile_target = generate_cache(&root, staging.path(), &config.watch_files_fingerprint)?;
+    let snapshot = create_evaluation_snapshot(&root)?;
+    let verified_fingerprint = verify_snapshot_fingerprint(&snapshot, &config)?;
+    let profile_target = generate_cache(&root, &snapshot, staging.path(), &verified_fingerprint)?;
     publish_cache(&root, &moat_dir, staging.path(), &profile_target)?;
     drop(staging);
     exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
@@ -278,11 +281,19 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn parse_args() -> Result<Config, String> {
     let mut arguments = env::args_os().skip(1);
     let mut watch_files_fingerprint: Option<String> = None;
+    let mut watch_files = Vec::new();
 
     while let Some(argument) = arguments.next() {
         let flag = argument
             .to_str()
             .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
+        if flag == WATCH_FILE_FLAG {
+            let value = arguments
+                .next()
+                .ok_or_else(|| format!("argument '{flag}' requires a value"))?;
+            watch_files.push(value);
+            continue;
+        }
         if flag != WATCH_FILES_FINGERPRINT_FLAG {
             return Err(format!("unrecognized argument '{flag}'"));
         }
@@ -307,6 +318,7 @@ fn parse_args() -> Result<Config, String> {
         .ok_or_else(|| format!("missing required argument '{WATCH_FILES_FINGERPRINT_FLAG}'"))?;
     Ok(Config {
         watch_files_fingerprint,
+        watch_files,
     })
 }
 
@@ -358,8 +370,269 @@ impl Drop for StagingDir {
     }
 }
 
+fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
+    let output = Command::new("nix")
+        .arg("flake")
+        .arg("archive")
+        .arg("--json")
+        .arg("--no-update-lock-file")
+        .arg(".")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            tool_spawn_error("nix", "create the immutable evaluation snapshot", &error)
+        })?;
+    if !output.status.success() {
+        return Err(command_failure(
+            "nix flake archive failed while creating the evaluation snapshot (flake.lock must be present and up to date)",
+            &output,
+        ));
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "nix flake archive returned non-UTF-8 output".to_owned())?;
+    let snapshot = parse_flake_archive_path(stdout)?;
+    let metadata = fs::metadata(&snapshot).map_err(|error| {
+        format!(
+            "evaluation snapshot '{}' is unavailable: {error}",
+            snapshot.display()
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "evaluation snapshot '{}' is not a directory",
+            snapshot.display()
+        ));
+    }
+    Ok(snapshot)
+}
+
+fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<String, String> {
+    let fingerprint = watch_files_fingerprint(snapshot, &config.watch_files).map_err(|error| {
+        format!(
+            "failed to fingerprint evaluation snapshot '{}': {error}; moat-server was not started",
+            snapshot.display()
+        )
+    })?;
+    if fingerprint != config.watch_files_fingerprint {
+        return Err(format!(
+            "evaluation snapshot watch-files fingerprint mismatch: expected {}, found {}; moat-server was not started",
+            config.watch_files_fingerprint, fingerprint
+        ));
+    }
+    Ok(fingerprint)
+}
+
+fn parse_flake_archive_path(json: &str) -> Result<PathBuf, String> {
+    let mut parser = JsonParser {
+        bytes: json.as_bytes(),
+        index: 0,
+    };
+    parser.skip_whitespace();
+    parser.expect(b'{')?;
+    parser.skip_whitespace();
+    if parser.consume(b'}') {
+        return Err("nix flake archive output is missing 'path'".to_owned());
+    }
+    loop {
+        parser.skip_whitespace();
+        let key = parser.parse_string()?;
+        parser.skip_whitespace();
+        parser.expect(b':')?;
+        parser.skip_whitespace();
+        if key == "path" {
+            let path = parser.parse_string()?;
+            if path.is_empty() {
+                return Err("nix flake archive returned an empty snapshot path".to_owned());
+            }
+            return Ok(PathBuf::from(path));
+        }
+        parser.skip_value()?;
+        parser.skip_whitespace();
+        if parser.consume(b',') {
+            continue;
+        }
+        parser.expect(b'}')?;
+        return Err("nix flake archive output is missing 'path'".to_owned());
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl JsonParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.index).copied()
+    }
+
+    fn consume(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.index += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), String> {
+        if self.consume(expected) {
+            Ok(())
+        } else {
+            Err("nix flake archive returned malformed JSON".to_owned())
+        }
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.index += 1;
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut output = String::new();
+        loop {
+            let byte = self
+                .peek()
+                .ok_or_else(|| "nix flake archive returned malformed JSON".to_owned())?;
+            self.index += 1;
+            match byte {
+                b'"' => return Ok(output),
+                b'\\' => {
+                    let escaped = self
+                        .peek()
+                        .ok_or_else(|| "nix flake archive returned malformed JSON".to_owned())?;
+                    self.index += 1;
+                    match escaped {
+                        b'"' => output.push('"'),
+                        b'\\' => output.push('\\'),
+                        b'/' => output.push('/'),
+                        b'b' => output.push('\u{0008}'),
+                        b'f' => output.push('\u{000c}'),
+                        b'n' => output.push('\n'),
+                        b'r' => output.push('\r'),
+                        b't' => output.push('\t'),
+                        _ => {
+                            return Err(
+                                "nix flake archive returned unsupported JSON escape".to_owned()
+                            );
+                        }
+                    }
+                }
+                byte if byte < 0x20 => {
+                    return Err("nix flake archive returned malformed JSON".to_owned());
+                }
+                byte => {
+                    if byte < 0x80 {
+                        output.push(char::from(byte));
+                    } else {
+                        let start = self.index - 1;
+                        let width = utf8_width(byte).ok_or_else(|| {
+                            "nix flake archive returned malformed JSON".to_owned()
+                        })?;
+                        let end = start + width;
+                        let bytes = self.bytes.get(start..end).ok_or_else(|| {
+                            "nix flake archive returned malformed JSON".to_owned()
+                        })?;
+                        let character = std::str::from_utf8(bytes)
+                            .map_err(|_| "nix flake archive returned malformed JSON".to_owned())?
+                            .chars()
+                            .next()
+                            .ok_or_else(|| {
+                                "nix flake archive returned malformed JSON".to_owned()
+                            })?;
+                        output.push(character);
+                        self.index = end;
+                    }
+                }
+            }
+        }
+    }
+
+    fn skip_value(&mut self) -> Result<(), String> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'"') => {
+                self.parse_string()?;
+                Ok(())
+            }
+            Some(b'{') => {
+                self.index += 1;
+                self.skip_whitespace();
+                if self.consume(b'}') {
+                    return Ok(());
+                }
+                loop {
+                    self.skip_whitespace();
+                    self.parse_string()?;
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_value()?;
+                    self.skip_whitespace();
+                    if self.consume(b',') {
+                        continue;
+                    }
+                    self.expect(b'}')?;
+                    return Ok(());
+                }
+            }
+            Some(b'[') => {
+                self.index += 1;
+                self.skip_whitespace();
+                if self.consume(b']') {
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value()?;
+                    self.skip_whitespace();
+                    if self.consume(b',') {
+                        continue;
+                    }
+                    self.expect(b']')?;
+                    return Ok(());
+                }
+            }
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
+                while matches!(
+                    self.peek(),
+                    Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                ) {
+                    self.index += 1;
+                }
+                Ok(())
+            }
+            Some(b't') => self.skip_literal(b"true"),
+            Some(b'f') => self.skip_literal(b"false"),
+            Some(b'n') => self.skip_literal(b"null"),
+            _ => Err("nix flake archive returned malformed JSON".to_owned()),
+        }
+    }
+
+    fn skip_literal(&mut self, literal: &[u8]) -> Result<(), String> {
+        let bytes = self.bytes.get(self.index..self.index + literal.len());
+        if bytes != Some(literal) {
+            return Err("nix flake archive returned malformed JSON".to_owned());
+        }
+        self.index += literal.len();
+        Ok(())
+    }
+}
+
+fn utf8_width(leading: u8) -> Option<usize> {
+    match leading {
+        0x00..=0x7f => Some(1),
+        0xc0..=0xdf => Some(2),
+        0xe0..=0xef => Some(3),
+        0xf0..=0xf7 => Some(4),
+        _ => None,
+    }
+}
+
 fn generate_cache(
     root: &Path,
+    snapshot: &Path,
     staging: &Path,
     watch_files_fingerprint: &str,
 ) -> Result<PathBuf, String> {
@@ -367,7 +640,7 @@ fn generate_cache(
     let env_script = staging.join(ENV_SCRIPT_FILE);
     let closure_paths = staging.join(CLOSURE_PATHS_FILE);
     let profile_export = staging.join(PROFILE_EXPORT_FILE);
-    run_nix_print_dev_env(root, &staging_profile, &env_script)?;
+    run_nix_print_dev_env(root, snapshot, &staging_profile, &env_script)?;
     let profile_target = resolve_profile_target(&staging_profile)?;
     write_closure_paths(root, &profile_target, &closure_paths)?;
     export_profile_target(root, &profile_target, &profile_export)?;
@@ -396,6 +669,7 @@ fn hash_staged_file(path: &Path, description: &str) -> Result<String, String> {
 
 fn run_nix_print_dev_env(
     root: &Path,
+    snapshot: &Path,
     staging_profile: &Path,
     env_script: &Path,
 ) -> Result<(), String> {
@@ -405,11 +679,13 @@ fn run_nix_print_dev_env(
             env_script.display()
         )
     })?;
+    let mut installable = snapshot.as_os_str().to_owned();
+    installable.push("#moat");
     let output = Command::new("nix")
         .arg("print-dev-env")
         .arg("--profile")
         .arg(staging_profile)
-        .arg(".#moat")
+        .arg(installable)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(output_file))

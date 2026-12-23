@@ -29,12 +29,16 @@ The project devshell exposed as `devShells.<system>.moat` and run inside the **m
 _Avoid_: Inner devshell, container shell
 
 **Moat launcher**:
-The `/bin/moat-launcher` process started inside the **moat container**. It owns the project-scoped **moat devshell cache** under `.nix-moat/`, either restoring a valid cached environment or regenerating it with `nix print-dev-env`, then sources the environment and replaces itself with the **moat server**.
+The `/bin/moat-launcher` process started inside the **moat container**. It owns the project-scoped **moat devshell cache** under `.nix-moat/`, either restoring a valid cached environment or regenerating it from an **evaluation snapshot** with `nix print-dev-env`, then sources the environment and replaces itself with the **moat server**.
 _Avoid_: Entrypoint, wrapper, cache manager
 
 **Moat devshell cache**:
-The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version, **watch-files fingerprint**, profile target, and integrity checksums. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. Its files are preserved across **moat container** recreation and **manual teardown**; the **moat launcher** treats the cache as valid only while the format is compatible, the **watch-files fingerprint** matches, and the cache files are intact. Deleting it under `.nix-moat/` forces regeneration on the next server start.
+The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version, **watch-files fingerprint**, profile target, and integrity checksums. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. Its files are preserved across **moat container** recreation and **manual teardown**; the **moat launcher** treats the cache as valid only while the format is compatible, the **watch-files fingerprint** matches, and the cache files are intact. Cache hits restore without creating an **evaluation snapshot** or re-verifying watched files. On a miss, regeneration fails closed unless the **evaluation snapshot**'s **watch-files fingerprint** matches the authoritative fingerprint passed by **moat-ctl**, leaving any previously published cache untouched and starting no **moat server**. Deleting it under `.nix-moat/` forces regeneration on the next server start.
 _Avoid_: Devshell snapshot, environment blob, Nix store cache
+
+**Evaluation snapshot**:
+An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss. The **moat launcher** computes the **watch-files fingerprint** from this snapshot before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint.
+_Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:
 The `moat` executable in the **host devshell**. It is a pure forwarder of command arguments to the **moat server**; it forwards no input, output, TTY state, or child exit status.

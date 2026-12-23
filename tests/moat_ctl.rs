@@ -595,6 +595,28 @@ fn expected_create_call(
     args
 }
 
+fn expected_create_call_with_watch_files(
+    project: &Path,
+    container: &str,
+    watch_files_fingerprint: &str,
+    options: &[&str],
+    options_fingerprint: &str,
+    watch_files: &[&str],
+) -> Vec<String> {
+    let mut args = expected_create_call(
+        project,
+        container,
+        watch_files_fingerprint,
+        options,
+        options_fingerprint,
+    );
+    for watch_file in watch_files {
+        args.push("--watch-file".to_owned());
+        args.push((*watch_file).to_owned());
+    }
+    args
+}
+
 #[test]
 fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_untouched() {
     let workspace = Workspace::new();
@@ -694,6 +716,16 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
         "launcher command must pass the current computed watch-files fingerprint; actual create args: {create:?}"
     );
     assert_eq!(
+        create.get(launcher_index + 3).map(String::as_str),
+        Some("--watch-file"),
+        "launcher command must pass each configured watch file; actual create args: {create:?}"
+    );
+    assert_eq!(
+        create.get(launcher_index + 4).map(String::as_str),
+        Some("flake.lock"),
+        "launcher command must pass the configured watch file path; actual create args: {create:?}"
+    );
+    assert_eq!(
         workspace.container_label(&container),
         Some(fingerprint),
         "created container label must match the fingerprint passed to the launcher"
@@ -701,6 +733,58 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
     assert!(
         !project.join(".nix-moat").exists(),
         "moat-ctl must not read or modify .nix-moat while creating the container"
+    );
+}
+
+#[test]
+fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("a.lock"), "alpha").expect("a.lock should be writable");
+    fs::write(project.join("b.lock"), "bravo").expect("b.lock should be writable");
+    let expected =
+        expected_watch_files_fingerprint(&[("a.lock", Some("alpha")), ("b.lock", Some("bravo"))]);
+
+    let output = workspace
+        .command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"])
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "fresh entry with multiple watch files should succeed",
+    );
+    let create = workspace
+        .podman_calls()
+        .into_iter()
+        .find(|call| call.first().is_some_and(|arg| arg == "create"))
+        .expect("fresh entry must create a container");
+    let launcher_index = create
+        .iter()
+        .position(|arg| arg == "/bin/moat-launcher")
+        .unwrap_or_else(|| panic!("create must select the launcher; actual args: {create:?}"));
+    assert_eq!(
+        &create[launcher_index + 1..],
+        &[
+            "--watch-files-fingerprint".to_owned(),
+            expected,
+            "--watch-file".to_owned(),
+            "b.lock".to_owned(),
+            "--watch-file".to_owned(),
+            "a.lock".to_owned(),
+            "--watch-file".to_owned(),
+            "a.lock".to_owned(),
+        ],
+        "launcher command must receive the authoritative fingerprint followed by every configured watch file"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(expected_watch_files_fingerprint(&[
+            ("a.lock", Some("alpha")),
+            ("b.lock", Some("bravo")),
+        ])),
+        "container label must record the normalized fingerprint"
     );
 }
 
@@ -1236,12 +1320,13 @@ fn existing_stopped_container_with_mismatching_watch_label_is_recreated_without_
             ]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
                 &expected,
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT
+                EMPTY_OPTIONS_FINGERPRINT,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],
@@ -1302,12 +1387,13 @@ fn changed_watch_file_content_recreates_running_container() {
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
                 &expected,
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT
+                EMPTY_OPTIONS_FINGERPRINT,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],

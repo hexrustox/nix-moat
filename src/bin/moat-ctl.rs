@@ -11,14 +11,13 @@ use std::process::{Command, ExitCode, Output, Stdio};
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    WATCH_FILES_FINGERPRINT_FLAG, command_failure, fingerprint::Fingerprint, hex_encode,
-    watch_files::watch_files_fingerprint,
+    WATCH_FILE_FLAG, WATCH_FILES_FINGERPRINT_FLAG, command_failure, fingerprint::Fingerprint,
+    hex_encode, watch_files::watch_files_fingerprint,
 };
 
 const IMAGE_REF_FLAG: &str = "--image-ref";
 const IMAGE_PATH_FLAG: &str = "--image-path";
 const IMAGE_DRV_FLAG: &str = "--image-drv";
-const WATCH_FILE_FLAG: &str = "--watch-file";
 const PODMAN_CREATE_OPTION_FLAG: &str = "--podman-create-option";
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
 const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-fingerprint";
@@ -347,6 +346,10 @@ fn create_container(
         OsStr::new(WATCH_FILES_FINGERPRINT_FLAG),
         OsStr::new(&fingerprints.watch_files),
     ]);
+    for watch_file in &config.watch_files {
+        arguments.push(OsStr::new(WATCH_FILE_FLAG));
+        arguments.push(watch_file.as_os_str());
+    }
     let create = podman(&arguments)?;
     if !create.status.success() {
         return Err(command_failure(
