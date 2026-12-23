@@ -2308,3 +2308,224 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_
         );
     }
 }
+
+#[test]
+fn ignored_watch_file_omitted_from_flake_source_is_copied_into_snapshot() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    fs::write(workspace.project.join(".gitignore"), "ignored.lock\n")
+        .expect(".gitignore should be writable");
+    fs::write(workspace.project.join("ignored.lock"), "ignored-content")
+        .expect("ignored watch file should be writable");
+    let fingerprint =
+        expected_watch_files_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &["ignored.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -f ignored.lock")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "ignored watch file omitted from the flake source should be copied into the snapshot",
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.snapshot_root.join("snapshot-1/ignored.lock")).ok(),
+        Some("ignored-content".to_owned()),
+        "evaluation snapshot must contain the live ignored watch file contents"
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "matching snapshot must be evaluated exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "matching snapshot must start moat-server"
+    );
+}
+
+#[test]
+fn snapshot_watch_file_contents_are_fingerprinted_instead_of_live_worktree_contents() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    fs::write(workspace.project.join("ignored.lock"), "live-content")
+        .expect("ignored watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("ignored.lock", Some("live-content"))]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &["ignored.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .env(
+            "FAKE_NIX_SNAPSHOT_HOOK",
+            "printf 'snapshot-content' > ignored.lock",
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(
+        &output,
+        "snapshot watch file contents differing from the live worktree must be rejected",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("fingerprint mismatch") && stderr.contains("moat-server was not started"),
+        "mismatch diagnostic must identify the snapshot fingerprint mismatch; actual: {stderr:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.snapshot_root.join("snapshot-1/ignored.lock")).ok(),
+        Some("snapshot-content".to_owned()),
+        "snapshot fingerprinting must use the snapshot's copy without overwriting it from the live worktree"
+    );
+    assert!(
+        workspace.print_dev_env_calls().is_empty(),
+        "mismatched snapshot must not evaluate the dev environment; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+        "mismatched snapshot must not run moatShellHook or start moat-server"
+    );
+}
+
+#[test]
+fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    fs::write(workspace.project.join("ignored.lock"), "changed-content")
+        .expect("ignored watch file should be writable");
+    let fingerprint =
+        expected_watch_files_fingerprint(&[("ignored.lock", Some("original-content"))]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &["ignored.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -f ignored.lock")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(
+        &output,
+        "copied ignored watch file differing from the authoritative fingerprint must be rejected",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("fingerprint mismatch") && stderr.contains("moat-server was not started"),
+        "mismatch diagnostic must identify the snapshot fingerprint mismatch; actual: {stderr:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.snapshot_root.join("snapshot-1/ignored.lock")).ok(),
+        Some("changed-content".to_owned()),
+        "copying an omitted watch file must place the live contents in the snapshot"
+    );
+    assert!(
+        workspace.print_dev_env_calls().is_empty(),
+        "mismatched snapshot must not evaluate the dev environment; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+        "mismatched snapshot must not run moatShellHook or start moat-server"
+    );
+}
+
+#[test]
+fn missing_watch_file_remains_absent_in_snapshot_and_fingerprints_as_missing() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let fingerprint = expected_watch_files_fingerprint(&[("missing.lock", None)]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &["missing.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_SNAPSHOT_HOOK", "printf 'stale' > missing.lock")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "missing watch file must fingerprint as missing even when the flake source contains a stale copy",
+    );
+    assert!(
+        fs::symlink_metadata(workspace.snapshot_root.join("snapshot-1/missing.lock")).is_err(),
+        "missing watch file must remain absent in the evaluation snapshot"
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "missing watch file matching the authoritative fingerprint must be evaluated once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "missing watch file matching the authoritative fingerprint must start moat-server"
+    );
+}
+
+#[test]
+fn nested_ignored_watch_file_is_copied_with_missing_parent_directories() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    fs::create_dir_all(workspace.project.join("nested"))
+        .expect("nested directory should be creatable");
+    fs::write(
+        workspace.project.join("nested/ignored.lock"),
+        "nested-content",
+    )
+    .expect("nested ignored watch file should be writable");
+    let fingerprint =
+        expected_watch_files_fingerprint(&[("nested/ignored.lock", Some("nested-content"))]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &["nested/ignored.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -rf nested")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "nested ignored watch file omitted with its parent directory should be copied into the snapshot",
+    );
+    assert_eq!(
+        fs::read_to_string(
+            workspace
+                .snapshot_root
+                .join("snapshot-1/nested/ignored.lock")
+        )
+        .ok(),
+        Some("nested-content".to_owned()),
+        "copying an omitted nested watch file must create missing parent directories in the snapshot"
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "nested watch file matching the authoritative fingerprint must be evaluated once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+}

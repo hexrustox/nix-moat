@@ -12,7 +12,8 @@ use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
     MOAT_DIR, WATCH_FILE_FLAG, WATCH_FILES_FINGERPRINT_FLAG, command_failure, ensure_gitignore,
-    ensure_moat_dir, hex_encode, watch_files::watch_files_fingerprint,
+    ensure_moat_dir, hex_encode,
+    watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
 use sha2::{Digest, Sha256};
 
@@ -90,6 +91,7 @@ fn run() -> Result<(), String> {
 
     let staging = StagingDir::create(&moat_dir)?;
     let snapshot = create_evaluation_snapshot(&root)?;
+    copy_watch_files_into_snapshot(&root, &snapshot, &config.watch_files)?;
     verify_snapshot_fingerprint(&snapshot, &config)?;
     let profile_target = generate_cache(
         &root,
@@ -415,6 +417,82 @@ fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(snapshot)
+}
+
+fn copy_watch_files_into_snapshot(
+    root: &Path,
+    snapshot: &Path,
+    configured: &[OsString],
+) -> Result<(), String> {
+    for watch_file in normalize_watch_files(configured)? {
+        copy_watch_file_into_snapshot(root, snapshot, watch_file)?;
+    }
+    Ok(())
+}
+
+fn copy_watch_file_into_snapshot(
+    root: &Path,
+    snapshot: &Path,
+    watch_file: &OsStr,
+) -> Result<(), String> {
+    let display = watch_file.to_string_lossy();
+    let source = root.join(watch_file);
+    let destination = snapshot.join(watch_file);
+    let metadata = match fs::metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            remove_snapshot_watch_file(&destination, &display)?;
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(format!("failed to inspect watch file '{display}': {error}"));
+        }
+    };
+    if metadata.is_dir() {
+        return Err(format!("watch file '{display}' is a directory"));
+    }
+    if !metadata.is_file() {
+        return Err(format!("watch file '{display}' is not a regular file"));
+    }
+
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "failed to inspect evaluation snapshot watch file '{display}': {error}"
+            ));
+        }
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create directory for evaluation snapshot watch file '{display}': {error}"
+            )
+        })?;
+    }
+    match fs::copy(&source, &destination) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            remove_snapshot_watch_file(&destination, &display)
+        }
+        Err(error) => Err(format!(
+            "failed to copy watch file '{display}' into evaluation snapshot '{}': {error}",
+            snapshot.display()
+        )),
+    }
+}
+
+fn remove_snapshot_watch_file(destination: &Path, display: &str) -> Result<(), String> {
+    let result = match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(destination),
+        Ok(_) => fs::remove_file(destination),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        format!("failed to remove missing watch file '{display}' from evaluation snapshot: {error}")
+    })
 }
 
 fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<(), String> {
