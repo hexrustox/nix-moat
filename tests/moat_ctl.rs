@@ -122,22 +122,29 @@ impl Workspace {
         fs::write(container.join("running"), value).expect("fake running state should be writable");
     }
 
-    fn set_container_label(&self, name: &str, key: &str, value: &str) {
+    fn set_container_label(&self, name: &str, value: &str) {
         let container = self.state_dir.join(name);
         fs::create_dir_all(&container).expect("fake container directory should be creatable");
-        fs::write(container.join(format!("label.{key}")), format!("{value}\n"))
-            .expect("fake label state should be writable");
+        fs::write(
+            container.join(format!("label.{WATCH_FILES_LABEL}")),
+            format!("{value}\n"),
+        )
+        .expect("fake label state should be writable");
     }
 
     fn set_current_container(&self, name: &str, running: bool, watch_hash: &str) {
         self.set_container_running(name, running);
-        self.set_container_label(name, WATCH_FILES_LABEL, watch_hash);
+        self.set_container_label(name, watch_hash);
     }
 
-    fn container_label(&self, name: &str, key: &str) -> Option<String> {
-        fs::read_to_string(self.state_dir.join(name).join(format!("label.{key}")))
-            .ok()
-            .map(|value| value.trim().to_owned())
+    fn container_label(&self, name: &str) -> Option<String> {
+        fs::read_to_string(
+            self.state_dir
+                .join(name)
+                .join(format!("label.{WATCH_FILES_LABEL}")),
+        )
+        .ok()
+        .map(|value| value.trim().to_owned())
     }
 
     fn container_running(&self, name: &str) -> bool {
@@ -522,24 +529,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            string_args(&[
-                "create",
-                "--name",
-                &container,
-                "--init",
-                "--workdir",
-                project.to_str().expect("test project path should be UTF-8"),
-                "--volume",
-                &format!("{}:{}:rw", project.display(), project.display()),
-                "--label",
-                &format!("{WATCH_FILES_LABEL}={EMPTY_WATCH_FILES_HASH}"),
-                IMAGE_REF,
-                "/bin/nix",
-                "develop",
-                ".#moat",
-                "--command",
-                "moat-server",
-            ]),
+            expected_create_call(&project, &container, EMPTY_WATCH_FILES_HASH),
             string_args(&["start", &container]),
         ],
         "fresh entry must check existence, load the image, create the container with managed flags and label, then start it"
@@ -549,7 +539,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         "fresh entry must leave the newly created container running"
     );
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(EMPTY_WATCH_FILES_HASH.to_owned()),
         "fresh entry with empty watchFiles must store the deterministic empty watch-files hash"
     );
@@ -615,7 +605,7 @@ fn missing_watch_file_hashes_with_existence_zero() {
 
     assert_success(&output, "missing watch file should still hash");
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(expected),
         "missing watch file must contribute path bytes and existence byte 0"
     );
@@ -637,7 +627,7 @@ fn broken_watch_symlink_hashes_with_existence_zero() {
 
     assert_success(&output, "broken watch symlink should still hash");
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(expected),
         "broken watch symlink must hash as missing with existence byte 0"
     );
@@ -660,7 +650,7 @@ fn symlink_to_watch_file_is_read_through() {
 
     assert_success(&output, "symlinked watch file should hash target content");
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(expected),
         "watch symlink must hash its configured path with the target file's content"
     );
@@ -682,7 +672,7 @@ fn reordered_and_duplicate_watch_files_hash_as_sorted_unique_paths() {
 
     assert_success(&output, "reordered and duplicate watch files should hash");
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(expected),
         "watch files must be deduplicated and sorted by raw path bytes before hashing"
     );
@@ -712,70 +702,86 @@ fn dot_prefixed_and_plain_watch_paths_remain_distinct() {
     assert_success(&plain_output, "plain watch path should hash");
     assert_success(&dot_output, "dot-prefixed watch path should hash");
     assert_eq!(
-        workspace.container_label(&plain_container, WATCH_FILES_LABEL),
+        workspace.container_label(&plain_container),
         Some(plain_expected),
         "plain watch path must hash its configured bytes"
     );
     assert_eq!(
-        workspace.container_label(&dot_container, WATCH_FILES_LABEL),
+        workspace.container_label(&dot_container),
         Some(dot_expected),
         "dot-prefixed watch path must hash its configured bytes"
     );
     assert_ne!(
-        workspace.container_label(&plain_container, WATCH_FILES_LABEL),
-        workspace.container_label(&dot_container, WATCH_FILES_LABEL),
+        workspace.container_label(&plain_container),
+        workspace.container_label(&dot_container),
         "a.lock and ./a.lock must remain distinct watch path strings"
     );
 }
 
 #[test]
-fn directories_and_unreadable_watch_paths_fail_clearly_before_invoking_tools() {
+fn directory_watch_path_fails_clearly_before_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     fs::create_dir(project.join("watched-dir")).expect("watched directory should be creatable");
 
-    let directory_output = workspace
+    let output = workspace
         .command_with_watch_files(&project, &["watched-dir"])
         .output()
         .expect("moat-ctl should run");
 
-    assert_failure(&directory_output, "directory watch path must fail setup");
-    let directory_stderr = String::from_utf8_lossy(&directory_output.stderr);
+    assert_failure(&output, "directory watch path must fail setup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        directory_stderr.contains("watch file")
-            && directory_stderr.contains("watched-dir")
-            && directory_stderr.contains("directory"),
-        "directory watch path error should identify the path and directory rejection; actual: {directory_stderr:?}"
+        stderr.contains("watch file")
+            && stderr.contains("watched-dir")
+            && stderr.contains("directory"),
+        "directory watch path error should identify the path and directory rejection; actual: {stderr:?}"
     );
-
-    let secret = project.join("secret.lock");
-    fs::write(&secret, "hidden").expect("unreadable watch file should be writable");
-    fs::set_permissions(&secret, Permissions::from_mode(0o000))
-        .expect("unreadable watch file should be chmod-able");
-    if fs::read(&secret).is_err() {
-        let unreadable_output = workspace
-            .command_with_watch_files(&project, &["secret.lock"])
-            .output()
-            .expect("moat-ctl should run");
-
-        assert_failure(&unreadable_output, "unreadable watch path must fail setup");
-        let unreadable_stderr = String::from_utf8_lossy(&unreadable_output.stderr);
-        assert!(
-            unreadable_stderr.contains("watch file")
-                && unreadable_stderr.contains("secret.lock")
-                && unreadable_stderr.contains("read"),
-            "unreadable watch path error should identify the path and read failure; actual: {unreadable_stderr:?}"
-        );
-    }
-
     assert!(
         workspace.podman_calls().is_empty(),
-        "watch path read failures must fail before invoking podman; actual: {:?}",
+        "directory watch path must fail before invoking podman; actual: {:?}",
         workspace.podman_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
-        "watch path read failures must fail before invoking nix-store; actual: {:?}",
+        "directory watch path must fail before invoking nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
+fn unreadable_watch_path_fails_clearly_before_invoking_tools() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let secret = project.join("secret.lock");
+    fs::write(&secret, "hidden").expect("unreadable watch file should be writable");
+    fs::set_permissions(&secret, Permissions::from_mode(0o000))
+        .expect("unreadable watch file should be chmod-able");
+    if fs::read(&secret).is_ok() {
+        // Privileged test runners can read mode-000 files, so permission denial
+        // cannot be exercised in this environment.
+        return;
+    }
+
+    let output = workspace
+        .command_with_watch_files(&project, &["secret.lock"])
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "unreadable watch path must fail setup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("watch file") && stderr.contains("secret.lock") && stderr.contains("read"),
+        "unreadable watch path error should identify the path and read failure; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.podman_calls().is_empty(),
+        "unreadable watch path must fail before invoking podman; actual: {:?}",
+        workspace.podman_calls()
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "unreadable watch path must fail before invoking nix-store; actual: {:?}",
         workspace.nix_store_calls()
     );
 }
@@ -974,7 +980,7 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
         "recreated container must exist and be running"
     );
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(EMPTY_WATCH_FILES_HASH.to_owned()),
         "recreated container must carry the current watch-files hash"
     );
@@ -1026,7 +1032,7 @@ fn existing_stopped_container_with_mismatching_watch_label_is_recreated_without_
         "stale stopped container must be removed without stop, then recreated and started"
     );
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(expected),
         "recreated container must carry the new watch-files hash"
     );
@@ -1080,7 +1086,7 @@ fn changed_watch_file_content_recreates_running_container() {
         "changed watch file content must stop, remove, recreate, and start the running container"
     );
     assert_eq!(
-        workspace.container_label(&container, WATCH_FILES_LABEL),
+        workspace.container_label(&container),
         Some(expected),
         "recreated container must carry the updated watch-files hash"
     );

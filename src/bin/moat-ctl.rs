@@ -58,10 +58,7 @@ fn parse_args() -> Result<Config, String> {
             .to_str()
             .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
         if flag == WATCH_FILE_FLAG {
-            let value = arguments
-                .next()
-                .ok_or_else(|| format!("argument '{flag}' requires a value"))?;
-            watch_files.push(value);
+            watch_files.push(next_value(&mut arguments, flag)?);
             continue;
         }
         let slot = match flag {
@@ -73,10 +70,7 @@ fn parse_args() -> Result<Config, String> {
         if slot.is_some() {
             return Err(format!("argument '{flag}' was provided more than once"));
         }
-        let value = arguments
-            .next()
-            .ok_or_else(|| format!("argument '{flag}' requires a value"))?;
-        *slot = Some(value);
+        *slot = Some(next_value(&mut arguments, flag)?);
     }
 
     let image_ref =
@@ -92,6 +86,15 @@ fn parse_args() -> Result<Config, String> {
         derivation: image_drv,
         watch_files,
     })
+}
+
+fn next_value<I>(arguments: &mut I, flag: &str) -> Result<OsString, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    arguments
+        .next()
+        .ok_or_else(|| format!("argument '{flag}' requires a value"))
 }
 
 fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<String, String> {
@@ -124,13 +127,6 @@ fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<Strin
 
 fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
     let path = Path::new(configured);
-    if path.is_absolute() {
-        return Err(format!(
-            "watch file path '{}' must be relative to the project root",
-            configured.to_string_lossy()
-        ));
-    }
-
     let mut depth = 0_usize;
     for component in path.components() {
         match component {
@@ -181,7 +177,7 @@ fn read_watch_file(root: &Path, configured: &OsStr) -> Result<Option<Vec<u8>>, S
 
 fn append_length_prefixed(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
     let length = u32::try_from(bytes.len())
-        .map_err(|_| "watch file content is too large to fingerprint".to_owned())?;
+        .map_err(|_| "watch path or content is too large to fingerprint".to_owned())?;
     buffer.extend_from_slice(&length.to_le_bytes());
     buffer.extend_from_slice(bytes);
     Ok(())
@@ -517,8 +513,9 @@ fn sha256_hex(data: &[u8]) -> String {
     output
 }
 
-// The crate intentionally has no dependencies, so the project id uses a
-// self-contained SHA-256 implementation instead of `sha256sum` or a crate.
+// The crate intentionally has no dependencies, so project ids and watch-file
+// fingerprints use a self-contained SHA-256 implementation instead of
+// `sha256sum` or a crate.
 const SHA256_INITIAL: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
