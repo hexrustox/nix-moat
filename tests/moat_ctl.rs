@@ -2218,8 +2218,30 @@ fn old_style_container_name_is_left_untouched() {
 }
 
 struct SeededCache {
+    moat_dir: PathBuf,
     files: Vec<(&'static str, Vec<u8>)>,
     profile_target: PathBuf,
+}
+
+impl SeededCache {
+    fn assert_intact(&self, context: &str) {
+        for (name, expected) in &self.files {
+            let actual = fs::read(self.moat_dir.join(name)).unwrap_or_else(|error| {
+                panic!("{context}: cache file {name} should be readable: {error}")
+            });
+            assert_eq!(
+                actual, *expected,
+                "{context}: cache file {name} must remain unchanged"
+            );
+        }
+        let profile_target = fs::read_link(self.moat_dir.join("profile")).unwrap_or_else(|error| {
+            panic!("{context}: profile GC root should remain readable: {error}")
+        });
+        assert_eq!(
+            profile_target, self.profile_target,
+            "{context}: profile GC root must remain unchanged"
+        );
+    }
 }
 
 fn seed_devshell_cache(project: &Path) -> SeededCache {
@@ -2236,6 +2258,7 @@ fn seed_devshell_cache(project: &Path) -> SeededCache {
         sha256_hex(&profile_export),
     );
     let cache = SeededCache {
+        moat_dir: moat_dir.clone(),
         files: vec![
             (".gitignore", b"*\n".to_vec()),
             (".cache-marker", b"preserve-me\n".to_vec()),
@@ -2255,26 +2278,6 @@ fn seed_devshell_cache(project: &Path) -> SeededCache {
     cache
 }
 
-fn assert_devshell_cache_intact(project: &Path, cache: &SeededCache, context: &str) {
-    let moat_dir = project.join(".nix-moat");
-    for (name, expected) in &cache.files {
-        let actual = fs::read(moat_dir.join(name)).unwrap_or_else(|error| {
-            panic!("{context}: cache file {name} should be readable: {error}")
-        });
-        assert_eq!(
-            actual, *expected,
-            "{context}: cache file {name} must remain unchanged"
-        );
-    }
-    let profile_target = fs::read_link(moat_dir.join("profile")).unwrap_or_else(|error| {
-        panic!("{context}: profile GC root should remain readable: {error}")
-    });
-    assert_eq!(
-        profile_target, cache.profile_target,
-        "{context}: profile GC root must remain unchanged"
-    );
-}
-
 #[test]
 fn changed_podman_create_options_recreate_container_without_discarding_cached_devshell() {
     let workspace = Workspace::new();
@@ -2287,7 +2290,7 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
         .output()
         .expect("moat-ctl should run");
     assert_success(&first, "initial container creation should succeed");
-    assert_devshell_cache_intact(&project, &cache, "initial container creation");
+    cache.assert_intact("initial container creation");
     workspace.clear_logs();
 
     let options = ["--env", "MODE=changed"];
@@ -2310,7 +2313,7 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
         workspace.container_exists(&container) && workspace.container_running(&container),
         "recreated container must be running"
     );
-    assert_devshell_cache_intact(&project, &cache, "options-triggered container recreation");
+    cache.assert_intact("options-triggered container recreation");
 }
 
 #[test]
@@ -2328,7 +2331,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
     let container_state = workspace.state_dir.join(&container);
     fs::remove_dir_all(&container_state)
         .expect("manual teardown should remove the container state");
-    assert_devshell_cache_intact(&project, &cache, "manual teardown");
+    cache.assert_intact("manual teardown");
     workspace.clear_logs();
 
     let second = workspace
@@ -2360,11 +2363,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         workspace.container_exists(&container) && workspace.container_running(&container),
         "fresh container after manual teardown must be running"
     );
-    assert_devshell_cache_intact(
-        &project,
-        &cache,
-        "fresh container creation after manual teardown",
-    );
+    cache.assert_intact("fresh container creation after manual teardown");
 }
 
 #[test]
@@ -2417,7 +2416,7 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         "changed image must not be realized when the matching container is reused; actual: {:?}",
         workspace.nix_store_calls()
     );
-    assert_devshell_cache_intact(&project, &cache, "changed image with reused container");
+    cache.assert_intact("changed image with reused container");
 
     fs::remove_dir_all(workspace.state_dir.join(&container))
         .expect("simulated manual teardown should remove the container");
@@ -2445,9 +2444,5 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         create.contains(&changed_ref.to_owned()),
         "fresh container must use the changed image reference; actual create args: {create:?}"
     );
-    assert_devshell_cache_intact(
-        &project,
-        &cache,
-        "fresh container with changed image after manual teardown",
-    );
+    cache.assert_intact("fresh container with changed image after manual teardown");
 }

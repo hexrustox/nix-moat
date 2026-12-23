@@ -160,9 +160,18 @@ impl Workspace {
 
     fn create_store_paths(&self) -> (PathBuf, PathBuf) {
         (
-            self.create_store_path("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env"),
-            self.create_store_path("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0"),
+            self.create_store_path(store_path_basename(PROFILE_TARGET)),
+            self.create_store_path(store_path_basename(CLOSURE_PATH)),
         )
+    }
+
+    fn prime_cache(&self, fingerprint: &str, profile_target: &Path, closure_path: &Path) {
+        let output = self
+            .launcher_with_fingerprint_and_store_paths(fingerprint, profile_target, closure_path)
+            .output()
+            .expect("moat-launcher should run");
+        assert_success(&output, "first start should generate the cache");
+        self.clear_logs();
     }
 
     fn clear_logs(&self) {
@@ -222,6 +231,13 @@ fn find_program(name: &str, fallback: &str) -> PathBuf {
         }
     }
     PathBuf::from(fallback)
+}
+
+fn store_path_basename(store_path: &str) -> &str {
+    Path::new(store_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("store path should have a UTF-8 basename")
 }
 
 fn sh_path() -> PathBuf {
@@ -820,16 +836,7 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
 
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
-    workspace.clear_logs();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -874,16 +881,7 @@ fn changed_watch_fingerprint_regenerates_cache() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     let changed_fingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
-    workspace.clear_logs();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -921,15 +919,7 @@ fn changed_watch_fingerprint_regenerates_cache() {
 fn compatible_cache_from_another_nix_moat_version_is_reused() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     let mut reordered_metadata = String::new();
@@ -938,7 +928,6 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
         reordered_metadata.push('\n');
     }
     fs::write(&metadata_path, reordered_metadata).expect("reordered metadata should be writable");
-    workspace.clear_logs();
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -970,15 +959,7 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
 fn metadata_truncated_at_line_boundary_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     let mut truncated_metadata = String::new();
@@ -987,7 +968,6 @@ fn metadata_truncated_at_line_boundary_regenerates_cache() {
         truncated_metadata.push('\n');
     }
     fs::write(&metadata_path, truncated_metadata).expect("truncated metadata should be writable");
-    workspace.clear_logs();
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -1021,15 +1001,7 @@ fn metadata_truncated_at_line_boundary_regenerates_cache() {
 fn incompatible_cache_format_version_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     fs::write(
@@ -1037,7 +1009,6 @@ fn incompatible_cache_format_version_regenerates_cache() {
         metadata.replace("format-version=1", "format-version=999"),
     )
     .expect("metadata should be writable");
-    workspace.clear_logs();
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -1077,15 +1048,7 @@ fn missing_cache_files_regenerate_cache() {
     ] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        let first = workspace
-            .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
-                &profile_target,
-                &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
-        assert_success(&first, "first start should generate the cache");
+        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
         let entry_path = workspace.project.join(".nix-moat").join(entry);
         assert!(
             fs::symlink_metadata(&entry_path).is_ok(),
@@ -1093,7 +1056,6 @@ fn missing_cache_files_regenerate_cache() {
         );
         fs::remove_file(&entry_path)
             .unwrap_or_else(|error| panic!("cache entry {entry} should be removable: {error}"));
-        workspace.clear_logs();
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
@@ -1125,18 +1087,9 @@ fn missing_cache_files_regenerate_cache() {
 fn manually_deleted_cache_directory_is_regenerated() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
     let moat_dir = workspace.project.join(".nix-moat");
     fs::remove_dir_all(&moat_dir).expect("cache directory should be removable");
-    workspace.clear_logs();
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -1181,18 +1134,9 @@ fn truncated_or_corrupt_cache_files_regenerate_cache() {
     for (label, entry, contents) in mutations {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        let first = workspace
-            .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
-                &profile_target,
-                &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
-        assert_success(&first, "first start should generate the cache");
+        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
         fs::write(workspace.project.join(".nix-moat").join(entry), contents)
             .unwrap_or_else(|error| panic!("{label}: cache entry should be writable: {error}"));
-        workspace.clear_logs();
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
@@ -1222,20 +1166,11 @@ fn truncated_or_corrupt_cache_files_regenerate_cache() {
 fn corrupted_profile_gc_root_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-    assert_success(&first, "first start should generate the cache");
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
     let profile_root = workspace.project.join(".nix-moat/profile");
     fs::remove_file(&profile_root).expect("profile GC root should be removable");
     std::os::unix::fs::symlink(workspace.root.join("wrong-target"), &profile_root)
         .expect("corrupt profile GC root should be creatable");
-    workspace.clear_logs();
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
@@ -1268,15 +1203,7 @@ fn unavailable_store_paths_regenerate_cache() {
     for missing in ["profile target", "closure path"] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        let first = workspace
-            .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
-                &profile_target,
-                &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
-        assert_success(&first, "first start should generate the cache");
+        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
         let removed = if missing == "profile target" {
             &profile_target
         } else {
@@ -1284,7 +1211,6 @@ fn unavailable_store_paths_regenerate_cache() {
         };
         fs::remove_dir_all(removed)
             .unwrap_or_else(|error| panic!("{missing} should be removable: {error}"));
-        workspace.clear_logs();
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
