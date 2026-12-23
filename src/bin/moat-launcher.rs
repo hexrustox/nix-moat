@@ -16,12 +16,12 @@ use nix_moat::{
         CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, CachedEnvironment, DevshellCache, ENV_SCRIPT_FILE,
         METADATA_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, write_metadata,
     },
-    ensure_gitignore, ensure_moat_dir, hex_encode,
+    ensure_gitignore, ensure_moat_dir,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    sha256_hex,
     watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 struct Config {
     watch_files_fingerprint: String,
@@ -131,11 +131,6 @@ fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
         _ => return false,
     }
     matches!(resolve_profile_target(profile_root), Ok(resolved) if resolved == profile_target)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest)
 }
 
 fn parse_config() -> Result<Config, String> {

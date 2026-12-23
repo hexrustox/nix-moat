@@ -5,9 +5,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
-use crate::hex_encode;
+use crate::sha256_hex;
 
 const CACHE_FORMAT_VERSION: &str = "2";
 const FORMAT_VERSION_KEY: &str = "format-version";
@@ -21,7 +19,7 @@ pub const METADATA_FILE: &str = "metadata";
 pub const PROFILE_ROOT_FILE: &str = "profile";
 
 /// Description of one moat devshell cache artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct CacheArtifact {
     /// File name inside the cache directory.
     pub file: &'static str,
@@ -62,7 +60,7 @@ pub const PROFILE_EXPORT_FILE: &str = PROFILE_EXPORT.file;
 pub const CACHE_ARTIFACTS: [CacheArtifact; 3] = [ENV_SCRIPT, CLOSURE_PATHS, PROFILE_EXPORT];
 
 /// Moat devshell cache bound to one project cache directory.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DevshellCache {
     directory: PathBuf,
 }
@@ -103,7 +101,7 @@ struct CacheMetadata {
 }
 
 /// Cached moat devshell environment returned by a successful lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CachedEnvironment {
     profile_target: PathBuf,
     closure_paths: Vec<PathBuf>,
@@ -256,24 +254,17 @@ fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
     fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == expected_sha256)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    hex_encode(&digest)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use sha2::{Digest, Sha256};
-
     use super::{
         CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, ENV_SCRIPT_FILE, METADATA_FILE,
         PROFILE_EXPORT_FILE, write_metadata,
     };
-    use crate::hex_encode;
+    use crate::sha256_hex;
 
     const FINGERPRINT: &str = "watch-files-fingerprint";
     const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-profile";
@@ -310,10 +301,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
-    }
-
-    fn sha256_hex(bytes: &[u8]) -> String {
-        hex_encode(&Sha256::digest(bytes))
     }
 
     fn write_artifact(cache_dir: &Path, file: &str, contents: &[u8]) -> String {
@@ -408,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_returns_cached_environment_for_valid_cache() {
+    fn metadata_round_trips_through_lookup_and_returns_cached_environment() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let cache = DevshellCache::new(&temp.path);
@@ -498,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_misses_when_cache_is_absent() {
+    fn lookup_misses_when_metadata_is_absent() {
         let temp = TempDir::new();
         let cache = DevshellCache::new(&temp.path);
 
@@ -506,40 +493,93 @@ mod tests {
             cache.lookup(FINGERPRINT).is_none(),
             "absent cache metadata must be a cache miss"
         );
+    }
 
-        let missing = DevshellCache::new(temp.path.join("missing"));
+    #[test]
+    fn lookup_misses_when_cache_directory_is_missing() {
+        let temp = TempDir::new();
+        let cache = DevshellCache::new(temp.path.join("missing"));
+
         assert!(
-            missing.lookup(FINGERPRINT).is_none(),
+            cache.lookup(FINGERPRINT).is_none(),
             "missing cache directory must be a cache miss"
         );
     }
 
     #[test]
-    fn lookup_misses_when_metadata_is_malformed_or_unreadable() {
-        let malformed_cases: Vec<(&str, String)> = vec![
-            ("empty metadata", String::new()),
-            ("line without separator", "garbage\n".to_owned()),
-            (
-                "duplicate key",
-                format!("{}{}", "format-version=2\n", "format-version=2\n"),
-            ),
-            ("empty value", "format-version=\n".to_owned()),
-            ("unknown key", "unknown=value\n".to_owned()),
-        ];
+    fn lookup_misses_when_metadata_is_empty() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        fs::write(temp.path.join(METADATA_FILE), "").expect("empty metadata should be writable");
+        let cache = DevshellCache::new(&temp.path);
 
-        for (label, malformed) in malformed_cases {
-            let temp = TempDir::new();
-            write_valid_cache(&temp.path, FINGERPRINT);
-            fs::write(temp.path.join(METADATA_FILE), malformed)
-                .unwrap_or_else(|error| panic!("{label}: metadata should be writable: {error}"));
-            let cache = DevshellCache::new(&temp.path);
+        assert!(
+            cache.lookup(FINGERPRINT).is_none(),
+            "empty metadata must be a cache miss"
+        );
+    }
 
-            assert!(
-                cache.lookup(FINGERPRINT).is_none(),
-                "{label} must be a cache miss"
-            );
-        }
+    #[test]
+    fn lookup_misses_when_metadata_line_has_no_separator() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        fs::write(temp.path.join(METADATA_FILE), "garbage\n")
+            .expect("metadata without separator should be writable");
+        let cache = DevshellCache::new(&temp.path);
 
+        assert!(
+            cache.lookup(FINGERPRINT).is_none(),
+            "metadata line without separator must be a cache miss"
+        );
+    }
+
+    #[test]
+    fn lookup_misses_when_metadata_has_duplicate_key() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        fs::write(
+            temp.path.join(METADATA_FILE),
+            "format-version=2\nformat-version=2\n",
+        )
+        .expect("duplicate-key metadata should be writable");
+        let cache = DevshellCache::new(&temp.path);
+
+        assert!(
+            cache.lookup(FINGERPRINT).is_none(),
+            "metadata with a duplicate key must be a cache miss"
+        );
+    }
+
+    #[test]
+    fn lookup_misses_when_metadata_value_is_empty() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        fs::write(temp.path.join(METADATA_FILE), "format-version=\n")
+            .expect("empty-value metadata should be writable");
+        let cache = DevshellCache::new(&temp.path);
+
+        assert!(
+            cache.lookup(FINGERPRINT).is_none(),
+            "metadata with an empty value must be a cache miss"
+        );
+    }
+
+    #[test]
+    fn lookup_misses_when_metadata_has_unknown_key() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        fs::write(temp.path.join(METADATA_FILE), "unknown=value\n")
+            .expect("unknown-key metadata should be writable");
+        let cache = DevshellCache::new(&temp.path);
+
+        assert!(
+            cache.lookup(FINGERPRINT).is_none(),
+            "metadata with an unknown key must be a cache miss"
+        );
+    }
+
+    #[test]
+    fn lookup_misses_when_metadata_is_missing_a_checksum() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let valid = read_metadata(&temp.path);
@@ -554,11 +594,15 @@ mod tests {
         fs::write(temp.path.join(METADATA_FILE), missing_checksum)
             .expect("metadata missing a checksum should be writable");
         let cache = DevshellCache::new(&temp.path);
+
         assert!(
             cache.lookup(FINGERPRINT).is_none(),
             "metadata missing a checksum must be a cache miss"
         );
+    }
 
+    #[test]
+    fn lookup_misses_when_metadata_profile_target_is_relative() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let relative_target = read_metadata(&temp.path).replace(
@@ -568,27 +612,36 @@ mod tests {
         fs::write(temp.path.join(METADATA_FILE), relative_target)
             .expect("metadata with relative profile target should be writable");
         let cache = DevshellCache::new(&temp.path);
+
         assert!(
             cache.lookup(FINGERPRINT).is_none(),
             "metadata with a relative profile target must be a cache miss"
         );
+    }
 
+    #[test]
+    fn lookup_misses_when_metadata_is_not_utf8() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(temp.path.join(METADATA_FILE), [0xff])
             .expect("non-UTF-8 metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+
         assert!(
             cache.lookup(FINGERPRINT).is_none(),
             "non-UTF-8 metadata must be a cache miss"
         );
+    }
 
+    #[test]
+    fn lookup_misses_when_metadata_is_unreadable() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::remove_file(temp.path.join(METADATA_FILE)).expect("cache metadata should be removable");
         fs::create_dir(temp.path.join(METADATA_FILE))
             .expect("directory at metadata path should be creatable");
         let cache = DevshellCache::new(&temp.path);
+
         assert!(
             cache.lookup(FINGERPRINT).is_none(),
             "unreadable metadata must be a cache miss"
@@ -662,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_misses_when_artifact_is_not_a_regular_file() {
+    fn lookup_misses_when_artifact_is_a_symlink() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::remove_file(temp.path.join(ENV_SCRIPT_FILE)).expect("env script should be removable");
@@ -671,11 +724,15 @@ mod tests {
         std::os::unix::fs::symlink(&target, temp.path.join(ENV_SCRIPT_FILE))
             .expect("artifact symlink should be creatable");
         let cache = DevshellCache::new(&temp.path);
+
         assert!(
             cache.lookup(FINGERPRINT).is_none(),
             "artifact symlink must be a cache miss"
         );
+    }
 
+    #[test]
+    fn lookup_misses_when_artifact_is_a_directory() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::remove_file(temp.path.join(CLOSURE_PATHS_FILE))
@@ -683,6 +740,7 @@ mod tests {
         fs::create_dir(temp.path.join(CLOSURE_PATHS_FILE))
             .expect("directory at artifact path should be creatable");
         let cache = DevshellCache::new(&temp.path);
+
         assert!(
             cache.lookup(FINGERPRINT).is_none(),
             "directory at artifact path must be a cache miss"

@@ -8,6 +8,8 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::Output;
 
+use sha2::{Digest, Sha256};
+
 /// Project-local runtime directory shared by the launcher and `moat-server`.
 pub const MOAT_DIR: &str = ".nix-moat";
 
@@ -78,6 +80,13 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         output.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     output
+}
+
+/// Computes the lowercase hexadecimal SHA-256 digest of bytes.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex_encode(&digest)
 }
 
 /// Formats a failed external command, including trimmed stderr detail when present.
