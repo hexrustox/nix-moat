@@ -1,8 +1,9 @@
-//! Project-scoped moat devshell cache format, lookup, and integrity validation.
+//! Project-scoped moat devshell cache format, lookup, integrity validation, staging, and publication.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::sha256_hex;
@@ -92,6 +93,183 @@ impl DevshellCache {
             profile_target: metadata.profile_target,
             closure_paths,
         })
+    }
+
+    /// Creates a private staging directory for generating a new cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the staging directory cannot be created or secured.
+    pub fn stage(&self) -> Result<StagedCache, String> {
+        StagedCache::create(&self.directory)
+    }
+
+    /// Publishes a staged cache into this cache directory.
+    ///
+    /// Invalidates existing metadata first, publishes artifacts derived from the
+    /// artifact table, invokes `register_gc_root` with the profile GC root path,
+    /// and publishes metadata last.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when invalidating metadata, publishing an artifact or
+    /// metadata, or the GC-root registration callback fails.
+    pub fn publish(
+        &self,
+        staged: StagedCache,
+        register_gc_root: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let metadata = self.directory.join(METADATA_FILE);
+        match fs::remove_file(&metadata) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to publish cache: could not invalidate old metadata '{}': {error}",
+                    metadata.display()
+                ));
+            }
+        }
+
+        for artifact in &CACHE_ARTIFACTS {
+            publish_file(staged.path(), &self.directory, artifact.file)?;
+        }
+        register_gc_root(&self.directory.join(PROFILE_ROOT_FILE))?;
+        let result = publish_file(staged.path(), &self.directory, METADATA_FILE);
+        drop(staged);
+        result
+    }
+}
+
+fn publish_file(staging: &Path, cache_dir: &Path, file: &str) -> Result<(), String> {
+    let destination = cache_dir.join(file);
+    fs::rename(staging.join(file), &destination).map_err(|error| {
+        format!(
+            "failed to publish cache file '{}' to '{}': {error}",
+            file,
+            destination.display()
+        )
+    })
+}
+
+/// Private staging directory containing cache artifacts before publication.
+#[derive(Debug)]
+pub struct StagedCache {
+    directory: PathBuf,
+}
+
+impl StagedCache {
+    fn create(cache_dir: &Path) -> Result<Self, String> {
+        let process_id = std::process::id();
+        for attempt in 0..1_000 {
+            let path = cache_dir.join(format!(".cache-staging-{process_id}-{attempt}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
+                        |error| {
+                            let _ = fs::remove_dir(&path);
+                            format!(
+                                "failed to secure staging directory '{}': {error}",
+                                path.display()
+                            )
+                        },
+                    )?;
+                    return Ok(Self { directory: path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(format!(
+                        "failed to create cache staging directory in '{}': {error}",
+                        cache_dir.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "failed to create a unique cache staging directory in '{}'",
+            cache_dir.display()
+        ))
+    }
+
+    /// Returns the staging directory path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Returns the staged path for `artifact`.
+    #[must_use]
+    pub fn artifact_path(&self, artifact: &CacheArtifact) -> PathBuf {
+        self.directory.join(artifact.file)
+    }
+
+    /// Returns the staged environment script path.
+    #[must_use]
+    pub fn env_script_path(&self) -> PathBuf {
+        self.artifact_path(&ENV_SCRIPT)
+    }
+
+    /// Returns the staged closure path list path.
+    #[must_use]
+    pub fn closure_paths_path(&self) -> PathBuf {
+        self.artifact_path(&CLOSURE_PATHS)
+    }
+
+    /// Returns the staged profile export path.
+    #[must_use]
+    pub fn profile_export_path(&self) -> PathBuf {
+        self.artifact_path(&PROFILE_EXPORT)
+    }
+
+    /// Returns the staged profile GC root path.
+    #[must_use]
+    pub fn profile_root_path(&self) -> PathBuf {
+        self.directory.join(PROFILE_ROOT_FILE)
+    }
+
+    /// Returns the staged metadata path.
+    #[must_use]
+    pub fn metadata_path(&self) -> PathBuf {
+        self.directory.join(METADATA_FILE)
+    }
+
+    /// Writes metadata with checksums for all staged artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an artifact cannot be read or metadata cannot be
+    /// written.
+    pub fn write_metadata(
+        &self,
+        watch_files_fingerprint: &str,
+        profile_target: &Path,
+    ) -> Result<(), String> {
+        let digests = CACHE_ARTIFACTS
+            .iter()
+            .map(|artifact| hash_staged_file(&self.artifact_path(artifact), artifact.description))
+            .collect::<Result<Vec<_>, _>>()?;
+        write_metadata(
+            &self.metadata_path(),
+            watch_files_fingerprint,
+            profile_target,
+            &digests,
+        )
+    }
+}
+
+fn hash_staged_file(path: &Path, description: &str) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "failed to hash staged {description} '{}': {error}",
+            path.display()
+        )
+    })?;
+    Ok(sha256_hex(&bytes))
+}
+
+impl Drop for StagedCache {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -262,7 +440,7 @@ mod tests {
 
     use super::{
         CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, ENV_SCRIPT_FILE, METADATA_FILE,
-        PROFILE_EXPORT_FILE, write_metadata,
+        PROFILE_EXPORT_FILE, StagedCache, write_metadata,
     };
     use crate::sha256_hex;
 
@@ -337,6 +515,27 @@ mod tests {
             .expect("cache metadata should be readable")
     }
 
+    fn prepare_staged_cache(
+        cache: &DevshellCache,
+        fingerprint: &str,
+        profile_target: &Path,
+        env_script: &[u8],
+        closure: &[u8],
+        profile_export: &[u8],
+    ) -> StagedCache {
+        let staged = cache.stage().expect("staging should succeed");
+        fs::write(staged.env_script_path(), env_script)
+            .expect("staged environment script should be writable");
+        fs::write(staged.closure_paths_path(), closure)
+            .expect("staged closure paths should be writable");
+        fs::write(staged.profile_export_path(), profile_export)
+            .expect("staged profile export should be writable");
+        staged
+            .write_metadata(fingerprint, profile_target)
+            .expect("staged metadata should be writable");
+        staged
+    }
+
     #[test]
     fn write_metadata_matches_format_version_two_bytes() {
         let temp = TempDir::new();
@@ -371,6 +570,75 @@ mod tests {
     }
 
     #[test]
+    fn stage_creates_private_unique_directory_with_artifact_paths_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new();
+        let occupied = temp
+            .path
+            .join(format!(".cache-staging-{}-0", std::process::id()));
+        fs::create_dir(&occupied).expect("pre-existing staging path should be creatable");
+        let cache = DevshellCache::new(&temp.path);
+
+        let staged = cache
+            .stage()
+            .expect("staging should retry past a taken name");
+        let staging_dir = staged.path().to_path_buf();
+
+        assert!(
+            staging_dir.starts_with(&temp.path),
+            "staging directory must live under the cache directory; actual: {staging_dir:?}"
+        );
+        assert_ne!(
+            staging_dir, occupied,
+            "staging must retry with a unique name instead of reusing an existing directory"
+        );
+        assert_eq!(
+            staged.env_script_path(),
+            staging_dir.join(ENV_SCRIPT_FILE),
+            "environment script path must be provided inside staging"
+        );
+        assert_eq!(
+            staged.closure_paths_path(),
+            staging_dir.join(CLOSURE_PATHS_FILE),
+            "closure path list path must be provided inside staging"
+        );
+        assert_eq!(
+            staged.profile_export_path(),
+            staging_dir.join(PROFILE_EXPORT_FILE),
+            "profile export path must be provided inside staging"
+        );
+        assert_eq!(
+            staged.profile_root_path(),
+            staging_dir.join("profile"),
+            "profile GC root path must be provided inside staging"
+        );
+        assert_eq!(
+            staged.metadata_path(),
+            staging_dir.join(METADATA_FILE),
+            "metadata path must be provided inside staging"
+        );
+        let mode = fs::symlink_metadata(&staging_dir)
+            .expect("staging metadata should be readable")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "staging directory must be private");
+
+        fs::write(staged.env_script_path(), b"staged").expect("staged artifact should be writable");
+        drop(staged);
+
+        assert!(
+            !staging_dir.exists(),
+            "dropping a staged cache must remove its staging directory"
+        );
+        assert!(
+            occupied.is_dir(),
+            "dropping a staged cache must leave unrelated directories untouched"
+        );
+    }
+
+    #[test]
     fn write_metadata_rejects_mismatched_digest_count() {
         let temp = TempDir::new();
         let metadata_path = temp.path.join(METADATA_FILE);
@@ -391,6 +659,166 @@ mod tests {
         assert!(
             !metadata_path.exists(),
             "failed metadata write must not create {METADATA_FILE}"
+        );
+    }
+
+    #[test]
+    fn publish_replaces_artifacts_and_invokes_gc_root_callback_before_metadata() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        let cache = DevshellCache::new(&temp.path);
+        let new_profile = "/nix/store/dddddddddddddddddddddddddddddddd-new-profile";
+        let new_closure = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-new";
+        let staged = prepare_staged_cache(
+            &cache,
+            "new-fingerprint",
+            Path::new(new_profile),
+            b"new environment script",
+            format!("{new_closure}\n").as_bytes(),
+            b"new profile export",
+        );
+        let staging_dir = staged.path().to_path_buf();
+        let metadata_path = temp.path.join(METADATA_FILE);
+        let gc_root_path = temp.path.join("profile");
+        let mut callback_calls = 0;
+        let mut metadata_absent_during_callback = false;
+        let mut artifacts_published_during_callback = false;
+
+        cache
+            .publish(staged, |gc_root| {
+                callback_calls += 1;
+                metadata_absent_during_callback = !metadata_path.exists();
+                artifacts_published_during_callback =
+                    fs::read_to_string(temp.path.join(ENV_SCRIPT_FILE))
+                        .ok()
+                        .as_deref()
+                        == Some("new environment script")
+                        && fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE))
+                            .ok()
+                            .as_deref()
+                            == Some(format!("{new_closure}\n").as_str())
+                        && fs::read_to_string(temp.path.join(PROFILE_EXPORT_FILE))
+                            .ok()
+                            .as_deref()
+                            == Some("new profile export");
+                if gc_root != gc_root_path {
+                    return Err(format!(
+                        "callback received unexpected GC root '{}'",
+                        gc_root.display()
+                    ));
+                }
+                Ok(())
+            })
+            .expect("publication should succeed");
+
+        assert_eq!(
+            callback_calls, 1,
+            "publication must invoke GC-root registration once"
+        );
+        assert!(
+            metadata_absent_during_callback,
+            "metadata must be invalidated before GC-root registration"
+        );
+        assert!(
+            artifacts_published_during_callback,
+            "all artifacts must be published before GC-root registration"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "publication must remove the consumed staging directory"
+        );
+        let cached = cache
+            .lookup("new-fingerprint")
+            .expect("published cache should validate under the new fingerprint");
+        assert_eq!(
+            cached.profile_target(),
+            Path::new(new_profile),
+            "published metadata must point at the new profile target"
+        );
+        assert_eq!(
+            cached.closure_paths(),
+            &[PathBuf::from(new_closure)],
+            "published cache must expose the new closure paths"
+        );
+        assert!(
+            cache.lookup(FINGERPRINT).is_none(),
+            "published cache must no longer validate under the previous fingerprint"
+        );
+    }
+
+    #[test]
+    fn failed_gc_root_callback_aborts_publication_without_valid_metadata() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        let cache = DevshellCache::new(&temp.path);
+        let staged = prepare_staged_cache(
+            &cache,
+            "new-fingerprint",
+            Path::new(PROFILE_TARGET),
+            b"new environment script",
+            format!("{CLOSURE_A}\n").as_bytes(),
+            b"new profile export",
+        );
+        let staging_dir = staged.path().to_path_buf();
+
+        let error = cache
+            .publish(staged, |_| Err("gc root registration failed".to_owned()))
+            .expect_err("a failing GC-root callback must abort publication");
+
+        assert_eq!(
+            error, "gc root registration failed",
+            "publication must propagate the callback error"
+        );
+        assert!(
+            !temp.path.join(METADATA_FILE).exists(),
+            "failed publication must leave no cache metadata"
+        );
+        assert!(
+            cache.lookup("new-fingerprint").is_none() && cache.lookup(FINGERPRINT).is_none(),
+            "failed publication must invalidate both old and new cache metadata"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "failed publication must discard the consumed staging directory"
+        );
+    }
+
+    #[test]
+    fn publication_invalidates_old_metadata_before_replacing_artifacts() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        fs::remove_file(temp.path.join(CLOSURE_PATHS_FILE))
+            .expect("old closure paths should be removable");
+        fs::create_dir(temp.path.join(CLOSURE_PATHS_FILE))
+            .expect("blocking directory should be creatable");
+        let cache = DevshellCache::new(&temp.path);
+        let staged = prepare_staged_cache(
+            &cache,
+            "new-fingerprint",
+            Path::new(PROFILE_TARGET),
+            b"new environment script",
+            format!("{CLOSURE_A}\n").as_bytes(),
+            b"new profile export",
+        );
+
+        let error = cache
+            .publish(staged, |_| Ok(()))
+            .expect_err("publication must fail when an artifact cannot be replaced");
+
+        assert!(
+            error.contains("publish") && error.contains(CLOSURE_PATHS_FILE),
+            "publication failure must identify the failed artifact; actual: {error:?}"
+        );
+        assert!(
+            !temp.path.join(METADATA_FILE).exists(),
+            "metadata must be invalidated before artifact replacement begins"
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path.join(ENV_SCRIPT_FILE))
+                .ok()
+                .as_deref(),
+            Some("new environment script"),
+            "earlier artifacts must have been published before the failing artifact"
         );
     }
 

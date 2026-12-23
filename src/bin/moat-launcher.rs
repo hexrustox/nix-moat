@@ -2,10 +2,10 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -13,12 +13,11 @@ use std::process::{Command, ExitCode, Stdio};
 use nix_moat::{
     MOAT_DIR, command_failure,
     devshell_cache::{
-        CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, CachedEnvironment, DevshellCache, ENV_SCRIPT_FILE,
-        METADATA_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, write_metadata,
+        CachedEnvironment, DevshellCache, ENV_SCRIPT_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE,
+        StagedCache,
     },
     ensure_gitignore, ensure_moat_dir,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
-    sha256_hex,
     watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
 use serde::Deserialize;
@@ -59,17 +58,14 @@ fn run() -> Result<(), String> {
         return exec_server(&moat_dir.join(ENV_SCRIPT_FILE));
     }
 
-    let staging = StagingDir::create(&moat_dir)?;
-    let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staging.path())?;
+    let staged = cache.stage()?;
+    let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.path())?;
     verify_snapshot_fingerprint(&snapshot, &config)?;
-    let profile_target = generate_cache(
-        &root,
-        &snapshot,
-        staging.path(),
-        &config.watch_files_fingerprint,
-    )?;
-    publish_cache(&root, &moat_dir, staging.path(), &profile_target)?;
-    drop(staging);
+    let profile_target =
+        generate_cache(&root, &snapshot, &staged, &config.watch_files_fingerprint)?;
+    cache.publish(staged, |gc_root| {
+        register_gc_root(&root, gc_root, &profile_target)
+    })?;
     exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
 }
 
@@ -148,54 +144,6 @@ fn parse_config() -> Result<Config, String> {
         watch_files_fingerprint: config.watch_files_fingerprint().to_owned(),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
     })
-}
-
-struct StagingDir {
-    path: PathBuf,
-}
-
-impl StagingDir {
-    fn create(moat_dir: &Path) -> Result<Self, String> {
-        let process_id = std::process::id();
-        for attempt in 0..1_000 {
-            let path = moat_dir.join(format!(".cache-staging-{process_id}-{attempt}"));
-            match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => {
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
-                        |error| {
-                            let _ = fs::remove_dir(&path);
-                            format!(
-                                "failed to secure staging directory '{}': {error}",
-                                path.display()
-                            )
-                        },
-                    )?;
-                    return Ok(Self { path });
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(format!(
-                        "failed to create cache staging directory in '{}': {error}",
-                        moat_dir.display()
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "failed to create a unique cache staging directory in '{}'",
-            moat_dir.display()
-        ))
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
@@ -473,38 +421,19 @@ fn parse_flake_archive_path(json: &str) -> Result<PathBuf, String> {
 fn generate_cache(
     root: &Path,
     snapshot: &Path,
-    staging: &Path,
+    staged: &StagedCache,
     watch_files_fingerprint: &str,
 ) -> Result<PathBuf, String> {
-    let staging_profile = staging.join(PROFILE_ROOT_FILE);
-    let env_script = staging.join(ENV_SCRIPT_FILE);
-    let closure_paths = staging.join(CLOSURE_PATHS_FILE);
-    let profile_export = staging.join(PROFILE_EXPORT_FILE);
+    let staging_profile = staged.profile_root_path();
+    let env_script = staged.env_script_path();
+    let closure_paths = staged.closure_paths_path();
+    let profile_export = staged.profile_export_path();
     run_nix_print_dev_env(root, snapshot, &staging_profile, &env_script)?;
     let profile_target = resolve_profile_target(&staging_profile)?;
     write_closure_paths(root, &profile_target, &closure_paths)?;
     export_profile_target(root, &profile_target, &profile_export)?;
-    let digests = CACHE_ARTIFACTS
-        .iter()
-        .map(|artifact| hash_staged_file(&staging.join(artifact.file), artifact.description))
-        .collect::<Result<Vec<_>, _>>()?;
-    write_metadata(
-        &staging.join(METADATA_FILE),
-        watch_files_fingerprint,
-        &profile_target,
-        &digests,
-    )?;
+    staged.write_metadata(watch_files_fingerprint, &profile_target)?;
     Ok(profile_target)
-}
-
-fn hash_staged_file(path: &Path, description: &str) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| {
-        format!(
-            "failed to hash staged {description} '{}': {error}",
-            path.display()
-        )
-    })?;
-    Ok(sha256_hex(&bytes))
 }
 
 fn run_nix_print_dev_env(
@@ -745,42 +674,6 @@ fn clear_existing_gc_root(gc_root: &Path) -> Result<(), String> {
         format!(
             "failed to clear existing moat devshell GC root '{}': {error}",
             gc_root.display()
-        )
-    })
-}
-
-fn publish_cache(
-    root: &Path,
-    moat_dir: &Path,
-    staging: &Path,
-    profile_target: &Path,
-) -> Result<(), String> {
-    let metadata = moat_dir.join(METADATA_FILE);
-    match fs::remove_file(&metadata) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "failed to publish cache: could not invalidate old metadata '{}': {error}",
-                metadata.display()
-            ));
-        }
-    }
-
-    for artifact in &CACHE_ARTIFACTS {
-        publish_file(staging, moat_dir, artifact.file)?;
-    }
-    register_gc_root(root, &moat_dir.join(PROFILE_ROOT_FILE), profile_target)?;
-    publish_file(staging, moat_dir, METADATA_FILE)
-}
-
-fn publish_file(staging: &Path, moat_dir: &Path, file: &str) -> Result<(), String> {
-    let destination = moat_dir.join(file);
-    fs::rename(staging.join(file), &destination).map_err(|error| {
-        format!(
-            "failed to publish cache file '{}' to '{}': {error}",
-            file,
-            destination.display()
         )
     })
 }
