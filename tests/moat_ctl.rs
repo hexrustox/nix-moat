@@ -16,8 +16,11 @@ const IMAGE_REF: &str = "nix-moat:test-image";
 const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
 const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
 const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-hash";
+const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 const EMPTY_WATCH_FILES_HASH: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const EMPTY_OPTIONS_FINGERPRINT: &str =
+    "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119";
 
 struct Workspace {
     root: PathBuf,
@@ -102,6 +105,14 @@ impl Workspace {
         command
     }
 
+    fn command_with_podman_create_options(&self, cwd: &Path, options: &[&str]) -> Command {
+        let mut command = self.command(cwd);
+        for option in options {
+            command.arg("--podman-create-option").arg(option);
+        }
+        command
+    }
+
     fn clear_logs(&self) {
         fs::write(&self.podman_log, "").expect("podman log should be truncatable");
         fs::write(&self.nix_store_log, "").expect("nix-store log should be truncatable");
@@ -122,29 +133,54 @@ impl Workspace {
         fs::write(container.join("running"), value).expect("fake running state should be writable");
     }
 
-    fn set_container_label(&self, name: &str, value: &str) {
+    fn set_container_label_for(&self, name: &str, label: &str, value: &str) {
         let container = self.state_dir.join(name);
         fs::create_dir_all(&container).expect("fake container directory should be creatable");
         fs::write(
-            container.join(format!("label.{WATCH_FILES_LABEL}")),
+            container.join(format!("label.{label}")),
             format!("{value}\n"),
         )
         .expect("fake label state should be writable");
     }
 
+    fn set_container_label(&self, name: &str, value: &str) {
+        self.set_container_label_for(name, WATCH_FILES_LABEL, value);
+    }
+
+    fn set_options_fingerprint(&self, name: &str, value: &str) {
+        self.set_container_label_for(name, OPTIONS_FINGERPRINT_LABEL, value);
+    }
+
     fn set_current_container(&self, name: &str, running: bool, watch_hash: &str) {
         self.set_container_running(name, running);
         self.set_container_label(name, watch_hash);
+        self.set_options_fingerprint(name, EMPTY_OPTIONS_FINGERPRINT);
+    }
+
+    fn set_running_with_labels(
+        &self,
+        name: &str,
+        running: bool,
+        watch_hash: &str,
+        options_fingerprint: &str,
+    ) {
+        self.set_container_running(name, running);
+        self.set_container_label(name, watch_hash);
+        self.set_options_fingerprint(name, options_fingerprint);
     }
 
     fn container_label(&self, name: &str) -> Option<String> {
-        fs::read_to_string(
-            self.state_dir
-                .join(name)
-                .join(format!("label.{WATCH_FILES_LABEL}")),
-        )
-        .ok()
-        .map(|value| value.trim().to_owned())
+        self.container_label_for(name, WATCH_FILES_LABEL)
+    }
+
+    fn container_options_fingerprint(&self, name: &str) -> Option<String> {
+        self.container_label_for(name, OPTIONS_FINGERPRINT_LABEL)
+    }
+
+    fn container_label_for(&self, name: &str, label: &str) -> Option<String> {
+        fs::read_to_string(self.state_dir.join(name).join(format!("label.{label}")))
+            .ok()
+            .map(|value| value.trim().to_owned())
     }
 
     fn container_running(&self, name: &str) -> bool {
@@ -250,6 +286,14 @@ case "$subcommand" in
           printf '<no value>\n'
         fi
         ;;
+      '{{index .Config.Labels "nix-moat.options-fingerprint"}}')
+        label_file="$FAKE_PODMAN_STATE/$name/label.nix-moat.options-fingerprint"
+        if [ -f "$label_file" ]; then
+          cat "$label_file"
+        else
+          printf '<no value>\n'
+        fi
+        ;;
       *)
         fail "unexpected inspect format: $format"
         ;;
@@ -268,14 +312,10 @@ case "$subcommand" in
       fail "fake podman create failure"
     fi
     name=""
-    label=""
     previous=""
     for arg in "$@"; do
       if [ "$previous" = "--name" ]; then
         name=$arg
-      fi
-      if [ "$previous" = "--label" ]; then
-        label=$arg
       fi
       previous=$arg
     done
@@ -287,11 +327,15 @@ case "$subcommand" in
     fi
     mkdir -p "$FAKE_PODMAN_STATE/$name"
     printf 'false\n' > "$FAKE_PODMAN_STATE/$name/running"
-    if [ -n "$label" ]; then
-      label_key=${label%%=*}
-      label_value=${label#*=}
-      printf '%s\n' "$label_value" > "$FAKE_PODMAN_STATE/$name/label.$label_key"
-    fi
+    previous=""
+    for arg in "$@"; do
+      if [ "$previous" = "--label" ]; then
+        label_key=${arg%%=*}
+        label_value=${arg#*=}
+        printf '%s\n' "$label_value" > "$FAKE_PODMAN_STATE/$name/label.$label_key"
+      fi
+      previous=$arg
+    done
     ;;
   start)
     if [ "${FAKE_PODMAN_FAIL_START:-0}" = "1" ]; then
@@ -455,6 +499,22 @@ fn expected_watch_hash(entries: &[(&str, Option<&str>)]) -> String {
     sha256_hex(&data)
 }
 
+fn expected_options_fingerprint(options: &[&str]) -> String {
+    let mut data = Vec::new();
+    let count = u32::try_from(options.len()).expect("test option count should fit in u32");
+    data.extend_from_slice(&count.to_le_bytes());
+    for option in options {
+        let option_bytes = option.as_bytes();
+        data.extend_from_slice(
+            &u32::try_from(option_bytes.len())
+                .expect("test option should fit in u32")
+                .to_le_bytes(),
+        );
+        data.extend_from_slice(option_bytes);
+    }
+    sha256_hex(&data)
+}
+
 fn project_id(project: &Path) -> String {
     let digest = sha256_hex(project.as_os_str().as_bytes());
     digest[..12].to_owned()
@@ -471,11 +531,18 @@ fn expected_stdout(project: &Path, container: &str) -> String {
     )
 }
 
-fn expected_create_call(project: &Path, container: &str, watch_hash: &str) -> Vec<String> {
+fn expected_create_call(
+    project: &Path,
+    container: &str,
+    watch_hash: &str,
+    options: &[&str],
+    options_fingerprint: &str,
+) -> Vec<String> {
     let root = project.to_str().expect("test project path should be UTF-8");
     let volume = format!("{root}:{root}:rw");
-    let label = format!("{WATCH_FILES_LABEL}={watch_hash}");
-    string_args(&[
+    let watch_label = format!("{WATCH_FILES_LABEL}={watch_hash}");
+    let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
+    let mut args = string_args(&[
         "create",
         "--name",
         container,
@@ -484,15 +551,23 @@ fn expected_create_call(project: &Path, container: &str, watch_hash: &str) -> Ve
         root,
         "--volume",
         &volume,
+    ]);
+    args.extend(options.iter().map(|option| (*option).to_owned()));
+    args.extend(string_args(&[
         "--label",
-        &label,
+        &watch_label,
+        "--label",
+        &options_label,
+    ]));
+    args.extend(string_args(&[
         IMAGE_REF,
         "/bin/nix",
         "develop",
         ".#moat",
         "--command",
         "moat-server",
-    ])
+    ]));
+    args
 }
 
 #[test]
@@ -529,7 +604,13 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, EMPTY_WATCH_FILES_HASH),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_HASH,
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT
+            ),
             string_args(&["start", &container]),
         ],
         "fresh entry must check existence, load the image, create the container with managed flags and label, then start it"
@@ -542,6 +623,11 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         workspace.container_label(&container),
         Some(EMPTY_WATCH_FILES_HASH.to_owned()),
         "fresh entry with empty watchFiles must store the deterministic empty watch-files hash"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
+        "fresh entry with empty podmanCreateOptions must store the deterministic empty options fingerprint"
     );
     assert!(
         !project.join(".nix-moat").exists(),
@@ -825,6 +911,12 @@ fn existing_running_container_is_left_untouched() {
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
         ],
         "reuse must check existence, running state, and watch-files label, leaving the running container untouched"
     );
@@ -875,6 +967,12 @@ fn existing_stopped_container_is_started_without_image_work() {
                 "inspect",
                 "--format",
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["start", &container]),
@@ -930,6 +1028,12 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
         ],
         "reordered or duplicated watch files must not stop, remove, or recreate the matching container"
     );
@@ -941,6 +1045,7 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
+    workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
 
     let output = workspace
         .command(&project)
@@ -967,10 +1072,22 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, EMPTY_WATCH_FILES_HASH),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_HASH,
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT
+            ),
             string_args(&["start", &container]),
         ],
         "missing label must stop the running container, remove it, recreate it with the label, and start it"
@@ -983,6 +1100,11 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
         workspace.container_label(&container),
         Some(EMPTY_WATCH_FILES_HASH.to_owned()),
         "recreated container must carry the current watch-files hash"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
+        "recreated container must carry the current options fingerprint"
     );
     assert!(
         !project.join(".nix-moat").exists(),
@@ -1024,9 +1146,21 @@ fn existing_stopped_container_with_mismatching_watch_label_is_recreated_without_
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &expected),
+            expected_create_call(
+                &project,
+                &container,
+                &expected,
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT
+            ),
             string_args(&["start", &container]),
         ],
         "stale stopped container must be removed without stop, then recreated and started"
@@ -1077,10 +1211,22 @@ fn changed_watch_file_content_recreates_running_container() {
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &expected),
+            expected_create_call(
+                &project,
+                &container,
+                &expected,
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT
+            ),
             string_args(&["start", &container]),
         ],
         "changed watch file content must stop, remove, recreate, and start the running container"
@@ -1123,6 +1269,12 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
                 "inspect",
                 "--format",
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
@@ -1171,6 +1323,12 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
                 "inspect",
                 "--format",
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
@@ -1657,6 +1815,12 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
                 "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
             string_args(&["start", &container]),
         ],
         "existing container start failure must not load or create the container"
@@ -1664,6 +1828,270 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
     assert!(
         !workspace.container_running(&container),
         "container whose start failed must remain stopped"
+    );
+}
+
+#[test]
+fn forbidden_podman_create_options_fail_before_invoking_tools() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let forbidden = [
+        "--name",
+        "--name=other-container",
+        "--rm",
+        "--rm=true",
+        "--replace",
+        "--replace=true",
+    ];
+
+    for option in forbidden {
+        let output = workspace
+            .command_with_podman_create_options(&project, &[option])
+            .output()
+            .expect("moat-ctl should run");
+
+        assert_failure(
+            &output,
+            &format!("forbidden podman create option {option:?} should be rejected"),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(option) && stderr.contains("podman"),
+            "forbidden option error should name the rejected token and Podman options; actual: {stderr:?}"
+        );
+    }
+
+    assert!(
+        workspace.podman_calls().is_empty(),
+        "forbidden podman create options must fail before invoking podman; actual: {:?}",
+        workspace.podman_calls()
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "forbidden podman create options must fail before invoking nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
+fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_and_labels() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let options = [
+        "--env",
+        "MESSAGE=hello world",
+        "--device=/dev/null",
+        "--add-host",
+        "example.test:127.0.0.1",
+    ];
+    let expected_fingerprint = expected_options_fingerprint(&options);
+
+    let output = workspace
+        .command_with_podman_create_options(&project, &options)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(&output, "allowed podman create options should be forwarded");
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_HASH,
+                &options,
+                &expected_fingerprint,
+            ),
+            string_args(&["start", &container]),
+        ],
+        "consumer options must stay verbatim and ordered after base flags and before managed labels and image"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(expected_fingerprint),
+        "container must store the length-prefixed options fingerprint label"
+    );
+}
+
+#[test]
+fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_container() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let first_options = ["--env", "A=1", "--env", "B=2"];
+    let second_options = ["--env", "B=2", "--env", "A=1"];
+    let first_fingerprint = expected_options_fingerprint(&first_options);
+    let second_fingerprint = expected_options_fingerprint(&second_options);
+    assert_ne!(
+        first_fingerprint, second_fingerprint,
+        "reordering options must change the expected fingerprint"
+    );
+
+    let first_output = workspace
+        .command_with_podman_create_options(&project, &first_options)
+        .output()
+        .expect("moat-ctl should run");
+    assert_success(&first_output, "initial options creation should succeed");
+    workspace.clear_logs();
+
+    let second_output = workspace
+        .command_with_podman_create_options(&project, &second_options)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &second_output,
+        "reordered podman create options should recreate the container",
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
+            string_args(&["stop", &container]),
+            string_args(&["rm", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_HASH,
+                &second_options,
+                &second_fingerprint,
+            ),
+            string_args(&["start", &container]),
+        ],
+        "reordered options must stop, remove, recreate in new order, and start the running container"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(second_fingerprint),
+        "recreated container must carry the reordered options fingerprint"
+    );
+}
+
+#[test]
+fn existing_running_container_with_missing_options_label_is_recreated() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_container_running(&container, true);
+    workspace.set_container_label(&container, EMPTY_WATCH_FILES_HASH);
+
+    let output = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "missing options-fingerprint label should trigger recreation",
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
+            string_args(&["stop", &container]),
+            string_args(&["rm", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_HASH,
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT,
+            ),
+            string_args(&["start", &container]),
+        ],
+        "missing options label must stop, remove, recreate with the label, and start the container"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
+        "recreated container must carry the current options fingerprint"
+    );
+}
+
+#[test]
+fn existing_running_container_with_mismatching_options_label_is_recreated() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let options = ["--env", "MODE=selinux"];
+    let expected_fingerprint = expected_options_fingerprint(&options);
+    workspace.set_running_with_labels(&container, true, EMPTY_WATCH_FILES_HASH, &"0".repeat(64));
+
+    let output = workspace
+        .command_with_podman_create_options(&project, &options)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "mismatching options-fingerprint label should trigger recreation",
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.watch-files-hash\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
+            string_args(&["stop", &container]),
+            string_args(&["rm", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_HASH,
+                &options,
+                &expected_fingerprint,
+            ),
+            string_args(&["start", &container]),
+        ],
+        "mismatching options label must recreate the running container with new options"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(expected_fingerprint),
+        "recreated container must carry the current options fingerprint"
     );
 }
 

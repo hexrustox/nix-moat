@@ -114,6 +114,7 @@ in
       hostShellHook ? "",
       moatShellHook ? "",
       watchFiles ? [ ],
+      podmanCreateOptions ? [ ],
     }:
     let
       packages = mkPackages pkgs;
@@ -126,12 +127,15 @@ in
       watchFileArgs = pkgs.lib.concatMapStrings (
         watchFile: " --watch-file ${pkgs.lib.escapeShellArg watchFile}"
       ) watchFiles;
+      podmanCreateOptionArgs = pkgs.lib.concatMapStrings (
+        option: " --podman-create-option ${pkgs.lib.escapeShellArg option}"
+      ) podmanCreateOptions;
 
       managedHostShellHook = ''
         if ! __nix_moat_ctl_assignments="$(moat-ctl \
           --image-ref ${imageRefArg} \
           --image-path ${imagePathArg} \
-          --image-drv ${imageDrvArg}${watchFileArgs}
+          --image-drv ${imageDrvArg}${watchFileArgs}${podmanCreateOptionArgs}
         )"; then
           exit 1
         fi

@@ -12,13 +12,16 @@ const IMAGE_REF_FLAG: &str = "--image-ref";
 const IMAGE_PATH_FLAG: &str = "--image-path";
 const IMAGE_DRV_FLAG: &str = "--image-drv";
 const WATCH_FILE_FLAG: &str = "--watch-file";
+const PODMAN_CREATE_OPTION_FLAG: &str = "--podman-create-option";
 const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-hash";
+const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 
 struct Config {
     reference: OsString,
     store_path: PathBuf,
     derivation: OsString,
     watch_files: Vec<OsString>,
+    podman_create_options: Vec<OsString>,
 }
 
 impl Config {
@@ -39,10 +42,18 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let config = parse_args()?;
+    validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let watch_files_hash = watch_files_fingerprint(&root, &config.watch_files)?;
+    let options_fingerprint = options_fingerprint(&config.podman_create_options)?;
     let container = container_name(&root);
-    ensure_container(&config, &root, &container, &watch_files_hash)?;
+    ensure_container(
+        &config,
+        &root,
+        &container,
+        &watch_files_hash,
+        &options_fingerprint,
+    )?;
     print_assignments(&root, &container)
 }
 
@@ -52,6 +63,7 @@ fn parse_args() -> Result<Config, String> {
     let mut image_path: Option<OsString> = None;
     let mut image_drv: Option<OsString> = None;
     let mut watch_files = Vec::new();
+    let mut podman_create_options = Vec::new();
 
     while let Some(argument) = arguments.next() {
         let flag = argument
@@ -59,6 +71,10 @@ fn parse_args() -> Result<Config, String> {
             .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
         if flag == WATCH_FILE_FLAG {
             watch_files.push(next_value(&mut arguments, flag)?);
+            continue;
+        }
+        if flag == PODMAN_CREATE_OPTION_FLAG {
+            podman_create_options.push(next_value(&mut arguments, flag)?);
             continue;
         }
         let slot = match flag {
@@ -85,6 +101,7 @@ fn parse_args() -> Result<Config, String> {
         store_path: PathBuf::from(image_path),
         derivation: image_drv,
         watch_files,
+        podman_create_options,
     })
 }
 
@@ -95,6 +112,37 @@ where
     arguments
         .next()
         .ok_or_else(|| format!("argument '{flag}' requires a value"))
+}
+
+fn validate_podman_create_options(options: &[OsString]) -> Result<(), String> {
+    for option in options {
+        let bytes = option.as_os_str().as_bytes();
+        for forbidden in ["--name", "--rm", "--replace"] {
+            let forbidden_bytes = forbidden.as_bytes();
+            if bytes == forbidden_bytes
+                || bytes
+                    .strip_prefix(forbidden_bytes)
+                    .is_some_and(|rest| rest.starts_with(b"="))
+            {
+                return Err(format!(
+                    "podman create option '{}' is not allowed because nix-moat manages container identity and persistence",
+                    option.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn options_fingerprint(options: &[OsString]) -> Result<String, String> {
+    let mut fingerprinted = Vec::new();
+    let count = u32::try_from(options.len())
+        .map_err(|_| "too many podman create options to fingerprint".to_owned())?;
+    fingerprinted.extend_from_slice(&count.to_le_bytes());
+    for option in options {
+        append_length_prefixed(&mut fingerprinted, option.as_bytes())?;
+    }
+    Ok(sha256_hex(&fingerprinted))
 }
 
 fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<String, String> {
@@ -176,8 +224,8 @@ fn read_watch_file(root: &Path, configured: &OsStr) -> Result<Option<Vec<u8>>, S
 }
 
 fn append_length_prefixed(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
-    let length = u32::try_from(bytes.len())
-        .map_err(|_| "watch path or content is too large to fingerprint".to_owned())?;
+    let length =
+        u32::try_from(bytes.len()).map_err(|_| "fingerprint entry is too large".to_owned())?;
     buffer.extend_from_slice(&length.to_le_bytes());
     buffer.extend_from_slice(bytes);
     Ok(())
@@ -242,6 +290,7 @@ fn ensure_container(
     root: &Path,
     container: &str,
     watch_files_hash: &str,
+    options_fingerprint: &str,
 ) -> Result<(), String> {
     let exists = podman(&[
         OsStr::new("container"),
@@ -249,7 +298,13 @@ fn ensure_container(
         OsStr::new(container),
     ])?;
     if exists.status.success() {
-        return ensure_existing_container(config, root, container, watch_files_hash);
+        return ensure_existing_container(
+            config,
+            root,
+            container,
+            watch_files_hash,
+            options_fingerprint,
+        );
     }
     if exists.status.code() != Some(1) {
         return Err(format!(
@@ -258,7 +313,13 @@ fn ensure_container(
         ));
     }
 
-    create_container(config, root, container, watch_files_hash)
+    create_container(
+        config,
+        root,
+        container,
+        watch_files_hash,
+        options_fingerprint,
+    )
 }
 
 fn ensure_existing_container(
@@ -266,15 +327,24 @@ fn ensure_existing_container(
     root: &Path,
     container: &str,
     watch_files_hash: &str,
+    options_fingerprint: &str,
 ) -> Result<(), String> {
     let running = inspect_running(container)?;
-    let current_hash = inspect_label(container, WATCH_FILES_LABEL)?;
-    if current_hash != watch_files_hash {
+    let current_watch_hash = inspect_label(container, WATCH_FILES_LABEL)?;
+    let current_options_fingerprint = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
+    if current_watch_hash != watch_files_hash || current_options_fingerprint != options_fingerprint
+    {
         if running {
             stop_container(container)?;
         }
         remove_container(container)?;
-        return create_container(config, root, container, watch_files_hash);
+        return create_container(
+            config,
+            root,
+            container,
+            watch_files_hash,
+            options_fingerprint,
+        );
     }
 
     if running {
@@ -345,13 +415,15 @@ fn create_container(
     root: &Path,
     container: &str,
     watch_files_hash: &str,
+    options_fingerprint: &str,
 ) -> Result<(), String> {
     realize_image(config)?;
     load_image(config)?;
 
     let volume = format!("{}:{}:rw", root.display(), root.display());
-    let label = format!("{WATCH_FILES_LABEL}={watch_files_hash}");
-    let create = podman(&[
+    let watch_label = format!("{WATCH_FILES_LABEL}={watch_files_hash}");
+    let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
+    let mut arguments = vec![
         OsStr::new("create"),
         OsStr::new("--name"),
         OsStr::new(container),
@@ -360,15 +432,21 @@ fn create_container(
         root.as_os_str(),
         OsStr::new("--volume"),
         OsStr::new(&volume),
+    ];
+    arguments.extend(config.podman_create_options.iter().map(OsString::as_os_str));
+    arguments.extend([
         OsStr::new("--label"),
-        OsStr::new(&label),
+        OsStr::new(&watch_label),
+        OsStr::new("--label"),
+        OsStr::new(&options_label),
         config.reference.as_os_str(),
         OsStr::new("/bin/nix"),
         OsStr::new("develop"),
         OsStr::new(".#moat"),
         OsStr::new("--command"),
         OsStr::new("moat-server"),
-    ])?;
+    ]);
+    let create = podman(&arguments)?;
     if !create.status.success() {
         return Err(command_failure(
             &format!(
