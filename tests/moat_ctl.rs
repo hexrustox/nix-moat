@@ -2685,47 +2685,83 @@ fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
         cases.push(("missing field", OsString::from(value.to_string()), field));
     }
 
-    for (label, field, invalid_value) in [
-        ("wrong imageRef type", "imageRef", serde_json::json!(1)),
-        ("wrong imagePath type", "imagePath", serde_json::json!(true)),
-        ("wrong imageDrv type", "imageDrv", serde_json::json!(null)),
+    for (label, field, invalid_value, expected_detail) in [
+        (
+            "wrong imageRef type",
+            "imageRef",
+            serde_json::json!(1),
+            "expected a string",
+        ),
+        (
+            "wrong imagePath type",
+            "imagePath",
+            serde_json::json!(true),
+            "expected a string",
+        ),
+        (
+            "wrong imageDrv type",
+            "imageDrv",
+            serde_json::json!(null),
+            "expected a string",
+        ),
         (
             "non-array watchFiles",
             "watchFiles",
             serde_json::json!("flake.lock"),
+            "expected a sequence",
         ),
         (
             "wrong watchFiles entry type",
             "watchFiles",
             serde_json::json!([1]),
+            "expected a string",
         ),
         (
             "non-array podmanCreateOptions",
             "podmanCreateOptions",
             serde_json::json!("--rm"),
+            "expected a sequence",
         ),
         (
             "wrong podmanCreateOptions entry type",
             "podmanCreateOptions",
             serde_json::json!([true]),
+            "expected a string",
         ),
-        ("empty imageRef", "imageRef", serde_json::json!("")),
-        ("empty imagePath", "imagePath", serde_json::json!("")),
-        ("empty imageDrv", "imageDrv", serde_json::json!("")),
+        (
+            "empty imageRef",
+            "imageRef",
+            serde_json::json!(""),
+            "imageRef",
+        ),
+        (
+            "empty imagePath",
+            "imagePath",
+            serde_json::json!(""),
+            "imagePath",
+        ),
+        (
+            "empty imageDrv",
+            "imageDrv",
+            serde_json::json!(""),
+            "imageDrv",
+        ),
         (
             "empty watchFiles entry",
             "watchFiles",
             serde_json::json!([""]),
+            "watchFiles",
         ),
         (
             "empty podmanCreateOptions entry",
             "podmanCreateOptions",
             serde_json::json!([""]),
+            "podmanCreateOptions",
         ),
     ] {
         let mut value = base_ctl_config_value();
         value[field] = invalid_value;
-        cases.push((label, OsString::from(value.to_string()), field));
+        cases.push((label, OsString::from(value.to_string()), expected_detail));
     }
 
     cases

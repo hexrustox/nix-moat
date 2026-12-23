@@ -1,16 +1,13 @@
 //! Shared strict JSON configuration for `moat-launcher`.
 
-use std::fmt;
-
-use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// Environment variable carrying the moat launcher configuration.
 pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
 
 /// Validated launcher configuration shared by `moat-ctl` and `moat-launcher`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "RawLauncherConfig")]
 pub struct LauncherConfig {
     watch_files_fingerprint: String,
     watch_files: Vec<String>,
@@ -76,68 +73,37 @@ impl LauncherConfig {
     }
 }
 
-impl<'de> Deserialize<'de> for LauncherConfig {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "camelCase")]
-        enum Field {
-            WatchFilesFingerprint,
-            WatchFiles,
-        }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawLauncherConfig {
+    watch_files_fingerprint: String,
+    watch_files: Vec<String>,
+}
 
-        struct LauncherConfigVisitor;
+impl TryFrom<RawLauncherConfig> for LauncherConfig {
+    type Error = String;
 
-        impl<'de> Visitor<'de> for LauncherConfigVisitor {
-            type Value = LauncherConfig;
+    fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
+        Self::new(raw.watch_files_fingerprint, raw.watch_files)
+    }
+}
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter
-                    .write_str("a JSON object with watchFilesFingerprint and watchFiles fields")
-            }
+#[cfg(test)]
+mod tests {
+    use super::LauncherConfig;
 
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: de::MapAccess<'de>,
-            {
-                let mut watch_files_fingerprint: Option<String> = None;
-                let mut watch_files: Option<Vec<String>> = None;
-                while let Some(field) = map.next_key::<Field>()? {
-                    match field {
-                        Field::WatchFilesFingerprint => {
-                            if watch_files_fingerprint.is_some() {
-                                return Err(de::Error::duplicate_field("watchFilesFingerprint"));
-                            }
-                            let value = map.next_value::<String>().map_err(|error| {
-                                de::Error::custom(format!(
-                                    "watchFilesFingerprint must be a string: {error}"
-                                ))
-                            })?;
-                            watch_files_fingerprint = Some(value);
-                        }
-                        Field::WatchFiles => {
-                            if watch_files.is_some() {
-                                return Err(de::Error::duplicate_field("watchFiles"));
-                            }
-                            let value = map.next_value::<Vec<String>>().map_err(|error| {
-                                de::Error::custom(format!(
-                                    "watchFiles must be an array of strings: {error}"
-                                ))
-                            })?;
-                            watch_files = Some(value);
-                        }
-                    }
-                }
-                let watch_files_fingerprint = watch_files_fingerprint
-                    .ok_or_else(|| de::Error::missing_field("watchFilesFingerprint"))?;
-                let watch_files =
-                    watch_files.ok_or_else(|| de::Error::missing_field("watchFiles"))?;
-                LauncherConfig::new(watch_files_fingerprint, watch_files).map_err(de::Error::custom)
-            }
-        }
+    #[test]
+    fn launcher_config_round_trips_through_json() {
+        let config = LauncherConfig::new("fingerprint".to_owned(), vec!["flake.lock".to_owned()])
+            .expect("test configuration should be valid");
 
-        deserializer.deserialize_map(LauncherConfigVisitor)
+        let json = config
+            .to_json()
+            .expect("test configuration should serialize");
+
+        assert_eq!(
+            LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
+            config
+        );
     }
 }

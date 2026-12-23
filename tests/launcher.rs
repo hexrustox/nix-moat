@@ -694,21 +694,21 @@ fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
         (
             "wrong fingerprint type",
             OsString::from(r#"{"watchFilesFingerprint":1,"watchFiles":[]}"#),
-            "watchFilesFingerprint",
+            "expected a string",
         ),
         (
             "non-array watch files",
             OsString::from(format!(
                 r#"{{"watchFilesFingerprint":"{fp}","watchFiles":"a.lock"}}"#
             )),
-            "watchFiles",
+            "expected a sequence",
         ),
         (
             "wrong watch file entry type",
             OsString::from(format!(
                 r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[1]}}"#
             )),
-            "watchFiles",
+            "expected a string",
         ),
         (
             "empty fingerprint",
