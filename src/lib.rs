@@ -95,3 +95,4 @@ pub fn command_failure(context: &str, output: &Output) -> String {
 }
 
 pub mod protocol;
+pub mod watch_files;
