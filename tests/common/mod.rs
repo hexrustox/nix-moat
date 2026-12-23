@@ -30,6 +30,20 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+pub(crate) fn launcher_config_json(fingerprint: &str, watch_files: &[&str]) -> String {
+    let fingerprint = serde_json::to_string(fingerprint)
+        .expect("test fingerprint should serialize to a JSON string");
+    let watch_files = watch_files
+        .iter()
+        .map(|watch_file| {
+            serde_json::to_string(watch_file)
+                .expect("test watch file should serialize to a JSON string")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}]}}")
+}
+
 pub(crate) fn expected_watch_files_fingerprint(entries: &[(&str, Option<&str>)]) -> String {
     let mut data = Vec::new();
     for (path, content) in entries {

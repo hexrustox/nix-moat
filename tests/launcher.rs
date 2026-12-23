@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::expected_watch_files_fingerprint;
+use common::{expected_watch_files_fingerprint, launcher_config_json};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
@@ -620,20 +620,6 @@ fn parse_calls(bytes: &[u8]) -> Vec<Vec<String>> {
 
 fn string_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
-}
-
-fn launcher_config_json(fingerprint: &str, watch_files: &[&str]) -> String {
-    let fingerprint = serde_json::to_string(fingerprint)
-        .expect("test fingerprint should serialize to a JSON string");
-    let watch_files = watch_files
-        .iter()
-        .map(|watch_file| {
-            serde_json::to_string(watch_file)
-                .expect("test watch file should serialize to a JSON string")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}]}}")
 }
 
 type InvalidLauncherConfigCase = (&'static str, OsString, &'static str);

@@ -63,13 +63,13 @@ fn run() -> Result<(), String> {
         watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
-    let launcher_config = launcher_config(&config.watch_files, &fingerprints.watch_files)?;
+    let launcher_config = build_launcher_config(&config.watch_files, &fingerprints.watch_files)?;
     let container = container_name(&root);
     ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
     print_assignments(&root, &container)
 }
 
-fn launcher_config(
+fn build_launcher_config(
     watch_files: &[OsString],
     watch_files_fingerprint: &str,
 ) -> Result<LauncherConfig, String> {

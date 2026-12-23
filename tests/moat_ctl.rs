@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::{expected_watch_files_fingerprint, sha256_hex};
+use common::{expected_watch_files_fingerprint, launcher_config_json, sha256_hex};
 
 const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 const IMAGE_REF: &str = "nix-moat:test-image";
@@ -522,20 +522,6 @@ fn expected_stdout(project: &Path, container: &str) -> String {
     )
 }
 
-fn expected_launcher_config_json(fingerprint: &str, watch_files: &[&str]) -> String {
-    let fingerprint = serde_json::to_string(fingerprint)
-        .expect("test fingerprint should serialize to a JSON string");
-    let watch_files = watch_files
-        .iter()
-        .map(|watch_file| {
-            serde_json::to_string(watch_file)
-                .expect("test watch file should serialize to a JSON string")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}]}}")
-}
-
 fn expected_create_call(
     project: &Path,
     container: &str,
@@ -567,7 +553,7 @@ fn expected_create_call_with_watch_files(
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
     let launcher_config = format!(
         "NIX_MOAT_LAUNCHER_CONFIG={}",
-        expected_launcher_config_json(watch_files_fingerprint, watch_files)
+        launcher_config_json(watch_files_fingerprint, watch_files)
     );
     let mut args = string_args(&[
         "create",
@@ -653,10 +639,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
     );
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(expected_launcher_config_json(
-            EMPTY_WATCH_FILES_FINGERPRINT,
-            &[]
-        )),
+        Some(launcher_config_json(EMPTY_WATCH_FILES_FINGERPRINT, &[])),
         "fresh entry must store the launcher configuration in container environment configuration"
     );
     assert!(
@@ -692,7 +675,7 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
         create[launcher_index + 1..].is_empty(),
         "launcher command must have no arguments; actual create args: {create:?}"
     );
-    let config = expected_launcher_config_json(&fingerprint, &["flake.lock"]);
+    let config = launcher_config_json(&fingerprint, &["flake.lock"]);
     assert!(
         create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={config}")),
         "create must pass the current computed watch-files fingerprint and watch files in launcher configuration; actual create args: {create:?}"
@@ -745,7 +728,7 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         create[launcher_index + 1..].is_empty(),
         "launcher command must have no arguments; actual create args: {create:?}"
     );
-    let expected_config = expected_launcher_config_json(&expected, &["b.lock", "a.lock", "a.lock"]);
+    let expected_config = launcher_config_json(&expected, &["b.lock", "a.lock", "a.lock"]);
     assert!(
         create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
         "launcher configuration must receive the authoritative fingerprint and every configured watch file in configured order; actual: {create:?}"
@@ -794,14 +777,7 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
         &output,
         "JSON-special watch file paths should serialize safely into launcher configuration",
     );
-    let expected_config = expected_launcher_config_json(&expected_fingerprint, &watch_files);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&expected_config).expect("expected config should be valid JSON");
-    assert_eq!(
-        parsed["watchFiles"],
-        serde_json::json!(watch_files),
-        "test expectation should preserve special characters"
-    );
+    let expected_config = launcher_config_json(&expected_fingerprint, &watch_files);
     assert!(
         workspace
             .podman_calls()
