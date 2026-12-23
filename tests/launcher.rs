@@ -4,8 +4,10 @@
 //! `nix-store`, and `moat-server` executables recording every invocation.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -32,6 +34,10 @@ struct Workspace {
     nix_store_log: PathBuf,
     server_log: PathBuf,
     hook_log: PathBuf,
+    nix_env_log: PathBuf,
+    nix_store_env_log: PathBuf,
+    bash_env_log: PathBuf,
+    server_env_log: PathBuf,
 }
 
 impl Workspace {
@@ -64,12 +70,20 @@ impl Workspace {
                     let nix_store_log = root.join("nix-store.log");
                     let server_log = root.join("server.log");
                     let hook_log = root.join("hook.log");
+                    let nix_env_log = root.join("nix-env.log");
+                    let nix_store_env_log = root.join("nix-store-env.log");
+                    let bash_env_log = root.join("bash-env.log");
+                    let server_env_log = root.join("server-env.log");
                     for path in [
                         &nix_log,
                         &nix_cwd_log,
                         &nix_store_log,
                         &server_log,
                         &hook_log,
+                        &nix_env_log,
+                        &nix_store_env_log,
+                        &bash_env_log,
+                        &server_env_log,
                     ] {
                         fs::write(path, "").expect("test log should be creatable");
                     }
@@ -94,6 +108,10 @@ impl Workspace {
                         nix_store_log,
                         server_log,
                         hook_log,
+                        nix_env_log,
+                        nix_store_env_log,
+                        bash_env_log,
+                        server_env_log,
                     };
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -117,7 +135,12 @@ impl Workspace {
             .env("FAKE_SERVER_BIN", &self.server_bin)
             .env("FAKE_SNAPSHOT_ROOT", &self.snapshot_root)
             .env("FAKE_PROFILE_TARGET", PROFILE_TARGET)
-            .env("FAKE_CLOSURE_PATH", CLOSURE_PATH);
+            .env("FAKE_CLOSURE_PATH", CLOSURE_PATH)
+            .env("FAKE_NIX_ENV_LOG", &self.nix_env_log)
+            .env("FAKE_NIX_STORE_ENV_LOG", &self.nix_store_env_log)
+            .env("FAKE_BASH_ENV_LOG", &self.bash_env_log)
+            .env("FAKE_SERVER_ENV_LOG", &self.server_env_log)
+            .env_remove("NIX_MOAT_LAUNCHER_CONFIG");
         let mut paths = vec![self.fake_bin.clone()];
         if let Some(path) = env::var_os("PATH") {
             paths.extend(env::split_paths(&path));
@@ -130,28 +153,23 @@ impl Workspace {
     }
 
     fn launcher(&self) -> Command {
-        let mut command = self.base_command();
-        command
-            .arg("--watch-files-fingerprint")
-            .arg(WATCH_FILES_FINGERPRINT);
-        command
+        self.launcher_with_watch_files(WATCH_FILES_FINGERPRINT, &[])
     }
 
-    fn launcher_without_fingerprint(&self) -> Command {
+    fn launcher_without_config(&self) -> Command {
         self.base_command()
     }
 
     fn launcher_with_fingerprint(&self, fingerprint: &str) -> Command {
-        let mut command = self.base_command();
-        command.arg("--watch-files-fingerprint").arg(fingerprint);
-        command
+        self.launcher_with_watch_files(fingerprint, &[])
     }
 
     fn launcher_with_watch_files(&self, fingerprint: &str, watch_files: &[&str]) -> Command {
-        let mut command = self.launcher_with_fingerprint(fingerprint);
-        for watch_file in watch_files {
-            command.arg("--watch-file").arg(watch_file);
-        }
+        let mut command = self.base_command();
+        command.env(
+            "NIX_MOAT_LAUNCHER_CONFIG",
+            launcher_config_json(fingerprint, watch_files),
+        );
         command
     }
 
@@ -212,9 +230,32 @@ impl Workspace {
             &self.nix_store_log,
             &self.server_log,
             &self.hook_log,
+            &self.nix_env_log,
+            &self.nix_store_env_log,
+            &self.bash_env_log,
+            &self.server_env_log,
         ] {
             fs::write(path, "")
                 .unwrap_or_else(|error| panic!("test log {path:?} should be truncatable: {error}"));
+        }
+    }
+
+    fn assert_children_did_not_inherit_launcher_config(&self, context: &str) {
+        for (process, path) in [
+            ("nix", &self.nix_env_log),
+            ("nix-store", &self.nix_store_env_log),
+            ("bash", &self.bash_env_log),
+            ("moat-server", &self.server_env_log),
+        ] {
+            let contents = fs::read_to_string(path).unwrap_or_else(|error| {
+                panic!("{context}: {process} env log should be readable: {error}")
+            });
+            for line in contents.lines() {
+                assert_eq!(
+                    line, "launcher-config=<unset>",
+                    "{context}: {process} must not inherit NIX_MOAT_LAUNCHER_CONFIG; actual log: {contents:?}"
+                );
+            }
         }
     }
 
@@ -307,6 +348,9 @@ fn write_script(directory: &Path, name: &str, body: &str, interpreter: &Path) {
 
 const FAKE_NIX_SCRIPT: &str = r#"
 set -u
+if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
+  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_ENV_LOG"
+fi
 printf 'CALL\n' >> "$FAKE_NIX_LOG"
 printf '%s\n' "$PWD" >> "$FAKE_NIX_CWD_LOG"
 for arg in "$@"; do
@@ -420,6 +464,9 @@ fi
 
 cat <<'ENV'
 unset shellHook
+if [ -n "${FAKE_BASH_ENV_LOG:-}" ]; then
+  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_BASH_ENV_LOG"
+fi
 PATH="$FAKE_SERVER_BIN:$PATH"
 export PATH
 FAKE_DEVSHELL_VARIABLE=from-devshell
@@ -436,6 +483,9 @@ ENV
 
 const FAKE_NIX_STORE_SCRIPT: &str = r#"
 set -u
+if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
+  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+fi
 printf 'CALL\n' >> "$FAKE_NIX_STORE_LOG"
 for arg in "$@"; do
   printf '%s\n' "$arg" >> "$FAKE_NIX_STORE_LOG"
@@ -530,6 +580,9 @@ esac
 
 const FAKE_MOAT_SERVER_SCRIPT: &str = r#"
 set -u
+if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
+  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
 if [ "${FAKE_SERVER_WAIT_FOR_INPUT:-0}" = "1" ]; then
   printf 'server-ready\n'
@@ -567,6 +620,139 @@ fn parse_calls(bytes: &[u8]) -> Vec<Vec<String>> {
 
 fn string_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+fn launcher_config_json(fingerprint: &str, watch_files: &[&str]) -> String {
+    let fingerprint = serde_json::to_string(fingerprint)
+        .expect("test fingerprint should serialize to a JSON string");
+    let watch_files = watch_files
+        .iter()
+        .map(|watch_file| {
+            serde_json::to_string(watch_file)
+                .expect("test watch file should serialize to a JSON string")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}]}}")
+}
+
+type InvalidLauncherConfigCase = (&'static str, OsString, &'static str);
+
+fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
+    let fp = WATCH_FILES_FINGERPRINT;
+    vec![
+        (
+            "malformed JSON",
+            OsString::from("{"),
+            "NIX_MOAT_LAUNCHER_CONFIG",
+        ),
+        (
+            "non-JSON",
+            OsString::from("not json"),
+            "NIX_MOAT_LAUNCHER_CONFIG",
+        ),
+        (
+            "non-object JSON",
+            OsString::from("[]"),
+            "NIX_MOAT_LAUNCHER_CONFIG",
+        ),
+        (
+            "duplicate fingerprint field",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFilesFingerprint":"{fp}","watchFiles":[]}}"#
+            )),
+            "watchFilesFingerprint",
+        ),
+        (
+            "duplicate watch files field",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[],"watchFiles":[]}}"#
+            )),
+            "watchFiles",
+        ),
+        (
+            "unknown field",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[],"extra":true}}"#
+            )),
+            "extra",
+        ),
+        (
+            "trailing data",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[]}} {{}}"#
+            )),
+            "trailing",
+        ),
+        (
+            "malformed UTF-8",
+            OsString::from_vec(b"{\"watchFilesFingerprint\":\"\xff\",\"watchFiles\":[]}".to_vec()),
+            "UTF-8",
+        ),
+    ]
+}
+
+fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
+    let fp = WATCH_FILES_FINGERPRINT;
+    vec![
+        (
+            "missing fingerprint field",
+            OsString::from(r#"{"watchFiles":[]}"#),
+            "watchFilesFingerprint",
+        ),
+        (
+            "missing watch files field",
+            OsString::from(format!(r#"{{"watchFilesFingerprint":"{fp}"}}"#)),
+            "watchFiles",
+        ),
+        (
+            "wrong fingerprint type",
+            OsString::from(r#"{"watchFilesFingerprint":1,"watchFiles":[]}"#),
+            "watchFilesFingerprint",
+        ),
+        (
+            "non-array watch files",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":"a.lock"}}"#
+            )),
+            "watchFiles",
+        ),
+        (
+            "wrong watch file entry type",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[1]}}"#
+            )),
+            "watchFiles",
+        ),
+        (
+            "empty fingerprint",
+            OsString::from(r#"{"watchFilesFingerprint":"","watchFiles":[]}"#),
+            "watchFilesFingerprint",
+        ),
+        (
+            "fingerprint containing CR",
+            OsString::from(r#"{"watchFilesFingerprint":"line\rbreak","watchFiles":[]}"#),
+            "watchFilesFingerprint",
+        ),
+        (
+            "fingerprint containing LF",
+            OsString::from(r#"{"watchFilesFingerprint":"line\nbreak","watchFiles":[]}"#),
+            "watchFilesFingerprint",
+        ),
+        (
+            "empty watch file entry",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[""]}}"#
+            )),
+            "watchFiles",
+        ),
+    ]
+}
+
+fn invalid_launcher_config_cases() -> Vec<InvalidLauncherConfigCase> {
+    let mut cases = invalid_launcher_config_syntax_cases();
+    cases.extend(invalid_launcher_config_schema_cases());
+    cases
 }
 
 fn assert_success(output: &Output, context: &str) {
@@ -791,28 +977,248 @@ fn first_start_publishes_env_closure_profile_and_metadata() {
 }
 
 #[test]
-fn missing_watch_fingerprint_argument_fails_without_running_tools() {
+fn missing_launcher_config_fails_without_running_tools() {
     let workspace = Workspace::new();
     let output = workspace
-        .launcher_without_fingerprint()
+        .launcher_without_config()
+        .args([
+            "--watch-files-fingerprint",
+            WATCH_FILES_FINGERPRINT,
+            "--watch-file",
+            "flake.lock",
+        ])
         .output()
         .expect("moat-launcher should run");
 
-    assert_failure(&output, "missing fingerprint argument must fail");
+    assert_failure(&output, "missing launcher configuration must fail");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--watch-files-fingerprint"),
-        "missing fingerprint error must name the required argument; actual: {stderr:?}"
+        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG"),
+        "missing configuration error must name the environment variable; actual: {stderr:?}"
     );
     assert!(
         workspace.nix_calls().is_empty()
             && workspace.nix_store_calls().is_empty()
-            && workspace.server_log().is_empty(),
-        "missing fingerprint must fail before invoking tools or starting moat-server"
+            && workspace.server_log().is_empty()
+            && workspace.hook_log().is_empty(),
+        "missing configuration must fail before invoking tools or starting moat-server"
     );
     assert!(
         !workspace.project.join(".nix-moat").exists(),
-        "argument validation must fail before creating .nix-moat"
+        "missing configuration must fail before creating .nix-moat"
+    );
+}
+
+#[test]
+fn invalid_launcher_config_fails_without_touching_cache_or_running_tools() {
+    for (label, value, expected_detail) in invalid_launcher_config_cases() {
+        let workspace = Workspace::new();
+        let output = workspace
+            .launcher_without_config()
+            .env("NIX_MOAT_LAUNCHER_CONFIG", &value)
+            .output()
+            .expect("moat-launcher should run");
+
+        assert_failure(&output, &format!("{label} must fail startup"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("NIX_MOAT_LAUNCHER_CONFIG") && stderr.contains(expected_detail),
+            "{label} error must name NIX_MOAT_LAUNCHER_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
+        );
+        assert!(
+            workspace.nix_calls().is_empty()
+                && workspace.nix_store_calls().is_empty()
+                && workspace.server_log().is_empty()
+                && workspace.hook_log().is_empty(),
+            "{label} must fail before invoking tools or starting moat-server"
+        );
+        assert!(
+            !workspace.project.join(".nix-moat").exists(),
+            "{label} must fail before touching the moat devshell cache"
+        );
+    }
+}
+
+#[test]
+fn invalid_launcher_config_leaves_existing_cache_untouched() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    let moat_dir = workspace.project.join(".nix-moat");
+    let before: Vec<(PathBuf, Vec<u8>)> = ["metadata", "env.sh", "closure-paths", "profile.export"]
+        .iter()
+        .map(|file| {
+            let path = moat_dir.join(file);
+            let contents = fs::read(&path)
+                .unwrap_or_else(|error| panic!("cache file {file} should be readable: {error}"));
+            (path, contents)
+        })
+        .collect();
+
+    let output = workspace
+        .launcher_without_config()
+        .env("NIX_MOAT_LAUNCHER_CONFIG", "{")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(&output, "invalid launcher configuration must fail startup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG"),
+        "invalid configuration error must name the environment variable; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.nix_calls().is_empty()
+            && workspace.nix_store_calls().is_empty()
+            && workspace.server_log().is_empty()
+            && workspace.hook_log().is_empty(),
+        "invalid configuration must fail before invoking tools or starting moat-server"
+    );
+    for (path, expected) in before {
+        assert_eq!(
+            fs::read(&path).expect("cache file should remain readable"),
+            expected,
+            "invalid configuration must not modify cached file {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn launcher_ignores_command_line_arguments() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    fs::write(workspace.project.join("flake.lock"), "locked")
+        .expect("watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    let mut command = workspace.launcher_with_watch_files_and_store_paths(
+        &fingerprint,
+        &["flake.lock"],
+        &profile_target,
+        &closure_path,
+    );
+    command.args([
+        "--watch-files-fingerprint",
+        "wrong-fingerprint",
+        "--watch-file",
+        "missing.lock",
+        "positional",
+    ]);
+
+    let output = command.output().expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "launcher must ignore command-line arguments and use environment configuration",
+    );
+    let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
+        .expect("cache metadata should be readable");
+    assert!(
+        metadata.contains(&format!("watch-files-fingerprint={fingerprint}")),
+        "environment-configured fingerprint must be used instead of command-line arguments; actual: {metadata:?}"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "launcher with ignored arguments must still start moat-server"
+    );
+}
+
+#[test]
+fn child_processes_never_inherit_launcher_config() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should succeed");
+    workspace.assert_children_did_not_inherit_launcher_config("first start");
+    assert!(
+        !fs::read_to_string(&workspace.nix_env_log)
+            .expect("nix env log should be readable")
+            .is_empty()
+            && !fs::read_to_string(&workspace.nix_store_env_log)
+                .expect("nix-store env log should be readable")
+                .is_empty()
+            && !fs::read_to_string(&workspace.bash_env_log)
+                .expect("bash env log should be readable")
+                .is_empty()
+            && !fs::read_to_string(&workspace.server_env_log)
+                .expect("server env log should be readable")
+                .is_empty(),
+        "first start should exercise nix, nix-store, bash, and moat-server"
+    );
+
+    workspace.clear_logs();
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&second, "cache-hit start should succeed");
+    workspace.assert_children_did_not_inherit_launcher_config("cache-hit start");
+    assert!(
+        workspace.nix_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "cache hit should not invoke nix or nix-store"
+    );
+    assert!(
+        !fs::read_to_string(&workspace.bash_env_log)
+            .expect("bash env log should be readable")
+            .is_empty()
+            && !fs::read_to_string(&workspace.server_env_log)
+                .expect("server env log should be readable")
+                .is_empty(),
+        "cache-hit start should still exercise bash and moat-server"
+    );
+}
+
+#[test]
+fn launcher_config_watch_files_support_json_special_characters() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let watch_file = "weird \"quote\" \\ slash/naïve 日本語.lock";
+    let watch_path = workspace.project.join(watch_file);
+    fs::create_dir_all(
+        watch_path
+            .parent()
+            .expect("nested watch file should have a parent"),
+    )
+    .expect("nested watch file directory should be creatable");
+    fs::write(&watch_path, "special-content").expect("special watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[(watch_file, Some("special-content"))]);
+
+    let output = workspace
+        .launcher_with_watch_files_and_store_paths(
+            &fingerprint,
+            &[watch_file],
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "JSON-special watch file paths should round-trip through launcher configuration",
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.snapshot_root.join("snapshot-1").join(watch_file)).ok(),
+        Some("special-content".to_owned()),
+        "special-character watch file must be copied into the evaluation snapshot"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "special-character watch file configuration must start moat-server"
     );
 }
 

@@ -11,8 +11,11 @@ use std::process::{Command, ExitCode, Output, Stdio};
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    WATCH_FILE_FLAG, WATCH_FILES_FINGERPRINT_FLAG, command_failure, fingerprint::Fingerprint,
-    hex_encode, watch_files::watch_files_fingerprint,
+    WATCH_FILE_FLAG, command_failure,
+    fingerprint::Fingerprint,
+    hex_encode,
+    launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    watch_files::watch_files_fingerprint,
 };
 
 const IMAGE_REF_FLAG: &str = "--image-ref";
@@ -60,9 +63,28 @@ fn run() -> Result<(), String> {
         watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
+    let launcher_config = launcher_config(&config.watch_files, &fingerprints.watch_files)?;
     let container = container_name(&root);
-    ensure_container(&config, &root, &container, &fingerprints)?;
+    ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
     print_assignments(&root, &container)
+}
+
+fn launcher_config(
+    watch_files: &[OsString],
+    watch_files_fingerprint: &str,
+) -> Result<LauncherConfig, String> {
+    let watch_files = watch_files
+        .iter()
+        .map(|watch_file| {
+            watch_file.to_str().map(str::to_owned).ok_or_else(|| {
+                format!(
+                    "watch file '{}' is not valid UTF-8 for launcher configuration",
+                    watch_file.to_string_lossy()
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    LauncherConfig::new(watch_files_fingerprint.to_owned(), watch_files)
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -214,6 +236,7 @@ fn ensure_container(
     root: &Path,
     container: &str,
     fingerprints: &Fingerprints,
+    launcher_config: &LauncherConfig,
 ) -> Result<(), String> {
     let exists = podman(&[
         OsStr::new("container"),
@@ -221,7 +244,7 @@ fn ensure_container(
         OsStr::new(container),
     ])?;
     if exists.status.success() {
-        return ensure_existing_container(config, root, container, fingerprints);
+        return ensure_existing_container(config, root, container, fingerprints, launcher_config);
     }
     if exists.status.code() != Some(1) {
         return Err(format!(
@@ -230,7 +253,7 @@ fn ensure_container(
         ));
     }
 
-    create_container(config, root, container, fingerprints)
+    create_container(config, root, container, fingerprints, launcher_config)
 }
 
 fn ensure_existing_container(
@@ -238,6 +261,7 @@ fn ensure_existing_container(
     root: &Path,
     container: &str,
     fingerprints: &Fingerprints,
+    launcher_config: &LauncherConfig,
 ) -> Result<(), String> {
     let running = inspect_running(container)?;
     let current_watch_files = inspect_label(container, WATCH_FILES_LABEL)?;
@@ -247,7 +271,7 @@ fn ensure_existing_container(
             stop_container(container)?;
         }
         remove_container(container)?;
-        return create_container(config, root, container, fingerprints);
+        return create_container(config, root, container, fingerprints, launcher_config);
     }
 
     if running {
@@ -318,6 +342,7 @@ fn create_container(
     root: &Path,
     container: &str,
     fingerprints: &Fingerprints,
+    launcher_config: &LauncherConfig,
 ) -> Result<(), String> {
     realize_image(config)?;
     load_image(config)?;
@@ -325,6 +350,7 @@ fn create_container(
     let volume = format!("{}:{}:rw", root.display(), root.display());
     let watch_label = format!("{WATCH_FILES_LABEL}={}", fingerprints.watch_files);
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
+    let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
     let mut arguments = vec![
         OsStr::new("create"),
         OsStr::new("--name"),
@@ -341,15 +367,11 @@ fn create_container(
         OsStr::new(&watch_label),
         OsStr::new("--label"),
         OsStr::new(&options_label),
+        OsStr::new("--env"),
+        OsStr::new(&launcher_environment),
         config.reference.as_os_str(),
         OsStr::new(LAUNCHER_PATH),
-        OsStr::new(WATCH_FILES_FINGERPRINT_FLAG),
-        OsStr::new(&fingerprints.watch_files),
     ]);
-    for watch_file in &config.watch_files {
-        arguments.push(OsStr::new(WATCH_FILE_FLAG));
-        arguments.push(watch_file.as_os_str());
-    }
     let create = podman(&arguments)?;
     if !create.status.success() {
         return Err(command_failure(

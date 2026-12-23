@@ -94,7 +94,8 @@ impl Workspace {
             .current_dir(cwd)
             .env("FAKE_PODMAN_STATE", &self.state_dir)
             .env("FAKE_PODMAN_LOG", &self.podman_log)
-            .env("FAKE_NIX_STORE_LOG", &self.nix_store_log);
+            .env("FAKE_NIX_STORE_LOG", &self.nix_store_log)
+            .env_remove("NIX_MOAT_LAUNCHER_CONFIG");
         let mut paths = vec![self.fake_bin.clone()];
         if let Some(path) = env::var_os("PATH") {
             paths.extend(env::split_paths(&path));
@@ -212,6 +213,12 @@ impl Workspace {
         fs::read_to_string(self.state_dir.join(name).join(format!("label.{label}")))
             .ok()
             .map(|value| value.trim().to_owned())
+    }
+
+    fn container_env(&self, name: &str, key: &str) -> Option<String> {
+        fs::read_to_string(self.state_dir.join(name).join(format!("env.{key}")))
+            .ok()
+            .map(|value| value.strip_suffix('\n').unwrap_or(&value).to_owned())
     }
 
     fn container_running(&self, name: &str) -> bool {
@@ -365,6 +372,11 @@ case "$subcommand" in
         label_value=${arg#*=}
         printf '%s\n' "$label_value" > "$FAKE_PODMAN_STATE/$name/label.$label_key"
       fi
+      if [ "$previous" = "--env" ]; then
+        env_key=${arg%%=*}
+        env_value=${arg#*=}
+        printf '%s\n' "$env_value" > "$FAKE_PODMAN_STATE/$name/env.$env_key"
+      fi
       previous=$arg
     done
     ;;
@@ -510,6 +522,20 @@ fn expected_stdout(project: &Path, container: &str) -> String {
     )
 }
 
+fn expected_launcher_config_json(fingerprint: &str, watch_files: &[&str]) -> String {
+    let fingerprint = serde_json::to_string(fingerprint)
+        .expect("test fingerprint should serialize to a JSON string");
+    let watch_files = watch_files
+        .iter()
+        .map(|watch_file| {
+            serde_json::to_string(watch_file)
+                .expect("test watch file should serialize to a JSON string")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}]}}")
+}
+
 fn expected_create_call(
     project: &Path,
     container: &str,
@@ -517,10 +543,32 @@ fn expected_create_call(
     options: &[&str],
     options_fingerprint: &str,
 ) -> Vec<String> {
+    expected_create_call_with_watch_files(
+        project,
+        container,
+        watch_files_fingerprint,
+        options,
+        options_fingerprint,
+        &[],
+    )
+}
+
+fn expected_create_call_with_watch_files(
+    project: &Path,
+    container: &str,
+    watch_files_fingerprint: &str,
+    options: &[&str],
+    options_fingerprint: &str,
+    watch_files: &[&str],
+) -> Vec<String> {
     let root = project.to_str().expect("test project path should be UTF-8");
     let volume = format!("{root}:{root}:rw");
     let watch_label = format!("{WATCH_FILES_LABEL}={watch_files_fingerprint}");
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
+    let launcher_config = format!(
+        "NIX_MOAT_LAUNCHER_CONFIG={}",
+        expected_launcher_config_json(watch_files_fingerprint, watch_files)
+    );
     let mut args = string_args(&[
         "create",
         "--name",
@@ -537,35 +585,10 @@ fn expected_create_call(
         &watch_label,
         "--label",
         &options_label,
+        "--env",
+        &launcher_config,
     ]));
-    args.extend(string_args(&[
-        IMAGE_REF,
-        "/bin/moat-launcher",
-        "--watch-files-fingerprint",
-        watch_files_fingerprint,
-    ]));
-    args
-}
-
-fn expected_create_call_with_watch_files(
-    project: &Path,
-    container: &str,
-    watch_files_fingerprint: &str,
-    options: &[&str],
-    options_fingerprint: &str,
-    watch_files: &[&str],
-) -> Vec<String> {
-    let mut args = expected_create_call(
-        project,
-        container,
-        watch_files_fingerprint,
-        options,
-        options_fingerprint,
-    );
-    for watch_file in watch_files {
-        args.push("--watch-file".to_owned());
-        args.push((*watch_file).to_owned());
-    }
+    args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
     args
 }
 
@@ -628,6 +651,14 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
         "fresh entry with empty podmanCreateOptions must store the deterministic empty options fingerprint"
     );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(expected_launcher_config_json(
+            EMPTY_WATCH_FILES_FINGERPRINT,
+            &[]
+        )),
+        "fresh entry must store the launcher configuration in container environment configuration"
+    );
     assert!(
         !project.join(".nix-moat").exists(),
         "setup must never create or modify .nix-moat"
@@ -657,20 +688,24 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
         .iter()
         .position(|arg| arg == "/bin/moat-launcher")
         .unwrap_or_else(|| panic!("create must select the launcher; actual args: {create:?}"));
-    assert_eq!(
-        create.get(launcher_index + 1).map(String::as_str),
-        Some("--watch-files-fingerprint"),
-        "launcher command must pass the watch-files fingerprint flag; actual create args: {create:?}"
+    assert!(
+        create[launcher_index + 1..].is_empty(),
+        "launcher command must have no arguments; actual create args: {create:?}"
     );
-    assert_eq!(
-        create.get(launcher_index + 2).map(String::as_str),
-        Some(fingerprint.as_str()),
-        "launcher command must pass the current computed watch-files fingerprint; actual create args: {create:?}"
+    let config = expected_launcher_config_json(&fingerprint, &["flake.lock"]);
+    assert!(
+        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={config}")),
+        "create must pass the current computed watch-files fingerprint and watch files in launcher configuration; actual create args: {create:?}"
     );
     assert_eq!(
         workspace.container_label(&container),
         Some(fingerprint),
         "created container label must match the fingerprint passed to the launcher"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(config),
+        "created container environment must record the launcher configuration"
     );
     assert!(
         !project.join(".nix-moat").exists(),
@@ -706,25 +741,83 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         .iter()
         .position(|arg| arg == "/bin/moat-launcher")
         .unwrap_or_else(|| panic!("create must select the launcher; actual args: {create:?}"));
-    assert_eq!(
-        &create[launcher_index + 1..],
-        &[
-            "--watch-files-fingerprint".to_owned(),
-            expected.clone(),
-            "--watch-file".to_owned(),
-            "b.lock".to_owned(),
-            "--watch-file".to_owned(),
-            "a.lock".to_owned(),
-            "--watch-file".to_owned(),
-            "a.lock".to_owned(),
-        ],
-        "launcher command must receive the authoritative fingerprint followed by every configured watch file; actual: {:?}",
-        &create[launcher_index + 1..]
+    assert!(
+        create[launcher_index + 1..].is_empty(),
+        "launcher command must have no arguments; actual create args: {create:?}"
+    );
+    let expected_config = expected_launcher_config_json(&expected, &["b.lock", "a.lock", "a.lock"]);
+    assert!(
+        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
+        "launcher configuration must receive the authoritative fingerprint and every configured watch file in configured order; actual: {create:?}"
     );
     assert_eq!(
         workspace.container_label(&container),
         Some(expected),
         "container label must record the normalized fingerprint"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(expected_config),
+        "container environment must preserve configured watch-file order"
+    );
+}
+
+#[test]
+fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let watch_files = [
+        "spaced name.lock",
+        "quoted \"name\".lock",
+        "back\\slash.lock",
+        "naïve-日本語.lock",
+    ];
+    for (index, watch_file) in watch_files.iter().enumerate() {
+        fs::write(project.join(watch_file), format!("content-{index}")).unwrap_or_else(|error| {
+            panic!("watch file {watch_file:?} should be writable: {error}")
+        });
+    }
+    let expected_fingerprint = expected_watch_files_fingerprint(&[
+        ("back\\slash.lock", Some("content-2")),
+        ("naïve-日本語.lock", Some("content-3")),
+        ("quoted \"name\".lock", Some("content-1")),
+        ("spaced name.lock", Some("content-0")),
+    ]);
+
+    let output = workspace
+        .command_with_watch_files(&project, &watch_files)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "JSON-special watch file paths should serialize safely into launcher configuration",
+    );
+    let expected_config = expected_launcher_config_json(&expected_fingerprint, &watch_files);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&expected_config).expect("expected config should be valid JSON");
+    assert_eq!(
+        parsed["watchFiles"],
+        serde_json::json!(watch_files),
+        "test expectation should preserve special characters"
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .any(|call| call.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}"))),
+        "create must pass a valid JSON environment value with escaped special characters"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(expected_config),
+        "container environment must store the exact JSON launcher configuration"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(expected_fingerprint),
+        "special-character watch files must fingerprint normally"
     );
 }
 

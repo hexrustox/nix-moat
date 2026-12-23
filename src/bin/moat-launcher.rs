@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
-    MOAT_DIR, WATCH_FILE_FLAG, WATCH_FILES_FINGERPRINT_FLAG, command_failure, ensure_gitignore,
-    ensure_moat_dir, hex_encode,
+    MOAT_DIR, command_failure, ensure_gitignore, ensure_moat_dir, hex_encode,
+    launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let config = parse_args()?;
+    let config = parse_config()?;
     let root =
         env::current_dir().map_err(|error| format!("failed to read project root: {error}"))?;
     let moat_dir = root.join(MOAT_DIR);
@@ -284,53 +284,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&digest)
 }
 
-fn parse_args() -> Result<Config, String> {
-    let mut arguments = env::args_os().skip(1);
-    let mut watch_files_fingerprint: Option<String> = None;
-    let mut watch_files = Vec::new();
+fn parse_config() -> Result<Config, String> {
+    let value = env::var_os(LAUNCHER_CONFIG_ENV)
+        .ok_or_else(|| format!("missing required {LAUNCHER_CONFIG_ENV} environment variable"))?;
+    let config = LauncherConfig::parse(value.as_bytes())?;
 
-    while let Some(argument) = arguments.next() {
-        let flag = argument
-            .to_str()
-            .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
-        if flag == WATCH_FILE_FLAG {
-            let value = next_value(&mut arguments, flag)?;
-            watch_files.push(value);
-            continue;
-        }
-        if flag != WATCH_FILES_FINGERPRINT_FLAG {
-            return Err(format!("unrecognized argument '{flag}'"));
-        }
-        if watch_files_fingerprint.is_some() {
-            return Err(format!("argument '{flag}' was provided more than once"));
-        }
-        let value = next_value(&mut arguments, flag)?;
-        let value = value
-            .into_string()
-            .map_err(|_| format!("argument '{flag}' must be valid UTF-8"))?;
-        if value.is_empty() || value.contains(['\n', '\r']) {
-            return Err(format!(
-                "argument '{flag}' must be a non-empty single-line value"
-            ));
-        }
-        watch_files_fingerprint = Some(value);
+    // SAFETY: The launcher is single-threaded during startup, so no other code
+    // accesses the process environment concurrently.
+    unsafe {
+        env::remove_var(LAUNCHER_CONFIG_ENV);
     }
 
-    let watch_files_fingerprint = watch_files_fingerprint
-        .ok_or_else(|| format!("missing required argument '{WATCH_FILES_FINGERPRINT_FLAG}'"))?;
     Ok(Config {
-        watch_files_fingerprint,
-        watch_files,
+        watch_files_fingerprint: config.watch_files_fingerprint().to_owned(),
+        watch_files: config.watch_files().iter().map(OsString::from).collect(),
     })
-}
-
-fn next_value<I>(arguments: &mut I, flag: &str) -> Result<OsString, String>
-where
-    I: Iterator<Item = OsString>,
-{
-    arguments
-        .next()
-        .ok_or_else(|| format!("argument '{flag}' requires a value"))
 }
 
 struct StagingDir {

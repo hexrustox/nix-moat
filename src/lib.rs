@@ -14,10 +14,7 @@ pub const MOAT_DIR: &str = ".nix-moat";
 /// Path to the Unix domain socket, relative to the project root.
 pub const SOCKET_PATH: &str = ".nix-moat/server.sock";
 
-/// Argument through which `moat-ctl` passes the expected watch-files fingerprint to the launcher.
-pub const WATCH_FILES_FINGERPRINT_FLAG: &str = "--watch-files-fingerprint";
-
-/// Argument through which `moat-ctl` passes each configured watch file to the launcher.
+/// Host lifecycle-manager flag naming each configured watch file.
 pub const WATCH_FILE_FLAG: &str = "--watch-file";
 
 /// Creates the private `.nix-moat` runtime directory or tightens an existing one.
@@ -98,5 +95,6 @@ pub fn command_failure(context: &str, output: &Output) -> String {
 }
 
 pub mod fingerprint;
+pub mod launcher_config;
 pub mod protocol;
 pub mod watch_files;
