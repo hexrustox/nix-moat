@@ -113,6 +113,7 @@ in
       moatPackages ? [ ],
       hostShellHook ? "",
       moatShellHook ? "",
+      watchFiles ? [ ],
     }:
     let
       packages = mkPackages pkgs;
@@ -122,12 +123,15 @@ in
       imagePathArg = pkgs.lib.escapeShellArg imagePath;
       imageDrvArg = pkgs.lib.escapeShellArg imageDrvPath;
       imageRefArg = pkgs.lib.escapeShellArg imageRef;
+      watchFileArgs = pkgs.lib.concatMapStrings (
+        watchFile: " --watch-file ${pkgs.lib.escapeShellArg watchFile}"
+      ) watchFiles;
 
       managedHostShellHook = ''
         if ! __nix_moat_ctl_assignments="$(moat-ctl \
           --image-ref ${imageRefArg} \
           --image-path ${imagePathArg} \
-          --image-drv ${imageDrvArg}
+          --image-drv ${imageDrvArg}${watchFileArgs}
         )"; then
           exit 1
         fi

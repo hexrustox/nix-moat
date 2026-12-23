@@ -5,20 +5,23 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 
 const IMAGE_REF_FLAG: &str = "--image-ref";
 const IMAGE_PATH_FLAG: &str = "--image-path";
 const IMAGE_DRV_FLAG: &str = "--image-drv";
+const WATCH_FILE_FLAG: &str = "--watch-file";
+const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-hash";
 
-struct ImageConfig {
+struct Config {
     reference: OsString,
     store_path: PathBuf,
     derivation: OsString,
+    watch_files: Vec<OsString>,
 }
 
-impl ImageConfig {
+impl Config {
     fn image_ref(&self) -> String {
         self.reference.to_string_lossy().into_owned()
     }
@@ -37,21 +40,30 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let config = parse_args()?;
     let root = discover_project_root()?;
+    let watch_files_hash = watch_files_fingerprint(&root, &config.watch_files)?;
     let container = container_name(&root);
-    ensure_container(&config, &root, &container)?;
+    ensure_container(&config, &root, &container, &watch_files_hash)?;
     print_assignments(&root, &container)
 }
 
-fn parse_args() -> Result<ImageConfig, String> {
+fn parse_args() -> Result<Config, String> {
     let mut arguments = env::args_os().skip(1);
     let mut image_ref: Option<OsString> = None;
     let mut image_path: Option<OsString> = None;
     let mut image_drv: Option<OsString> = None;
+    let mut watch_files = Vec::new();
 
     while let Some(argument) = arguments.next() {
         let flag = argument
             .to_str()
             .ok_or_else(|| format!("unrecognized argument '{}'", argument.to_string_lossy()))?;
+        if flag == WATCH_FILE_FLAG {
+            let value = arguments
+                .next()
+                .ok_or_else(|| format!("argument '{flag}' requires a value"))?;
+            watch_files.push(value);
+            continue;
+        }
         let slot = match flag {
             IMAGE_REF_FLAG => &mut image_ref,
             IMAGE_PATH_FLAG => &mut image_path,
@@ -74,11 +86,105 @@ fn parse_args() -> Result<ImageConfig, String> {
     let image_drv =
         image_drv.ok_or_else(|| format!("missing required argument '{IMAGE_DRV_FLAG}'"))?;
 
-    Ok(ImageConfig {
+    Ok(Config {
         reference: image_ref,
         store_path: PathBuf::from(image_path),
         derivation: image_drv,
+        watch_files,
     })
+}
+
+fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<String, String> {
+    for watch_file in configured {
+        validate_watch_path(watch_file.as_os_str())?;
+    }
+
+    let mut watch_files: Vec<&OsStr> = configured
+        .iter()
+        .map(OsString::as_os_str)
+        .collect::<Vec<_>>();
+    watch_files.sort_unstable_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    watch_files.dedup_by(|left, right| left.as_bytes() == right.as_bytes());
+
+    let mut fingerprinted = Vec::new();
+    for watch_file in watch_files {
+        let content = read_watch_file(root, watch_file)?;
+        append_length_prefixed(&mut fingerprinted, watch_file.as_bytes())?;
+        match content {
+            Some(content) => {
+                fingerprinted.push(1);
+                append_length_prefixed(&mut fingerprinted, &content)?;
+            }
+            None => fingerprinted.push(0),
+        }
+    }
+
+    Ok(sha256_hex(&fingerprinted))
+}
+
+fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
+    let path = Path::new(configured);
+    if path.is_absolute() {
+        return Err(format!(
+            "watch file path '{}' must be relative to the project root",
+            configured.to_string_lossy()
+        ));
+    }
+
+    let mut depth = 0_usize;
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    format!(
+                        "watch file path '{}' escapes the project root",
+                        configured.to_string_lossy()
+                    )
+                })?;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "watch file path '{}' must be relative to the project root",
+                    configured.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_watch_file(root: &Path, configured: &OsStr) -> Result<Option<Vec<u8>>, String> {
+    let display = configured.to_string_lossy();
+    let full_path = root.join(configured);
+    let metadata = match fs::metadata(&full_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("failed to inspect watch file '{display}': {error}"));
+        }
+    };
+    if metadata.is_dir() {
+        return Err(format!("watch file '{display}' is a directory"));
+    }
+    if !metadata.is_file() {
+        return Err(format!("watch file '{display}' is not a regular file"));
+    }
+
+    match fs::read(&full_path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("failed to read watch file '{display}': {error}")),
+    }
+}
+
+fn append_length_prefixed(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| "watch file content is too large to fingerprint".to_owned())?;
+    buffer.extend_from_slice(&length.to_le_bytes());
+    buffer.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn discover_project_root() -> Result<PathBuf, String> {
@@ -135,14 +241,19 @@ fn sanitized_basename(root: &Path) -> String {
     }
 }
 
-fn ensure_container(config: &ImageConfig, root: &Path, container: &str) -> Result<(), String> {
+fn ensure_container(
+    config: &Config,
+    root: &Path,
+    container: &str,
+    watch_files_hash: &str,
+) -> Result<(), String> {
     let exists = podman(&[
         OsStr::new("container"),
         OsStr::new("exists"),
         OsStr::new(container),
     ])?;
     if exists.status.success() {
-        return ensure_existing_container(container);
+        return ensure_existing_container(config, root, container, watch_files_hash);
     }
     if exists.status.code() != Some(1) {
         return Err(format!(
@@ -151,23 +262,26 @@ fn ensure_container(config: &ImageConfig, root: &Path, container: &str) -> Resul
         ));
     }
 
-    create_container(config, root, container)
+    create_container(config, root, container, watch_files_hash)
 }
 
-fn ensure_existing_container(container: &str) -> Result<(), String> {
-    let inspect = podman(&[
-        OsStr::new("inspect"),
-        OsStr::new("--format"),
-        OsStr::new("{{.State.Running}}"),
-        OsStr::new(container),
-    ])?;
-    if !inspect.status.success() {
-        return Err(command_failure(
-            &format!("failed to inspect container '{container}'"),
-            &inspect,
-        ));
+fn ensure_existing_container(
+    config: &Config,
+    root: &Path,
+    container: &str,
+    watch_files_hash: &str,
+) -> Result<(), String> {
+    let running = inspect_running(container)?;
+    let current_hash = inspect_label(container, WATCH_FILES_LABEL)?;
+    if current_hash != watch_files_hash {
+        if running {
+            stop_container(container)?;
+        }
+        remove_container(container)?;
+        return create_container(config, root, container, watch_files_hash);
     }
-    if String::from_utf8_lossy(&inspect.stdout).trim() == "true" {
+
+    if running {
         return Ok(());
     }
 
@@ -181,11 +295,66 @@ fn ensure_existing_container(container: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn create_container(config: &ImageConfig, root: &Path, container: &str) -> Result<(), String> {
+fn inspect_running(container: &str) -> Result<bool, String> {
+    let inspect = inspect(container, "{{.State.Running}}")?;
+    Ok(String::from_utf8_lossy(&inspect.stdout).trim() == "true")
+}
+
+fn inspect_label(container: &str, label: &str) -> Result<String, String> {
+    let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
+    let inspect = inspect(container, &format)?;
+    Ok(String::from_utf8_lossy(&inspect.stdout).trim().to_owned())
+}
+
+fn inspect(container: &str, format: &str) -> Result<Output, String> {
+    let inspect = podman(&[
+        OsStr::new("inspect"),
+        OsStr::new("--format"),
+        OsStr::new(format),
+        OsStr::new(container),
+    ])?;
+    if !inspect.status.success() {
+        return Err(command_failure(
+            &format!("failed to inspect container '{container}'"),
+            &inspect,
+        ));
+    }
+    Ok(inspect)
+}
+
+fn stop_container(container: &str) -> Result<(), String> {
+    let stop = podman(&[OsStr::new("stop"), OsStr::new(container)])?;
+    if !stop.status.success() {
+        return Err(command_failure(
+            &format!("failed to stop outdated container '{container}'"),
+            &stop,
+        ));
+    }
+    Ok(())
+}
+
+fn remove_container(container: &str) -> Result<(), String> {
+    let remove = podman(&[OsStr::new("rm"), OsStr::new(container)])?;
+    if !remove.status.success() {
+        return Err(command_failure(
+            &format!("failed to remove outdated container '{container}'"),
+            &remove,
+        ));
+    }
+    Ok(())
+}
+
+fn create_container(
+    config: &Config,
+    root: &Path,
+    container: &str,
+    watch_files_hash: &str,
+) -> Result<(), String> {
     realize_image(config)?;
     load_image(config)?;
 
     let volume = format!("{}:{}:rw", root.display(), root.display());
+    let label = format!("{WATCH_FILES_LABEL}={watch_files_hash}");
     let create = podman(&[
         OsStr::new("create"),
         OsStr::new("--name"),
@@ -195,6 +364,8 @@ fn create_container(config: &ImageConfig, root: &Path, container: &str) -> Resul
         root.as_os_str(),
         OsStr::new("--volume"),
         OsStr::new(&volume),
+        OsStr::new("--label"),
+        OsStr::new(&label),
         config.reference.as_os_str(),
         OsStr::new("/bin/nix"),
         OsStr::new("develop"),
@@ -222,7 +393,7 @@ fn create_container(config: &ImageConfig, root: &Path, container: &str) -> Resul
     Ok(())
 }
 
-fn realize_image(config: &ImageConfig) -> Result<(), String> {
+fn realize_image(config: &Config) -> Result<(), String> {
     let output = run_tool(
         "nix-store",
         &[OsStr::new("--realise"), config.derivation.as_os_str()],
@@ -253,7 +424,7 @@ fn realize_image(config: &ImageConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn load_image(config: &ImageConfig) -> Result<(), String> {
+fn load_image(config: &Config) -> Result<(), String> {
     let output = podman(&[
         OsStr::new("load"),
         OsStr::new("-i"),
