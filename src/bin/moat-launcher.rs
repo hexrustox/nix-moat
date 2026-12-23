@@ -151,8 +151,8 @@ fn restore_cached_environment(
         .filter(|path| fs::metadata(path).is_err())
         .map(PathBuf::as_path)
         .collect();
-    let realised_closure = !missing_closure_paths.is_empty();
-    if realised_closure {
+    let closure_missing = !missing_closure_paths.is_empty();
+    if closure_missing {
         realize_closure_paths(root, &missing_closure_paths)?;
         if missing_closure_paths
             .iter()
@@ -165,8 +165,8 @@ fn restore_cached_environment(
         }
     }
 
-    let imported_profile = fs::metadata(&cached.profile_target).is_err();
-    if imported_profile {
+    let profile_missing = fs::metadata(&cached.profile_target).is_err();
+    if profile_missing {
         import_profile_target(root, &moat_dir.join(PROFILE_EXPORT_FILE))?;
         if fs::metadata(&cached.profile_target).is_err() {
             return Err(format!(
@@ -178,7 +178,7 @@ fn restore_cached_environment(
 
     let profile_root = moat_dir.join(PROFILE_ROOT_FILE);
     let profile_root_is_current = profile_root_matches(&profile_root, &cached.profile_target);
-    if realised_closure || imported_profile || !profile_root_is_current {
+    if closure_missing || profile_missing || !profile_root_is_current {
         register_gc_root(root, &profile_root, &cached.profile_target)?;
         if !profile_root_matches(&profile_root, &cached.profile_target) {
             return Err(format!(
