@@ -350,8 +350,36 @@ case "$1" in
     fi
     printf 'FAKE_EXPORT\n'
     ;;
+  --realise)
+    if [ "${FAKE_NIX_STORE_FAIL_REALISE:-0}" = "1" ]; then
+      fail "fake nix-store realise failure"
+    fi
+    shift
+    if [ $# -eq 0 ]; then
+      fail "missing realise paths"
+    fi
+    for path in "$@"; do
+      case "$path" in
+        -*) fail "unexpected realise argument: $path" ;;
+      esac
+      mkdir -p -- "$path" || fail "failed to create realised path: $path"
+      printf '%s\n' "$path"
+    done
+    ;;
+  --import)
+    if [ "${FAKE_NIX_STORE_FAIL_IMPORT:-0}" = "1" ]; then
+      fail "fake nix-store import failure"
+    fi
+    import_data=$(cat)
+    if [ -z "$import_data" ]; then
+      fail "empty import input"
+    fi
+    mkdir -p -- "$FAKE_PROFILE_TARGET" || fail "failed to import profile target"
+    printf '%s\n' "$FAKE_PROFILE_TARGET"
+    ;;
   --add-root)
-    if [ "${FAKE_NIX_STORE_FAIL_ADD_ROOT:-0}" = "1" ]; then
+    if [ "${FAKE_NIX_STORE_FAIL_ADD_ROOT:-0}" = "1" ] || { [ "${FAKE_NIX_STORE_FAIL_ADD_ROOT_ONCE:-0}" = "1" ] && [ ! -e "${FAKE_NIX_STORE_LOG}.add-root-failed" ]; }; then
+      : > "${FAKE_NIX_STORE_LOG}.add-root-failed"
       fail "fake nix-store add-root failure"
     fi
     if [ "$3" != "--realise" ]; then
@@ -876,6 +904,83 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
 }
 
 #[test]
+fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_evaluating() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    fs::remove_dir_all(&profile_target).expect("profile target should be removable");
+    fs::remove_dir_all(&closure_path).expect("closure path should be removable");
+    let moat_dir = workspace.project.join(".nix-moat");
+    let profile_root = moat_dir.join("profile");
+    assert!(
+        fs::symlink_metadata(&profile_root).is_ok(),
+        "simulated fresh container should retain the project-mounted profile root symlink"
+    );
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "fresh container cache hit should restore the cached environment",
+    );
+    assert!(
+        second.stderr.is_empty(),
+        "fresh container restoration must not log errors; actual: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        workspace.nix_calls().is_empty(),
+        "fresh container cache hit must not invoke nix print-dev-env; actual nix calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![
+            vec!["--realise".to_owned(), closure_path.display().to_string()],
+            string_args(&["--import"]),
+            vec![
+                "--add-root".to_owned(),
+                profile_root.display().to_string(),
+                "--realise".to_owned(),
+                profile_target.display().to_string(),
+            ],
+        ],
+        "fresh container cache hit must realize missing closure paths, import the profile target, and re-register the GC root"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&second.stdout),
+        "variable=from-devshell\nplain=plain-devshell\nfunction:from-server\nhook-count=1\n",
+        "fresh container cache hit must start moat-server with the cached devshell environment"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "fresh container cache hit must start moat-server"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "fresh container cache hit must run moatShellHook exactly once"
+    );
+    assert!(
+        profile_target.is_dir() && closure_path.is_dir(),
+        "restoration must recreate the profile target and closure store paths"
+    );
+    assert_eq!(
+        fs::read_link(&profile_root).expect("profile GC root should remain a symlink"),
+        profile_target,
+        "restoration must register the profile GC root at the cached profile target"
+    );
+}
+
+#[test]
 fn changed_watch_fingerprint_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
@@ -1039,13 +1144,7 @@ fn incompatible_cache_format_version_regenerates_cache() {
 
 #[test]
 fn missing_cache_files_regenerate_cache() {
-    for entry in [
-        "env.sh",
-        "closure-paths",
-        "profile.export",
-        "metadata",
-        "profile",
-    ] {
+    for entry in ["env.sh", "closure-paths", "profile.export", "metadata"] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
         workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
@@ -1163,52 +1262,100 @@ fn truncated_or_corrupt_cache_files_regenerate_cache() {
 }
 
 #[test]
-fn corrupted_profile_gc_root_regenerates_cache() {
-    let workspace = Workspace::new();
-    let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
-    let profile_root = workspace.project.join(".nix-moat/profile");
-    fs::remove_file(&profile_root).expect("profile GC root should be removable");
-    std::os::unix::fs::symlink(workspace.root.join("wrong-target"), &profile_root)
-        .expect("corrupt profile GC root should be creatable");
-
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
-
-    assert_success(
-        &second,
-        "corrupted profile GC root should regenerate the cache",
-    );
-    assert_eq!(
-        workspace.nix_calls().len(),
-        1,
-        "corrupted profile GC root must invoke nix print-dev-env exactly once; actual calls: {:?}",
-        workspace.nix_calls()
-    );
-    assert_eq!(
-        fs::read_link(&profile_root).expect("profile GC root should remain a symlink"),
-        profile_target,
-        "regeneration must restore the profile GC root to the profile target"
-    );
-}
-
-#[test]
-fn unavailable_store_paths_regenerate_cache() {
-    for missing in ["profile target", "closure path"] {
+fn missing_or_corrupted_profile_gc_root_is_restored_without_evaluating_devshell() {
+    for corrupt in [false, true] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
         workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
-        let removed = if missing == "profile target" {
-            &profile_target
-        } else {
-            &closure_path
-        };
+        let profile_root = workspace.project.join(".nix-moat/profile");
+        fs::remove_file(&profile_root).expect("profile GC root should be removable");
+        if corrupt {
+            std::os::unix::fs::symlink(workspace.root.join("wrong-target"), &profile_root)
+                .expect("corrupt profile GC root should be creatable");
+        }
+
+        let second = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+
+        assert_success(
+            &second,
+            &format!("profile GC root restoration (corrupt={corrupt}) should succeed"),
+        );
+        assert!(
+            second.stderr.is_empty(),
+            "profile GC root restoration (corrupt={corrupt}) must not log errors; actual: {:?}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(
+            workspace.nix_calls().is_empty(),
+            "profile GC root restoration (corrupt={corrupt}) must not invoke nix print-dev-env; actual calls: {:?}",
+            workspace.nix_calls()
+        );
+        assert_eq!(
+            workspace.nix_store_calls(),
+            vec![vec![
+                "--add-root".to_owned(),
+                profile_root.display().to_string(),
+                "--realise".to_owned(),
+                profile_target.display().to_string(),
+            ]],
+            "profile GC root restoration (corrupt={corrupt}) must only register the GC root"
+        );
+        assert_eq!(
+            fs::read_link(&profile_root).expect("profile GC root should remain a symlink"),
+            profile_target,
+            "restoration must point the profile GC root at the profile target"
+        );
+        assert_eq!(
+            workspace.hook_log(),
+            "hook\n",
+            "profile GC root restoration (corrupt={corrupt}) must run moatShellHook exactly once"
+        );
+    }
+}
+
+#[test]
+fn unavailable_store_paths_are_restored_from_cache_on_cache_hit() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    let moat_dir = workspace.project.join(".nix-moat");
+    let profile_root = moat_dir.join("profile");
+
+    for (missing, removed, expected_store_calls) in [
+        (
+            "profile target",
+            &profile_target,
+            vec![
+                string_args(&["--import"]),
+                vec![
+                    "--add-root".to_owned(),
+                    profile_root.display().to_string(),
+                    "--realise".to_owned(),
+                    profile_target.display().to_string(),
+                ],
+            ],
+        ),
+        (
+            "closure path",
+            &closure_path,
+            vec![
+                vec!["--realise".to_owned(), closure_path.display().to_string()],
+                vec![
+                    "--add-root".to_owned(),
+                    profile_root.display().to_string(),
+                    "--realise".to_owned(),
+                    profile_target.display().to_string(),
+                ],
+            ],
+        ),
+    ] {
         fs::remove_dir_all(removed)
             .unwrap_or_else(|error| panic!("{missing} should be removable: {error}"));
 
@@ -1223,23 +1370,259 @@ fn unavailable_store_paths_regenerate_cache() {
 
         assert_success(
             &second,
-            &format!("unavailable {missing} should regenerate the cache"),
+            &format!("unavailable {missing} should be restored from the cache"),
+        );
+        assert!(
+            second.stderr.is_empty(),
+            "unavailable {missing} restoration must not log errors; actual: {:?}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(
+            workspace.nix_calls().is_empty(),
+            "unavailable {missing} must not invoke nix print-dev-env; actual calls: {:?}",
+            workspace.nix_calls()
         );
         assert_eq!(
-            workspace.nix_calls().len(),
-            1,
-            "unavailable {missing} must invoke nix print-dev-env exactly once; actual calls: {:?}",
-            workspace.nix_calls()
+            workspace.nix_store_calls(),
+            expected_store_calls,
+            "unavailable {missing} must restore only the missing cache objects"
+        );
+        assert!(
+            removed.is_dir(),
+            "unavailable {missing} must be restored in the container store"
         );
         assert_eq!(
             workspace.server_log(),
             "started\n",
-            "unavailable {missing}: regenerated cache must start moat-server"
+            "unavailable {missing}: restored cache must start moat-server"
         );
         assert_eq!(
             workspace.hook_log(),
             "hook\n",
-            "unavailable {missing}: regenerated cache must run moatShellHook exactly once"
+            "unavailable {missing}: restored cache must run moatShellHook exactly once"
+        );
+        workspace.clear_logs();
+    }
+}
+
+#[test]
+fn failed_realization_falls_back_to_regeneration() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    fs::remove_dir_all(&closure_path).expect("closure path should be removable");
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_STORE_FAIL_REALISE", "1")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "failed realization should fall back to regeneration",
+    );
+    assert!(
+        second.stderr.is_empty(),
+        "successful fallback regeneration must not log errors; actual: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "failed realization must fall back to nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.nix_cwds(),
+        vec![workspace.project.display().to_string()],
+        "fallback regeneration must run nix print-dev-env from the project root"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "successful fallback regeneration must start moat-server"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "successful fallback regeneration must run moatShellHook exactly once"
+    );
+}
+
+#[test]
+fn failed_profile_import_falls_back_to_regeneration() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    fs::remove_dir_all(&profile_target).expect("profile target should be removable");
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_STORE_FAIL_IMPORT", "1")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "failed profile import should fall back to regeneration",
+    );
+    assert!(
+        second.stderr.is_empty(),
+        "successful fallback regeneration must not log errors; actual: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "failed profile import must fall back to nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.nix_cwds(),
+        vec![workspace.project.display().to_string()],
+        "fallback regeneration must run nix print-dev-env from the project root"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "successful fallback regeneration must start moat-server"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "successful fallback regeneration must run moatShellHook exactly once"
+    );
+}
+
+#[test]
+fn failed_gc_root_restoration_falls_back_to_regeneration() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    fs::remove_dir_all(&closure_path).expect("closure path should be removable");
+    let moat_dir = workspace.project.join(".nix-moat");
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_NIX_STORE_FAIL_ADD_ROOT_ONCE", "1")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "failed GC-root restoration should fall back to regeneration",
+    );
+    assert!(
+        second.stderr.is_empty(),
+        "successful fallback regeneration must not log errors; actual: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "failed GC-root restoration must fall back to nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        workspace.nix_cwds(),
+        vec![workspace.project.display().to_string()],
+        "fallback regeneration must run nix print-dev-env from the project root"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "successful fallback regeneration must start moat-server"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "successful fallback regeneration must run moatShellHook exactly once"
+    );
+    assert_eq!(
+        fs::read_link(moat_dir.join("profile")).expect("profile GC root should be a symlink"),
+        profile_target,
+        "fallback regeneration must register the profile GC root"
+    );
+}
+
+#[test]
+fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server() {
+    enum Failure {
+        Realization,
+        Import,
+        GcRoot,
+    }
+
+    for (label, failure) in [
+        ("realization", Failure::Realization),
+        ("import", Failure::Import),
+        ("GC root", Failure::GcRoot),
+    ] {
+        let workspace = Workspace::new();
+        let (profile_target, closure_path) = workspace.create_store_paths();
+        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+        let mut command = workspace.launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        );
+        match failure {
+            Failure::Realization => {
+                fs::remove_dir_all(&closure_path).expect("closure path should be removable");
+                command
+                    .env("FAKE_NIX_STORE_FAIL_REALISE", "1")
+                    .env("FAKE_NIX_FAIL", "1");
+            }
+            Failure::Import => {
+                fs::remove_dir_all(&profile_target).expect("profile target should be removable");
+                command
+                    .env("FAKE_NIX_STORE_FAIL_IMPORT", "1")
+                    .env("FAKE_NIX_FAIL", "1");
+            }
+            Failure::GcRoot => {
+                fs::remove_dir_all(&closure_path).expect("closure path should be removable");
+                command.env("FAKE_NIX_STORE_FAIL_ADD_ROOT", "1");
+            }
+        }
+
+        let second = command.output().expect("moat-launcher should run");
+        assert_failure(
+            &second,
+            &format!("failed {label} restoration and regeneration must fail startup"),
+        );
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        match failure {
+            Failure::Realization | Failure::Import => {
+                assert!(
+                    stderr.contains("nix print-dev-env") && stderr.contains("fake nix failure"),
+                    "failed {label} restoration and regeneration must report the failed regeneration and tool stderr; actual: {stderr:?}"
+                );
+            }
+            Failure::GcRoot => {
+                assert!(
+                    stderr.contains("GC root")
+                        && stderr.contains("add-root")
+                        && stderr.contains("fake nix-store add-root failure"),
+                    "failed {label} restoration and regeneration must report the failed GC-root registration and tool stderr; actual: {stderr:?}"
+                );
+            }
+        }
+        assert!(
+            workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+            "failed {label} restoration and regeneration must not run moatShellHook or start moat-server"
         );
     }
 }

@@ -81,7 +81,9 @@ fn run() -> Result<(), String> {
         )
     })?;
 
-    if cache_is_hit(&moat_dir, &config.watch_files_fingerprint) {
+    if let Some(cached) = read_cached_environment(&moat_dir, &config.watch_files_fingerprint)
+        && restore_cached_environment(&root, &moat_dir, &cached).is_ok()
+    {
         return exec_server(&moat_dir.join(ENV_SCRIPT_FILE));
     }
 
@@ -97,21 +99,96 @@ struct CacheMetadata {
     checksums: [String; CACHE_ARTIFACTS.len()],
 }
 
-fn cache_is_hit(moat_dir: &Path, watch_files_fingerprint: &str) -> bool {
-    let Ok(contents) = fs::read_to_string(moat_dir.join(METADATA_FILE)) else {
-        return false;
-    };
-    let Some(metadata) = parse_cache_metadata(&contents, watch_files_fingerprint) else {
-        return false;
-    };
+struct CachedEnvironment {
+    profile_target: PathBuf,
+    closure_paths: Vec<PathBuf>,
+}
+
+fn read_cached_environment(
+    moat_dir: &Path,
+    watch_files_fingerprint: &str,
+) -> Option<CachedEnvironment> {
+    let contents = fs::read_to_string(moat_dir.join(METADATA_FILE)).ok()?;
+    let metadata = parse_cache_metadata(&contents, watch_files_fingerprint)?;
     if !cache_files_intact(moat_dir, &metadata) {
-        return false;
+        return None;
     }
-    let Ok(closure) = fs::read(moat_dir.join(CLOSURE_PATHS_FILE)) else {
-        return false;
-    };
-    store_paths_available(&metadata.profile_target, &closure)
-        && profile_root_matches(&moat_dir.join(PROFILE_ROOT_FILE), &metadata.profile_target)
+    let closure = fs::read(moat_dir.join(CLOSURE_PATHS_FILE)).ok()?;
+    let closure_paths = parse_closure_paths(&closure)?;
+    Some(CachedEnvironment {
+        profile_target: metadata.profile_target,
+        closure_paths,
+    })
+}
+
+fn parse_closure_paths(closure: &[u8]) -> Option<Vec<PathBuf>> {
+    if closure.is_empty() {
+        return Some(Vec::new());
+    }
+    let lines = closure.strip_suffix(b"\n")?;
+    if lines.is_empty() {
+        return None;
+    }
+    lines
+        .split(|byte| *byte == b'\n')
+        .map(|line| {
+            if line.first() != Some(&b'/') {
+                return None;
+            }
+            Some(PathBuf::from(OsStr::from_bytes(line)))
+        })
+        .collect()
+}
+
+fn restore_cached_environment(
+    root: &Path,
+    moat_dir: &Path,
+    cached: &CachedEnvironment,
+) -> Result<(), String> {
+    let missing_closure_paths: Vec<&Path> = cached
+        .closure_paths
+        .iter()
+        .filter(|path| fs::metadata(path).is_err())
+        .map(PathBuf::as_path)
+        .collect();
+    let realised_closure = !missing_closure_paths.is_empty();
+    if realised_closure {
+        realize_closure_paths(root, &missing_closure_paths)?;
+        if missing_closure_paths
+            .iter()
+            .any(|path| fs::metadata(path).is_err())
+        {
+            return Err(
+                "nix-store --realise did not restore every missing moat devshell closure path"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let imported_profile = fs::metadata(&cached.profile_target).is_err();
+    if imported_profile {
+        import_profile_target(root, &moat_dir.join(PROFILE_EXPORT_FILE))?;
+        if fs::metadata(&cached.profile_target).is_err() {
+            return Err(format!(
+                "nix-store --import did not restore the moat devshell profile target '{}'",
+                cached.profile_target.display()
+            ));
+        }
+    }
+
+    let profile_root = moat_dir.join(PROFILE_ROOT_FILE);
+    let profile_root_is_current = profile_root_matches(&profile_root, &cached.profile_target);
+    if realised_closure || imported_profile || !profile_root_is_current {
+        register_gc_root(root, &profile_root, &cached.profile_target)?;
+        if !profile_root_matches(&profile_root, &cached.profile_target) {
+            return Err(format!(
+                "registered moat devshell GC root '{}' does not point to '{}'",
+                profile_root.display(),
+                cached.profile_target.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<CacheMetadata> {
@@ -183,24 +260,6 @@ fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
         _ => return false,
     }
     fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == expected_sha256)
-}
-
-fn store_paths_available(profile_target: &Path, closure: &[u8]) -> bool {
-    if fs::metadata(profile_target).is_err() {
-        return false;
-    }
-    if closure.is_empty() {
-        return true;
-    }
-    let Some(lines) = closure.strip_suffix(b"\n") else {
-        return false;
-    };
-    if lines.is_empty() {
-        return false;
-    }
-    lines.split(|byte| *byte == b'\n').all(|line| {
-        line.first() == Some(&b'/') && fs::metadata(Path::new(OsStr::from_bytes(line))).is_ok()
-    })
 }
 
 fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
@@ -442,6 +501,53 @@ fn write_closure_paths(
     })
 }
 
+fn realize_closure_paths(root: &Path, paths: &[&Path]) -> Result<(), String> {
+    let output = Command::new("nix-store")
+        .arg("--realise")
+        .args(paths)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            tool_spawn_error(
+                "nix-store",
+                "realize missing moat devshell closure paths",
+                &error,
+            )
+        })?;
+    if !output.status.success() {
+        return Err(command_failure(
+            "nix-store --realise failed while restoring the moat devshell cache",
+            &output,
+        ));
+    }
+    Ok(())
+}
+
+fn import_profile_target(root: &Path, profile_export: &Path) -> Result<(), String> {
+    let input = File::open(profile_export).map_err(|error| {
+        format!(
+            "failed to open cached profile export '{}': {error}",
+            profile_export.display()
+        )
+    })?;
+    let output = Command::new("nix-store")
+        .arg("--import")
+        .current_dir(root)
+        .stdin(Stdio::from(input))
+        .output()
+        .map_err(|error| {
+            tool_spawn_error("nix-store", "import the moat devshell profile", &error)
+        })?;
+    if !output.status.success() {
+        return Err(command_failure(
+            "nix-store --import failed while restoring the moat devshell cache",
+            &output,
+        ));
+    }
+    Ok(())
+}
+
 fn export_profile_target(
     root: &Path,
     profile_target: &Path,
@@ -488,6 +594,7 @@ fn export_profile_target(
 }
 
 fn register_gc_root(root: &Path, gc_root: &Path, profile_target: &Path) -> Result<(), String> {
+    clear_existing_gc_root(gc_root)?;
     let output = Command::new("nix-store")
         .arg("--add-root")
         .arg(gc_root)
@@ -509,6 +616,21 @@ fn register_gc_root(root: &Path, gc_root: &Path, profile_target: &Path) -> Resul
         ));
     }
     Ok(())
+}
+
+fn clear_existing_gc_root(gc_root: &Path) -> Result<(), String> {
+    let result = match fs::symlink_metadata(gc_root) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(gc_root),
+        Ok(_) => fs::remove_file(gc_root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        format!(
+            "failed to clear existing moat devshell GC root '{}': {error}",
+            gc_root.display()
+        )
+    })
 }
 
 fn write_metadata(
