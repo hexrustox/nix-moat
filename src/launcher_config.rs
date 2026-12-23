@@ -94,19 +94,8 @@ impl LauncherConfig {
 }
 
 struct RawLauncherConfig {
-    watch_files_fingerprint: RequiredNullableString,
+    watch_files_fingerprint: Option<String>,
     watch_files: Vec<String>,
-}
-
-struct RequiredNullableString(Option<String>);
-
-impl<'de> Deserialize<'de> for RequiredNullableString {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Option::<String>::deserialize(deserializer).map(Self)
-    }
 }
 
 impl<'de> Deserialize<'de> for RawLauncherConfig {
@@ -114,9 +103,9 @@ impl<'de> Deserialize<'de> for RawLauncherConfig {
     where
         D: serde::Deserializer<'de>,
     {
+        use std::fmt::{self, Formatter};
+
         use serde::de::{self, MapAccess, Visitor};
-        use std::fmt;
-        use std::fmt::Formatter;
 
         const FIELDS: &[&str] = &["watchFilesFingerprint", "watchFiles"];
 
@@ -152,10 +141,8 @@ impl<'de> Deserialize<'de> for RawLauncherConfig {
                         _ => return Err(de::Error::unknown_field(&key, FIELDS)),
                     }
                 }
-                let watch_files_fingerprint = RequiredNullableString(
-                    watch_files_fingerprint
-                        .ok_or_else(|| de::Error::missing_field("watchFilesFingerprint"))?,
-                );
+                let watch_files_fingerprint = watch_files_fingerprint
+                    .ok_or_else(|| de::Error::missing_field("watchFilesFingerprint"))?;
                 let watch_files =
                     watch_files.ok_or_else(|| de::Error::missing_field("watchFiles"))?;
                 Ok(RawLauncherConfig {
@@ -173,7 +160,7 @@ impl TryFrom<RawLauncherConfig> for LauncherConfig {
     type Error = String;
 
     fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
-        Self::new(raw.watch_files_fingerprint.0, raw.watch_files)
+        Self::new(raw.watch_files_fingerprint, raw.watch_files)
     }
 }
 

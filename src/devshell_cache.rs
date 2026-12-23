@@ -237,6 +237,9 @@ impl StagedCache {
 
     /// Writes metadata with checksums for all staged artifacts.
     ///
+    /// Omits the watch-files fingerprint line when `watch_files_fingerprint` is
+    /// `None`.
+    ///
     /// # Errors
     ///
     /// Returns an error when an artifact cannot be read or metadata cannot be

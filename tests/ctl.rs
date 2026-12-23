@@ -1226,17 +1226,18 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         vec![string_args(&["--realise", IMAGE_DRV])],
         "unconditional recreation must realize the pinned image once"
     );
+    let expected_podman_calls = vec![
+        string_args(&["container", "exists", &container]),
+        string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+        string_args(&["stop", &container]),
+        string_args(&["rm", &container]),
+        string_args(&["load", "-i", IMAGE_PATH]),
+        expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+        string_args(&["start", &container]),
+    ];
     assert_eq!(
         workspace.podman_calls(),
-        vec![
-            string_args(&["container", "exists", &container]),
-            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&["stop", &container]),
-            string_args(&["rm", &container]),
-            string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
-            string_args(&["start", &container]),
-        ],
+        expected_podman_calls,
         "empty watchFiles must stop, remove, recreate, and start without comparing labels"
     );
     assert_eq!(
@@ -1247,6 +1248,31 @@ fn empty_watch_files_always_recreate_existing_running_container() {
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
         "unconditionally recreated container must exist and be running"
+    );
+
+    workspace.clear_logs();
+    let second = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+    assert_success(
+        &second,
+        "empty watchFiles must recreate again even when the existing container has no fingerprint label",
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", IMAGE_DRV])],
+        "second unconditional recreation must realize the pinned image once"
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        expected_podman_calls,
+        "empty watchFiles must keep recreating label-less containers without inspecting labels"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        None,
+        "repeatedly recreated container must still omit the watch-files fingerprint label"
     );
 }
 
