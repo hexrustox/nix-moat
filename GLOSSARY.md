@@ -28,6 +28,14 @@ _Avoid_: Outer shell, wrapper shell
 The project devshell exposed as `devShells.<system>.moat` and run inside the **moat container**. It provides the **moat server** and the project's **moat packages**.
 _Avoid_: Inner devshell, container shell
 
+**Moat launcher**:
+The `/bin/moat-launcher` process started inside the **moat container**. It owns the project-scoped **moat devshell cache** under `.nix-moat/`, either restoring a valid cached environment or regenerating it with `nix print-dev-env`, then sources the environment and replaces itself with the **moat server**.
+_Avoid_: Entrypoint, wrapper, cache manager
+
+**Moat devshell cache**:
+The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version and **watch-files fingerprint**. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. It survives **moat container** recreation and **manual teardown** while the **watch-files fingerprint** matches and is compatible, and deleting it under `.nix-moat/` forces regeneration on the next server start.
+_Avoid_: Devshell snapshot, environment blob, Nix store cache
+
 **Moat client**:
 The `moat` executable in the **host devshell**. It is a pure forwarder of command arguments to the **moat server**; it forwards no input, output, TTY state, or child exit status.
 _Avoid_: CLI, wrapper, proxy
@@ -73,7 +81,7 @@ Optional project-provided setup commands that run in the **moat devshell** befor
 _Avoid_: Moat hook, startup hook
 
 **Watch files** (`watchFiles`):
-**Project-root**-relative paths whose content and existence determine whether a **moat container** is current.
+**Project-root**-relative paths whose content and existence determine whether a **moat container** is current and whether the **moat devshell cache** applies.
 _Avoid_: Watched files, watch list, tracked files
 
 **Podman creation options** (`podmanCreateOptions`):
@@ -81,7 +89,7 @@ Extra Podman options passed as individual argv tokens when creating a **moat con
 _Avoid_: Podman flags, extra args, container options
 
 **Watch-files fingerprint**:
-A fixed-length value derived from the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current. It ignores ordering and exact duplicate paths.
+A fixed-length value derived from the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current and in **moat devshell cache** metadata to determine whether the cached environment applies. It ignores ordering and exact duplicate paths.
 _Avoid_: Watch hash, file checksum
 
 **options fingerprint**:
@@ -89,5 +97,5 @@ A fixed-length value derived from the configured **Podman creation options** in 
 _Avoid_: Option hash, config hash
 
 **Manual teardown**:
-The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It is the escape hatch for changes not captured by **watch files** or **Podman creation options**, such as changes to the **moat image**, **moat devshell**, or nix-moat itself.
+The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It removes only the **moat container** and preserves the **moat devshell cache** under `.nix-moat/`, so it no longer refreshes the **moat devshell** environment. It remains the escape hatch for changes not captured by **watch files** or **Podman creation options**, such as changes to the **moat image** or nix-moat itself; deleting the cache under `.nix-moat/` is the escape hatch for **moat devshell** changes not covered by **watch files**.
 _Avoid_: Reset, rebuild, cleanup
