@@ -15,6 +15,7 @@ use nix_moat::{
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const CACHE_FORMAT_VERSION: &str = "2";
@@ -607,209 +608,18 @@ fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<(), S
 
 const MALFORMED_ARCHIVE_JSON: &str = "nix flake archive returned malformed JSON";
 
+#[derive(Deserialize)]
+struct FlakeArchive {
+    path: String,
+}
+
 fn parse_flake_archive_path(json: &str) -> Result<PathBuf, String> {
-    let mut parser = JsonParser {
-        bytes: json.as_bytes(),
-        index: 0,
-    };
-    parser.skip_whitespace();
-    parser.expect(b'{')?;
-    parser.skip_whitespace();
-    if parser.consume(b'}') {
-        return Err("nix flake archive output is missing 'path'".to_owned());
+    let archive: FlakeArchive =
+        serde_json::from_str(json).map_err(|_| MALFORMED_ARCHIVE_JSON.to_owned())?;
+    if archive.path.is_empty() {
+        return Err("nix flake archive returned an empty snapshot path".to_owned());
     }
-    loop {
-        parser.skip_whitespace();
-        let key = parser.parse_string()?;
-        parser.skip_whitespace();
-        parser.expect(b':')?;
-        parser.skip_whitespace();
-        if key == "path" {
-            let path = parser.parse_string()?;
-            if path.is_empty() {
-                return Err("nix flake archive returned an empty snapshot path".to_owned());
-            }
-            return Ok(PathBuf::from(path));
-        }
-        parser.skip_value()?;
-        parser.skip_whitespace();
-        if parser.consume(b',') {
-            continue;
-        }
-        parser.expect(b'}')?;
-        return Err("nix flake archive output is missing 'path'".to_owned());
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    index: usize,
-}
-
-impl JsonParser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.index).copied()
-    }
-
-    fn consume(&mut self, expected: u8) -> bool {
-        if self.peek() == Some(expected) {
-            self.index += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect(&mut self, expected: u8) -> Result<(), String> {
-        if self.consume(expected) {
-            Ok(())
-        } else {
-            Err(MALFORMED_ARCHIVE_JSON.to_owned())
-        }
-    }
-
-    fn skip_whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-            self.index += 1;
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut output = String::new();
-        loop {
-            let byte = self
-                .peek()
-                .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
-            self.index += 1;
-            match byte {
-                b'"' => return Ok(output),
-                b'\\' => {
-                    let escaped = self
-                        .peek()
-                        .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
-                    self.index += 1;
-                    match escaped {
-                        b'"' => output.push('"'),
-                        b'\\' => output.push('\\'),
-                        b'/' => output.push('/'),
-                        b'b' => output.push('\u{0008}'),
-                        b'f' => output.push('\u{000c}'),
-                        b'n' => output.push('\n'),
-                        b'r' => output.push('\r'),
-                        b't' => output.push('\t'),
-                        _ => {
-                            return Err(
-                                "nix flake archive returned unsupported JSON escape".to_owned()
-                            );
-                        }
-                    }
-                }
-                byte if byte < 0x20 => {
-                    return Err(MALFORMED_ARCHIVE_JSON.to_owned());
-                }
-                byte => {
-                    if byte < 0x80 {
-                        output.push(char::from(byte));
-                    } else {
-                        let start = self.index - 1;
-                        let width =
-                            utf8_width(byte).ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
-                        let end = start + width;
-                        let bytes = self
-                            .bytes
-                            .get(start..end)
-                            .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
-                        let character = std::str::from_utf8(bytes)
-                            .map_err(|_| MALFORMED_ARCHIVE_JSON.to_owned())?
-                            .chars()
-                            .next()
-                            .ok_or_else(|| MALFORMED_ARCHIVE_JSON.to_owned())?;
-                        output.push(character);
-                        self.index = end;
-                    }
-                }
-            }
-        }
-    }
-
-    fn skip_value(&mut self) -> Result<(), String> {
-        self.skip_whitespace();
-        match self.peek() {
-            Some(b'"') => {
-                self.parse_string()?;
-                Ok(())
-            }
-            Some(b'{') => {
-                self.index += 1;
-                self.skip_whitespace();
-                if self.consume(b'}') {
-                    return Ok(());
-                }
-                loop {
-                    self.skip_whitespace();
-                    self.parse_string()?;
-                    self.skip_whitespace();
-                    self.expect(b':')?;
-                    self.skip_value()?;
-                    self.skip_whitespace();
-                    if self.consume(b',') {
-                        continue;
-                    }
-                    self.expect(b'}')?;
-                    return Ok(());
-                }
-            }
-            Some(b'[') => {
-                self.index += 1;
-                self.skip_whitespace();
-                if self.consume(b']') {
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value()?;
-                    self.skip_whitespace();
-                    if self.consume(b',') {
-                        continue;
-                    }
-                    self.expect(b']')?;
-                    return Ok(());
-                }
-            }
-            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
-                while matches!(
-                    self.peek(),
-                    Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                ) {
-                    self.index += 1;
-                }
-                Ok(())
-            }
-            Some(b't') => self.skip_literal(b"true"),
-            Some(b'f') => self.skip_literal(b"false"),
-            Some(b'n') => self.skip_literal(b"null"),
-            _ => Err(MALFORMED_ARCHIVE_JSON.to_owned()),
-        }
-    }
-
-    fn skip_literal(&mut self, literal: &[u8]) -> Result<(), String> {
-        let bytes = self.bytes.get(self.index..self.index + literal.len());
-        if bytes != Some(literal) {
-            return Err(MALFORMED_ARCHIVE_JSON.to_owned());
-        }
-        self.index += literal.len();
-        Ok(())
-    }
-}
-
-fn utf8_width(leading: u8) -> Option<usize> {
-    match leading {
-        0x00..=0x7f => Some(1),
-        0xc0..=0xdf => Some(2),
-        0xe0..=0xef => Some(3),
-        0xf0..=0xf7 => Some(4),
-        _ => None,
-    }
+    Ok(PathBuf::from(archive.path))
 }
 
 fn generate_cache(
