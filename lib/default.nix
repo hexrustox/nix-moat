@@ -62,7 +62,6 @@ let
           dockerTools.caCertificates
           dockerTools.fakeNss
           dockerTools.usrBinEnv
-          gitMinimal
           nix
           moat-launcher
         ];
@@ -73,7 +72,6 @@ let
           ];
           Env = [
             "HOME=/root"
-            "NIX_CONFIG=${nixConfig}"
             "PATH=/bin"
             "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
           ];
