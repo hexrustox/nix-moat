@@ -1,12 +1,15 @@
 # Nix
 
-Official reference manual: https://nix.dev/manual/nix/latest/
+Manuals:
 
-Read the relevant manual page before changing Nix expressions, `flake.nix`, `flake.lock`, `nix` commands or flags, or Nix/flake configuration. Use the manual for syntax and behavior over recalled details.
+- Nix reference manual — commands, language, flakes: https://nix.dev/manual/nix/latest/
+- Nixpkgs manual — packages, `lib`, stdenv, language builders: https://nixos.org/manual/nixpkgs/stable/
+
+Read the relevant manual page before changing Nix expressions, `flake.nix`, `flake.lock`, `nix` commands or flags, or Nix/flake configuration. Use the manuals for syntax and behavior over recalled details.
 
 ## Common pages
 
-Paths are relative to the manual URL above.
+Paths are relative to the Nix reference manual URL above.
 
 ### Commands
 
