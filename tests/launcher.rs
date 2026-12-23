@@ -5,9 +5,10 @@
 
 use std::env;
 use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
@@ -129,6 +130,52 @@ impl Workspace {
 
     fn launcher_without_fingerprint(&self) -> Command {
         self.base_command()
+    }
+
+    fn launcher_with_fingerprint(&self, fingerprint: &str) -> Command {
+        let mut command = self.base_command();
+        command.arg("--watch-files-fingerprint").arg(fingerprint);
+        command
+    }
+
+    fn launcher_with_fingerprint_and_store_paths(
+        &self,
+        fingerprint: &str,
+        profile_target: &Path,
+        closure_path: &Path,
+    ) -> Command {
+        let mut command = self.launcher_with_fingerprint(fingerprint);
+        command
+            .env("FAKE_PROFILE_TARGET", profile_target)
+            .env("FAKE_CLOSURE_PATH", closure_path);
+        command
+    }
+
+    fn create_store_path(&self, name: &str) -> PathBuf {
+        let path = self.root.join("store").join(name);
+        fs::create_dir_all(&path)
+            .unwrap_or_else(|error| panic!("store path {path:?} should be creatable: {error}"));
+        path
+    }
+
+    fn create_store_paths(&self) -> (PathBuf, PathBuf) {
+        (
+            self.create_store_path("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env"),
+            self.create_store_path("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0"),
+        )
+    }
+
+    fn clear_logs(&self) {
+        for path in [
+            &self.nix_log,
+            &self.nix_cwd_log,
+            &self.nix_store_log,
+            &self.server_log,
+            &self.hook_log,
+        ] {
+            fs::write(path, "")
+                .unwrap_or_else(|error| panic!("test log {path:?} should be truncatable: {error}"));
+        }
     }
 
     fn nix_calls(&self) -> Vec<Vec<String>> {
@@ -306,6 +353,10 @@ esac
 const FAKE_MOAT_SERVER_SCRIPT: &str = r#"
 set -u
 printf 'started\n' >> "$FAKE_SERVER_LOG"
+if [ "${FAKE_SERVER_WAIT_FOR_INPUT:-0}" = "1" ]; then
+  printf 'server-ready\n'
+  IFS= read -r _ || true
+fi
 printf 'variable=%s\n' "${FAKE_DEVSHELL_VARIABLE:-<unset>}"
 printf 'plain=%s\n' "${FAKE_DEVSHELL_PLAIN:-<unset>}"
 if declare -F fake_devshell_function >/dev/null 2>&1; then
@@ -761,5 +812,540 @@ fn moat_shell_hook_runs_exactly_once_on_every_start() {
         String::from_utf8_lossy(&second.stdout).contains("hook-count=1\n"),
         "moat-server must observe one hook run on each start; actual stdout: {:?}",
         String::from_utf8_lossy(&second.stdout)
+    );
+}
+
+#[test]
+fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(&second, "cache hit should still start moat-server");
+    assert!(
+        second.stderr.is_empty(),
+        "cache hit must not log errors; actual: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        workspace.nix_calls().is_empty(),
+        "cache hit must not invoke nix print-dev-env; actual nix calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "cache hit must not invoke nix-store; actual nix-store calls: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "cache hit must run moatShellHook exactly once through the sourced environment"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&second.stdout),
+        "variable=from-devshell\nplain=plain-devshell\nfunction:from-server\nhook-count=1\n",
+        "cache hit must start moat-server with the cached devshell environment"
+    );
+}
+
+#[test]
+fn changed_watch_fingerprint_regenerates_cache() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let changed_fingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            changed_fingerprint,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(&second, "changed fingerprint should regenerate the cache");
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "changed fingerprint must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
+        .expect("regenerated metadata should be readable");
+    assert!(
+        metadata.contains(&format!("watch-files-fingerprint={changed_fingerprint}"))
+            && !metadata.contains(&format!(
+                "watch-files-fingerprint={WATCH_FILES_FINGERPRINT}"
+            )),
+        "regenerated metadata must record the new watch-files fingerprint; actual: {metadata:?}"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "regenerated cache start must still run moatShellHook exactly once"
+    );
+}
+
+#[test]
+fn compatible_cache_from_another_nix_moat_version_is_reused() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+    let mut legacy_metadata = String::new();
+    for line in metadata.lines().filter(|line| !line.contains("-sha256=")) {
+        legacy_metadata.push_str(line);
+        legacy_metadata.push('\n');
+    }
+    fs::write(&metadata_path, legacy_metadata).expect("legacy metadata should be writable");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "compatible cache metadata from another nix-moat version should be reused",
+    );
+    assert!(
+        workspace.nix_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "compatible cache reuse must not invoke nix or nix-store; actual nix: {:?}, nix-store: {:?}",
+        workspace.nix_calls(),
+        workspace.nix_store_calls()
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "compatible cache reuse must still run moatShellHook exactly once"
+    );
+}
+
+#[test]
+fn incompatible_cache_format_version_regenerates_cache() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+    fs::write(
+        &metadata_path,
+        metadata.replace("format-version=1", "format-version=999"),
+    )
+    .expect("metadata should be writable");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "incompatible cache format version should regenerate the cache",
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "incompatible format version must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    let regenerated =
+        fs::read_to_string(&metadata_path).expect("regenerated metadata should be readable");
+    assert!(
+        regenerated.contains("format-version=1") && !regenerated.contains("format-version=999"),
+        "regenerated metadata must record the current format version; actual: {regenerated:?}"
+    );
+}
+
+#[test]
+fn missing_cache_files_regenerate_cache() {
+    for entry in [
+        "env.sh",
+        "closure-paths",
+        "profile.export",
+        "metadata",
+        "profile",
+    ] {
+        let workspace = Workspace::new();
+        let (profile_target, closure_path) = workspace.create_store_paths();
+        let first = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+        assert_success(&first, "first start should generate the cache");
+        let entry_path = workspace.project.join(".nix-moat").join(entry);
+        assert!(
+            fs::symlink_metadata(&entry_path).is_ok(),
+            "generated cache should contain {entry}"
+        );
+        fs::remove_file(&entry_path)
+            .unwrap_or_else(|error| panic!("cache entry {entry} should be removable: {error}"));
+        workspace.clear_logs();
+
+        let second = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+
+        assert_success(
+            &second,
+            &format!("missing {entry} should regenerate the cache"),
+        );
+        assert_eq!(
+            workspace.nix_calls().len(),
+            1,
+            "missing {entry} must invoke nix print-dev-env exactly once; actual calls: {:?}",
+            workspace.nix_calls()
+        );
+        assert!(
+            fs::symlink_metadata(&entry_path).is_ok(),
+            "regeneration must restore missing cache entry {entry}"
+        );
+    }
+}
+
+#[test]
+fn manually_deleted_cache_directory_is_regenerated() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    let moat_dir = workspace.project.join(".nix-moat");
+    fs::remove_dir_all(&moat_dir).expect("cache directory should be removable");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "deleted cache directory should regenerate the cache",
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "deleted cache directory must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert!(
+        moat_dir.join("metadata").is_file() && moat_dir.join("env.sh").is_file(),
+        "regeneration after deleting .nix-moat must publish a complete cache"
+    );
+    assert_mode(&moat_dir, 0o700, "regenerated .nix-moat must be private");
+}
+
+#[test]
+fn truncated_or_corrupt_cache_files_regenerate_cache() {
+    let mutations: [(&str, &str, &[u8]); 5] = [
+        ("truncated env.sh", "env.sh", b"unset shellHook\n"),
+        (
+            "corrupt closure paths",
+            "closure-paths",
+            b"not-a-store-path\n",
+        ),
+        ("truncated profile export", "profile.export", b"FAKE"),
+        ("corrupt metadata", "metadata", b"garbage\n"),
+        ("empty metadata", "metadata", b""),
+    ];
+
+    for (label, entry, contents) in mutations {
+        let workspace = Workspace::new();
+        let (profile_target, closure_path) = workspace.create_store_paths();
+        let first = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+        assert_success(&first, "first start should generate the cache");
+        fs::write(workspace.project.join(".nix-moat").join(entry), contents)
+            .unwrap_or_else(|error| panic!("{label}: cache entry should be writable: {error}"));
+        workspace.clear_logs();
+
+        let second = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+
+        assert_success(&second, &format!("{label} should regenerate the cache"));
+        assert_eq!(
+            workspace.nix_calls().len(),
+            1,
+            "{label} must invoke nix print-dev-env exactly once; actual calls: {:?}",
+            workspace.nix_calls()
+        );
+        assert_eq!(
+            workspace.hook_log(),
+            "hook\n",
+            "{label}: regenerated cache must run moatShellHook exactly once"
+        );
+    }
+}
+
+#[test]
+fn corrupted_profile_gc_root_regenerates_cache() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    let profile_root = workspace.project.join(".nix-moat/profile");
+    fs::remove_file(&profile_root).expect("profile GC root should be removable");
+    std::os::unix::fs::symlink(workspace.root.join("wrong-target"), &profile_root)
+        .expect("corrupt profile GC root should be creatable");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "corrupted profile GC root should regenerate the cache",
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "corrupted profile GC root must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert_eq!(
+        fs::read_link(&profile_root).expect("profile GC root should remain a symlink"),
+        profile_target,
+        "regeneration must restore the profile GC root to the profile target"
+    );
+}
+
+#[test]
+fn unavailable_store_paths_regenerate_cache() {
+    for missing in ["profile target", "closure path"] {
+        let workspace = Workspace::new();
+        let (profile_target, closure_path) = workspace.create_store_paths();
+        let first = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+        assert_success(&first, "first start should generate the cache");
+        let removed = if missing == "profile target" {
+            &profile_target
+        } else {
+            &closure_path
+        };
+        fs::remove_dir_all(removed)
+            .unwrap_or_else(|error| panic!("{missing} should be removable: {error}"));
+        workspace.clear_logs();
+
+        let second = workspace
+            .launcher_with_fingerprint_and_store_paths(
+                WATCH_FILES_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .output()
+            .expect("moat-launcher should run");
+
+        assert_success(
+            &second,
+            &format!("unavailable {missing} should regenerate the cache"),
+        );
+        assert_eq!(
+            workspace.nix_calls().len(),
+            1,
+            "unavailable {missing} must invoke nix print-dev-env exactly once; actual calls: {:?}",
+            workspace.nix_calls()
+        );
+        assert_eq!(
+            workspace.server_log(),
+            "started\n",
+            "unavailable {missing}: regenerated cache must start moat-server"
+        );
+        assert_eq!(
+            workspace.hook_log(),
+            "hook\n",
+            "unavailable {missing}: regenerated cache must run moatShellHook exactly once"
+        );
+    }
+}
+
+#[test]
+fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerates() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let mut child = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .env("FAKE_SERVER_WAIT_FOR_INPUT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-launcher should spawn");
+    let mut stdin = child.stdin.take().expect("launcher stdin should be piped");
+    let stdout = child
+        .stdout
+        .take()
+        .expect("launcher stdout should be piped");
+    let mut stdout = BufReader::new(stdout);
+    let mut ready = String::new();
+    stdout
+        .read_line(&mut ready)
+        .expect("server-ready line should be readable");
+    assert_eq!(
+        ready, "server-ready\n",
+        "fake moat-server should signal readiness before the cache is deleted"
+    );
+
+    let moat_dir = workspace.project.join(".nix-moat");
+    fs::remove_dir_all(&moat_dir).expect("running server cache should be removable");
+    stdin
+        .write_all(b"\n")
+        .expect("running server should be releasable");
+    drop(stdin);
+    let status = child.wait().expect("launcher should finish");
+    assert!(
+        status.success(),
+        "deleting cache while moat-server runs must not disturb it; status: {status:?}"
+    );
+    let mut output = String::new();
+    stdout
+        .read_to_string(&mut output)
+        .expect("remaining server output should be readable");
+    assert_eq!(
+        output,
+        "variable=from-devshell\nplain=plain-devshell\nfunction:from-server\nhook-count=1\n",
+        "running moat-server must still complete with its cached devshell environment"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "running server start must still have run moatShellHook exactly once"
+    );
+
+    workspace.clear_logs();
+    let next = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &next,
+        "next start after cache deletion should regenerate the cache",
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "next start after deleting the cache must invoke nix print-dev-env once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    assert!(
+        moat_dir.join("metadata").is_file() && moat_dir.join("env.sh").is_file(),
+        "next start must publish a complete cache after deletion"
     );
 }

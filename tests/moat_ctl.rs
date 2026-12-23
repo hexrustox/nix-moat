@@ -79,10 +79,15 @@ impl Workspace {
     }
 
     fn command(&self, cwd: &Path) -> Command {
+        let mut command = self.base_command(cwd);
+        command.args(image_args());
+        command
+    }
+
+    fn base_command(&self, cwd: &Path) -> Command {
         let mut command = Command::new(MOAT_CTL_BIN);
         command
             .current_dir(cwd)
-            .args(image_args())
             .env("FAKE_PODMAN_STATE", &self.state_dir)
             .env("FAKE_PODMAN_LOG", &self.podman_log)
             .env("FAKE_NIX_STORE_LOG", &self.nix_store_log);
@@ -94,6 +99,25 @@ impl Workspace {
             "PATH",
             env::join_paths(paths).expect("test PATH should be joinable"),
         );
+        command
+    }
+
+    fn command_with_image(
+        &self,
+        cwd: &Path,
+        image_ref: &str,
+        image_path: &str,
+        image_drv: &str,
+    ) -> Command {
+        let mut command = self.base_command(cwd);
+        command.args([
+            "--image-ref",
+            image_ref,
+            "--image-path",
+            image_path,
+            "--image-drv",
+            image_drv,
+        ]);
         command
     }
 
@@ -2190,5 +2214,240 @@ fn old_style_container_name_is_left_untouched() {
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
         "new readable-name container should be created and started"
+    );
+}
+
+struct SeededCache {
+    files: Vec<(&'static str, Vec<u8>)>,
+    profile_target: PathBuf,
+}
+
+fn seed_devshell_cache(project: &Path) -> SeededCache {
+    const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect("cache directory should be creatable");
+    let cache = SeededCache {
+        files: vec![
+            (".gitignore", b"*\n".to_vec()),
+            (".cache-marker", b"preserve-me\n".to_vec()),
+            ("env.sh", b"# cached devshell environment\n".to_vec()),
+            (
+                "closure-paths",
+                b"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0\n".to_vec(),
+            ),
+            ("profile.export", b"FAKE_EXPORT\n".to_vec()),
+            (
+                "metadata",
+                format!(
+                    "format-version=1\nwatch-files-fingerprint={EMPTY_WATCH_FILES_FINGERPRINT}\nprofile-target={PROFILE_TARGET}\n"
+                )
+                .into_bytes(),
+            ),
+        ],
+        profile_target: PathBuf::from(PROFILE_TARGET),
+    };
+    for (name, contents) in &cache.files {
+        fs::write(moat_dir.join(name), contents)
+            .unwrap_or_else(|error| panic!("cache file {name} should be writable: {error}"));
+    }
+    std::os::unix::fs::symlink(&cache.profile_target, moat_dir.join("profile"))
+        .expect("profile GC root symlink should be creatable");
+    cache
+}
+
+fn assert_devshell_cache_intact(project: &Path, cache: &SeededCache, context: &str) {
+    let moat_dir = project.join(".nix-moat");
+    for (name, expected) in &cache.files {
+        let actual = fs::read(moat_dir.join(name)).unwrap_or_else(|error| {
+            panic!("{context}: cache file {name} should be readable: {error}")
+        });
+        assert_eq!(
+            actual, *expected,
+            "{context}: cache file {name} must remain unchanged"
+        );
+    }
+    let profile_target = fs::read_link(moat_dir.join("profile")).unwrap_or_else(|error| {
+        panic!("{context}: profile GC root should remain readable: {error}")
+    });
+    assert_eq!(
+        profile_target, cache.profile_target,
+        "{context}: profile GC root must remain unchanged"
+    );
+}
+
+#[test]
+fn changed_podman_create_options_recreate_container_without_discarding_cached_devshell() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let cache = seed_devshell_cache(&project);
+
+    let first = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+    assert_success(&first, "initial container creation should succeed");
+    assert_devshell_cache_intact(&project, &cache, "initial container creation");
+    workspace.clear_logs();
+
+    let options = ["--env", "MODE=changed"];
+    let expected_options = expected_options_fingerprint(&options);
+    let second = workspace
+        .command_with_podman_create_options(&project, &options)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &second,
+        "changing only Podman creation options should recreate the container",
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(expected_options),
+        "recreated container must carry the updated options fingerprint"
+    );
+    assert!(
+        workspace.container_exists(&container) && workspace.container_running(&container),
+        "recreated container must be running"
+    );
+    assert_devshell_cache_intact(&project, &cache, "options-triggered container recreation");
+}
+
+#[test]
+fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let cache = seed_devshell_cache(&project);
+
+    let first = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+    assert_success(&first, "initial container creation should succeed");
+    let container_state = workspace.state_dir.join(&container);
+    fs::remove_dir_all(&container_state)
+        .expect("manual teardown should remove the container state");
+    assert_devshell_cache_intact(&project, &cache, "manual teardown");
+    workspace.clear_logs();
+
+    let second = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &second,
+        "entry after manual teardown should create a fresh container",
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(
+                &project,
+                &container,
+                EMPTY_WATCH_FILES_FINGERPRINT,
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT
+            ),
+            string_args(&["start", &container]),
+        ],
+        "manual teardown must create and start a fresh container without stop or remove calls"
+    );
+    assert!(
+        workspace.container_exists(&container) && workspace.container_running(&container),
+        "fresh container after manual teardown must be running"
+    );
+    assert_devshell_cache_intact(
+        &project,
+        &cache,
+        "fresh container creation after manual teardown",
+    );
+}
+
+#[test]
+fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let first = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+    assert_success(&first, "initial container creation should succeed");
+    let cache = seed_devshell_cache(&project);
+    workspace.clear_logs();
+    let changed_ref = "nix-moat:changed-image";
+    let changed_path = "/nix/store/cccccccccccccccccccccccccccccccc-nix-moat-image";
+    let changed_drv = "/nix/store/dddddddddddddddddddddddddddddddd-nix-moat-image.drv";
+
+    let second = workspace
+        .command_with_image(&project, changed_ref, changed_path, changed_drv)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &second,
+        "changed image arguments should leave a matching container untouched",
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.watch-files-fingerprint\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
+        ],
+        "changing only the image must not stop, remove, or recreate a matching container"
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "changed image must not be realized when the matching container is reused; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert_devshell_cache_intact(&project, &cache, "changed image with reused container");
+
+    fs::remove_dir_all(workspace.state_dir.join(&container))
+        .expect("simulated manual teardown should remove the container");
+    workspace.clear_logs();
+    let third = workspace
+        .command_with_image(&project, changed_ref, changed_path, changed_drv)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &third,
+        "fresh container after manual teardown should use the changed image",
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", changed_drv])],
+        "fresh container must realize the changed image derivation"
+    );
+    let create = workspace
+        .podman_calls()
+        .into_iter()
+        .find(|call| call.first().is_some_and(|argument| argument == "create"))
+        .expect("fresh container creation must be recorded");
+    assert!(
+        create.contains(&changed_ref.to_owned()),
+        "fresh container must use the changed image reference; actual create args: {create:?}"
+    );
+    assert_devshell_cache_intact(
+        &project,
+        &cache,
+        "fresh container with changed image after manual teardown",
     );
 }

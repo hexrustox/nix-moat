@@ -1,6 +1,7 @@
-//! `moat-launcher` generates the moat devshell cache and starts `moat-server`.
+//! `moat-launcher` reuses or generates the moat devshell cache and starts `moat-server`.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -12,6 +13,7 @@ use std::process::{Command, ExitCode, Stdio};
 use nix_moat::{
     MOAT_DIR, WATCH_FILES_FINGERPRINT_FLAG, command_failure, ensure_gitignore, ensure_moat_dir,
 };
+use sha2::{Digest, Sha256};
 
 const CACHE_FORMAT_VERSION: &str = "1";
 const ENV_SCRIPT_FILE: &str = "env.sh";
@@ -19,6 +21,12 @@ const CLOSURE_PATHS_FILE: &str = "closure-paths";
 const PROFILE_EXPORT_FILE: &str = "profile.export";
 const METADATA_FILE: &str = "metadata";
 const PROFILE_ROOT_FILE: &str = "profile";
+const FORMAT_VERSION_KEY: &str = "format-version";
+const WATCH_FILES_FINGERPRINT_KEY: &str = "watch-files-fingerprint";
+const PROFILE_TARGET_KEY: &str = "profile-target";
+const ENV_SCRIPT_SHA256_KEY: &str = "env-script-sha256";
+const CLOSURE_PATHS_SHA256_KEY: &str = "closure-paths-sha256";
+const PROFILE_EXPORT_SHA256_KEY: &str = "profile-export-sha256";
 
 struct Config {
     watch_files_fingerprint: String,
@@ -48,11 +56,147 @@ fn run() -> Result<(), String> {
         )
     })?;
 
+    if cached_profile_target(&moat_dir, &config.watch_files_fingerprint).is_some() {
+        return exec_server(&moat_dir.join(ENV_SCRIPT_FILE));
+    }
+
     let staging = StagingDir::create(&moat_dir)?;
     let profile_target = generate_cache(&root, staging.path(), &config.watch_files_fingerprint)?;
     publish_cache(&root, &moat_dir, staging.path(), &profile_target)?;
     drop(staging);
     exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
+}
+
+struct CacheMetadata {
+    profile_target: PathBuf,
+    env_script_sha256: Option<String>,
+    closure_paths_sha256: Option<String>,
+    profile_export_sha256: Option<String>,
+}
+
+fn cached_profile_target(moat_dir: &Path, watch_files_fingerprint: &str) -> Option<PathBuf> {
+    let contents = fs::read_to_string(moat_dir.join(METADATA_FILE)).ok()?;
+    let metadata = parse_cache_metadata(&contents, watch_files_fingerprint)?;
+    if !cache_files_intact(moat_dir, &metadata) {
+        return None;
+    }
+    let closure = fs::read(moat_dir.join(CLOSURE_PATHS_FILE)).ok()?;
+    if !store_paths_available(&metadata.profile_target, &closure) {
+        return None;
+    }
+    if !profile_root_matches(&moat_dir.join(PROFILE_ROOT_FILE), &metadata.profile_target) {
+        return None;
+    }
+    Some(metadata.profile_target)
+}
+
+fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<CacheMetadata> {
+    let mut format_version: Option<&str> = None;
+    let mut watch_files_fingerprint: Option<&str> = None;
+    let mut profile_target: Option<&str> = None;
+    let mut env_script_sha256: Option<&str> = None;
+    let mut closure_paths_sha256: Option<&str> = None;
+    let mut profile_export_sha256: Option<&str> = None;
+
+    for line in contents.lines() {
+        if line.is_empty() {
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        let slot = match key {
+            FORMAT_VERSION_KEY => &mut format_version,
+            WATCH_FILES_FINGERPRINT_KEY => &mut watch_files_fingerprint,
+            PROFILE_TARGET_KEY => &mut profile_target,
+            ENV_SCRIPT_SHA256_KEY => &mut env_script_sha256,
+            CLOSURE_PATHS_SHA256_KEY => &mut closure_paths_sha256,
+            PROFILE_EXPORT_SHA256_KEY => &mut profile_export_sha256,
+            _ => return None,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+
+    if format_version? != CACHE_FORMAT_VERSION || watch_files_fingerprint? != expected_fingerprint {
+        return None;
+    }
+    let profile_target = PathBuf::from(profile_target?);
+    if !profile_target.is_absolute() {
+        return None;
+    }
+    Some(CacheMetadata {
+        profile_target,
+        env_script_sha256: env_script_sha256.map(str::to_owned),
+        closure_paths_sha256: closure_paths_sha256.map(str::to_owned),
+        profile_export_sha256: profile_export_sha256.map(str::to_owned),
+    })
+}
+
+fn cache_files_intact(moat_dir: &Path, metadata: &CacheMetadata) -> bool {
+    cache_file_matches(
+        &moat_dir.join(ENV_SCRIPT_FILE),
+        metadata.env_script_sha256.as_deref(),
+        true,
+    ) && cache_file_matches(
+        &moat_dir.join(CLOSURE_PATHS_FILE),
+        metadata.closure_paths_sha256.as_deref(),
+        false,
+    ) && cache_file_matches(
+        &moat_dir.join(PROFILE_EXPORT_FILE),
+        metadata.profile_export_sha256.as_deref(),
+        true,
+    )
+}
+
+fn cache_file_matches(path: &Path, expected_sha256: Option<&str>, require_non_empty: bool) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(entry) if entry.file_type().is_file() => {}
+        _ => return false,
+    }
+    fs::read(path).is_ok_and(|bytes| {
+        (!require_non_empty || !bytes.is_empty())
+            && expected_sha256.is_none_or(|expected| sha256_hex(&bytes) == expected)
+    })
+}
+
+fn store_paths_available(profile_target: &Path, closure: &[u8]) -> bool {
+    if fs::metadata(profile_target).is_err() {
+        return false;
+    }
+    if closure.is_empty() {
+        return true;
+    }
+    let Some(lines) = closure.strip_suffix(b"\n") else {
+        return false;
+    };
+    if lines.is_empty() {
+        return false;
+    }
+    lines.split(|byte| *byte == b'\n').all(|line| {
+        line.first() == Some(&b'/') && fs::metadata(Path::new(OsStr::from_bytes(line))).is_ok()
+    })
+}
+
+fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
+    match fs::symlink_metadata(profile_root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {}
+        _ => return false,
+    }
+    matches!(resolve_profile_target(profile_root), Ok(resolved) if resolved == profile_target)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    output
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -138,6 +282,12 @@ impl Drop for StagingDir {
     }
 }
 
+struct CacheDigests {
+    env_script: String,
+    closure_paths: String,
+    profile_export: String,
+}
+
 fn generate_cache(
     root: &Path,
     staging: &Path,
@@ -145,16 +295,34 @@ fn generate_cache(
 ) -> Result<PathBuf, String> {
     let staging_profile = staging.join(PROFILE_ROOT_FILE);
     let env_script = staging.join(ENV_SCRIPT_FILE);
+    let closure_paths = staging.join(CLOSURE_PATHS_FILE);
+    let profile_export = staging.join(PROFILE_EXPORT_FILE);
     run_nix_print_dev_env(root, &staging_profile, &env_script)?;
     let profile_target = resolve_profile_target(&staging_profile)?;
-    write_closure_paths(root, &profile_target, &staging.join(CLOSURE_PATHS_FILE))?;
-    export_profile_target(root, &profile_target, &staging.join(PROFILE_EXPORT_FILE))?;
+    write_closure_paths(root, &profile_target, &closure_paths)?;
+    export_profile_target(root, &profile_target, &profile_export)?;
+    let digests = CacheDigests {
+        env_script: hash_staged_file(&env_script, "environment script")?,
+        closure_paths: hash_staged_file(&closure_paths, "closure path list")?,
+        profile_export: hash_staged_file(&profile_export, "profile export")?,
+    };
     write_metadata(
         &staging.join(METADATA_FILE),
         watch_files_fingerprint,
         &profile_target,
+        &digests,
     )?;
     Ok(profile_target)
+}
+
+fn hash_staged_file(path: &Path, description: &str) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "failed to hash staged {description} '{}': {error}",
+            path.display()
+        )
+    })?;
+    Ok(sha256_hex(&bytes))
 }
 
 fn run_nix_print_dev_env(
@@ -337,6 +505,7 @@ fn write_metadata(
     metadata_path: &Path,
     watch_files_fingerprint: &str,
     profile_target: &Path,
+    digests: &CacheDigests,
 ) -> Result<(), String> {
     let profile_target = profile_target.to_str().ok_or_else(|| {
         format!(
@@ -345,7 +514,8 @@ fn write_metadata(
         )
     })?;
     let contents = format!(
-        "format-version={CACHE_FORMAT_VERSION}\nwatch-files-fingerprint={watch_files_fingerprint}\nprofile-target={profile_target}\n"
+        "{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n{WATCH_FILES_FINGERPRINT_KEY}={watch_files_fingerprint}\n{PROFILE_TARGET_KEY}={profile_target}\n{ENV_SCRIPT_SHA256_KEY}={}\n{CLOSURE_PATHS_SHA256_KEY}={}\n{PROFILE_EXPORT_SHA256_KEY}={}\n",
+        digests.env_script, digests.closure_paths, digests.profile_export
     );
     fs::write(metadata_path, contents).map_err(|error| {
         format!(
