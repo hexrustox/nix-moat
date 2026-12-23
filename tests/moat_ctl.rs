@@ -2226,23 +2226,23 @@ fn seed_devshell_cache(project: &Path) -> SeededCache {
     const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
     let moat_dir = project.join(".nix-moat");
     fs::create_dir(&moat_dir).expect("cache directory should be creatable");
+    let env_script = b"# cached devshell environment\n".to_vec();
+    let closure_paths = b"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0\n".to_vec();
+    let profile_export = b"FAKE_EXPORT\n".to_vec();
+    let metadata = format!(
+        "format-version=1\nwatch-files-fingerprint={EMPTY_WATCH_FILES_FINGERPRINT}\nprofile-target={PROFILE_TARGET}\nenv-script-sha256={}\nclosure-paths-sha256={}\nprofile-export-sha256={}\n",
+        sha256_hex(&env_script),
+        sha256_hex(&closure_paths),
+        sha256_hex(&profile_export),
+    );
     let cache = SeededCache {
         files: vec![
             (".gitignore", b"*\n".to_vec()),
             (".cache-marker", b"preserve-me\n".to_vec()),
-            ("env.sh", b"# cached devshell environment\n".to_vec()),
-            (
-                "closure-paths",
-                b"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0\n".to_vec(),
-            ),
-            ("profile.export", b"FAKE_EXPORT\n".to_vec()),
-            (
-                "metadata",
-                format!(
-                    "format-version=1\nwatch-files-fingerprint={EMPTY_WATCH_FILES_FINGERPRINT}\nprofile-target={PROFILE_TARGET}\n"
-                )
-                .into_bytes(),
-            ),
+            ("env.sh", env_script),
+            ("closure-paths", closure_paths),
+            ("profile.export", profile_export),
+            ("metadata", metadata.into_bytes()),
         ],
         profile_target: PathBuf::from(PROFILE_TARGET),
     };

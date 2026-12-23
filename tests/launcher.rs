@@ -932,12 +932,12 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
     assert_success(&first, "first start should generate the cache");
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
-    let mut legacy_metadata = String::new();
-    for line in metadata.lines().filter(|line| !line.contains("-sha256=")) {
-        legacy_metadata.push_str(line);
-        legacy_metadata.push('\n');
+    let mut reordered_metadata = String::new();
+    for line in metadata.lines().rev() {
+        reordered_metadata.push_str(line);
+        reordered_metadata.push('\n');
     }
-    fs::write(&metadata_path, legacy_metadata).expect("legacy metadata should be writable");
+    fs::write(&metadata_path, reordered_metadata).expect("reordered metadata should be writable");
     workspace.clear_logs();
 
     let second = workspace
@@ -963,6 +963,57 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
         workspace.hook_log(),
         "hook\n",
         "compatible cache reuse must still run moatShellHook exactly once"
+    );
+}
+
+#[test]
+fn metadata_truncated_at_line_boundary_regenerates_cache() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    let first = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(&first, "first start should generate the cache");
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+    let mut truncated_metadata = String::new();
+    for line in metadata.lines().take(3) {
+        truncated_metadata.push_str(line);
+        truncated_metadata.push('\n');
+    }
+    fs::write(&metadata_path, truncated_metadata).expect("truncated metadata should be writable");
+    workspace.clear_logs();
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            WATCH_FILES_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "metadata truncated at a line boundary should regenerate the cache",
+    );
+    assert_eq!(
+        workspace.nix_calls().len(),
+        1,
+        "truncated metadata must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    let restored = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+    assert!(
+        restored.contains("env-script-sha256=")
+            && restored.contains("closure-paths-sha256=")
+            && restored.contains("profile-export-sha256="),
+        "regeneration must restore all cache integrity fields; actual: {restored:?}"
     );
 }
 

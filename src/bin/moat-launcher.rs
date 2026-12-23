@@ -69,9 +69,9 @@ fn run() -> Result<(), String> {
 
 struct CacheMetadata {
     profile_target: PathBuf,
-    env_script_sha256: Option<String>,
-    closure_paths_sha256: Option<String>,
-    profile_export_sha256: Option<String>,
+    env_script_sha256: String,
+    closure_paths_sha256: String,
+    profile_export_sha256: String,
 }
 
 fn cached_profile_target(moat_dir: &Path, watch_files_fingerprint: &str) -> Option<PathBuf> {
@@ -129,37 +129,30 @@ fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<Ca
     }
     Some(CacheMetadata {
         profile_target,
-        env_script_sha256: env_script_sha256.map(str::to_owned),
-        closure_paths_sha256: closure_paths_sha256.map(str::to_owned),
-        profile_export_sha256: profile_export_sha256.map(str::to_owned),
+        env_script_sha256: env_script_sha256?.to_owned(),
+        closure_paths_sha256: closure_paths_sha256?.to_owned(),
+        profile_export_sha256: profile_export_sha256?.to_owned(),
     })
 }
 
 fn cache_files_intact(moat_dir: &Path, metadata: &CacheMetadata) -> bool {
-    cache_file_matches(
-        &moat_dir.join(ENV_SCRIPT_FILE),
-        metadata.env_script_sha256.as_deref(),
-        true,
-    ) && cache_file_matches(
-        &moat_dir.join(CLOSURE_PATHS_FILE),
-        metadata.closure_paths_sha256.as_deref(),
-        false,
-    ) && cache_file_matches(
-        &moat_dir.join(PROFILE_EXPORT_FILE),
-        metadata.profile_export_sha256.as_deref(),
-        true,
-    )
+    cache_file_matches(&moat_dir.join(ENV_SCRIPT_FILE), &metadata.env_script_sha256)
+        && cache_file_matches(
+            &moat_dir.join(CLOSURE_PATHS_FILE),
+            &metadata.closure_paths_sha256,
+        )
+        && cache_file_matches(
+            &moat_dir.join(PROFILE_EXPORT_FILE),
+            &metadata.profile_export_sha256,
+        )
 }
 
-fn cache_file_matches(path: &Path, expected_sha256: Option<&str>, require_non_empty: bool) -> bool {
+fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
     match fs::symlink_metadata(path) {
         Ok(entry) if entry.file_type().is_file() => {}
         _ => return false,
     }
-    fs::read(path).is_ok_and(|bytes| {
-        (!require_non_empty || !bytes.is_empty())
-            && expected_sha256.is_none_or(|expected| sha256_hex(&bytes) == expected)
-    })
+    fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == expected_sha256)
 }
 
 fn store_paths_available(profile_target: &Path, closure: &[u8]) -> bool {
