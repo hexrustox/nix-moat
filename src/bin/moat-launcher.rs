@@ -7,11 +7,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 
-use nix_moat::{MOAT_DIR, ensure_gitignore, ensure_moat_dir};
+use nix_moat::{
+    MOAT_DIR, WATCH_FILES_FINGERPRINT_FLAG, command_failure, ensure_gitignore, ensure_moat_dir,
+};
 
-const WATCH_FILES_FINGERPRINT_FLAG: &str = "--watch-files-fingerprint";
 const CACHE_FORMAT_VERSION: &str = "1";
 const ENV_SCRIPT_FILE: &str = "env.sh";
 const CLOSURE_PATHS_FILE: &str = "closure-paths";
@@ -48,13 +49,8 @@ fn run() -> Result<(), String> {
     })?;
 
     let staging = StagingDir::create(&moat_dir)?;
-    generate_cache(
-        &root,
-        &moat_dir,
-        staging.path(),
-        &config.watch_files_fingerprint,
-    )?;
-    publish_cache(&moat_dir, staging.path())?;
+    let profile_target = generate_cache(&root, staging.path(), &config.watch_files_fingerprint)?;
+    publish_cache(&root, &moat_dir, staging.path(), &profile_target)?;
     drop(staging);
     exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
 }
@@ -144,22 +140,21 @@ impl Drop for StagingDir {
 
 fn generate_cache(
     root: &Path,
-    moat_dir: &Path,
     staging: &Path,
     watch_files_fingerprint: &str,
-) -> Result<(), String> {
-    let staging_profile = staging.join("profile");
+) -> Result<PathBuf, String> {
+    let staging_profile = staging.join(PROFILE_ROOT_FILE);
     let env_script = staging.join(ENV_SCRIPT_FILE);
     run_nix_print_dev_env(root, &staging_profile, &env_script)?;
     let profile_target = resolve_profile_target(&staging_profile)?;
     write_closure_paths(root, &profile_target, &staging.join(CLOSURE_PATHS_FILE))?;
     export_profile_target(root, &profile_target, &staging.join(PROFILE_EXPORT_FILE))?;
-    register_gc_root(root, &moat_dir.join(PROFILE_ROOT_FILE), &profile_target)?;
     write_metadata(
         &staging.join(METADATA_FILE),
         watch_files_fingerprint,
         &profile_target,
-    )
+    )?;
+    Ok(profile_target)
 }
 
 fn run_nix_print_dev_env(
@@ -360,7 +355,12 @@ fn write_metadata(
     })
 }
 
-fn publish_cache(moat_dir: &Path, staging: &Path) -> Result<(), String> {
+fn publish_cache(
+    root: &Path,
+    moat_dir: &Path,
+    staging: &Path,
+    profile_target: &Path,
+) -> Result<(), String> {
     let metadata = moat_dir.join(METADATA_FILE);
     match fs::remove_file(&metadata) {
         Ok(()) => {}
@@ -373,28 +373,30 @@ fn publish_cache(moat_dir: &Path, staging: &Path) -> Result<(), String> {
         }
     }
 
-    for file in [
-        ENV_SCRIPT_FILE,
-        CLOSURE_PATHS_FILE,
-        PROFILE_EXPORT_FILE,
-        METADATA_FILE,
-    ] {
-        let destination = moat_dir.join(file);
-        fs::rename(staging.join(file), &destination).map_err(|error| {
-            format!(
-                "failed to publish cache file '{}' to '{}': {error}",
-                file,
-                destination.display()
-            )
-        })?;
+    for file in [ENV_SCRIPT_FILE, CLOSURE_PATHS_FILE, PROFILE_EXPORT_FILE] {
+        publish_file(staging, moat_dir, file)?;
     }
-    Ok(())
+    register_gc_root(root, &moat_dir.join(PROFILE_ROOT_FILE), profile_target)?;
+    publish_file(staging, moat_dir, METADATA_FILE)
+}
+
+fn publish_file(staging: &Path, moat_dir: &Path, file: &str) -> Result<(), String> {
+    let destination = moat_dir.join(file);
+    fs::rename(staging.join(file), &destination).map_err(|error| {
+        format!(
+            "failed to publish cache file '{}' to '{}': {error}",
+            file,
+            destination.display()
+        )
+    })
 }
 
 fn exec_server(env_script: &Path) -> Result<(), String> {
     let script = r#"
 set -a
-if ! source "$1"; then
+if source "$1"; then
+  :
+else
   status=$?
   printf 'nix-moat: failed to source moat devshell environment %s\n' "$1" >&2
   exit "$status"
@@ -427,15 +429,5 @@ fn tool_spawn_error(program: &str, action: &str, error: &io::Error) -> String {
         format!("'{program}' is required on PATH to {action}, but was not found")
     } else {
         format!("failed to run '{program}' to {action}: {error}")
-    }
-}
-
-fn command_failure(context: &str, output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        format!("{context} ({})", output.status)
-    } else {
-        format!("{context}: {detail}")
     }
 }

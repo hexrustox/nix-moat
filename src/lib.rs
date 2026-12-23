@@ -1,18 +1,21 @@
-//! Shared protocol, runtime constants, and runtime-directory helpers for nix-moat.
+//! Shared protocol, runtime constants, and runtime helpers for nix-moat.
 //!
-//! The binaries use only the standard library and communicate with framed argv over a
-//! project-local Unix domain socket.
+//! The binaries communicate with framed argv over a project-local Unix domain socket.
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
+use std::process::Output;
 
 /// Project-local runtime directory shared by the launcher and `moat-server`.
 pub const MOAT_DIR: &str = ".nix-moat";
 
 /// Path to the Unix domain socket, relative to the project root.
 pub const SOCKET_PATH: &str = ".nix-moat/server.sock";
+
+/// Argument through which `moat-ctl` passes the expected watch-files fingerprint to the launcher.
+pub const WATCH_FILES_FINGERPRINT_FLAG: &str = "--watch-files-fingerprint";
 
 /// Creates the private `.nix-moat` runtime directory or tightens an existing one.
 ///
@@ -33,7 +36,7 @@ pub fn ensure_moat_dir(path: &Path) -> io::Result<()> {
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    ".nix-moat exists but is not a directory",
+                    format!("'{}' exists but is not a directory", path.display()),
                 ))
             }
         }
@@ -66,6 +69,17 @@ pub fn ensure_gitignore(path: &Path) -> io::Result<()> {
     }
     file.write_all(b"*\n")?;
     Ok(())
+}
+
+/// Formats a failed external command, including trimmed stderr detail when present.
+pub fn command_failure(context: &str, output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        format!("{context} ({})", output.status)
+    } else {
+        format!("{context}: {detail}")
+    }
 }
 
 pub mod protocol;

@@ -11,6 +11,8 @@ use std::process::{Command, ExitCode, Output, Stdio};
 use digest_io::HashWriter;
 use sha2::{Digest, Sha256};
 
+use nix_moat::{WATCH_FILES_FINGERPRINT_FLAG, command_failure};
+
 type FingerprintWriter = HashWriter<Sha256, io::Sink>;
 
 const IMAGE_REF_FLAG: &str = "--image-ref";
@@ -19,7 +21,6 @@ const IMAGE_DRV_FLAG: &str = "--image-drv";
 const WATCH_FILE_FLAG: &str = "--watch-file";
 const PODMAN_CREATE_OPTION_FLAG: &str = "--podman-create-option";
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
-const WATCH_FILES_FINGERPRINT_FLAG: &str = "--watch-files-fingerprint";
 const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 
@@ -567,16 +568,6 @@ fn describe_status(output: &Output) -> String {
     match output.status.code() {
         Some(code) => format!("exited {code}"),
         None => "terminated by signal".to_owned(),
-    }
-}
-
-fn command_failure(context: &str, output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        format!("{context} ({})", output.status)
-    } else {
-        format!("{context}: {detail}")
     }
 }
 

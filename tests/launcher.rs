@@ -238,6 +238,11 @@ fi
 ln -s "$FAKE_PROFILE_TARGET" "${profile}-1-link"
 ln -s "${profile##*/}-1-link" "$profile"
 
+if [ "${FAKE_NIX_FAIL_ENV:-0}" = "1" ]; then
+  printf 'return 1\n'
+  exit 0
+fi
+
 cat <<'ENV'
 unset shellHook
 PATH="$FAKE_SERVER_BIN:$PATH"
@@ -693,6 +698,31 @@ fn failed_publication_leaves_no_usable_cache_and_does_not_start_moat_server() {
     assert!(
         !moat_dir.join("metadata").exists(),
         "metadata must be published last, so failed publication leaves no valid cache metadata"
+    );
+    assert!(
+        fs::symlink_metadata(moat_dir.join("profile")).is_err(),
+        "GC-root registration must happen during publication, not before cache files are published"
+    );
+}
+
+#[test]
+fn failed_environment_sourcing_reports_error_and_does_not_start_moat_server() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_FAIL_ENV", "1")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(&output, "failed environment sourcing must fail startup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to source") && stderr.contains("moat devshell environment"),
+        "sourcing failure must report a clear error; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+        "sourcing failure must not run moatShellHook or start moat-server"
     );
 }
 
