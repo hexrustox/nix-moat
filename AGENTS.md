@@ -14,6 +14,10 @@ No CI or pre-commit hooks. Run before finishing:
 
 When writing Rust code, load the `rust-best-practices` skill.
 
+## Nix
+
+When working with `nix` or flakes, check the Nix manual. See `docs/agents/nix.md`.
+
 ## Testing
 
 When writing tests in a TDD cycle, load the `writing-tests` skill.
