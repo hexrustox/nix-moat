@@ -20,8 +20,9 @@ use common::{expected_watch_files_fingerprint, launcher_config_json};
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
 const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
+const WATCH_FILES: &[&str] = &["flake.nix"];
 const WATCH_FILES_FINGERPRINT: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    "879793a43d1cfda86e701ce4d578dc07f2ad1196cc7356f691d9da9517a9ca0d";
 
 struct Workspace {
     root: PathBuf,
@@ -153,7 +154,7 @@ impl Workspace {
     }
 
     fn launcher(&self) -> Command {
-        self.launcher_with_watch_files(WATCH_FILES_FINGERPRINT, &[])
+        self.launcher_with_watch_files(WATCH_FILES_FINGERPRINT, WATCH_FILES)
     }
 
     fn launcher_without_config(&self) -> Command {
@@ -161,10 +162,18 @@ impl Workspace {
     }
 
     fn launcher_with_fingerprint(&self, fingerprint: &str) -> Command {
-        self.launcher_with_watch_files(fingerprint, &[])
+        self.launcher_with_watch_files(fingerprint, WATCH_FILES)
     }
 
     fn launcher_with_watch_files(&self, fingerprint: &str, watch_files: &[&str]) -> Command {
+        self.launcher_with_optional_fingerprint(Some(fingerprint), watch_files)
+    }
+
+    fn launcher_with_optional_fingerprint(
+        &self,
+        fingerprint: Option<&str>,
+        watch_files: &[&str],
+    ) -> Command {
         let mut command = self.base_command();
         command.env(
             "NIX_MOAT_LAUNCHER_CONFIG",
@@ -193,7 +202,22 @@ impl Workspace {
         profile_target: &Path,
         closure_path: &Path,
     ) -> Command {
-        let mut command = self.launcher_with_watch_files(fingerprint, watch_files);
+        self.launcher_with_optional_fingerprint_and_store_paths(
+            Some(fingerprint),
+            watch_files,
+            profile_target,
+            closure_path,
+        )
+    }
+
+    fn launcher_with_optional_fingerprint_and_store_paths(
+        &self,
+        fingerprint: Option<&str>,
+        watch_files: &[&str],
+        profile_target: &Path,
+        closure_path: &Path,
+    ) -> Command {
+        let mut command = self.launcher_with_optional_fingerprint(fingerprint, watch_files);
         command
             .env("FAKE_PROFILE_TARGET", profile_target)
             .env("FAKE_CLOSURE_PATH", closure_path);
@@ -645,34 +669,36 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
         (
             "duplicate fingerprint field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFilesFingerprint":"{fp}","watchFiles":[]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"]}}"#
             )),
             "watchFilesFingerprint",
         ),
         (
             "duplicate watch files field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[],"watchFiles":[]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"watchFiles":["flake.nix"]}}"#
             )),
             "watchFiles",
         ),
         (
             "unknown field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[],"extra":true}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"extra":true}}"#
             )),
             "extra",
         ),
         (
             "trailing data",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[]}} {{}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"]}} {{}}"#
             )),
             "trailing",
         ),
         (
             "malformed UTF-8",
-            OsString::from_vec(b"{\"watchFilesFingerprint\":\"\xff\",\"watchFiles\":[]}".to_vec()),
+            OsString::from_vec(
+                b"{\"watchFilesFingerprint\":\"\xff\",\"watchFiles\":[\"flake.nix\"]}".to_vec(),
+            ),
             "UTF-8",
         ),
     ]
@@ -693,7 +719,7 @@ fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
         ),
         (
             "wrong fingerprint type",
-            OsString::from(r#"{"watchFilesFingerprint":1,"watchFiles":[]}"#),
+            OsString::from(r#"{"watchFilesFingerprint":1,"watchFiles":["flake.nix"]}"#),
             "expected a string",
         ),
         (
@@ -712,17 +738,17 @@ fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
         ),
         (
             "empty fingerprint",
-            OsString::from(r#"{"watchFilesFingerprint":"","watchFiles":[]}"#),
+            OsString::from(r#"{"watchFilesFingerprint":"","watchFiles":["flake.nix"]}"#),
             "watchFilesFingerprint",
         ),
         (
             "fingerprint containing CR",
-            OsString::from(r#"{"watchFilesFingerprint":"line\rbreak","watchFiles":[]}"#),
+            OsString::from(r#"{"watchFilesFingerprint":"line\rbreak","watchFiles":["flake.nix"]}"#),
             "watchFilesFingerprint",
         ),
         (
             "fingerprint containing LF",
-            OsString::from(r#"{"watchFilesFingerprint":"line\nbreak","watchFiles":[]}"#),
+            OsString::from(r#"{"watchFilesFingerprint":"line\nbreak","watchFiles":["flake.nix"]}"#),
             "watchFilesFingerprint",
         ),
         (
@@ -731,6 +757,18 @@ fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
                 r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[""]}}"#
             )),
             "watchFiles",
+        ),
+        (
+            "null fingerprint with non-empty watch files",
+            OsString::from(r#"{"watchFilesFingerprint":null,"watchFiles":["flake.nix"]}"#),
+            "watchFilesFingerprint",
+        ),
+        (
+            "digest fingerprint with empty watch files",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[]}}"#
+            )),
+            "watchFilesFingerprint",
         ),
     ]
 }
@@ -1509,6 +1547,82 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
         String::from_utf8_lossy(&second.stdout),
         "variable=from-devshell\nplain=plain-devshell\nfunction:from-server\nhook-count=1\n",
         "cache hit must start moat-server with the cached devshell environment"
+    );
+}
+
+#[test]
+fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let primed = fs::read_to_string(&metadata_path).expect("primed metadata should be readable");
+    assert!(
+        primed.contains(&format!(
+            "watch-files-fingerprint={WATCH_FILES_FINGERPRINT}"
+        )),
+        "primed cache should have a normal fingerprint before the empty-watchFiles run; actual: {primed:?}"
+    );
+
+    let first = workspace
+        .launcher_with_optional_fingerprint_and_store_paths(
+            None,
+            &[],
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(
+        &first,
+        "empty watchFiles must regenerate instead of restoring the primed cache",
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "empty watchFiles must skip cache lookup and evaluate the devshell; actual nix calls: {:?}",
+        workspace.nix_calls()
+    );
+    let first_metadata =
+        fs::read_to_string(&metadata_path).expect("published metadata should be readable");
+    assert!(
+        first_metadata.contains("format-version=2")
+            && first_metadata.contains(&format!("profile-target={}", profile_target.display()))
+            && !first_metadata.contains("watch-files-fingerprint="),
+        "empty watchFiles metadata must omit the watch-files fingerprint line; actual: {first_metadata:?}"
+    );
+
+    workspace.clear_logs();
+    let second = workspace
+        .launcher_with_optional_fingerprint_and_store_paths(
+            None,
+            &[],
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+    assert_success(
+        &second,
+        "empty watchFiles must regenerate again even after publishing a cache",
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "empty watchFiles must never restore the previously published cache; actual nix calls: {:?}",
+        workspace.nix_calls()
+    );
+    let second_metadata =
+        fs::read_to_string(&metadata_path).expect("republished metadata should be readable");
+    assert!(
+        second_metadata.contains("format-version=2")
+            && !second_metadata.contains("watch-files-fingerprint="),
+        "republished empty-watchFiles metadata must still omit the fingerprint line; actual: {second_metadata:?}"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "each empty-watchFiles regeneration must still run moatShellHook exactly once"
     );
 }
 

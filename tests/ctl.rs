@@ -148,22 +148,21 @@ impl Workspace {
         command
     }
 
-    fn command_with_image(
-        &self,
-        cwd: &Path,
-        image_ref: &str,
-        image_path: &str,
-        image_drv: &str,
-    ) -> Command {
-        self.command_with_config(cwd, image_ref, image_path, image_drv, &[], &[])
-    }
-
     fn command_with_watch_files(&self, cwd: &Path, watch_files: &[&str]) -> Command {
         self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[])
     }
 
     fn command_with_podman_create_options(&self, cwd: &Path, options: &[&str]) -> Command {
         self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], options)
+    }
+
+    fn command_with_watch_files_and_options(
+        &self,
+        cwd: &Path,
+        watch_files: &[&str],
+        options: &[&str],
+    ) -> Command {
+        self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, options)
     }
 
     fn clear_logs(&self) {
@@ -571,14 +570,13 @@ fn expected_stdout(project: &Path, container: &str) -> String {
 fn expected_create_call(
     project: &Path,
     container: &str,
-    watch_files_fingerprint: &str,
     options: &[&str],
     options_fingerprint: &str,
 ) -> Vec<String> {
     expected_create_call_with_watch_files(
         project,
         container,
-        watch_files_fingerprint,
+        None,
         options,
         options_fingerprint,
         &[],
@@ -588,14 +586,15 @@ fn expected_create_call(
 fn expected_create_call_with_watch_files(
     project: &Path,
     container: &str,
-    watch_files_fingerprint: &str,
+    watch_files_fingerprint: Option<&str>,
     options: &[&str],
     options_fingerprint: &str,
     watch_files: &[&str],
 ) -> Vec<String> {
     let root = project.to_str().expect("test project path should be UTF-8");
     let volume = format!("{root}:{root}:rw");
-    let watch_label = format!("{WATCH_FILES_LABEL}={watch_files_fingerprint}");
+    let watch_label =
+        watch_files_fingerprint.map(|fingerprint| format!("{WATCH_FILES_LABEL}={fingerprint}"));
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
     let launcher_config = format!(
         "NIX_MOAT_LAUNCHER_CONFIG={}",
@@ -612,9 +611,11 @@ fn expected_create_call_with_watch_files(
         &volume,
     ]);
     args.extend(options.iter().map(|option| (*option).to_owned()));
+    if let Some(watch_label) = &watch_label {
+        args.push("--label".to_owned());
+        args.push(watch_label.clone());
+    }
     args.extend(string_args(&[
-        "--label",
-        &watch_label,
         "--label",
         &options_label,
         "--env",
@@ -658,13 +659,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
-                &project,
-                &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
-                &[],
-                EMPTY_OPTIONS_FINGERPRINT
-            ),
+            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
             string_args(&["start", &container]),
         ],
         "fresh entry must check existence, load the image, create the container with managed flags and label, then start it"
@@ -675,8 +670,8 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(EMPTY_WATCH_FILES_FINGERPRINT.to_owned()),
-        "fresh entry with empty watchFiles must store the deterministic empty watch-files fingerprint"
+        None,
+        "fresh entry with empty watchFiles must omit the watch-files fingerprint label"
     );
     assert_eq!(
         workspace.container_options_fingerprint(&container),
@@ -685,8 +680,8 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
     );
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(launcher_config_json(EMPTY_WATCH_FILES_FINGERPRINT, &[])),
-        "fresh entry must store the launcher configuration in container environment configuration"
+        Some(launcher_config_json(None, &[])),
+        "fresh entry with empty watchFiles must pass a null watch-files fingerprint"
     );
     assert!(
         !project.join(".nix-moat").exists(),
@@ -721,7 +716,7 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
         create[launcher_index + 1..].is_empty(),
         "launcher command must have no arguments; actual create args: {create:?}"
     );
-    let config = launcher_config_json(&fingerprint, &["flake.lock"]);
+    let config = launcher_config_json(Some(&fingerprint), &["flake.lock"]);
     assert!(
         create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={config}")),
         "create must pass the current computed watch-files fingerprint and watch files in launcher configuration; actual create args: {create:?}"
@@ -774,7 +769,7 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         create[launcher_index + 1..].is_empty(),
         "launcher command must have no arguments; actual create args: {create:?}"
     );
-    let expected_config = launcher_config_json(&expected, &["b.lock", "a.lock", "a.lock"]);
+    let expected_config = launcher_config_json(Some(&expected), &["b.lock", "a.lock", "a.lock"]);
     assert!(
         create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
         "launcher configuration must receive the authoritative fingerprint and every configured watch file in configured order; actual: {create:?}"
@@ -823,7 +818,7 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
         &output,
         "JSON-special watch file paths should serialize safely into launcher configuration",
     );
-    let expected_config = launcher_config_json(&expected_fingerprint, &watch_files);
+    let expected_config = launcher_config_json(Some(&expected_fingerprint), &watch_files);
     assert!(
         workspace
             .podman_calls()
@@ -1098,10 +1093,12 @@ fn existing_running_container_is_left_untouched() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_current_container(&container, true, EMPTY_WATCH_FILES_FINGERPRINT);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, true, &fingerprint);
 
     let output = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
 
@@ -1156,10 +1153,12 @@ fn existing_stopped_container_is_started_without_image_work() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_current_container(&container, false, EMPTY_WATCH_FILES_FINGERPRINT);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
 
     let output = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
 
@@ -1203,6 +1202,51 @@ fn existing_stopped_container_is_started_without_image_work() {
     assert!(
         workspace.container_running(&container),
         "started container must be running"
+    );
+}
+
+#[test]
+fn empty_watch_files_always_recreate_existing_running_container() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+
+    let output = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "empty watchFiles must always recreate an existing container",
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", IMAGE_DRV])],
+        "unconditional recreation must realize the pinned image once"
+    );
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&["stop", &container]),
+            string_args(&["rm", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            string_args(&["start", &container]),
+        ],
+        "empty watchFiles must stop, remove, recreate, and start without comparing labels"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        None,
+        "unconditionally recreated container must not carry a watch-files fingerprint label"
+    );
+    assert!(
+        workspace.container_exists(&container) && workspace.container_running(&container),
+        "unconditionally recreated container must exist and be running"
     );
 }
 
@@ -1265,11 +1309,13 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let expected = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
     workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
 
     let output = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
 
@@ -1302,12 +1348,13 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
+                Some(&expected),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT
+                EMPTY_OPTIONS_FINGERPRINT,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],
@@ -1319,7 +1366,7 @@ fn existing_running_container_with_missing_watch_label_is_recreated() {
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(EMPTY_WATCH_FILES_FINGERPRINT.to_owned()),
+        Some(expected),
         "recreated container must carry the current watch-files fingerprint"
     );
     assert_eq!(
@@ -1378,7 +1425,7 @@ fn existing_stopped_container_with_mismatching_watch_label_is_recreated_without_
             expected_create_call_with_watch_files(
                 &project,
                 &container,
-                &expected,
+                Some(&expected),
                 &[],
                 EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
@@ -1445,7 +1492,7 @@ fn changed_watch_file_content_recreates_running_container() {
             expected_create_call_with_watch_files(
                 &project,
                 &container,
-                &expected,
+                Some(&expected),
                 &[],
                 EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
@@ -1488,18 +1535,6 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.watch-files-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
-                &container,
-            ]),
             string_args(&["stop", &container]),
         ],
         "stop failure must abort before removal, image work, or creation"
@@ -1542,18 +1577,6 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.watch-files-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
-                &container,
-            ]),
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
         ],
@@ -2006,10 +2029,12 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_current_container(&container, false, EMPTY_WATCH_FILES_FINGERPRINT);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
 
     let output = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .env("FAKE_PODMAN_FAIL_START", "1")
         .output()
         .expect("moat-ctl should run");
@@ -2109,9 +2134,11 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         "example.test:127.0.0.1",
     ];
     let expected_fingerprint = expected_options_fingerprint(&options);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let watch_fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
 
     let output = workspace
-        .command_with_podman_create_options(&project, &options)
+        .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
         .output()
         .expect("moat-ctl should run");
 
@@ -2121,12 +2148,13 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
+                Some(&watch_fingerprint),
                 &options,
                 &expected_fingerprint,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],
@@ -2152,16 +2180,18 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
         first_fingerprint, second_fingerprint,
         "reordering options must change the expected fingerprint"
     );
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let watch_fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
 
     let first_output = workspace
-        .command_with_podman_create_options(&project, &first_options)
+        .command_with_watch_files_and_options(&project, &["flake.lock"], &first_options)
         .output()
         .expect("moat-ctl should run");
     assert_success(&first_output, "initial options creation should succeed");
     workspace.clear_logs();
 
     let second_output = workspace
-        .command_with_podman_create_options(&project, &second_options)
+        .command_with_watch_files_and_options(&project, &["flake.lock"], &second_options)
         .output()
         .expect("moat-ctl should run");
 
@@ -2189,12 +2219,13 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
+                Some(&watch_fingerprint),
                 &second_options,
                 &second_fingerprint,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],
@@ -2212,11 +2243,13 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let watch_fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
-    workspace.set_container_label(&container, EMPTY_WATCH_FILES_FINGERPRINT);
+    workspace.set_container_label(&container, &watch_fingerprint);
 
     let output = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
 
@@ -2244,12 +2277,13 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
+                Some(&watch_fingerprint),
                 &[],
                 EMPTY_OPTIONS_FINGERPRINT,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],
@@ -2269,15 +2303,12 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
     let container = expected_container_name("project", &project);
     let options = ["--env", "MODE=selinux"];
     let expected_fingerprint = expected_options_fingerprint(&options);
-    workspace.set_running_with_labels(
-        &container,
-        true,
-        EMPTY_WATCH_FILES_FINGERPRINT,
-        &"0".repeat(64),
-    );
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let watch_fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    workspace.set_running_with_labels(&container, true, &watch_fingerprint, &"0".repeat(64));
 
     let output = workspace
-        .command_with_podman_create_options(&project, &options)
+        .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
         .output()
         .expect("moat-ctl should run");
 
@@ -2305,12 +2336,13 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
+            expected_create_call_with_watch_files(
                 &project,
                 &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
+                Some(&watch_fingerprint),
                 &options,
                 &expected_fingerprint,
+                &["flake.lock"],
             ),
             string_args(&["start", &container]),
         ],
@@ -2425,9 +2457,10 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     let cache = seed_devshell_cache(&project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
 
     let first = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
     assert_success(&first, "initial container creation should succeed");
@@ -2437,7 +2470,7 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
     let options = ["--env", "MODE=changed"];
     let expected_options = expected_options_fingerprint(&options);
     let second = workspace
-        .command_with_podman_create_options(&project, &options)
+        .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
         .output()
         .expect("moat-ctl should run");
 
@@ -2489,13 +2522,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(
-                &project,
-                &container,
-                EMPTY_WATCH_FILES_FINGERPRINT,
-                &[],
-                EMPTY_OPTIONS_FINGERPRINT
-            ),
+            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
             string_args(&["start", &container]),
         ],
         "manual teardown must create and start a fresh container without stop or remove calls"
@@ -2512,8 +2539,9 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let first = workspace
-        .command(&project)
+        .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
     assert_success(&first, "initial container creation should succeed");
@@ -2524,7 +2552,14 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
     let changed_drv = "/nix/store/dddddddddddddddddddddddddddddddd-nix-moat-image.drv";
 
     let second = workspace
-        .command_with_image(&project, changed_ref, changed_path, changed_drv)
+        .command_with_config(
+            &project,
+            changed_ref,
+            changed_path,
+            changed_drv,
+            &["flake.lock"],
+            &[],
+        )
         .output()
         .expect("moat-ctl should run");
 
@@ -2563,7 +2598,14 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         .expect("simulated manual teardown should remove the container");
     workspace.clear_logs();
     let third = workspace
-        .command_with_image(&project, changed_ref, changed_path, changed_drv)
+        .command_with_config(
+            &project,
+            changed_ref,
+            changed_path,
+            changed_drv,
+            &["flake.lock"],
+            &[],
+        )
         .output()
         .expect("moat-ctl should run");
 
@@ -2916,12 +2958,12 @@ fn moat_ctl_ignores_command_line_arguments() {
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(EMPTY_WATCH_FILES_FINGERPRINT.to_owned()),
-        "ignored --watch-file arguments must not enter the watch-files fingerprint"
+        None,
+        "ignored --watch-file arguments must not create a watch-files fingerprint"
     );
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(launcher_config_json(EMPTY_WATCH_FILES_FINGERPRINT, &[])),
+        Some(launcher_config_json(None, &[])),
         "ignored --watch-file arguments must not enter the launcher configuration"
     );
     assert_eq!(
@@ -3010,7 +3052,7 @@ fi
     );
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(launcher_config_json(&fingerprint, &["flake.lock"])),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
         "second manual invocation must create the container with the refreshed launcher configuration"
     );
     workspace.assert_children_did_not_inherit_ctl_config("manual invocations");
@@ -3103,7 +3145,7 @@ fn ctl_config_serializes_special_characters_safely() {
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json(
-            &expected_watch_fingerprint,
+            Some(&expected_watch_fingerprint),
             &watch_files
         )),
         "container environment must preserve the special-character watch files in order"

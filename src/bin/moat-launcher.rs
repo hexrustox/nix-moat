@@ -23,7 +23,7 @@ use nix_moat::{
 use serde::Deserialize;
 
 struct Config {
-    watch_files_fingerprint: String,
+    watch_files_fingerprint: Option<String>,
     watch_files: Vec<OsString>,
 }
 
@@ -52,7 +52,7 @@ fn run() -> Result<(), String> {
     })?;
 
     let cache = DevshellCache::new(&moat_dir);
-    if let Some(cached) = cache.lookup(&config.watch_files_fingerprint)
+    if let Some(cached) = cache.lookup(config.watch_files_fingerprint.as_deref())
         && restore_cached_environment(&root, &moat_dir, &cached).is_ok()
     {
         return exec_server(&moat_dir.join(ENV_SCRIPT_FILE));
@@ -60,9 +60,15 @@ fn run() -> Result<(), String> {
 
     let staged = cache.stage()?;
     let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.path())?;
-    verify_snapshot_fingerprint(&snapshot, &config)?;
-    let profile_target =
-        generate_cache(&root, &snapshot, &staged, &config.watch_files_fingerprint)?;
+    if let Some(watch_files_fingerprint) = config.watch_files_fingerprint.as_deref() {
+        verify_snapshot_fingerprint(&snapshot, watch_files_fingerprint, &config.watch_files)?;
+    }
+    let profile_target = generate_cache(
+        &root,
+        &snapshot,
+        &staged,
+        config.watch_files_fingerprint.as_deref(),
+    )?;
     cache.publish(staged, |gc_root| {
         register_gc_root(&root, gc_root, &profile_target)
     })?;
@@ -141,7 +147,7 @@ fn parse_config() -> Result<Config, String> {
     }
 
     Ok(Config {
-        watch_files_fingerprint: config.watch_files_fingerprint().to_owned(),
+        watch_files_fingerprint: config.watch_files_fingerprint().map(str::to_owned),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
     })
 }
@@ -386,17 +392,26 @@ fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<
     })
 }
 
-fn verify_snapshot_fingerprint(snapshot: &Path, config: &Config) -> Result<(), String> {
-    let fingerprint = watch_files_fingerprint(snapshot, &config.watch_files).map_err(|error| {
-        format!(
-            "failed to fingerprint evaluation snapshot '{}': {error}; moat-server was not started",
-            snapshot.display()
-        )
-    })?;
-    if fingerprint != config.watch_files_fingerprint {
+fn verify_snapshot_fingerprint(
+    snapshot: &Path,
+    expected_fingerprint: &str,
+    watch_files: &[OsString],
+) -> Result<(), String> {
+    let fingerprint = watch_files_fingerprint(snapshot, watch_files)
+        .map_err(|error| {
+            format!(
+                "failed to fingerprint evaluation snapshot '{}': {error}; moat-server was not started",
+                snapshot.display()
+            )
+        })?
+        .ok_or_else(|| {
+            format!(
+                "evaluation snapshot watch-files fingerprint mismatch: expected {expected_fingerprint}, found none; moat-server was not started"
+            )
+        })?;
+    if fingerprint != expected_fingerprint {
         return Err(format!(
-            "evaluation snapshot watch-files fingerprint mismatch: expected {}, found {}; moat-server was not started",
-            config.watch_files_fingerprint, fingerprint
+            "evaluation snapshot watch-files fingerprint mismatch: expected {expected_fingerprint}, found {fingerprint}; moat-server was not started"
         ));
     }
     Ok(())
@@ -422,7 +437,7 @@ fn generate_cache(
     root: &Path,
     snapshot: &Path,
     staged: &StagedCache,
-    watch_files_fingerprint: &str,
+    watch_files_fingerprint: Option<&str>,
 ) -> Result<PathBuf, String> {
     let staging_profile = staged.profile_root_path();
     let env_script = staged.env_script_path();

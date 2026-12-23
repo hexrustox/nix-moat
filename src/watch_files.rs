@@ -34,22 +34,30 @@ pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, Str
 
 /// Computes the watch-files fingerprint for the given project root.
 ///
-/// The fingerprint covers each normalized watch file's configured path bytes
-/// and either its content or a missing-file marker.
+/// Returns `None` when the normalized watch-file list is empty, which signals
+/// that freshness cannot be determined and callers must treat state as stale.
+/// Otherwise the fingerprint covers each normalized watch file's configured
+/// path bytes and either its content or a missing-file marker.
 ///
 /// # Errors
 ///
 /// Returns an error when a configured watch path is invalid, cannot be
 /// inspected or read, is not a regular file, or changes while being read.
-pub fn watch_files_fingerprint(root: &Path, configured: &[OsString]) -> Result<String, String> {
+pub fn watch_files_fingerprint(
+    root: &Path,
+    configured: &[OsString],
+) -> Result<Option<String>, String> {
     let watch_files = normalize_watch_files(configured)?;
+    if watch_files.is_empty() {
+        return Ok(None);
+    }
 
     let mut fingerprint = Fingerprint::new();
     for watch_file in watch_files {
         fingerprint_watch_file(root, watch_file, &mut fingerprint)?;
     }
 
-    Ok(fingerprint.finish())
+    Ok(Some(fingerprint.finish()))
 }
 
 fn validate_watch_path(configured: &OsStr) -> Result<(), String> {

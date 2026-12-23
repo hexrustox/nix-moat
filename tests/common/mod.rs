@@ -30,9 +30,12 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-pub(crate) fn launcher_config_json(fingerprint: &str, watch_files: &[&str]) -> String {
-    let fingerprint = serde_json::to_string(fingerprint)
-        .expect("test fingerprint should serialize to a JSON string");
+pub(crate) fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&str]) -> String {
+    let fingerprint = match fingerprint {
+        Some(fingerprint) => serde_json::to_string(fingerprint)
+            .expect("test fingerprint should serialize to a JSON string"),
+        None => "null".to_owned(),
+    };
     let watch_files = watch_files
         .iter()
         .map(|watch_file| {

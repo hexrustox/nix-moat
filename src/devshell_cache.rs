@@ -77,13 +77,15 @@ impl DevshellCache {
 
     /// Looks up a usable cached environment for the expected watch-files fingerprint.
     ///
-    /// Returns `None` when cache metadata or artifacts are absent, malformed,
-    /// incompatible, unreadable, of the wrong file type, or fail checksum or
-    /// closure-path validation.
+    /// Returns `None` immediately when `watch_files_fingerprint` is `None`, or
+    /// when cache metadata or artifacts are absent, malformed, incompatible,
+    /// unreadable, of the wrong file type, or fail checksum or closure-path
+    /// validation.
     #[must_use]
-    pub fn lookup(&self, watch_files_fingerprint: &str) -> Option<CachedEnvironment> {
+    pub fn lookup(&self, watch_files_fingerprint: Option<&str>) -> Option<CachedEnvironment> {
+        let expected_fingerprint = watch_files_fingerprint?;
         let contents = fs::read_to_string(self.directory.join(METADATA_FILE)).ok()?;
-        let metadata = parse_cache_metadata(&contents, watch_files_fingerprint)?;
+        let metadata = parse_cache_metadata(&contents, expected_fingerprint)?;
         if !cache_files_intact(&self.directory, &metadata) {
             return None;
         }
@@ -241,7 +243,7 @@ impl StagedCache {
     /// written.
     pub fn write_metadata(
         &self,
-        watch_files_fingerprint: &str,
+        watch_files_fingerprint: Option<&str>,
         profile_target: &Path,
     ) -> Result<(), String> {
         let digests = CACHE_ARTIFACTS
@@ -301,6 +303,8 @@ impl CachedEnvironment {
 
 /// Writes moat devshell cache metadata in format version 2 layout.
 ///
+/// Omits the watch-files fingerprint line when `watch_files_fingerprint` is `None`.
+///
 /// # Errors
 ///
 /// Returns an error when the profile target is not valid UTF-8, when the
@@ -308,7 +312,7 @@ impl CachedEnvironment {
 /// fails.
 pub fn write_metadata(
     path: &Path,
-    watch_files_fingerprint: &str,
+    watch_files_fingerprint: Option<&str>,
     profile_target: &Path,
     digests: &[String],
 ) -> Result<(), String> {
@@ -325,9 +329,17 @@ pub fn write_metadata(
             digests.len()
         ));
     }
-    let mut contents = format!(
-        "{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n{WATCH_FILES_FINGERPRINT_KEY}={watch_files_fingerprint}\n{PROFILE_TARGET_KEY}={profile_target}\n"
-    );
+    let mut contents = format!("{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n");
+    if let Some(watch_files_fingerprint) = watch_files_fingerprint {
+        contents.push_str(WATCH_FILES_FINGERPRINT_KEY);
+        contents.push('=');
+        contents.push_str(watch_files_fingerprint);
+        contents.push('\n');
+    }
+    contents.push_str(PROFILE_TARGET_KEY);
+    contents.push('=');
+    contents.push_str(profile_target);
+    contents.push('\n');
     for (artifact, digest) in CACHE_ARTIFACTS.iter().zip(digests) {
         contents.push_str(artifact.checksum_key);
         contents.push('=');
@@ -495,7 +507,7 @@ mod tests {
         ];
         write_metadata(
             &cache_dir.join(METADATA_FILE),
-            fingerprint,
+            Some(fingerprint),
             Path::new(PROFILE_TARGET),
             &digests,
         )
@@ -531,7 +543,7 @@ mod tests {
         fs::write(staged.profile_export_path(), profile_export)
             .expect("staged profile export should be writable");
         staged
-            .write_metadata(fingerprint, profile_target)
+            .write_metadata(Some(fingerprint), profile_target)
             .expect("staged metadata should be writable");
         staged
     }
@@ -548,7 +560,7 @@ mod tests {
 
         write_metadata(
             &metadata_path,
-            "known-fingerprint",
+            Some("known-fingerprint"),
             Path::new("/nix/store/known-profile"),
             &digests,
         )
@@ -566,6 +578,54 @@ mod tests {
         assert_eq!(
             actual, expected,
             "metadata must preserve format version 2 byte layout; actual: {actual:?}"
+        );
+    }
+
+    #[test]
+    fn write_metadata_omits_fingerprint_line_when_none() {
+        let temp = TempDir::new();
+        let metadata_path = temp.path.join(METADATA_FILE);
+        let digests = vec![
+            "11bc47645bb7019ff254bf65c87549cd6501070e45f7acdc9b69d4e5faf079b8".to_owned(),
+            "86157527f4e20f2dd18125c44ec965c5718250ad6615f3b93a87ed8e78712f06".to_owned(),
+            "4c1eefe6d1dfd484a2c5d733ddeeff75c58bb6480b1d9ee446731d02a996efb1".to_owned(),
+        ];
+
+        write_metadata(
+            &metadata_path,
+            None,
+            Path::new("/nix/store/known-profile"),
+            &digests,
+        )
+        .expect("metadata without a fingerprint should be written");
+
+        let actual = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+        let expected = concat!(
+            "format-version=2\n",
+            "profile-target=/nix/store/known-profile\n",
+            "env-script-sha256=11bc47645bb7019ff254bf65c87549cd6501070e45f7acdc9b69d4e5faf079b8\n",
+            "closure-paths-sha256=86157527f4e20f2dd18125c44ec965c5718250ad6615f3b93a87ed8e78712f06\n",
+            "profile-export-sha256=4c1eefe6d1dfd484a2c5d733ddeeff75c58bb6480b1d9ee446731d02a996efb1\n",
+        );
+        assert_eq!(
+            actual, expected,
+            "metadata with no fingerprint must omit the fingerprint line; actual: {actual:?}"
+        );
+    }
+
+    #[test]
+    fn lookup_misses_without_comparing_metadata_when_fingerprint_is_none() {
+        let temp = TempDir::new();
+        let cache = DevshellCache::new(&temp.path);
+        write_valid_cache(&temp.path, FINGERPRINT);
+
+        assert!(
+            cache.lookup(None).is_none(),
+            "a None fingerprint must always miss even when valid cache metadata exists"
+        );
+        assert!(
+            cache.lookup(Some(FINGERPRINT)).is_some(),
+            "the same cache must still be usable with the expected Some fingerprint"
         );
     }
 
@@ -674,7 +734,7 @@ mod tests {
 
         let error = write_metadata(
             &metadata_path,
-            FINGERPRINT,
+            Some(FINGERPRINT),
             Path::new(PROFILE_TARGET),
             &digests,
         )
@@ -756,7 +816,7 @@ mod tests {
             "publication must remove the consumed staging directory"
         );
         let cached = cache
-            .lookup("new-fingerprint")
+            .lookup(Some("new-fingerprint"))
             .expect("published cache should validate under the new fingerprint");
         assert_eq!(
             cached.profile_target(),
@@ -769,7 +829,7 @@ mod tests {
             "published cache must expose the new closure paths"
         );
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "published cache must no longer validate under the previous fingerprint"
         );
     }
@@ -802,7 +862,8 @@ mod tests {
             "failed publication must leave no cache metadata"
         );
         assert!(
-            cache.lookup("new-fingerprint").is_none() && cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some("new-fingerprint")).is_none()
+                && cache.lookup(Some(FINGERPRINT)).is_none(),
             "failed publication must invalidate both old and new cache metadata"
         );
         assert!(
@@ -857,7 +918,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         let cached = cache
-            .lookup(FINGERPRINT)
+            .lookup(Some(FINGERPRINT))
             .expect("valid cache should return the cached environment");
 
         assert_eq!(
@@ -887,7 +948,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         let cached = cache
-            .lookup(FINGERPRINT)
+            .lookup(Some(FINGERPRINT))
             .expect("metadata lines in another order should still hit");
 
         assert_eq!(
@@ -904,7 +965,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         let cached = cache
-            .lookup(FINGERPRINT)
+            .lookup(Some(FINGERPRINT))
             .expect("empty closure path list should be a valid cache hit");
 
         assert!(
@@ -934,7 +995,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
 
             assert!(
-                cache.lookup(FINGERPRINT).is_none(),
+                cache.lookup(Some(FINGERPRINT)).is_none(),
                 "{label} in closure path list must be a cache miss; closure: {closure:?}"
             );
         }
@@ -946,7 +1007,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "absent cache metadata must be a cache miss"
         );
     }
@@ -957,7 +1018,7 @@ mod tests {
         let cache = DevshellCache::new(temp.path.join("missing"));
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "missing cache directory must be a cache miss"
         );
     }
@@ -970,7 +1031,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "empty metadata must be a cache miss"
         );
     }
@@ -984,7 +1045,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "metadata line without separator must be a cache miss"
         );
     }
@@ -1001,7 +1062,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "metadata with a duplicate key must be a cache miss"
         );
     }
@@ -1015,7 +1076,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "metadata with an empty value must be a cache miss"
         );
     }
@@ -1029,7 +1090,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "metadata with an unknown key must be a cache miss"
         );
     }
@@ -1052,7 +1113,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "metadata missing a checksum must be a cache miss"
         );
     }
@@ -1070,7 +1131,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "metadata with a relative profile target must be a cache miss"
         );
     }
@@ -1084,7 +1145,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "non-UTF-8 metadata must be a cache miss"
         );
     }
@@ -1099,7 +1160,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "unreadable metadata must be a cache miss"
         );
     }
@@ -1116,7 +1177,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
 
             assert!(
-                cache.lookup(FINGERPRINT).is_none(),
+                cache.lookup(Some(FINGERPRINT)).is_none(),
                 "unsupported cache format version {version} must be a cache miss"
             );
         }
@@ -1129,7 +1190,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup("different-fingerprint").is_none(),
+            cache.lookup(Some("different-fingerprint")).is_none(),
             "watch-files fingerprint mismatch must be a cache miss"
         );
     }
@@ -1145,7 +1206,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
 
             assert!(
-                cache.lookup(FINGERPRINT).is_none(),
+                cache.lookup(Some(FINGERPRINT)).is_none(),
                 "tampered {} checksum must be a cache miss",
                 artifact.file
             );
@@ -1163,7 +1224,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
 
             assert!(
-                cache.lookup(FINGERPRINT).is_none(),
+                cache.lookup(Some(FINGERPRINT)).is_none(),
                 "missing {} must be a cache miss",
                 artifact.file
             );
@@ -1182,7 +1243,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "artifact symlink must be a cache miss"
         );
     }
@@ -1198,7 +1259,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
-            cache.lookup(FINGERPRINT).is_none(),
+            cache.lookup(Some(FINGERPRINT)).is_none(),
             "directory at artifact path must be a cache miss"
         );
     }

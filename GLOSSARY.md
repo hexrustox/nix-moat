@@ -15,7 +15,7 @@ The developer's machine and environment outside a **moat container**. The host s
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **watch-files fingerprint** and **options fingerprint** match; otherwise it is replaced automatically, discarding its previous container state while preserving the **moat devshell cache**, or removed by **manual teardown**.
+The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **watch-files fingerprint** and **options fingerprint** match; a missing **watch-files fingerprint** (when **watch files** is empty) always makes it stale. Otherwise it is replaced automatically, discarding its previous container state while preserving the **moat devshell cache**, or removed by **manual teardown**.
 _Avoid_: Pod, VM, sandbox
 
 ### Devshells and processes
@@ -29,15 +29,15 @@ The project devshell exposed as `devShells.<system>.moat` and run inside the **m
 _Avoid_: Inner devshell, container shell
 
 **Moat launcher**:
-The `/bin/moat-launcher` process started inside the **moat container**. It owns the project-scoped **moat devshell cache** under `.nix-moat/`, either restoring a valid cached environment or regenerating it from an **evaluation snapshot** with `nix print-dev-env`, then sources the environment and replaces itself with the **moat server**.
+The `/bin/moat-launcher` process started inside the **moat container**. It owns the project-scoped **moat devshell cache** under `.nix-moat/`, either restoring a valid cached environment or regenerating it from an **evaluation snapshot** with `nix print-dev-env`, then sources the environment and replaces itself with the **moat server**. With no **watch files**, it never restores the cache and always regenerates.
 _Avoid_: Entrypoint, wrapper, cache manager
 
 **Moat devshell cache**:
-The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version, **watch-files fingerprint**, profile target, and integrity checksums. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. Its files are preserved across **moat container** recreation and **manual teardown**; the **moat launcher** treats the cache as valid only while the format is compatible, the **watch-files fingerprint** matches, and the cache files are intact. Cache hits restore without creating an **evaluation snapshot** or re-verifying watched files. On a miss, regeneration fails closed unless the **evaluation snapshot**'s **watch-files fingerprint** matches the authoritative fingerprint passed by **moat-ctl**, leaving any previously published cache untouched and starting no **moat server**. Deleting it under `.nix-moat/` forces regeneration on the next server start.
+The project-scoped cached **moat devshell** environment under `.nix-moat/`, including the generated environment script, closure paths, exported profile target, GC root, and metadata recording the cache format version, **watch-files fingerprint** when present, profile target, and integrity checksums. The **moat launcher** owns it, and **moat-ctl** never reads or modifies it. Its files are preserved across **moat container** recreation and **manual teardown**; the **moat launcher** treats the cache as valid only while the format is compatible, a **watch-files fingerprint** is present and matches, and the cache files are intact. An absent **watch-files fingerprint** (when **watch files** is empty) makes the cache always stale. Cache hits restore without creating an **evaluation snapshot** or re-verifying watched files. On a miss, regeneration fails closed unless the **evaluation snapshot**'s **watch-files fingerprint** matches the authoritative fingerprint passed by **moat-ctl** (when a fingerprint is present), leaving any previously published cache untouched and starting no **moat server**. Deleting it under `.nix-moat/` forces regeneration on the next server start.
 _Avoid_: Devshell snapshot, environment blob, Nix store cache
 
 **Evaluation snapshot**:
-An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss, containing Nix's normal flake source copy plus every configured **watch file** from the **project root**. The **moat launcher** computes the **watch-files fingerprint** from this snapshot before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint.
+An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss, containing Nix's normal flake source copy plus every configured **watch file** from the **project root**. When **watch files** are configured, the **moat launcher** computes the **watch-files fingerprint** from this snapshot before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint. When **watch files** is empty, there is no **watch-files fingerprint** to verify and the cache is always regenerated.
 _Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:
@@ -85,7 +85,7 @@ Optional project-provided setup commands that run in the **moat devshell** befor
 _Avoid_: Moat hook, startup hook
 
 **Watch files** (`watchFiles`):
-**Project-root**-relative paths whose content and existence determine whether a **moat container** is current and whether the **moat devshell cache** applies.
+**Project-root**-relative paths whose content and existence determine whether a **moat container** is current and whether the **moat devshell cache** applies. When none are configured, there is no freshness signal: the **moat container** is always recreated and the **moat devshell cache** is always stale.
 _Avoid_: Watched files, watch list, tracked files
 
 **Podman creation options** (`podmanCreateOptions`):
@@ -93,7 +93,7 @@ Extra Podman options passed as individual argv tokens when creating a **moat con
 _Avoid_: Podman flags, extra args, container options
 
 **Watch-files fingerprint**:
-A fixed-length value derived from the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current and in **moat devshell cache** metadata to determine whether the cached environment applies. It ignores ordering and exact duplicate paths.
+A fixed-length value derived from the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current and in **moat devshell cache** metadata to determine whether the cached environment applies. It ignores ordering and exact duplicate paths. It is absent when **watch files** is empty; absence never matches, always making the **moat container** and **moat devshell cache** stale.
 _Avoid_: Watch hash, file checksum
 
 **options fingerprint**:

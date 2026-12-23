@@ -9,7 +9,7 @@ pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "RawLauncherConfig")]
 pub struct LauncherConfig {
-    watch_files_fingerprint: String,
+    watch_files_fingerprint: Option<String>,
     watch_files: Vec<String>,
 }
 
@@ -18,17 +18,36 @@ impl LauncherConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error when the fingerprint is empty or contains a CR or LF,
-    /// or when any watch-file entry is empty.
-    pub fn new(watch_files_fingerprint: String, watch_files: Vec<String>) -> Result<Self, String> {
-        if watch_files_fingerprint.is_empty() || watch_files_fingerprint.contains(['\r', '\n']) {
-            return Err(
-                "watchFilesFingerprint must be a non-empty single-line string without CR or LF"
-                    .to_owned(),
-            );
-        }
+    /// Returns an error when `watch_files_fingerprint` is `None` with non-empty
+    /// watch files, when it is `Some` with empty watch files or is empty or
+    /// contains a CR or LF, or when any watch-file entry is empty.
+    pub fn new(
+        watch_files_fingerprint: Option<String>,
+        watch_files: Vec<String>,
+    ) -> Result<Self, String> {
         if watch_files.iter().any(String::is_empty) {
             return Err("watchFiles entries must be non-empty strings".to_owned());
+        }
+        match (&watch_files_fingerprint, watch_files.is_empty()) {
+            (None, true) => {}
+            (None, false) => {
+                return Err(
+                    "watchFilesFingerprint must be null only when watchFiles is empty".to_owned(),
+                );
+            }
+            (Some(fingerprint), false) => {
+                if fingerprint.is_empty() || fingerprint.contains(['\r', '\n']) {
+                    return Err(
+                        "watchFilesFingerprint must be a non-empty single-line string without CR or LF"
+                            .to_owned(),
+                    );
+                }
+            }
+            (Some(_), true) => {
+                return Err(
+                    "watchFilesFingerprint must be null when watchFiles is empty".to_owned(),
+                );
+            }
         }
         Ok(Self {
             watch_files_fingerprint,
@@ -36,10 +55,11 @@ impl LauncherConfig {
         })
     }
 
-    /// Returns the authoritative watch-files fingerprint.
+    /// Returns the authoritative watch-files fingerprint, or `None` when no
+    /// watch files are configured.
     #[must_use]
-    pub fn watch_files_fingerprint(&self) -> &str {
-        &self.watch_files_fingerprint
+    pub fn watch_files_fingerprint(&self) -> Option<&str> {
+        self.watch_files_fingerprint.as_deref()
     }
 
     /// Returns the configured watch files in their original order.
@@ -73,18 +93,87 @@ impl LauncherConfig {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawLauncherConfig {
-    watch_files_fingerprint: String,
+    watch_files_fingerprint: RequiredNullableString,
     watch_files: Vec<String>,
+}
+
+struct RequiredNullableString(Option<String>);
+
+impl<'de> Deserialize<'de> for RequiredNullableString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer).map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawLauncherConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, MapAccess, Visitor};
+        use std::fmt;
+        use std::fmt::Formatter;
+
+        const FIELDS: &[&str] = &["watchFilesFingerprint", "watchFiles"];
+
+        struct RawLauncherConfigVisitor;
+
+        impl<'de> Visitor<'de> for RawLauncherConfigVisitor {
+            type Value = RawLauncherConfig;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+                formatter.write_str("launcher configuration JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut watch_files_fingerprint: Option<Option<String>> = None;
+                let mut watch_files: Option<Vec<String>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "watchFilesFingerprint" => {
+                            if watch_files_fingerprint.is_some() {
+                                return Err(de::Error::duplicate_field("watchFilesFingerprint"));
+                            }
+                            watch_files_fingerprint = Some(map.next_value()?);
+                        }
+                        "watchFiles" => {
+                            if watch_files.is_some() {
+                                return Err(de::Error::duplicate_field("watchFiles"));
+                            }
+                            watch_files = Some(map.next_value()?);
+                        }
+                        _ => return Err(de::Error::unknown_field(&key, FIELDS)),
+                    }
+                }
+                let watch_files_fingerprint = RequiredNullableString(
+                    watch_files_fingerprint
+                        .ok_or_else(|| de::Error::missing_field("watchFilesFingerprint"))?,
+                );
+                let watch_files =
+                    watch_files.ok_or_else(|| de::Error::missing_field("watchFiles"))?;
+                Ok(RawLauncherConfig {
+                    watch_files_fingerprint,
+                    watch_files,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RawLauncherConfigVisitor)
+    }
 }
 
 impl TryFrom<RawLauncherConfig> for LauncherConfig {
     type Error = String;
 
     fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
-        Self::new(raw.watch_files_fingerprint, raw.watch_files)
+        Self::new(raw.watch_files_fingerprint.0, raw.watch_files)
     }
 }
 
@@ -94,8 +183,11 @@ mod tests {
 
     #[test]
     fn launcher_config_round_trips_through_json() {
-        let config = LauncherConfig::new("fingerprint".to_owned(), vec!["flake.lock".to_owned()])
-            .expect("test configuration should be valid");
+        let config = LauncherConfig::new(
+            Some("fingerprint".to_owned()),
+            vec!["flake.lock".to_owned()],
+        )
+        .expect("test configuration should be valid");
 
         let json = config
             .to_json()
@@ -104,6 +196,47 @@ mod tests {
         assert_eq!(
             LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
             config
+        );
+    }
+
+    #[test]
+    fn launcher_config_round_trips_null_fingerprint_without_watch_files() {
+        let config = LauncherConfig::new(None, Vec::new())
+            .expect("configuration without watch files should be valid");
+
+        let json = config
+            .to_json()
+            .expect("configuration should serialize with a null fingerprint");
+
+        assert_eq!(
+            json, r#"{"watchFilesFingerprint":null,"watchFiles":[]}"#,
+            "None must serialize as an explicit null fingerprint"
+        );
+        assert_eq!(
+            LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
+            config
+        );
+    }
+
+    #[test]
+    fn launcher_config_rejects_missing_fingerprint_field() {
+        let error = LauncherConfig::parse(br#"{"watchFiles":[]}"#)
+            .expect_err("missing fingerprint field must be rejected");
+        assert!(
+            error.contains("watchFilesFingerprint"),
+            "error should name the missing field; actual: {error}"
+        );
+    }
+
+    #[test]
+    fn launcher_config_rejects_mismatched_fingerprint_and_watch_files() {
+        assert!(
+            LauncherConfig::new(None, vec!["flake.lock".to_owned()]).is_err(),
+            "None must be rejected when watch files are configured"
+        );
+        assert!(
+            LauncherConfig::new(Some("fingerprint".to_owned()), Vec::new()).is_err(),
+            "a digest must be rejected when no watch files are configured"
         );
     }
 }

@@ -32,7 +32,7 @@ struct Config {
 }
 
 struct Fingerprints {
-    watch_files: String,
+    watch_files: Option<String>,
     options: String,
 }
 
@@ -60,7 +60,8 @@ fn run() -> Result<(), String> {
         watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
-    let launcher_config = build_launcher_config(&config.watch_files, &fingerprints.watch_files)?;
+    let launcher_config =
+        build_launcher_config(&config.watch_files, fingerprints.watch_files.as_deref())?;
     let container = container_name(&root);
     ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
     print_assignments(&root, &container)
@@ -68,7 +69,7 @@ fn run() -> Result<(), String> {
 
 fn build_launcher_config(
     watch_files: &[OsString],
-    watch_files_fingerprint: &str,
+    watch_files_fingerprint: Option<&str>,
 ) -> Result<LauncherConfig, String> {
     let watch_files = watch_files
         .iter()
@@ -81,7 +82,7 @@ fn build_launcher_config(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    LauncherConfig::new(watch_files_fingerprint.to_owned(), watch_files)
+    LauncherConfig::new(watch_files_fingerprint.map(str::to_owned), watch_files)
 }
 
 fn parse_config() -> Result<Config, String> {
@@ -228,9 +229,16 @@ fn ensure_existing_container(
     launcher_config: &LauncherConfig,
 ) -> Result<(), String> {
     let running = inspect_running(container)?;
-    let current_watch_files = inspect_label(container, WATCH_FILES_LABEL)?;
-    let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-    if current_watch_files != fingerprints.watch_files || current_options != fingerprints.options {
+    let current = match &fingerprints.watch_files {
+        None => false,
+        Some(watch_files_fingerprint) => {
+            let current_watch_files = inspect_label(container, WATCH_FILES_LABEL)?;
+            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
+            current_watch_files == *watch_files_fingerprint
+                && current_options == fingerprints.options
+        }
+    };
+    if !current {
         if running {
             stop_container(container)?;
         }
@@ -312,7 +320,10 @@ fn create_container(
     load_image(config)?;
 
     let volume = format!("{}:{}:rw", root.display(), root.display());
-    let watch_label = format!("{WATCH_FILES_LABEL}={}", fingerprints.watch_files);
+    let watch_label = fingerprints
+        .watch_files
+        .as_ref()
+        .map(|fingerprint| format!("{WATCH_FILES_LABEL}={fingerprint}"));
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
     let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
     let mut arguments = vec![
@@ -326,9 +337,11 @@ fn create_container(
         OsStr::new(&volume),
     ];
     arguments.extend(config.podman_create_options.iter().map(OsString::as_os_str));
+    if let Some(watch_label) = &watch_label {
+        arguments.push(OsStr::new("--label"));
+        arguments.push(OsStr::new(watch_label));
+    }
     arguments.extend([
-        OsStr::new("--label"),
-        OsStr::new(&watch_label),
         OsStr::new("--label"),
         OsStr::new(&options_label),
         OsStr::new("--env"),
