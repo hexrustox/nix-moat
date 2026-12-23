@@ -11,49 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
-    MOAT_DIR, command_failure, ensure_gitignore, ensure_moat_dir, hex_encode,
+    MOAT_DIR, command_failure,
+    devshell_cache::{
+        CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, CachedEnvironment, DevshellCache, ENV_SCRIPT_FILE,
+        METADATA_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, write_metadata,
+    },
+    ensure_gitignore, ensure_moat_dir, hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-
-const CACHE_FORMAT_VERSION: &str = "2";
-const ENV_SCRIPT_FILE: &str = "env.sh";
-const CLOSURE_PATHS_FILE: &str = "closure-paths";
-const PROFILE_EXPORT_FILE: &str = "profile.export";
-const METADATA_FILE: &str = "metadata";
-const PROFILE_ROOT_FILE: &str = "profile";
-const FORMAT_VERSION_KEY: &str = "format-version";
-const WATCH_FILES_FINGERPRINT_KEY: &str = "watch-files-fingerprint";
-const PROFILE_TARGET_KEY: &str = "profile-target";
-const ENV_SCRIPT_SHA256_KEY: &str = "env-script-sha256";
-const CLOSURE_PATHS_SHA256_KEY: &str = "closure-paths-sha256";
-const PROFILE_EXPORT_SHA256_KEY: &str = "profile-export-sha256";
-
-struct CacheArtifact {
-    file: &'static str,
-    checksum_key: &'static str,
-    description: &'static str,
-}
-
-const CACHE_ARTIFACTS: [CacheArtifact; 3] = [
-    CacheArtifact {
-        file: ENV_SCRIPT_FILE,
-        checksum_key: ENV_SCRIPT_SHA256_KEY,
-        description: "environment script",
-    },
-    CacheArtifact {
-        file: CLOSURE_PATHS_FILE,
-        checksum_key: CLOSURE_PATHS_SHA256_KEY,
-        description: "closure path list",
-    },
-    CacheArtifact {
-        file: PROFILE_EXPORT_FILE,
-        checksum_key: PROFILE_EXPORT_SHA256_KEY,
-        description: "profile export",
-    },
-];
 
 struct Config {
     watch_files_fingerprint: String,
@@ -84,7 +52,8 @@ fn run() -> Result<(), String> {
         )
     })?;
 
-    if let Some(cached) = read_cached_environment(&moat_dir, &config.watch_files_fingerprint)
+    let cache = DevshellCache::new(&moat_dir);
+    if let Some(cached) = cache.lookup(&config.watch_files_fingerprint)
         && restore_cached_environment(&root, &moat_dir, &cached).is_ok()
     {
         return exec_server(&moat_dir.join(ENV_SCRIPT_FILE));
@@ -104,59 +73,13 @@ fn run() -> Result<(), String> {
     exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
 }
 
-struct CacheMetadata {
-    profile_target: PathBuf,
-    checksums: [String; CACHE_ARTIFACTS.len()],
-}
-
-struct CachedEnvironment {
-    profile_target: PathBuf,
-    closure_paths: Vec<PathBuf>,
-}
-
-fn read_cached_environment(
-    moat_dir: &Path,
-    watch_files_fingerprint: &str,
-) -> Option<CachedEnvironment> {
-    let contents = fs::read_to_string(moat_dir.join(METADATA_FILE)).ok()?;
-    let metadata = parse_cache_metadata(&contents, watch_files_fingerprint)?;
-    if !cache_files_intact(moat_dir, &metadata) {
-        return None;
-    }
-    let closure = fs::read(moat_dir.join(CLOSURE_PATHS_FILE)).ok()?;
-    let closure_paths = parse_closure_paths(&closure)?;
-    Some(CachedEnvironment {
-        profile_target: metadata.profile_target,
-        closure_paths,
-    })
-}
-
-fn parse_closure_paths(closure: &[u8]) -> Option<Vec<PathBuf>> {
-    if closure.is_empty() {
-        return Some(Vec::new());
-    }
-    let lines = closure.strip_suffix(b"\n")?;
-    if lines.is_empty() {
-        return None;
-    }
-    lines
-        .split(|byte| *byte == b'\n')
-        .map(|line| {
-            if line.first() != Some(&b'/') {
-                return None;
-            }
-            Some(PathBuf::from(OsStr::from_bytes(line)))
-        })
-        .collect()
-}
-
 fn restore_cached_environment(
     root: &Path,
     moat_dir: &Path,
     cached: &CachedEnvironment,
 ) -> Result<(), String> {
     let missing_closure_paths: Vec<&Path> = cached
-        .closure_paths
+        .closure_paths()
         .iter()
         .filter(|path| fs::metadata(path).is_err())
         .map(PathBuf::as_path)
@@ -175,101 +98,31 @@ fn restore_cached_environment(
         }
     }
 
-    let profile_missing = fs::metadata(&cached.profile_target).is_err();
+    let profile_target = cached.profile_target();
+    let profile_missing = fs::metadata(profile_target).is_err();
     if profile_missing {
         import_profile_target(root, &moat_dir.join(PROFILE_EXPORT_FILE))?;
-        if fs::metadata(&cached.profile_target).is_err() {
+        if fs::metadata(profile_target).is_err() {
             return Err(format!(
                 "nix-store --import did not restore the moat devshell profile target '{}'",
-                cached.profile_target.display()
+                profile_target.display()
             ));
         }
     }
 
     let profile_root = moat_dir.join(PROFILE_ROOT_FILE);
-    let profile_root_is_current = profile_root_matches(&profile_root, &cached.profile_target);
+    let profile_root_is_current = profile_root_matches(&profile_root, profile_target);
     if closure_missing || profile_missing || !profile_root_is_current {
-        register_gc_root(root, &profile_root, &cached.profile_target)?;
-        if !profile_root_matches(&profile_root, &cached.profile_target) {
+        register_gc_root(root, &profile_root, profile_target)?;
+        if !profile_root_matches(&profile_root, profile_target) {
             return Err(format!(
                 "registered moat devshell GC root '{}' does not point to '{}'",
                 profile_root.display(),
-                cached.profile_target.display()
+                profile_target.display()
             ));
         }
     }
     Ok(())
-}
-
-fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<CacheMetadata> {
-    let mut format_version: Option<&str> = None;
-    let mut watch_files_fingerprint: Option<&str> = None;
-    let mut profile_target: Option<&str> = None;
-    let mut checksums: [Option<&str>; CACHE_ARTIFACTS.len()] = [None; CACHE_ARTIFACTS.len()];
-
-    for line in contents.lines() {
-        if line.is_empty() {
-            return None;
-        }
-        let (key, value) = line.split_once('=')?;
-        if value.is_empty() {
-            return None;
-        }
-        match key {
-            FORMAT_VERSION_KEY => set_once(&mut format_version, value)?,
-            WATCH_FILES_FINGERPRINT_KEY => set_once(&mut watch_files_fingerprint, value)?,
-            PROFILE_TARGET_KEY => set_once(&mut profile_target, value)?,
-            _ => {
-                let index = CACHE_ARTIFACTS
-                    .iter()
-                    .position(|artifact| artifact.checksum_key == key)?;
-                set_once(&mut checksums[index], value)?;
-            }
-        }
-    }
-
-    if format_version? != CACHE_FORMAT_VERSION || watch_files_fingerprint? != expected_fingerprint {
-        return None;
-    }
-    let profile_target = PathBuf::from(profile_target?);
-    if !profile_target.is_absolute() {
-        return None;
-    }
-    let checksums = checksums
-        .into_iter()
-        .map(|value| value.map(str::to_owned))
-        .collect::<Option<Vec<_>>>()?
-        .try_into()
-        .ok()?;
-    Some(CacheMetadata {
-        profile_target,
-        checksums,
-    })
-}
-
-fn set_once<'a>(slot: &mut Option<&'a str>, value: &'a str) -> Option<()> {
-    if slot.replace(value).is_some() {
-        None
-    } else {
-        Some(())
-    }
-}
-
-fn cache_files_intact(moat_dir: &Path, metadata: &CacheMetadata) -> bool {
-    CACHE_ARTIFACTS
-        .iter()
-        .zip(&metadata.checksums)
-        .all(|(artifact, expected_sha256)| {
-            cache_file_matches(&moat_dir.join(artifact.file), expected_sha256)
-        })
-}
-
-fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(entry) if entry.file_type().is_file() => {}
-        _ => return false,
-    }
-    fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == expected_sha256)
 }
 
 fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
@@ -901,35 +754,6 @@ fn clear_existing_gc_root(gc_root: &Path) -> Result<(), String> {
     })
 }
 
-fn write_metadata(
-    metadata_path: &Path,
-    watch_files_fingerprint: &str,
-    profile_target: &Path,
-    digests: &[String],
-) -> Result<(), String> {
-    let profile_target = profile_target.to_str().ok_or_else(|| {
-        format!(
-            "generated profile target '{}' is not valid UTF-8",
-            profile_target.display()
-        )
-    })?;
-    let mut contents = format!(
-        "{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n{WATCH_FILES_FINGERPRINT_KEY}={watch_files_fingerprint}\n{PROFILE_TARGET_KEY}={profile_target}\n"
-    );
-    for (artifact, digest) in CACHE_ARTIFACTS.iter().zip(digests) {
-        contents.push_str(artifact.checksum_key);
-        contents.push('=');
-        contents.push_str(digest);
-        contents.push('\n');
-    }
-    fs::write(metadata_path, contents).map_err(|error| {
-        format!(
-            "failed to write staged cache metadata '{}': {error}",
-            metadata_path.display()
-        )
-    })
-}
-
 fn publish_cache(
     root: &Path,
     moat_dir: &Path,
@@ -948,8 +772,8 @@ fn publish_cache(
         }
     }
 
-    for file in [ENV_SCRIPT_FILE, CLOSURE_PATHS_FILE, PROFILE_EXPORT_FILE] {
-        publish_file(staging, moat_dir, file)?;
+    for artifact in &CACHE_ARTIFACTS {
+        publish_file(staging, moat_dir, artifact.file)?;
     }
     register_gc_root(root, &moat_dir.join(PROFILE_ROOT_FILE), profile_target)?;
     publish_file(staging, moat_dir, METADATA_FILE)

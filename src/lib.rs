@@ -92,6 +92,7 @@ pub fn command_failure(context: &str, output: &Output) -> String {
 }
 
 pub mod ctl_config;
+pub mod devshell_cache;
 pub mod fingerprint;
 pub mod launcher_config;
 pub mod protocol;
