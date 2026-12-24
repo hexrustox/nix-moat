@@ -272,22 +272,23 @@ impl Failure {
     ///
     /// The result contains the prefixed plain failure, then the verbatim
     /// captured stderr block when present, then the prefixed `hint:` line when
-    /// present. A newline is inserted before the hint when the stderr block
-    /// lacks a trailing newline. The result always ends with a newline.
+    /// present. A newline is inserted before the hint when the preceding output
+    /// does not already end with one. Captured stderr bytes are not otherwise
+    /// modified.
     #[must_use]
     pub fn render_cli(&self, program: &str) -> String {
-        let mut rendered = format!("{program}: {self}\n");
+        let mut rendered = format!("{program}: {self}");
         if let Some(stderr) = &self.stderr {
+            rendered.push('\n');
             rendered.push_str(stderr);
-            if !stderr.ends_with('\n') {
-                rendered.push('\n');
-            }
         }
         if let Some(hint) = &self.hint {
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
             rendered.push_str(program);
             rendered.push_str(": hint: ");
             rendered.push_str(&hint.0);
-            rendered.push('\n');
         }
         rendered
     }
@@ -366,7 +367,7 @@ mod tests {
 
     #[test]
     fn cannot_summary_renders_action_and_object() {
-        let summary = Summary::cannot("read", "'src/foo.rs'");
+        let summary = Summary::cannot("read", quote("src/foo.rs"));
 
         assert_eq!(
             summary.to_string(),
@@ -377,7 +378,7 @@ mod tests {
 
     #[test]
     fn invalid_summary_renders_object() {
-        let summary = Summary::invalid("watch file \"it's here\"");
+        let summary = Summary::invalid(format!("watch file {}", quote("it's here")));
 
         assert_eq!(
             summary.to_string(),
@@ -430,7 +431,7 @@ mod tests {
 
     #[test]
     fn plain_display_renders_summary_without_cause() {
-        let failure = Failure::cannot("read", "'src/foo.rs'");
+        let failure = Failure::cannot("read", quote("src/foo.rs"));
 
         assert_eq!(
             failure.to_string(),
@@ -442,7 +443,7 @@ mod tests {
     #[test]
     fn plain_display_renders_summary_and_single_cause() {
         let failure =
-            Failure::cannot("read", "'src/foo.rs'").cause(Detail::new("Permission denied"));
+            Failure::cannot("read", quote("src/foo.rs")).cause(Detail::new("Permission denied"));
 
         assert_eq!(
             failure.to_string(),
@@ -453,10 +454,10 @@ mod tests {
 
     #[test]
     fn plain_display_excludes_prefix_stderr_and_hint() {
-        let failure = Failure::cannot("start container", "'app'")
+        let failure = Failure::cannot("start container", quote("app"))
             .cause(Detail::new("image missing"))
             .stderr(b"raw podman output\n")
-            .hint(format!("restore '{}/image'", "cache"));
+            .hint(format!("restore {}/image", quote("cache")));
 
         assert_eq!(
             failure.to_string(),
@@ -468,7 +469,7 @@ mod tests {
     #[test]
     fn source_returns_underlying_cause() {
         let failure =
-            Failure::cannot("read", "'src/foo.rs'").cause(Detail::new("Permission denied"));
+            Failure::cannot("read", quote("src/foo.rs")).cause(Detail::new("Permission denied"));
 
         let source = failure
             .source()
@@ -493,7 +494,7 @@ mod tests {
 
     #[test]
     fn render_cli_orders_prefix_stderr_then_hint() {
-        let failure = Failure::cannot("start container", "'app'")
+        let failure = Failure::cannot("start container", quote("app"))
             .cause(CommandFailure::new(
                 "podman",
                 ExitStatus::from_raw(125 << 8),
@@ -506,7 +507,7 @@ mod tests {
             concat!(
                 "moat: cannot start container 'app': 'podman' exited with status 125\n",
                 "raw podman line\n",
-                "moat: hint: start the host devshell\n",
+                "moat: hint: start the host devshell",
             ),
             "CLI rendering must order prefix, stderr, then hint"
         );
@@ -523,9 +524,20 @@ mod tests {
             concat!(
                 "moat: invalid watch file 'src/foo.rs'\n",
                 "raw output\n",
-                "moat: hint: fix the file\n",
+                "moat: hint: fix the file",
             ),
             "CLI rendering must insert a newline before a hint after unterminated stderr"
+        );
+    }
+
+    #[test]
+    fn render_cli_preserves_unterminated_stderr_without_hint() {
+        let failure = Failure::invalid("watch file 'src/foo.rs'").stderr(b"raw output");
+
+        assert_eq!(
+            failure.render_cli("moat"),
+            "moat: invalid watch file 'src/foo.rs'\nraw output",
+            "CLI rendering must preserve raw stderr without appending a newline when no hint follows"
         );
     }
 
@@ -540,7 +552,7 @@ mod tests {
             concat!(
                 "moat: invalid watch file 'src/foo.rs'\n",
                 "\n  indented line\n\n\ttrailing tab\n",
-                "moat: hint: fix the file\n",
+                "moat: hint: fix the file",
             ),
             "CLI rendering must preserve raw stderr bytes without trimming or reindenting"
         );
@@ -556,7 +568,7 @@ mod tests {
             failure.render_cli("moat"),
             concat!(
                 "moat: invalid configuration\n",
-                "moat: hint: check NIX_MOAT_CONFIG\n",
+                "moat: hint: check NIX_MOAT_CONFIG",
             ),
             "empty captured stderr must not produce a blank block"
         );
@@ -565,11 +577,11 @@ mod tests {
     #[test]
     fn render_cli_omits_hint_when_absent() {
         let failure =
-            Failure::cannot("read", "'src/foo.rs'").cause(Detail::new("Permission denied"));
+            Failure::cannot("read", quote("src/foo.rs")).cause(Detail::new("Permission denied"));
 
         assert_eq!(
             failure.render_cli("moat"),
-            "moat: cannot read 'src/foo.rs': Permission denied\n",
+            "moat: cannot read 'src/foo.rs': Permission denied",
             "CLI rendering must omit the hint line when no hint is attached"
         );
     }
@@ -580,7 +592,7 @@ mod tests {
 
         assert_eq!(
             failure.render_cli("moat"),
-            "moat: invalid configuration\nok\u{fffd}\n",
+            "moat: invalid configuration\nok\u{fffd}",
             "non-UTF-8 stderr must be decoded lossily and preserved"
         );
     }
@@ -588,13 +600,14 @@ mod tests {
     #[test]
     fn hint_accepts_owned_runtime_text_and_renders_as_separate_line() {
         let server = String::from("moat-server");
-        let failure = Failure::cannot("start", &server).hint(format!("run '{server}'"));
+        let failure =
+            Failure::cannot("start", quote(&server)).hint(format!("run {}", quote(&server)));
 
-        let hint = Hint::new(format!("run '{server}'"));
+        let hint = Hint::new(format!("run {}", quote(&server)));
 
         assert_eq!(
             failure.render_cli("moat"),
-            "moat: cannot start moat-server\nmoat: hint: run 'moat-server'\n",
+            "moat: cannot start 'moat-server'\nmoat: hint: run 'moat-server'",
             "hint must accept owned text with runtime values and render separately"
         );
         assert_eq!(
@@ -676,7 +689,7 @@ mod tests {
         );
         assert_eq!(
             failure.render_cli("moat"),
-            "moat: cannot start container 'app': 'podman' terminated by signal 9\n",
+            "moat: cannot start container 'app': 'podman' terminated by signal 9",
             "empty command stderr must be omitted from CLI rendering"
         );
     }

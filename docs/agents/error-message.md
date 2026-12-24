@@ -25,7 +25,7 @@ User-facing failures written to stderr follow:
 
 Use the library's shared `failure` types for user-facing failures:
 
-- Build summaries only through `Failure::cannot` and `Failure::invalid`. In debug builds their constructors reject empty fields, an action that does not start with a lowercase letter, and trailing periods.
+- Build failures only through `Failure::cannot` and `Failure::invalid`, which use the only approved summary shapes. In debug builds the summary constructors reject empty fields, an action that does not start with a lowercase letter, and trailing periods.
 - Attach a cause with `Failure::cause`, or the cause and captured stderr together for a failed external command with `Failure::command_failure`. Use `Detail` for plain non-I/O detail text and `CommandFailure` for an external command's exit status or signal. Spawn failures combine the operation summary with the operating-system error as the cause.
 - Attach owned remedy text with `Failure::hint`, captured stderr with `Failure::stderr`, and usage exit kind with `Failure::usage`.
 - Use `quote` for literal values instead of hand-formatting quotes.
