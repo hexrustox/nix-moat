@@ -10,13 +10,12 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
       layers = nix-moat.lib.nixMoat.layers pkgs;
+      fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+        printf 'moat-tool\n'
+      '';
       moat = nix-moat.lib.nixMoat.mkMoat {
         inherit pkgs;
-        moatPackages = [
-          (pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
-            printf 'moat-tool\n'
-          '')
-        ];
+        moatPackages = [ fixtureMoatPackage ];
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
       };
@@ -46,5 +45,8 @@
         crates = layerStorePaths layers.crates;
         binaries = layerStorePaths layers.binaries;
       };
+      fixtureMoatPackagePaths.${system} = [
+        (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
+      ];
     };
 }

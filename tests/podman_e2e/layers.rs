@@ -1,0 +1,959 @@
+//! Layered Nix store volume descriptors, bootstrapping, invalidation, copy
+//! checks, and Nix store/validity-database verification.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+use crate::fixture::EvaluatedFixture;
+use crate::harness::{
+    LAYER_KEY_LABEL, TestWorkspace, assert_reuse_without_layer_work, assert_success,
+    inspect_volume, output_text, path_text, run_ok, run_quiet_podman, sha256_hex, unique_name,
+};
+
+pub(crate) const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
+
+const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
+
+pub(crate) struct LayerSpec {
+    pub(crate) name: &'static str,
+    pub(crate) volume: &'static str,
+    pub(crate) source: Option<usize>,
+    pub(crate) key_attr: &'static str,
+    pub(crate) paths_attr: &'static str,
+    pub(crate) target_attr: &'static str,
+}
+
+pub(crate) const LAYERS: [LayerSpec; 3] = [
+    LayerSpec {
+        name: "deps",
+        volume: "nix-moat-e2e-test-store-deps",
+        source: None,
+        key_attr: ".#layerKeys.x86_64-linux.deps",
+        paths_attr: ".#layerPaths.x86_64-linux.deps",
+        target_attr: ".#packages.x86_64-linux.layer-deps",
+    },
+    LayerSpec {
+        name: "crates",
+        volume: "nix-moat-e2e-test-store-crates",
+        source: Some(0),
+        key_attr: ".#layerKeys.x86_64-linux.crates",
+        paths_attr: ".#layerPaths.x86_64-linux.crates",
+        target_attr: ".#packages.x86_64-linux.layer-crates",
+    },
+    LayerSpec {
+        name: "binaries",
+        volume: "nix-moat-e2e-test-store-binaries",
+        source: Some(1),
+        key_attr: ".#layerKeys.x86_64-linux.binaries",
+        paths_attr: ".#layerPaths.x86_64-linux.binaries",
+        target_attr: ".#packages.x86_64-linux.layer-binaries",
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BootstrapOutcome {
+    Reused,
+    Rebuilt,
+}
+
+pub(crate) fn expected_outcomes(
+    fixture: &EvaluatedFixture,
+    states: &[Option<crate::harness::VolumeInfo>],
+) -> Vec<BootstrapOutcome> {
+    let mut outcomes: Vec<BootstrapOutcome> = Vec::with_capacity(LAYERS.len());
+    for index in 0..LAYERS.len() {
+        let label_matches = states
+            .get(index)
+            .and_then(|state| state.as_ref())
+            .and_then(|volume| volume.label.as_deref())
+            == Some(fixture.layer(index).key.as_str());
+        let source_reused = match outcomes.last() {
+            None => true,
+            Some(outcome) => *outcome == BootstrapOutcome::Reused,
+        };
+        let outcome = if label_matches && source_reused {
+            BootstrapOutcome::Reused
+        } else {
+            BootstrapOutcome::Rebuilt
+        };
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+pub(crate) fn mark_stale_sentinels(
+    states: &[Option<crate::harness::VolumeInfo>],
+    expected: &[BootstrapOutcome],
+) {
+    for (index, volume) in states.iter().enumerate() {
+        if expected[index] == BootstrapOutcome::Rebuilt
+            && let Some(volume) = volume
+        {
+            mark_stale_volume(volume, LAYERS[index].name);
+        }
+    }
+}
+
+fn mark_stale_volume(volume: &crate::harness::VolumeInfo, layer_name: &str) {
+    let sentinel = volume.mountpoint.join(STALE_SENTINEL);
+    fs::write(&sentinel, "stale\n").unwrap_or_else(|error| {
+        panic!("failed to mark stale {layer_name} volume at {sentinel:?}: {error}")
+    });
+}
+
+fn assert_stale_volume_replaced(
+    old: &crate::harness::VolumeInfo,
+    new: &crate::harness::VolumeInfo,
+    layer_name: &str,
+) {
+    assert_ne!(
+        new.created_at, old.created_at,
+        "missing, stale, or cascaded {layer_name} volume should be removed and recreated in place; old CreatedAt: {}, new CreatedAt: {}",
+        old.created_at, new.created_at
+    );
+    let sentinel = new.mountpoint.join(STALE_SENTINEL);
+    assert!(
+        !sentinel.exists(),
+        "recreated {layer_name} volume should not retain contents of the stale or cascaded volume; unexpected sentinel: {}",
+        sentinel.display()
+    );
+}
+
+pub(crate) struct VolumeBaseline {
+    pub(crate) volume: crate::harness::VolumeInfo,
+    pub(crate) snapshot: VolumeMutationSnapshot,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub(crate) struct StoreEntryState {
+    file_type: &'static str,
+    len: u64,
+    mode: u32,
+    modified: SystemTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VolumeMutationSnapshot {
+    store_entries: BTreeMap<String, StoreEntryState>,
+    validity_db_dump_sha256: String,
+}
+
+pub(crate) fn store_entry_manifest(
+    volume: &crate::harness::VolumeInfo,
+) -> BTreeMap<String, StoreEntryState> {
+    let store_dir = volume.mountpoint.join("store");
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(&store_dir).unwrap_or_else(|error| {
+        panic!(
+            "failed to read Nix store directory '{}': {error}",
+            store_dir.display()
+        )
+    }) {
+        let entry = entry
+            .unwrap_or_else(|error| panic!("failed to read Nix store entry in volume: {error}"));
+        let name = entry
+            .file_name()
+            .into_string()
+            .unwrap_or_else(|name| panic!("expected UTF-8 Nix store entry name; actual: {name:?}"));
+        let metadata = fs::symlink_metadata(entry.path()).unwrap_or_else(|error| {
+            panic!(
+                "failed to inspect Nix store entry '{}': {error}",
+                entry.path().display()
+            )
+        });
+        let file_type = if metadata.file_type().is_dir() {
+            "directory"
+        } else if metadata.file_type().is_file() {
+            "file"
+        } else if metadata.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        };
+        let modified = metadata.modified().unwrap_or_else(|error| {
+            panic!(
+                "failed to read modification time of store entry '{}': {error}",
+                entry.path().display()
+            )
+        });
+        entries.insert(
+            name,
+            StoreEntryState {
+                file_type,
+                len: metadata.len(),
+                mode: metadata.permissions().mode() & 0o7777,
+                modified,
+            },
+        );
+    }
+    entries
+}
+
+pub(crate) fn snapshot_volume_for_mutation(
+    volume: &crate::harness::VolumeInfo,
+) -> VolumeMutationSnapshot {
+    let store_entries = store_entry_manifest(volume);
+    let state_dir = volume.mountpoint.join("var/nix");
+    let db_path = state_dir.join("db/db.sqlite");
+    assert!(
+        db_path.is_file(),
+        "Nix validity database '{}' should exist before snapshotting mutation state",
+        db_path.display()
+    );
+    let output = Command::new("nix-store")
+        .arg("--dump-db")
+        .env("NIX_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to dump Nix validity database '{}' for mutation snapshot: {error}",
+                db_path.display()
+            )
+        });
+    assert_success(
+        &output,
+        &format!(
+            "failed to dump Nix validity database '{}' for mutation snapshot",
+            db_path.display()
+        ),
+    );
+    VolumeMutationSnapshot {
+        store_entries,
+        validity_db_dump_sha256: sha256_hex(&output.stdout),
+    }
+}
+
+pub(crate) fn layer_store_paths_up_to(
+    fixture: &EvaluatedFixture,
+    last_layer_index: usize,
+) -> Vec<&str> {
+    let mut paths = Vec::new();
+    for layer_index in 0..=last_layer_index {
+        let layer = fixture.layer(layer_index);
+        paths.extend(layer.paths.iter().map(String::as_str));
+        paths.push(layer.target.as_str());
+    }
+    paths
+}
+
+pub(crate) fn all_layer_store_paths(fixture: &EvaluatedFixture) -> Vec<&str> {
+    layer_store_paths_up_to(fixture, LAYERS.len() - 1)
+}
+
+pub(crate) fn store_path_basename(path: &str) -> &str {
+    path.strip_prefix("/nix/store/")
+        .unwrap_or_else(|| panic!("expected Nix store path under /nix/store/; actual: {path:?}"))
+}
+
+pub(crate) fn store_entry_package_name(entry_name: &str) -> Option<&str> {
+    let name = entry_name.strip_suffix(".drv").unwrap_or(entry_name);
+    name.split_once('-').map(|(_, package_name)| package_name)
+}
+
+fn assert_store_paths_in_volume(
+    volume: &crate::harness::VolumeInfo,
+    volume_name: &str,
+    paths: &[&str],
+    context: &str,
+) {
+    for store_path in paths {
+        let relative = store_path.strip_prefix("/nix/").unwrap_or_else(|| {
+            panic!("{context}; expected store path under /nix; actual: {store_path:?}")
+        });
+        let host_path = volume.mountpoint.join(relative);
+        assert!(
+            host_path.exists(),
+            "{context}; layer volume '{volume_name}' should contain store path '{store_path}' at '{}'; actual: missing",
+            host_path.display()
+        );
+    }
+}
+
+fn verify_volume_store_paths(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    volume: &str,
+    paths: &[&str],
+    context: &str,
+) {
+    let volume_mount = format!("{volume}:/nix");
+    let mut args: Vec<OsString> = vec![
+        "run".into(),
+        "--rm".into(),
+        "--volume".into(),
+        volume_mount.into(),
+        image_ref.into(),
+        "nix".into(),
+        "store".into(),
+        "verify".into(),
+        "--no-trust".into(),
+    ];
+    args.extend(paths.iter().map(OsString::from));
+    let arg_refs: Vec<&str> = args
+        .iter()
+        .map(|argument| {
+            argument
+                .to_str()
+                .unwrap_or_else(|| panic!("expected UTF-8 podman argument; actual: {argument:?}"))
+        })
+        .collect();
+    let output = workspace.podman(&arg_refs);
+    assert_success(
+        &output,
+        &format!("{context}; `podman {}`", arg_refs.join(" ")),
+    );
+}
+
+pub(crate) fn assert_volume_store_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    volume_name: &str,
+    paths: &[&str],
+    context: &str,
+) -> crate::harness::VolumeInfo {
+    let volume = inspect_volume(workspace, volume_name)
+        .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
+    assert_store_paths_in_volume(&volume, volume_name, paths, context);
+    let validity_db = volume.mountpoint.join("var/nix/db/db.sqlite");
+    assert!(
+        validity_db.is_file(),
+        "{context}; volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
+        validity_db.display()
+    );
+    let image_ref = ensure_pinned_image(workspace, fixture);
+    verify_volume_store_paths(workspace, &image_ref, volume_name, paths, context);
+    volume
+}
+
+pub(crate) fn assert_layer_volume_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    context: &str,
+) -> crate::harness::VolumeInfo {
+    let spec = &LAYERS[layer_index];
+    let expected_key = fixture.layer(layer_index).key.as_str();
+    let existing = inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
+        panic!(
+            "{context}; {} layer volume '{}' should exist after bootstrap",
+            spec.name, spec.volume
+        )
+    });
+    assert_eq!(
+        existing.label.as_deref(),
+        Some(expected_key),
+        "{context}; {} layer volume '{}' should carry the evaluated {} key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
+        spec.name,
+        spec.volume,
+        spec.name,
+        existing.label
+    );
+    let paths = layer_store_paths_up_to(fixture, layer_index);
+    assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
+}
+
+pub(crate) fn bootstrap_layers_with_validation(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Vec<crate::harness::VolumeInfo> {
+    let states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
+        .iter()
+        .map(|spec| inspect_volume(workspace, spec.volume))
+        .collect();
+    let expected = expected_outcomes(fixture, &states);
+    mark_stale_sentinels(&states, &expected);
+    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
+}
+
+pub(crate) fn reuse_layers_without_work(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Vec<crate::harness::VolumeInfo> {
+    let states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
+        .iter()
+        .map(|spec| inspect_volume(workspace, spec.volume))
+        .collect();
+    let mut expected = Vec::with_capacity(LAYERS.len());
+    for (index, spec) in LAYERS.iter().enumerate() {
+        let volume = states[index].as_ref().unwrap_or_else(|| {
+            panic!(
+                "{context}; {} layer volume '{}' should exist before reuse check",
+                spec.name, spec.volume
+            )
+        });
+        let expected_key = fixture.layer(index).key.as_str();
+        assert_eq!(
+            volume.label.as_deref(),
+            Some(expected_key),
+            "{context}; {} layer volume '{}' should carry matching key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
+            spec.name,
+            spec.volume,
+            volume.label
+        );
+        expected.push(BootstrapOutcome::Reused);
+    }
+    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
+}
+
+pub(crate) fn bootstrap_and_check_layers(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    expected: &[BootstrapOutcome],
+    initial_volumes: &[Option<crate::harness::VolumeInfo>],
+    context: &str,
+) -> Vec<crate::harness::VolumeInfo> {
+    let layer_count = LAYERS.len();
+    assert_eq!(
+        expected.len(),
+        layer_count,
+        "{context}; expected outcome count should match layer count"
+    );
+    assert_eq!(
+        initial_volumes.len(),
+        layer_count,
+        "{context}; initial volume count should match layer count"
+    );
+    let pre_baselines: Vec<Option<VolumeBaseline>> = (0..layer_count)
+        .map(|index| {
+            if expected[index] == BootstrapOutcome::Reused {
+                initial_volumes[index]
+                    .as_ref()
+                    .map(|volume| VolumeBaseline {
+                        snapshot: snapshot_volume_for_mutation(volume),
+                        volume: volume.clone(),
+                    })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut outcomes = Vec::with_capacity(layer_count);
+    let mut baselines: Vec<Option<VolumeBaseline>> = (0..layer_count).map(|_| None).collect();
+    let mut volumes = Vec::with_capacity(layer_count);
+
+    for index in 0..layer_count {
+        let spec = &LAYERS[index];
+        let source_outcome = if index == 0 {
+            None
+        } else {
+            Some(outcomes[index - 1])
+        };
+        let marker = if expected[index] == BootstrapOutcome::Rebuilt {
+            spec.source.map(|source_index| {
+                let source_volume = &volumes[source_index];
+                CopyMarker::write(source_volume, LAYERS[source_index].name)
+            })
+        } else {
+            None
+        };
+
+        workspace.reset_podman_log();
+        let outcome = bootstrap_layer(workspace, fixture, index, source_outcome);
+        assert_eq!(
+            outcome, expected[index],
+            "{context}; {} layer bootstrap outcome; expected: {:?}; actual: {:?}",
+            spec.name, expected[index], outcome
+        );
+        if expected[index] == BootstrapOutcome::Reused {
+            assert_reuse_without_layer_work(
+                workspace,
+                &format!(
+                    "{context}; reusing {} layer must not recreate, copy, or rewarm its volume",
+                    spec.name
+                ),
+            );
+        }
+        outcomes.push(outcome);
+
+        let volume = assert_layer_volume_contents(workspace, fixture, index, context);
+        if let Some(marker) = marker {
+            marker.assert_copied_to(&volume, spec.name, context);
+        }
+
+        match expected[index] {
+            BootstrapOutcome::Rebuilt => {
+                if let Some(old) = initial_volumes[index].as_ref() {
+                    assert_stale_volume_replaced(old, &volume, spec.name);
+                }
+            }
+            BootstrapOutcome::Reused => {
+                assert_reused_layer_unmutated(
+                    &volume,
+                    pre_baselines[index].as_ref(),
+                    spec.name,
+                    context,
+                );
+            }
+        }
+
+        if expected[index] == BootstrapOutcome::Rebuilt {
+            assert_earlier_layers_unmutated(
+                workspace, fixture, index, &baselines, spec.name, context,
+            );
+        }
+
+        baselines[index] = Some(VolumeBaseline {
+            snapshot: snapshot_volume_for_mutation(&volume),
+            volume: volume.clone(),
+        });
+        volumes.push(volume);
+    }
+    volumes
+}
+
+fn assert_reused_layer_unmutated(
+    volume: &crate::harness::VolumeInfo,
+    before: Option<&VolumeBaseline>,
+    layer_name: &str,
+    context: &str,
+) {
+    let before = before.unwrap_or_else(|| {
+        panic!(
+            "{context}; reused {layer_name} layer should have existed before bootstrap with a snapshot baseline"
+        )
+    });
+    assert_eq!(
+        volume.created_at, before.volume.created_at,
+        "{context}; reusing {layer_name} volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
+        before.volume.created_at, volume.created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(volume),
+        before.snapshot,
+        "{context}; reusing {layer_name} layer must not mutate its Nix store or validity database"
+    );
+}
+
+fn assert_earlier_layers_unmutated(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    rebuilt_index: usize,
+    baselines: &[Option<VolumeBaseline>],
+    rebuilt_name: &str,
+    context: &str,
+) {
+    for earlier_index in 0..rebuilt_index {
+        let earlier_name = LAYERS[earlier_index].name;
+        let earlier = baselines[earlier_index].as_ref().unwrap_or_else(|| {
+            panic!(
+                "{context}; earlier {earlier_name} layer should have a baseline before verifying {rebuilt_name}"
+            )
+        });
+        let earlier_context = format!(
+            "{context}; rebuilding {rebuilt_name} layer must not mutate {earlier_name} layer"
+        );
+        let earlier_volume =
+            assert_layer_volume_contents(workspace, fixture, earlier_index, &earlier_context);
+        assert_eq!(
+            earlier_volume.created_at, earlier.volume.created_at,
+            "{earlier_context}; earlier volume should not be recreated; old CreatedAt: {}, new CreatedAt: {}",
+            earlier.volume.created_at, earlier_volume.created_at
+        );
+        assert_eq!(
+            snapshot_volume_for_mutation(&earlier_volume),
+            earlier.snapshot,
+            "{earlier_context}; earlier volume Nix store or validity database changed"
+        );
+    }
+}
+
+fn bootstrap_layer(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    source_outcome: Option<BootstrapOutcome>,
+) -> BootstrapOutcome {
+    let spec = &LAYERS[layer_index];
+    let state = inspect_volume(workspace, spec.volume);
+    let label_matches = state.as_ref().and_then(|volume| volume.label.as_deref())
+        == Some(fixture.layer(layer_index).key.as_str());
+    let source_reused = match source_outcome {
+        None => true,
+        Some(outcome) => outcome == BootstrapOutcome::Reused,
+    };
+    if label_matches && source_reused {
+        return BootstrapOutcome::Reused;
+    }
+
+    let image_ref = ensure_pinned_image(workspace, fixture);
+    let staging = unique_name(&format!("{}-staging", spec.volume));
+    workspace.track_temp_volume(&staging);
+    let label = format!("{LAYER_KEY_LABEL}={}", fixture.layer(layer_index).key);
+    workspace.podman_ok(
+        &["volume", "create", "--label", &label, &staging],
+        &format!("staging {} layer volume should be creatable", spec.name),
+    );
+    if let Some(source_index) = spec.source {
+        copy_volume(workspace, LAYERS[source_index].volume, &staging);
+    }
+    warm_layer(workspace, &image_ref, &staging, spec);
+    if state.is_some() {
+        workspace.podman_ok(
+            &["volume", "rm", spec.volume],
+            &format!("stale {} layer volume should be removed", spec.name),
+        );
+    }
+    workspace.podman_ok(
+        &["volume", "rename", &staging, spec.volume],
+        &format!(
+            "warmed {} layer volume should replace the base volume name",
+            spec.name
+        ),
+    );
+    BootstrapOutcome::Rebuilt
+}
+
+pub(crate) fn ensure_pinned_image_in_workspace(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+) -> String {
+    ensure_pinned_image(workspace, fixture)
+}
+
+fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> String {
+    if podman_image_loaded(workspace, &fixture.image_ref) {
+        return loaded_image_reference(workspace, &fixture.image_ref);
+    }
+
+    let mut build = Command::new("nix");
+    build.current_dir(&workspace.project).args([
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "--no-write-lock-file",
+        IMAGE_PACKAGE_ATTR,
+    ]);
+    let output = run_ok(
+        &mut build,
+        "pinned fixture moat image should build; a cold build requires network access or configured substituters",
+    );
+    let image_path = output_text(&output.stdout).trim().to_owned();
+    assert!(
+        !image_path.is_empty() && PathBuf::from(&image_path).is_file(),
+        "built pinned fixture moat image should be a file; actual: {image_path:?}"
+    );
+
+    workspace.track_image_for_cleanup(&fixture.image_ref);
+    workspace.podman_ok(
+        &["load", "-i", &image_path],
+        "pinned fixture moat image should load into Podman",
+    );
+    assert!(
+        podman_image_loaded(workspace, &fixture.image_ref),
+        "pinned fixture moat image {:?} should be loaded after `podman load -i {image_path}`",
+        fixture.image_ref
+    );
+    loaded_image_reference(workspace, &fixture.image_ref)
+}
+
+pub(crate) fn podman_image_exists(workspace: &TestWorkspace, reference: &str) -> bool {
+    // Invoke Podman directly rather than through the logging wrapper so
+    // image-presence checks do not perturb observed invocation logs.
+    run_quiet_podman(workspace.real_podman(), &["image", "exists", reference])
+        .is_some_and(|status| status.success())
+}
+
+fn podman_image_loaded(workspace: &TestWorkspace, canonical_ref: &str) -> bool {
+    podman_image_exists(workspace, canonical_ref)
+        || podman_image_exists(workspace, &format!("localhost/{canonical_ref}"))
+}
+
+fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> String {
+    if podman_image_exists(workspace, canonical_ref) {
+        canonical_ref.to_owned()
+    } else {
+        let local_ref = format!("localhost/{canonical_ref}");
+        assert!(
+            podman_image_exists(workspace, &local_ref),
+            "pinned fixture moat image {canonical_ref:?} should be loaded in Podman before warming"
+        );
+        local_ref
+    }
+}
+
+fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &LayerSpec) {
+    let container = unique_name(&format!("nix-moat-e2e-warm-{}", spec.name));
+    workspace.track_temp_container(&container);
+
+    let project_text = path_text(&workspace.project);
+    let volume_mount = format!("{volume}:/nix");
+    let project_mount = format!("{project_text}:{project_text}:rw");
+    let script = format!(
+        "set -eu\nnix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {}",
+        spec.target_attr
+    );
+    let mut command = workspace.podman_command(&[
+        "run",
+        "--name",
+        &container,
+        "--volume",
+        &volume_mount,
+        "--volume",
+        &project_mount,
+        "--workdir",
+        project_text,
+        image_ref,
+        "sh",
+        "-c",
+        &script,
+    ]);
+    command.stdin(Stdio::null());
+    let output = command.output().unwrap_or_else(|error| {
+        panic!(
+            "failed to start warming container '{container}' from pinned moat image '{image_ref}': {error}"
+        )
+    });
+
+    let remove_output = workspace.podman(&["rm", "--force", &container]);
+    let remove_succeeded = remove_output.status.success();
+    if remove_succeeded {
+        workspace.untrack_temp_container(&container);
+    }
+
+    assert!(
+        output.status.success(),
+        "cannot warm {} layer in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
+        spec.name,
+        spec.target_attr,
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr),
+        remove_output.status
+    );
+    assert!(
+        remove_succeeded,
+        "temporary warming container '{container}' should be removable after warming {} layer; status: {:?}, stderr: {:?}",
+        spec.name,
+        remove_output.status,
+        output_text(&remove_output.stderr)
+    );
+}
+
+pub(crate) fn copy_volume(workspace: &TestWorkspace, source: &str, destination: &str) {
+    let mut export = workspace
+        .podman_command(&["volume", "export", source])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to start `podman volume export {source}` for copying to '{destination}': {error}"
+            )
+        });
+    let mut import = workspace
+        .podman_command(&["volume", "import", destination, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            let _ = export.kill();
+            let _ = export.wait();
+            panic!(
+                "failed to start `podman volume import {destination} -` from '{source}': {error}"
+            )
+        });
+
+    let mut export_stderr = export
+        .stderr
+        .take()
+        .expect("volume export stderr should be piped");
+    let mut import_stderr = import
+        .stderr
+        .take()
+        .expect("volume import stderr should be piped");
+    let export_stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = export_stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let import_stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = import_stderr.read_to_end(&mut bytes);
+        bytes
+    });
+
+    let mut export_stdout = export
+        .stdout
+        .take()
+        .expect("volume export stdout should be piped");
+    let mut import_stdin = import
+        .stdin
+        .take()
+        .expect("volume import stdin should be piped");
+    let copy_result = std::io::copy(&mut export_stdout, &mut import_stdin);
+    drop(import_stdin);
+    drop(export_stdout);
+
+    let export_status = export.wait().unwrap_or_else(|error| {
+        panic!("failed to wait for `podman volume export {source}`: {error}")
+    });
+    let import_status = import.wait().unwrap_or_else(|error| {
+        panic!("failed to wait for `podman volume import {destination} -`: {error}")
+    });
+    let export_stderr = export_stderr_reader
+        .join()
+        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
+    let import_stderr = import_stderr_reader
+        .join()
+        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
+
+    assert!(
+        copy_result.is_ok() && export_status.success() && import_status.success(),
+        "cannot copy Podman volume '{source}' to '{destination}' using volume export/import; copy error: {:?}, export status: {:?}, export stderr: {:?}, import status: {:?}, import stderr: {:?}",
+        copy_result.err(),
+        export_status,
+        output_text(&export_stderr),
+        import_status,
+        output_text(&import_stderr)
+    );
+}
+
+pub(crate) fn prepare_private_store_copy(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    run_volume: &str,
+) {
+    assert!(
+        !workspace.volume_exists(run_volume),
+        "per-run store copy volume '{run_volume}' should not already exist before copying"
+    );
+    workspace.podman_ok(
+        &["volume", "create", run_volume],
+        "per-run store copy volume should be creatable",
+    );
+    copy_volume(workspace, LAYERS[LAYERS.len() - 1].volume, run_volume);
+    let paths = all_layer_store_paths(fixture);
+    let _ = assert_volume_store_contents(
+        workspace,
+        fixture,
+        run_volume,
+        &paths,
+        "per-run store copy should contain all warmed layer store paths consistent with its Nix validity database",
+    );
+}
+
+pub(crate) fn remove_volume(workspace: &TestWorkspace, volume: &str, context: &str) {
+    workspace.podman_ok(&["volume", "rm", volume], context);
+}
+
+pub(crate) fn create_stale_labeled_volume(
+    workspace: &TestWorkspace,
+    layer_index: usize,
+) -> crate::harness::VolumeInfo {
+    let spec = &LAYERS[layer_index];
+    remove_volume(
+        workspace,
+        spec.volume,
+        &format!(
+            "{} layer volume should be removable before stale-label scenario",
+            spec.name
+        ),
+    );
+    let stale_label = format!(
+        "{LAYER_KEY_LABEL}=stale-{}-{}",
+        spec.name,
+        unique_name("label")
+    );
+    workspace.podman_ok(
+        &["volume", "create", "--label", &stale_label, spec.volume],
+        &format!(
+            "stale-labeled {} layer volume should be creatable",
+            spec.name
+        ),
+    );
+    inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
+        panic!(
+            "stale-labeled {} layer volume '{}' should exist after creation",
+            spec.name, spec.volume
+        )
+    })
+}
+
+struct CopyMarker {
+    source_path: PathBuf,
+    file_name: String,
+    content: String,
+}
+
+impl CopyMarker {
+    fn write(source_volume: &crate::harness::VolumeInfo, source_name: &str) -> Self {
+        let file_name = format!("e2e-copy-{source_name}-sentinel");
+        let content = format!("{source_name} untouched\n");
+        let source_path = source_volume.mountpoint.join(&file_name);
+        fs::write(&source_path, &content).unwrap_or_else(|error| {
+            panic!("failed to mark {source_name} volume before copying at {source_path:?}: {error}")
+        });
+        Self {
+            source_path,
+            file_name,
+            content,
+        }
+    }
+
+    fn assert_copied_to(
+        &self,
+        target_volume: &crate::harness::VolumeInfo,
+        target_layer: &str,
+        context: &str,
+    ) {
+        let target_path = target_volume.mountpoint.join(&self.file_name);
+        let _target_guard = RemoveFileOnDrop::new(target_path.clone());
+        let source_contents = fs::read_to_string(&self.source_path).unwrap_or_else(|error| {
+            panic!(
+                "{context}; failed to read copy marker '{}': {error}",
+                self.source_path.display()
+            )
+        });
+        assert_eq!(
+            source_contents,
+            self.content,
+            "{context}; rebuilding {target_layer} must not remove or change files in the copied source volume; marker '{}'",
+            self.source_path.display()
+        );
+        let target_contents = fs::read_to_string(&target_path).unwrap_or_else(|error| {
+            panic!(
+                "{context}; {target_layer} volume should be copied from the previous layer and contain marker '{}': {error}",
+                target_path.display()
+            )
+        });
+        assert_eq!(
+            target_contents,
+            self.content,
+            "{context}; {target_layer} volume should copy the previous layer contents; marker '{}'",
+            target_path.display()
+        );
+    }
+}
+
+impl Drop for CopyMarker {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.source_path);
+    }
+}
+
+struct RemoveFileOnDrop {
+    path: PathBuf,
+}
+
+impl RemoveFileOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}

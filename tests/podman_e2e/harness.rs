@@ -1,0 +1,547 @@
+//! Shared workspace, prerequisite, command, and observation helpers for the
+//! ignored rootless Podman checks.
+
+use std::cell::RefCell;
+use std::env;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nix_moat::hex_encode;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(crate) const HOST_SHELL: &str = "host";
+pub(crate) const FIXTURE_MOAT_TOOL: &str = "moat-e2e-moat-tool";
+pub(crate) const FIXTURE_MOAT_OUTPUT: &str = "moat-tool";
+pub(crate) const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub(crate) const REUSE_ONLY_ENV: &str = "NIX_MOAT_E2E_REUSE_ONLY";
+pub(crate) const LOCK_WAITING_MARKER_ENV: &str = "NIX_MOAT_E2E_LOCK_WAITING_MARKER";
+pub(crate) const LOCK_ACQUIRED_MARKER_ENV: &str = "NIX_MOAT_E2E_LOCK_ACQUIRED_MARKER";
+pub(crate) const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
+
+static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unique_name(prefix: &str) -> String {
+    let counter = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("{prefix}-{}-{nanos}-{counter}", std::process::id())
+}
+
+pub(crate) fn check_prerequisites(requirement: &str) {
+    require_command("nix", &["--version"], requirement);
+    require_command("nix-store", &["--version"], requirement);
+    require_command("git", &["--version"], requirement);
+    require_command("podman", &["--version"], requirement);
+
+    let mut command = Command::new("podman");
+    command.args(["info", "--format", "{{.Host.Security.Rootless}}"]);
+    let output = command.output().unwrap_or_else(|error| {
+        panic!(
+            "{requirement} requires a working rootless Podman installation; failed to run `podman info`: {error}"
+        )
+    });
+    assert_success(
+        &output,
+        &format!("{requirement} requires a working rootless Podman installation"),
+    );
+    let rootless = output_text(&output.stdout).trim().to_owned();
+    assert_eq!(
+        rootless, "true",
+        "{requirement} requires Podman in rootless mode; expected: Rootless=true; actual: Rootless={rootless:?}"
+    );
+}
+
+fn require_command(name: &str, version_args: &[&str], requirement: &str) {
+    let mut command = Command::new(name);
+    command.args(version_args);
+    let output = command.output().unwrap_or_else(|error| {
+        panic!(
+            "{requirement} requires '{name}' on PATH; failed to run `{name} {}`: {error}",
+            version_args.join(" ")
+        )
+    });
+    let context = format!(
+        "{requirement} requires a working '{name}'; `{name} {}`",
+        version_args.join(" ")
+    );
+    assert_success(&output, &context);
+}
+
+pub(crate) struct StoreLayersLock {
+    file: fs::File,
+}
+
+impl StoreLayersLock {
+    pub(crate) fn acquire() -> Self {
+        write_marker_from_env(LOCK_WAITING_MARKER_ENV);
+        let path = store_layers_lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to open exclusive store-layer lock '{}': {error}",
+                    path.display()
+                )
+            });
+        file.lock().unwrap_or_else(|error| {
+            panic!(
+                "failed to acquire exclusive store-layer lock '{}': {error}",
+                path.display()
+            )
+        });
+        write_marker_from_env(LOCK_ACQUIRED_MARKER_ENV);
+        Self { file }
+    }
+}
+
+impl Drop for StoreLayersLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn write_marker_from_env(variable: &str) {
+    let Some(path) = env::var_os(variable) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|error| {
+            panic!(
+                "failed to create lock marker directory '{}': {error}",
+                parent.display()
+            )
+        });
+    }
+    fs::write(&path, b"ready\n").unwrap_or_else(|error| {
+        panic!("failed to write lock marker '{}': {error}", path.display())
+    });
+}
+
+fn store_layers_lock_path() -> PathBuf {
+    if let Some(directory) = env::var_os("XDG_RUNTIME_DIR") {
+        let directory = PathBuf::from(directory);
+        if directory.is_dir() {
+            return directory.join("nix-moat-e2e-store-layers.lock");
+        }
+    }
+    let uid = fs::metadata("/proc/self").map_or(0, |metadata| {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid()
+    });
+    env::temp_dir().join(format!("nix-moat-e2e-store-layers-{uid}.lock"))
+}
+
+pub(crate) struct TestWorkspace {
+    pub(crate) root: PathBuf,
+    pub(crate) project: PathBuf,
+    wrapper_dir: PathBuf,
+    real_podman: PathBuf,
+    podman_log: PathBuf,
+    nix_store_log: PathBuf,
+    containers_to_remove: RefCell<Vec<String>>,
+    volumes_to_remove: RefCell<Vec<String>>,
+    images_to_remove: RefCell<Vec<String>>,
+}
+
+impl TestWorkspace {
+    pub(crate) fn new() -> Self {
+        static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+        let real_podman = find_executable_on_path("podman").unwrap_or_else(|| {
+            panic!("rootless Podman checks require 'podman' on PATH to create the test workspace")
+        });
+        let real_nix_store = find_executable_on_path("nix-store").unwrap_or_else(|| {
+            panic!(
+                "rootless Podman checks require 'nix-store' on PATH to create the test workspace"
+            )
+        });
+
+        let base = env::temp_dir();
+        for _ in 0..1_000 {
+            let id = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!("nix-moat-podman-e2e-{}-{id}", std::process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => {
+                    fs::set_permissions(&root, Permissions::from_mode(0o700))
+                        .expect("test workspace should be chmod-able");
+                    let project = root.join("project");
+                    fs::create_dir(&project).expect("test project should be creatable");
+                    let project =
+                        fs::canonicalize(&project).expect("test project should be canonicalizable");
+                    let wrapper_dir = root.join("bin");
+                    let podman_log = root.join("podman.log");
+                    let nix_store_log = root.join("nix-store.log");
+                    fs::create_dir(&wrapper_dir).expect("wrapper directory should be creatable");
+                    fs::write(&podman_log, "").expect("podman log should be creatable");
+                    fs::write(&nix_store_log, "").expect("nix-store log should be creatable");
+                    write_tool_wrapper(&wrapper_dir, "podman", &real_podman, &podman_log);
+                    write_tool_wrapper(&wrapper_dir, "nix-store", &real_nix_store, &nix_store_log);
+                    return Self {
+                        root,
+                        project,
+                        wrapper_dir,
+                        real_podman,
+                        podman_log,
+                        nix_store_log,
+                        containers_to_remove: RefCell::new(Vec::new()),
+                        volumes_to_remove: RefCell::new(Vec::new()),
+                        images_to_remove: RefCell::new(Vec::new()),
+                    };
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("failed to create test workspace under {base:?}: {error}"),
+            }
+        }
+        panic!("failed to create unique test workspace under {base:?}");
+    }
+
+    pub(crate) fn with_tool_wrappers(&self, command: &mut Command) {
+        let mut paths = vec![self.wrapper_dir.clone()];
+        if let Some(path) = env::var_os("PATH") {
+            paths.extend(env::split_paths(&path));
+        }
+        command.env(
+            "PATH",
+            env::join_paths(paths).expect("tool wrapper PATH should be joinable"),
+        );
+    }
+
+    pub(crate) fn podman_command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("podman");
+        command.args(args);
+        self.with_tool_wrappers(&mut command);
+        command
+    }
+
+    pub(crate) fn podman(&self, args: &[&str]) -> Output {
+        self.podman_command(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run `podman {}`: {error}", args.join(" ")))
+    }
+
+    pub(crate) fn podman_ok(&self, args: &[&str], context: &str) -> Output {
+        let output = self.podman(args);
+        assert_success(&output, &format!("{context}; `podman {}`", args.join(" ")));
+        output
+    }
+
+    pub(crate) fn reset_podman_log(&self) {
+        fs::write(&self.podman_log, "").unwrap_or_else(|error| {
+            panic!("failed to reset podman log {:?}: {error}", self.podman_log)
+        });
+    }
+
+    pub(crate) fn podman_log(&self) -> String {
+        fs::read_to_string(&self.podman_log).unwrap_or_else(|error| {
+            panic!("failed to read podman log {:?}: {error}", self.podman_log)
+        })
+    }
+
+    pub(crate) fn reset_nix_store_log(&self) {
+        fs::write(&self.nix_store_log, "").unwrap_or_else(|error| {
+            panic!(
+                "failed to reset nix-store log {:?}: {error}",
+                self.nix_store_log
+            )
+        });
+    }
+
+    pub(crate) fn nix_store_log(&self) -> String {
+        fs::read_to_string(&self.nix_store_log).unwrap_or_else(|error| {
+            panic!(
+                "failed to read nix-store log {:?}: {error}",
+                self.nix_store_log
+            )
+        })
+    }
+
+    pub(crate) fn reset_tool_logs(&self) {
+        self.reset_podman_log();
+        self.reset_nix_store_log();
+    }
+
+    pub(crate) fn track_temp_container(&self, name: &str) {
+        self.containers_to_remove.borrow_mut().push(name.to_owned());
+    }
+
+    pub(crate) fn untrack_temp_container(&self, name: &str) {
+        self.containers_to_remove
+            .borrow_mut()
+            .retain(|tracked| tracked != name);
+    }
+
+    pub(crate) fn track_temp_volume(&self, name: &str) {
+        self.volumes_to_remove.borrow_mut().push(name.to_owned());
+    }
+
+    pub(crate) fn track_image_for_cleanup(&self, image_ref: &str) {
+        self.images_to_remove
+            .borrow_mut()
+            .push(image_ref.to_owned());
+    }
+
+    pub(crate) fn container_exists(&self, name: &str) -> bool {
+        run_quiet_podman(&self.real_podman, &["container", "exists", name])
+            .is_some_and(|status| status.success())
+    }
+
+    pub(crate) fn volume_exists(&self, name: &str) -> bool {
+        run_quiet_podman(&self.real_podman, &["volume", "exists", name])
+            .is_some_and(|status| status.success())
+    }
+
+    pub(crate) fn inspect_container(&self, container: &str, format: &str) -> String {
+        let output = Command::new(&self.real_podman)
+            .args(["inspect", "--format", format, container])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("failed to inspect container '{container}': {error}"));
+        assert_success(
+            &output,
+            &format!("Podman container '{container}' should be inspectable"),
+        );
+        output_text(&output.stdout).trim().to_owned()
+    }
+
+    pub(crate) fn container_logs(&self, container: &str) -> String {
+        let output = Command::new(&self.real_podman)
+            .args(["logs", container])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("failed to read logs for container '{container}': {error}")
+            });
+        assert_success(
+            &output,
+            &format!("Podman logs for container '{container}' should be readable"),
+        );
+        format!(
+            "{}\n{}",
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        )
+    }
+
+    pub(crate) fn real_podman(&self) -> &Path {
+        &self.real_podman
+    }
+}
+
+impl Drop for TestWorkspace {
+    fn drop(&mut self) {
+        for container in self.containers_to_remove.borrow().iter() {
+            let _ = run_quiet_podman(&self.real_podman, &["rm", "--force", container]);
+        }
+        for volume in self.volumes_to_remove.borrow().iter() {
+            let _ = run_quiet_podman(&self.real_podman, &["volume", "rm", "--force", volume]);
+        }
+        for image_ref in self.images_to_remove.borrow().iter() {
+            let local_ref = format!("localhost/{image_ref}");
+            for reference in [image_ref, &local_ref] {
+                let _ = run_quiet_podman(&self.real_podman, &["rmi", "--force", reference]);
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+pub(crate) fn run_quiet_podman(
+    real_podman: &Path,
+    args: &[&str],
+) -> Option<std::process::ExitStatus> {
+    Command::new(real_podman)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+}
+
+fn write_tool_wrapper(wrapper_dir: &Path, tool: &str, real_tool: &Path, log: &Path) {
+    let wrapper = wrapper_dir.join(tool);
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real_tool} \"$@\"\n",
+        log = shell_quote(path_text(log)),
+        real_tool = shell_quote(path_text(real_tool)),
+    );
+    fs::write(&wrapper, script)
+        .unwrap_or_else(|error| panic!("failed to write `{tool}` wrapper {wrapper:?}: {error}"));
+    fs::set_permissions(&wrapper, Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("failed to chmod `{tool}` wrapper {wrapper:?}: {error}"));
+}
+
+fn find_executable_on_path(name: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths).find_map(|directory| {
+        let candidate = directory.join(name);
+        let metadata = fs::metadata(&candidate).ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+    })
+}
+
+pub(crate) fn run_ok(command: &mut Command, context: &str) -> Output {
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+    assert_success(&output, context);
+    output
+}
+
+pub(crate) fn assert_success(output: &Output, context: &str) {
+    assert!(
+        output.status.success(),
+        "{context}; expected: exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr)
+    );
+}
+
+pub(crate) fn output_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub(crate) fn path_text(path: &Path) -> &str {
+    path.to_str()
+        .unwrap_or_else(|| panic!("expected UTF-8 test path; actual: {path:?}"))
+}
+
+pub(crate) fn assert_has_line(text: &str, expected: &str, context: &str) {
+    assert!(
+        text.lines().any(|line| line == expected),
+        "{context}; expected line: {expected:?}; actual text: {text:?}"
+    );
+}
+
+pub(crate) fn log_line_count(text: &str, expected: &str) -> usize {
+    text.lines().filter(|line| *line == expected).count()
+}
+
+pub(crate) fn podman_subcommand_count(workspace: &TestWorkspace, subcommand: &str) -> usize {
+    let prefix = format!("{subcommand} ");
+    workspace
+        .podman_log()
+        .lines()
+        .filter(|line| *line == subcommand || line.starts_with(&prefix))
+        .count()
+}
+
+pub(crate) fn assert_podman_subcommand_count(
+    workspace: &TestWorkspace,
+    subcommand: &str,
+    expected: usize,
+    context: &str,
+) {
+    let actual = podman_subcommand_count(workspace, subcommand);
+    assert_eq!(
+        actual,
+        expected,
+        "{context}; expected podman '{subcommand}' calls: {expected}; actual: {actual}; podman log: {:?}",
+        workspace.podman_log()
+    );
+}
+
+pub(crate) fn assert_nix_store_invocation_count(
+    workspace: &TestWorkspace,
+    expected: usize,
+    context: &str,
+) {
+    let log = workspace.nix_store_log();
+    let actual = log.lines().count();
+    assert_eq!(
+        actual, expected,
+        "{context}; expected nix-store invocations: {expected}; actual: {actual}; nix-store log: {log:?}"
+    );
+}
+
+pub(crate) fn assert_reuse_without_layer_work(workspace: &TestWorkspace, context: &str) {
+    let log = workspace.podman_log();
+    for line in log.lines() {
+        let read_only_query =
+            line.starts_with("volume exists ") || line.starts_with("volume inspect ");
+        assert!(
+            read_only_query,
+            "{context}; expected only read-only volume queries, unexpected podman invocation: {line:?}; podman log: {log:?}"
+        );
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct VolumeInfo {
+    pub(crate) label: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) mountpoint: PathBuf,
+}
+
+pub(crate) fn inspect_volume(workspace: &TestWorkspace, name: &str) -> Option<VolumeInfo> {
+    let exists = workspace.podman(&["volume", "exists", name]);
+    match exists.status.code() {
+        Some(0) => {}
+        Some(1) => return None,
+        _ => panic!(
+            "cannot check whether Podman volume '{name}' exists; expected exit status 0 or 1; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+            exists.status,
+            output_text(&exists.stdout),
+            output_text(&exists.stderr)
+        ),
+    }
+
+    let output = workspace.podman_ok(
+        &["volume", "inspect", name],
+        "Podman volume should be inspectable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!("cannot parse `podman volume inspect {name}` JSON {text:?}: {error}")
+    });
+    let object = value
+        .as_array()
+        .and_then(|volumes| volumes.first())
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("unexpected `podman volume inspect {name}` JSON: {text:?}"));
+    let label = object
+        .get("Labels")
+        .and_then(Value::as_object)
+        .and_then(|labels| labels.get(LAYER_KEY_LABEL))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let created_at = object
+        .get("CreatedAt")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("volume '{name}' inspect output lacks CreatedAt: {text:?}"))
+        .to_owned();
+    let mountpoint = object
+        .get("Mountpoint")
+        .and_then(Value::as_str)
+        .map_or_else(
+            || panic!("volume '{name}' inspect output lacks Mountpoint: {text:?}"),
+            PathBuf::from,
+        );
+    Some(VolumeInfo {
+        label,
+        created_at,
+        mountpoint,
+    })
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
+}
