@@ -1,5 +1,5 @@
-//! Explicit rootless Podman checks for the layered end-to-end store and fresh
-//! host devshell entry.
+//! Explicit rootless Podman checks for the layered end-to-end store, fresh
+//! host devshell entry, container reuse, and restart.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
@@ -61,6 +61,7 @@ static NEXT_RUN_VOLUME: AtomicU64 = AtomicU64::new(0);
 
 fn check_prerequisites(requirement: &str) {
     require_command("nix", &["--version"], requirement);
+    require_command("nix-store", &["--version"], requirement);
     require_command("git", &["--version"], requirement);
     require_command("podman", &["--version"], requirement);
 
@@ -150,6 +151,7 @@ struct TestWorkspace {
     wrapper_dir: PathBuf,
     real_podman: PathBuf,
     podman_log: PathBuf,
+    nix_store_log: PathBuf,
     containers_to_remove: RefCell<Vec<String>>,
     volumes_to_remove: RefCell<Vec<String>>,
     images_to_remove: RefCell<Vec<String>>,
@@ -160,6 +162,11 @@ impl TestWorkspace {
         static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
         let real_podman = find_executable_on_path("podman").unwrap_or_else(|| {
             panic!("rootless Podman checks require 'podman' on PATH to create the test workspace")
+        });
+        let real_nix_store = find_executable_on_path("nix-store").unwrap_or_else(|| {
+            panic!(
+                "rootless Podman checks require 'nix-store' on PATH to create the test workspace"
+            )
         });
 
         let base = env::temp_dir();
@@ -176,15 +183,19 @@ impl TestWorkspace {
                         fs::canonicalize(&project).expect("test project should be canonicalizable");
                     let wrapper_dir = root.join("bin");
                     let podman_log = root.join("podman.log");
+                    let nix_store_log = root.join("nix-store.log");
                     fs::create_dir(&wrapper_dir).expect("wrapper directory should be creatable");
                     fs::write(&podman_log, "").expect("podman log should be creatable");
-                    write_podman_wrapper(&wrapper_dir, &real_podman, &podman_log);
+                    fs::write(&nix_store_log, "").expect("nix-store log should be creatable");
+                    write_tool_wrapper(&wrapper_dir, "podman", &real_podman, &podman_log);
+                    write_tool_wrapper(&wrapper_dir, "nix-store", &real_nix_store, &nix_store_log);
                     return Self {
                         root,
                         project,
                         wrapper_dir,
                         real_podman,
                         podman_log,
+                        nix_store_log,
                         containers_to_remove: RefCell::new(Vec::new()),
                         volumes_to_remove: RefCell::new(Vec::new()),
                         images_to_remove: RefCell::new(Vec::new()),
@@ -197,7 +208,7 @@ impl TestWorkspace {
         panic!("failed to create unique test workspace under {base:?}");
     }
 
-    fn with_podman_wrapper(&self, command: &mut Command) {
+    fn with_tool_wrappers(&self, command: &mut Command) {
         let mut paths = vec![self.wrapper_dir.clone()];
         if let Some(path) = env::var_os("PATH") {
             paths.extend(env::split_paths(&path));
@@ -211,7 +222,7 @@ impl TestWorkspace {
     fn podman_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("podman");
         command.args(args);
-        self.with_podman_wrapper(&mut command);
+        self.with_tool_wrappers(&mut command);
         command
     }
 
@@ -238,6 +249,29 @@ impl TestWorkspace {
         fs::read_to_string(&self.podman_log).unwrap_or_else(|error| {
             panic!("failed to read podman log {:?}: {error}", self.podman_log)
         })
+    }
+
+    fn reset_nix_store_log(&self) {
+        fs::write(&self.nix_store_log, "").unwrap_or_else(|error| {
+            panic!(
+                "failed to reset nix-store log {:?}: {error}",
+                self.nix_store_log
+            )
+        });
+    }
+
+    fn nix_store_log(&self) -> String {
+        fs::read_to_string(&self.nix_store_log).unwrap_or_else(|error| {
+            panic!(
+                "failed to read nix-store log {:?}: {error}",
+                self.nix_store_log
+            )
+        })
+    }
+
+    fn reset_tool_logs(&self) {
+        self.reset_podman_log();
+        self.reset_nix_store_log();
     }
 
     fn track_temp_container(&self, name: &str) {
@@ -336,17 +370,17 @@ impl Drop for TestWorkspace {
     }
 }
 
-fn write_podman_wrapper(wrapper_dir: &Path, real_podman: &Path, log: &Path) {
-    let wrapper = wrapper_dir.join("podman");
+fn write_tool_wrapper(wrapper_dir: &Path, tool: &str, real_tool: &Path, log: &Path) {
+    let wrapper = wrapper_dir.join(tool);
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real_podman} \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\nexec {real_tool} \"$@\"\n",
         log = shell_quote(path_text(log)),
-        real_podman = shell_quote(path_text(real_podman)),
+        real_tool = shell_quote(path_text(real_tool)),
     );
     fs::write(&wrapper, script)
-        .unwrap_or_else(|error| panic!("failed to write `podman` wrapper {wrapper:?}: {error}"));
+        .unwrap_or_else(|error| panic!("failed to write `{tool}` wrapper {wrapper:?}: {error}"));
     fs::set_permissions(&wrapper, Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("failed to chmod `podman` wrapper {wrapper:?}: {error}"));
+        .unwrap_or_else(|error| panic!("failed to chmod `{tool}` wrapper {wrapper:?}: {error}"));
 }
 
 fn find_executable_on_path(name: &str) -> Option<PathBuf> {
@@ -1752,7 +1786,7 @@ fn nix_develop(
         .arg(format!(".#{shell}"))
         .arg("--command")
         .args(command_args);
-    workspace.with_podman_wrapper(&mut command);
+    workspace.with_tool_wrappers(&mut command);
     command
 }
 
@@ -1845,6 +1879,15 @@ fn assert_podman_subcommand_count(
         expected,
         "{context}; expected podman '{subcommand}' calls: {expected}; actual: {actual}; podman log: {:?}",
         workspace.podman_log()
+    );
+}
+
+fn assert_nix_store_invocation_count(workspace: &TestWorkspace, expected: usize, context: &str) {
+    let log = workspace.nix_store_log();
+    let actual = log.lines().count();
+    assert_eq!(
+        actual, expected,
+        "{context}; expected nix-store invocations: {expected}; actual: {actual}; nix-store log: {log:?}"
     );
 }
 
@@ -1978,21 +2021,32 @@ fn assert_cache_published(moat_dir: &Path) {
     );
 }
 
-fn wait_for_log_line(
+fn log_line_count(text: &str, expected: &str) -> usize {
+    text.lines().filter(|line| *line == expected).count()
+}
+
+fn wait_for_fixture_moat_invocations(
     workspace: &TestWorkspace,
     container: &str,
-    expected: &str,
+    expected_invocations: usize,
     timeout: Duration,
 ) -> String {
     let deadline = Instant::now() + timeout;
+    let command_line = format!("command: {FIXTURE_MOAT_TOOL}");
     loop {
         let logs = workspace.container_logs(container);
-        if logs.lines().any(|line| line == expected) {
+        let command_count = log_line_count(&logs, &command_line);
+        let output_count = log_line_count(&logs, FIXTURE_MOAT_OUTPUT);
+        let exit_count = log_line_count(&logs, "child exited: exit status: 0");
+        if command_count >= expected_invocations
+            && output_count >= expected_invocations
+            && exit_count >= expected_invocations
+        {
             return logs;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for podman logs line {expected:?} in container '{container}'; actual logs: {logs:?}"
+            "timed out waiting for {expected_invocations} fixture moat package invocations in container '{container}'; expected at least {expected_invocations} occurrences of {command_line:?}, {FIXTURE_MOAT_OUTPUT:?}, and \"child exited: exit status: 0\"; actual command count: {command_count}, output count: {output_count}, exit count: {exit_count}; actual logs: {logs:?}"
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -2080,6 +2134,11 @@ fn verify_fresh_host_entry(
         "host-entry",
         "fixture host devshell command should run after managed lifecycle setup",
     );
+    assert_nix_store_invocation_count(
+        workspace,
+        1,
+        "fresh host devshell entry should realize the pinned moat image once",
+    );
     assert_podman_subcommand_count(
         workspace,
         "load",
@@ -2119,7 +2178,130 @@ fn verify_fresh_host_entry(
     assert_container_spec(workspace, fixture, container, run_volume);
 }
 
-fn verify_fixture_moat_package_and_server(workspace: &TestWorkspace, container: &str) {
+fn verify_running_container_reuse(workspace: &TestWorkspace, container: &str, container_id: &str) {
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", "printf 'reentered-running\\n'"],
+    );
+    let output = run_ok(
+        &mut command,
+        "re-entering the fixture host devshell with a running moat container should succeed",
+    );
+    assert_has_line(
+        &output_text(&output.stdout),
+        "reentered-running",
+        "fixture host devshell command should run when reusing a running moat container",
+    );
+    assert_nix_store_invocation_count(
+        workspace,
+        0,
+        "re-entering host devshell with a running moat container must not realize the pinned moat image",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        0,
+        "re-entering host devshell with a running moat container must not load the pinned moat image",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        0,
+        "re-entering host devshell with a running moat container must not create a moat container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        0,
+        "re-entering host devshell with a running moat container must not start the moat container",
+    );
+    let actual_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_eq!(
+        actual_container_id, container_id,
+        "re-entering host devshell with a running moat container must reuse the same container; expected container id: {container_id}; actual container id: {actual_container_id}"
+    );
+    let actual_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        actual_running, "true",
+        "reused moat container '{container}' must remain running; expected running: true; actual running: {actual_running}"
+    );
+}
+
+fn verify_stopped_container_restart(
+    workspace: &TestWorkspace,
+    container: &str,
+    container_id: &str,
+) {
+    workspace.podman_ok(
+        &["stop", "--time", "2", container],
+        "stopping the moat container should succeed",
+    );
+    let stopped_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        stopped_running, "false",
+        "moat container '{container}' should be stopped before testing restart; expected running: false; actual running: {stopped_running}"
+    );
+
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", "printf 'reentered-stopped\\n'"],
+    );
+    let output = run_ok(
+        &mut command,
+        "re-entering the fixture host devshell with a stopped moat container should succeed",
+    );
+    assert_has_line(
+        &output_text(&output.stdout),
+        "reentered-stopped",
+        "fixture host devshell command should run after starting a stopped moat container",
+    );
+    assert_nix_store_invocation_count(
+        workspace,
+        0,
+        "re-entering host devshell with a stopped moat container must not realize the pinned moat image",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        0,
+        "re-entering host devshell with a stopped moat container must not load the pinned moat image",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        0,
+        "re-entering host devshell with a stopped moat container must not create a moat container",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "re-entering host devshell with a stopped moat container must start the existing container once",
+    );
+    let actual_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_eq!(
+        actual_container_id, container_id,
+        "re-entering host devshell with a stopped moat container must start the same container; expected container id: {container_id}; actual container id: {actual_container_id}"
+    );
+    let actual_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        actual_running, "true",
+        "restarted moat container '{container}' must be running; expected running: true; actual running: {actual_running}"
+    );
+}
+
+fn verify_fixture_moat_package_and_server(
+    workspace: &TestWorkspace,
+    container: &str,
+    capture_name: &str,
+    expected_invocations: usize,
+) {
     let moat_dir = workspace.project.join(".nix-moat");
     let socket = moat_dir.join("server.sock");
     wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
@@ -2129,7 +2311,7 @@ fn verify_fixture_moat_package_and_server(workspace: &TestWorkspace, container: 
     let invocation = run_moat_in_host_shell(
         workspace,
         &workspace.project,
-        "fixture-moat-package",
+        capture_name,
         &[FIXTURE_MOAT_TOOL],
     );
     assert_eq!(
@@ -2143,32 +2325,33 @@ fn verify_fixture_moat_package_and_server(workspace: &TestWorkspace, container: 
         output_text(&invocation.stdout),
         output_text(&invocation.stderr)
     );
-    let logs = wait_for_log_line(
+    let logs = wait_for_fixture_moat_invocations(
         workspace,
         container,
-        FIXTURE_MOAT_OUTPUT,
+        expected_invocations,
         Duration::from_secs(30),
     );
-    assert_has_line(
-        &logs,
-        &format!("command: {FIXTURE_MOAT_TOOL}"),
-        "moat server must log the forwarded fixture moat package command",
+    let command_line = format!("command: {FIXTURE_MOAT_TOOL}");
+    let command_count = log_line_count(&logs, &command_line);
+    assert_eq!(
+        command_count, expected_invocations,
+        "moat server must log {expected_invocations} forwarded fixture moat package commands; expected {command_line:?} count: {expected_invocations}; actual: {command_count}; container logs: {logs:?}"
     );
-    assert_has_line(
-        &logs,
-        FIXTURE_MOAT_OUTPUT,
-        "fixture moat package output must appear in the container logs",
+    let output_count = log_line_count(&logs, FIXTURE_MOAT_OUTPUT);
+    assert_eq!(
+        output_count, expected_invocations,
+        "fixture moat package output must appear once per forwarded command in the container logs; expected {FIXTURE_MOAT_OUTPUT:?} count: {expected_invocations}; actual: {output_count}; container logs: {logs:?}"
     );
-    assert_has_line(
-        &logs,
-        "child exited: exit status: 0",
-        "fixture moat package must exit successfully in the container logs",
+    let exit_count = log_line_count(&logs, "child exited: exit status: 0");
+    assert_eq!(
+        exit_count, expected_invocations,
+        "fixture moat package must exit successfully once per forwarded command in the container logs; expected successful child exit count: {expected_invocations}; actual: {exit_count}; container logs: {logs:?}"
     );
 }
 
 #[test]
 #[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
-fn end_to_end_fresh_host_devshell_entry_runs_fixture_moat_package() {
+fn end_to_end_host_devshell_reuses_and_restarts_moat_container() {
     check_prerequisites("rootless Podman end-to-end check");
     // Hold the shared lock while bootstrapping base layers and copying the
     // binaries layer for this run so concurrent ignored runs serialize.
@@ -2195,9 +2378,26 @@ fn end_to_end_fresh_host_devshell_entry_runs_fixture_moat_package() {
     if !podman_image_loaded(&workspace, &fixture.image_ref) {
         workspace.track_image_for_cleanup(&fixture.image_ref);
     }
-    workspace.reset_podman_log();
+    workspace.reset_tool_logs();
     verify_fresh_host_entry(&workspace, &fixture, &run_volume, &container);
-    verify_fixture_moat_package_and_server(&workspace, &container);
+    let container_id = workspace.inspect_container(&container, "{{.Id}}");
+    verify_fixture_moat_package_and_server(&workspace, &container, "fresh-fixture-moat-package", 1);
+
+    verify_running_container_reuse(&workspace, &container, &container_id);
+    verify_fixture_moat_package_and_server(
+        &workspace,
+        &container,
+        "running-reuse-fixture-moat-package",
+        2,
+    );
+
+    verify_stopped_container_restart(&workspace, &container, &container_id);
+    verify_fixture_moat_package_and_server(
+        &workspace,
+        &container,
+        "restart-fixture-moat-package",
+        3,
+    );
 
     let base_binaries_after = assert_binaries_volume_contents(&workspace, &fixture);
     assert_eq!(
