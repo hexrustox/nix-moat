@@ -15,13 +15,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::{expected_watch_files_fingerprint, launcher_config_json_with_devshell_name};
+use common::{expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
 const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
 const WATCH_FILES: &[&str] = &["flake.nix"];
-const WATCH_FILES_FINGERPRINT: &str =
+const MOAT_DEV_SHELL_FINGERPRINT: &str =
     "879793a43d1cfda86e701ce4d578dc07f2ad1196cc7356f691d9da9517a9ca0d";
 
 struct Workspace {
@@ -158,7 +158,7 @@ impl Workspace {
     }
 
     fn launcher(&self) -> Command {
-        self.launcher_with_watch_files(WATCH_FILES_FINGERPRINT, WATCH_FILES)
+        self.launcher_with_watch_files(MOAT_DEV_SHELL_FINGERPRINT, WATCH_FILES)
     }
 
     fn launcher_without_config(&self) -> Command {
@@ -184,7 +184,7 @@ impl Workspace {
     fn launcher_with_moat_devshell_name(&self, moat_dev_shell_name: &str) -> Command {
         self.launcher_with_optional_fingerprint_and_name(
             moat_dev_shell_name,
-            Some(WATCH_FILES_FINGERPRINT),
+            Some(MOAT_DEV_SHELL_FINGERPRINT),
             WATCH_FILES,
         )
     }
@@ -688,7 +688,7 @@ fn string_args(args: &[&str]) -> Vec<String> {
 type InvalidLauncherConfigCase = (&'static str, OsString, &'static str);
 
 fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
-    let fp = WATCH_FILES_FINGERPRINT;
+    let fp = MOAT_DEV_SHELL_FINGERPRINT;
     vec![
         (
             "malformed JSON",
@@ -708,42 +708,49 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
         (
             "duplicate fingerprint field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
         (
             "duplicate watch files field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
             "watchFiles",
         ),
         (
             "duplicate moatDevShellName field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","moatDevShellName":"moat"}}"#
             )),
             "moatDevShellName",
         ),
         (
             "unknown field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","extra":true}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","extra":true}}"#
             )),
             "extra",
         ),
         (
+            "old fingerprint field name",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
+            )),
+            "watchFilesFingerprint",
+        ),
+        (
             "trailing data",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}} {{}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}} {{}}"#
             )),
             "trailing",
         ),
         (
             "malformed UTF-8",
             OsString::from_vec(
-                b"{\"watchFilesFingerprint\":\"\xff\",\"watchFiles\":[\"flake.nix\"],\"moatDevShellName\":\"moat\"}".to_vec(),
+                b"{\"moatDevShellFingerprint\":\"\xff\",\"watchFiles\":[\"flake.nix\"],\"moatDevShellName\":\"moat\"}".to_vec(),
             ),
             "UTF-8",
         ),
@@ -751,7 +758,7 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
             "malformed UTF-8 moatDevShellName",
             OsString::from_vec(
                 format!(
-                    r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":""#
+                    r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":""#
                 )
                 .into_bytes()
                 .into_iter()
@@ -771,82 +778,82 @@ fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
 }
 
 fn invalid_launcher_watch_schema_cases() -> Vec<InvalidLauncherConfigCase> {
-    let fp = WATCH_FILES_FINGERPRINT;
+    let fp = MOAT_DEV_SHELL_FINGERPRINT;
     vec![
         (
             "missing fingerprint field",
             OsString::from(r#"{"watchFiles":[],"moatDevShellName":"moat"}"#),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
         (
             "missing watch files field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","moatDevShellName":"moat"}}"#
             )),
             "watchFiles",
         ),
         (
             "wrong fingerprint type",
             OsString::from(
-                r#"{"watchFilesFingerprint":1,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":1,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
             "expected a string",
         ),
         (
             "non-array watch files",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":"a.lock","moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":"a.lock","moatDevShellName":"moat"}}"#
             )),
             "expected a sequence",
         ),
         (
             "wrong watch file entry type",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[1],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":[1],"moatDevShellName":"moat"}}"#
             )),
             "expected a string",
         ),
         (
             "empty fingerprint",
             OsString::from(
-                r#"{"watchFilesFingerprint":"","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":"","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
         (
             "fingerprint containing CR",
             OsString::from(
-                r#"{"watchFilesFingerprint":"line\rbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":"line\rbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
         (
             "fingerprint containing LF",
             OsString::from(
-                r#"{"watchFilesFingerprint":"line\nbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":"line\nbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
         (
             "empty watch file entry",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[""],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":[""],"moatDevShellName":"moat"}}"#
             )),
             "watchFiles",
         ),
         (
             "null fingerprint with non-empty watch files",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
         (
             "digest fingerprint with empty watch files",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":[],"moatDevShellName":"moat"}}"#
             )),
-            "watchFilesFingerprint",
+            "moatDevShellFingerprint",
         ),
     ]
 }
@@ -855,62 +862,62 @@ fn invalid_launcher_moat_devshell_name_schema_cases() -> Vec<InvalidLauncherConf
     vec![
         (
             "missing moatDevShellName field",
-            OsString::from(r#"{"watchFilesFingerprint":null,"watchFiles":[]}"#),
+            OsString::from(r#"{"moatDevShellFingerprint":null,"watchFiles":[]}"#),
             "moatDevShellName",
         ),
         (
             "wrong moatDevShellName type",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":1}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":1}"#,
             ),
             "expected a string",
         ),
         (
             "empty moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#,
             ),
             "moatDevShellName",
         ),
         (
             "dotted moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#,
             ),
             "moatDevShellName",
         ),
         (
             "whitespace moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#,
             ),
             "moatDevShellName",
         ),
         (
             "hash moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#,
             ),
             "moatDevShellName",
         ),
         (
             "quoted moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#,
             ),
             "moatDevShellName",
         ),
         (
             "control-character moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#,
             ),
             "moatDevShellName",
         ),
         (
             "leading-digit moatDevShellName",
             OsString::from(
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#,
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#,
             ),
             "moatDevShellName",
         ),
@@ -1188,12 +1195,12 @@ fn first_start_publishes_env_closure_profile_and_metadata() {
     let metadata =
         fs::read_to_string(moat_dir.join("metadata")).expect("cache metadata should be readable");
     assert!(
-        metadata.contains("format-version=2")
+        metadata.contains("format-version=3")
             && metadata.contains(&format!(
-                "watch-files-fingerprint={WATCH_FILES_FINGERPRINT}"
+                "moat-devshell-fingerprint={MOAT_DEV_SHELL_FINGERPRINT}"
             ))
             && metadata.contains(&format!("profile-target={PROFILE_TARGET}")),
-        "cache metadata must record format version, watch-files fingerprint, and profile target; actual: {metadata:?}"
+        "cache metadata must record format version, moat devshell fingerprint, and profile target; actual: {metadata:?}"
     );
     assert_eq!(
         fs::read_link(&profile_root).expect("profile GC root symlink should exist"),
@@ -1232,8 +1239,8 @@ fn missing_launcher_config_fails_without_running_tools() {
     let output = workspace
         .launcher_without_config()
         .args([
-            "--watch-files-fingerprint",
-            WATCH_FILES_FINGERPRINT,
+            "--moat-devshell-fingerprint",
+            MOAT_DEV_SHELL_FINGERPRINT,
             "--watch-file",
             "flake.lock",
         ])
@@ -1300,7 +1307,7 @@ fn invalid_launcher_config_fails_without_touching_cache_or_running_tools() {
 fn invalid_launcher_config_leaves_existing_cache_untouched() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let moat_dir = workspace.project.join(".nix-moat");
     let before: Vec<(PathBuf, Vec<u8>)> = ["metadata", "env.sh", "closure-paths", "profile.export"]
         .iter()
@@ -1348,7 +1355,7 @@ fn launcher_ignores_command_line_arguments() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let mut command = workspace.launcher_with_watch_files_and_store_paths(
         &fingerprint,
         &["flake.lock"],
@@ -1356,7 +1363,7 @@ fn launcher_ignores_command_line_arguments() {
         &closure_path,
     );
     command.args([
-        "--watch-files-fingerprint",
+        "--moat-devshell-fingerprint",
         "wrong-fingerprint",
         "--watch-file",
         "missing.lock",
@@ -1372,7 +1379,7 @@ fn launcher_ignores_command_line_arguments() {
     let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
         .expect("cache metadata should be readable");
     assert!(
-        metadata.contains(&format!("watch-files-fingerprint={fingerprint}")),
+        metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
         "environment-configured fingerprint must be used instead of command-line arguments; actual: {metadata:?}"
     );
     assert_eq!(
@@ -1389,7 +1396,7 @@ fn child_processes_never_inherit_launcher_config() {
 
     let first = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -1416,7 +1423,7 @@ fn child_processes_never_inherit_launcher_config() {
     workspace.clear_logs();
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -1452,7 +1459,7 @@ fn launcher_config_watch_files_support_json_special_characters() {
     )
     .expect("nested watch file directory should be creatable");
     fs::write(&watch_path, "special-content").expect("special watch file should be writable");
-    let fingerprint = expected_watch_files_fingerprint(&[(watch_file, Some("special-content"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[(watch_file, Some("special-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -1544,7 +1551,7 @@ fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() 
     let (profile_target, closure_path) = workspace.create_store_paths();
     let output = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -1921,11 +1928,11 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
 
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -1964,12 +1971,12 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
 fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let primed = fs::read_to_string(&metadata_path).expect("primed metadata should be readable");
     assert!(
         primed.contains(&format!(
-            "watch-files-fingerprint={WATCH_FILES_FINGERPRINT}"
+            "moat-devshell-fingerprint={MOAT_DEV_SHELL_FINGERPRINT}"
         )),
         "primed cache should have a normal fingerprint before the empty-watchFiles run; actual: {primed:?}"
     );
@@ -1996,10 +2003,10 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
     let first_metadata =
         fs::read_to_string(&metadata_path).expect("published metadata should be readable");
     assert!(
-        first_metadata.contains("format-version=2")
+        first_metadata.contains("format-version=3")
             && first_metadata.contains(&format!("profile-target={}", profile_target.display()))
-            && !first_metadata.contains("watch-files-fingerprint="),
-        "empty watchFiles metadata must omit the watch-files fingerprint line; actual: {first_metadata:?}"
+            && !first_metadata.contains("moat-devshell-fingerprint="),
+        "empty watchFiles metadata must omit the moat devshell fingerprint line; actual: {first_metadata:?}"
     );
 
     workspace.clear_logs();
@@ -2025,8 +2032,8 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
     let second_metadata =
         fs::read_to_string(&metadata_path).expect("republished metadata should be readable");
     assert!(
-        second_metadata.contains("format-version=2")
-            && !second_metadata.contains("watch-files-fingerprint="),
+        second_metadata.contains("format-version=3")
+            && !second_metadata.contains("moat-devshell-fingerprint="),
         "republished empty-watchFiles metadata must still omit the fingerprint line; actual: {second_metadata:?}"
     );
     assert_eq!(
@@ -2040,7 +2047,7 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
 fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_evaluating() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     fs::remove_dir_all(&profile_target).expect("profile target should be removable");
     fs::remove_dir_all(&closure_path).expect("closure path should be removable");
     let moat_dir = workspace.project.join(".nix-moat");
@@ -2052,7 +2059,7 @@ fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2114,13 +2121,13 @@ fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_
 }
 
 #[test]
-fn changed_watch_fingerprint_regenerates_cache() {
+fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
     let original_fingerprint =
-        expected_watch_files_fingerprint(&[("flake.lock", Some("version-1"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_watch_files_and_store_paths(
             &original_fingerprint,
@@ -2136,7 +2143,7 @@ fn changed_watch_fingerprint_regenerates_cache() {
     fs::write(workspace.project.join("flake.lock"), "version-2")
         .expect("watch file should be writable");
     let changed_fingerprint =
-        expected_watch_files_fingerprint(&[("flake.lock", Some("version-2"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-2"))]);
     let second = workspace
         .launcher_with_watch_files_and_store_paths(
             &changed_fingerprint,
@@ -2157,9 +2164,9 @@ fn changed_watch_fingerprint_regenerates_cache() {
     let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
         .expect("regenerated metadata should be readable");
     assert!(
-        metadata.contains(&format!("watch-files-fingerprint={changed_fingerprint}"))
-            && !metadata.contains(&format!("watch-files-fingerprint={original_fingerprint}")),
-        "regenerated metadata must record the new watch-files fingerprint; actual: {metadata:?}"
+        metadata.contains(&format!("moat-devshell-fingerprint={changed_fingerprint}"))
+            && !metadata.contains(&format!("moat-devshell-fingerprint={original_fingerprint}")),
+        "regenerated metadata must record the new moat devshell fingerprint; actual: {metadata:?}"
     );
     assert_eq!(
         workspace.hook_log(),
@@ -2172,7 +2179,7 @@ fn changed_watch_fingerprint_regenerates_cache() {
 fn compatible_cache_from_another_nix_moat_version_is_reused() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     let mut reordered_metadata = String::new();
@@ -2184,7 +2191,7 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2212,7 +2219,7 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
 fn metadata_truncated_at_line_boundary_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     let mut truncated_metadata = String::new();
@@ -2224,7 +2231,7 @@ fn metadata_truncated_at_line_boundary_regenerates_cache() {
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2254,18 +2261,18 @@ fn metadata_truncated_at_line_boundary_regenerates_cache() {
 fn incompatible_cache_format_version_regenerates_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     fs::write(
         &metadata_path,
-        metadata.replace("format-version=2", "format-version=999"),
+        metadata.replace("format-version=3", "format-version=999"),
     )
     .expect("metadata should be writable");
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2285,27 +2292,27 @@ fn incompatible_cache_format_version_regenerates_cache() {
     let regenerated =
         fs::read_to_string(&metadata_path).expect("regenerated metadata should be readable");
     assert!(
-        regenerated.contains("format-version=2") && !regenerated.contains("format-version=999"),
+        regenerated.contains("format-version=3") && !regenerated.contains("format-version=999"),
         "regenerated metadata must record the current format version; actual: {regenerated:?}"
     );
 }
 
 #[test]
-fn previous_cache_format_version_is_treated_as_incompatible_and_regenerated() {
+fn previous_cache_format_version_two_is_treated_as_incompatible_and_regenerated() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let metadata_path = workspace.project.join(".nix-moat/metadata");
     let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
     fs::write(
         &metadata_path,
-        metadata.replace("format-version=2", "format-version=1"),
+        metadata.replace("format-version=3", "format-version=2"),
     )
     .expect("metadata should be writable");
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2314,7 +2321,7 @@ fn previous_cache_format_version_is_treated_as_incompatible_and_regenerated() {
 
     assert_success(
         &second,
-        "previous cache format version should be regenerated",
+        "previous cache format version two should be regenerated",
     );
     assert_eq!(
         workspace.print_dev_env_calls().len(),
@@ -2325,8 +2332,50 @@ fn previous_cache_format_version_is_treated_as_incompatible_and_regenerated() {
     let regenerated =
         fs::read_to_string(&metadata_path).expect("regenerated metadata should be readable");
     assert!(
-        regenerated.contains("format-version=2") && !regenerated.contains("format-version=1"),
+        regenerated.contains("format-version=3") && !regenerated.contains("format-version=2"),
         "regenerated metadata must record the current format version; actual: {regenerated:?}"
+    );
+}
+
+#[test]
+fn old_fingerprint_metadata_key_is_treated_as_incompatible_and_regenerated() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+    fs::write(
+        &metadata_path,
+        metadata.replace("moat-devshell-fingerprint=", "watch-files-fingerprint="),
+    )
+    .expect("metadata should be writable");
+
+    let second = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            MOAT_DEV_SHELL_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &second,
+        "old fingerprint metadata key should regenerate the cache",
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "old fingerprint metadata key must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix_calls()
+    );
+    let regenerated =
+        fs::read_to_string(&metadata_path).expect("regenerated metadata should be readable");
+    assert!(
+        regenerated.contains(&format!(
+            "moat-devshell-fingerprint={MOAT_DEV_SHELL_FINGERPRINT}"
+        )) && !regenerated.contains("watch-files-fingerprint="),
+        "regenerated metadata must use the renamed fingerprint key; actual: {regenerated:?}"
     );
 }
 
@@ -2335,7 +2384,7 @@ fn missing_cache_files_regenerate_cache() {
     for entry in ["env.sh", "closure-paths", "profile.export", "metadata"] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+        workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
         let entry_path = workspace.project.join(".nix-moat").join(entry);
         assert!(
             fs::symlink_metadata(&entry_path).is_ok(),
@@ -2346,7 +2395,7 @@ fn missing_cache_files_regenerate_cache() {
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
+                MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
             )
@@ -2374,13 +2423,13 @@ fn missing_cache_files_regenerate_cache() {
 fn manually_deleted_cache_directory_is_regenerated() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let moat_dir = workspace.project.join(".nix-moat");
     fs::remove_dir_all(&moat_dir).expect("cache directory should be removable");
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2421,13 +2470,13 @@ fn truncated_or_corrupt_cache_files_regenerate_cache() {
     for (label, entry, contents) in mutations {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+        workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
         fs::write(workspace.project.join(".nix-moat").join(entry), contents)
             .unwrap_or_else(|error| panic!("{label}: cache entry should be writable: {error}"));
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
+                MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
             )
@@ -2454,7 +2503,7 @@ fn missing_or_corrupted_profile_gc_root_is_restored_without_evaluating_devshell(
     for corrupt in [false, true] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+        workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
         let profile_root = workspace.project.join(".nix-moat/profile");
         fs::remove_file(&profile_root).expect("profile GC root should be removable");
         if corrupt {
@@ -2464,7 +2513,7 @@ fn missing_or_corrupted_profile_gc_root_is_restored_without_evaluating_devshell(
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
+                MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
             )
@@ -2512,7 +2561,7 @@ fn missing_or_corrupted_profile_gc_root_is_restored_without_evaluating_devshell(
 fn unavailable_store_paths_are_restored_from_cache_on_cache_hit() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let moat_dir = workspace.project.join(".nix-moat");
     let profile_root = moat_dir.join("profile");
 
@@ -2549,7 +2598,7 @@ fn unavailable_store_paths_are_restored_from_cache_on_cache_hit() {
 
         let second = workspace
             .launcher_with_fingerprint_and_store_paths(
-                WATCH_FILES_FINGERPRINT,
+                MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
             )
@@ -2597,12 +2646,12 @@ fn unavailable_store_paths_are_restored_from_cache_on_cache_hit() {
 fn failed_realization_falls_back_to_regeneration() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     fs::remove_dir_all(&closure_path).expect("closure path should be removable");
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2649,12 +2698,12 @@ fn failed_realization_falls_back_to_regeneration() {
 fn failed_profile_import_falls_back_to_regeneration() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     fs::remove_dir_all(&profile_target).expect("profile target should be removable");
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2701,13 +2750,13 @@ fn failed_profile_import_falls_back_to_regeneration() {
 fn failed_gc_root_restoration_falls_back_to_regeneration() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     fs::remove_dir_all(&closure_path).expect("closure path should be removable");
     let moat_dir = workspace.project.join(".nix-moat");
 
     let second = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2770,9 +2819,9 @@ fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server()
     ] {
         let workspace = Workspace::new();
         let (profile_target, closure_path) = workspace.create_store_paths();
-        workspace.prime_cache(WATCH_FILES_FINGERPRINT, &profile_target, &closure_path);
+        workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
         let mut command = workspace.launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         );
@@ -2838,7 +2887,7 @@ fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerat
     let (profile_target, closure_path) = workspace.create_store_paths();
     let mut child = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2892,7 +2941,7 @@ fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerat
     workspace.clear_logs();
     let next = workspace
         .launcher_with_fingerprint_and_store_paths(
-            WATCH_FILES_FINGERPRINT,
+            MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
         )
@@ -2921,7 +2970,7 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "live-lock")
         .expect("watch file should be writable");
-    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("live-lock"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("live-lock"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -2940,7 +2989,8 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
     assert_failure(&output, "snapshot fingerprint mismatch must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("fingerprint mismatch") && stderr.contains("moat-server was not started"),
+        stderr.contains("moat devshell fingerprint mismatch")
+            && stderr.contains("moat-server was not started"),
         "mismatch diagnostic must identify the fingerprint mismatch and lack of a started server; actual: {stderr:?}"
     );
     assert_eq!(
@@ -2989,7 +3039,8 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
-    let first_fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("version-1"))]);
+    let first_fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_watch_files_and_store_paths(
             &first_fingerprint,
@@ -3010,7 +3061,8 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
 
     fs::write(workspace.project.join("flake.lock"), "version-2")
         .expect("watch file should be writable");
-    let second_fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("version-2"))]);
+    let second_fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-2"))]);
     let second = workspace
         .launcher_with_watch_files_and_store_paths(
             &second_fingerprint,
@@ -3028,7 +3080,8 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
     );
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(
-        stderr.contains("fingerprint mismatch") && stderr.contains("moat-server was not started"),
+        stderr.contains("moat devshell fingerprint mismatch")
+            && stderr.contains("moat-server was not started"),
         "mismatch diagnostic must identify the fingerprint mismatch and lack of a started server; actual: {stderr:?}"
     );
     assert!(
@@ -3079,7 +3132,7 @@ fn cache_hit_restores_without_snapshot_or_fingerprint_verification() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
-    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("version-1"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_watch_files_and_store_paths(
             &fingerprint,
@@ -3136,7 +3189,7 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let mut command = workspace.launcher_with_watch_files_and_store_paths(
         &fingerprint,
         &["flake.lock"],
@@ -3179,8 +3232,8 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
     let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
         .expect("cache metadata should be readable");
     assert!(
-        metadata.contains(&format!("watch-files-fingerprint={fingerprint}"))
-            && metadata.contains("format-version=2"),
+        metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}"))
+            && metadata.contains("format-version=3"),
         "published cache must record the verified fingerprint and current format; actual: {metadata:?}"
     );
     assert_eq!(
@@ -3204,7 +3257,7 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_
             fs::write(workspace.project.join("flake.lock"), contents)
                 .expect("stale lock file should be writable");
         }
-        let fingerprint = expected_watch_files_fingerprint(&[("flake.lock", initial_lock)]);
+        let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", initial_lock)]);
 
         let output = workspace
             .launcher_with_watch_files_and_store_paths(
@@ -3266,7 +3319,7 @@ fn ignored_watch_file_omitted_from_flake_source_is_copied_into_snapshot() {
     fs::write(workspace.project.join("ignored.lock"), "ignored-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_watch_files_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -3307,7 +3360,8 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_conten
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("ignored.lock"), "live-content")
         .expect("ignored watch file should be writable");
-    let fingerprint = expected_watch_files_fingerprint(&[("ignored.lock", Some("live-content"))]);
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("live-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -3329,7 +3383,8 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_conten
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("fingerprint mismatch") && stderr.contains("moat-server was not started"),
+        stderr.contains("moat devshell fingerprint mismatch")
+            && stderr.contains("moat-server was not started"),
         "mismatch diagnostic must identify the snapshot fingerprint mismatch; actual: {stderr:?}"
     );
     assert_eq!(
@@ -3355,7 +3410,7 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
     fs::write(workspace.project.join("ignored.lock"), "changed-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_watch_files_fingerprint(&[("ignored.lock", Some("original-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("original-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -3374,7 +3429,8 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("fingerprint mismatch") && stderr.contains("moat-server was not started"),
+        stderr.contains("moat devshell fingerprint mismatch")
+            && stderr.contains("moat-server was not started"),
         "mismatch diagnostic must identify the snapshot fingerprint mismatch; actual: {stderr:?}"
     );
     assert_eq!(
@@ -3397,7 +3453,7 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
 fn missing_watch_file_remains_absent_in_snapshot_and_fingerprints_as_missing() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let fingerprint = expected_watch_files_fingerprint(&[("missing.lock", None)]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("missing.lock", None)]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -3443,7 +3499,7 @@ fn nested_ignored_watch_file_is_copied_with_missing_parent_directories() {
     )
     .expect("nested ignored watch file should be writable");
     let fingerprint =
-        expected_watch_files_fingerprint(&[("nested/ignored.lock", Some("nested-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("nested/ignored.lock", Some("nested-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -3485,7 +3541,7 @@ fn read_only_flake_source_is_copied_and_reimported_with_ignored_watch_file() {
     fs::write(workspace.project.join("ignored.lock"), "ignored-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_watch_files_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(

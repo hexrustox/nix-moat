@@ -12,7 +12,7 @@ pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "RawLauncherConfig")]
 pub struct LauncherConfig {
-    watch_files_fingerprint: Option<String>,
+    moat_dev_shell_fingerprint: Option<String>,
     watch_files: Vec<String>,
     moat_dev_shell_name: String,
 }
@@ -22,60 +22,60 @@ impl LauncherConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error when `watch_files_fingerprint` is `None` with non-empty
+    /// Returns an error when `moat_dev_shell_fingerprint` is `None` with non-empty
     /// watch files, when it is `Some` with empty watch files or is empty or
     /// contains a CR or LF, when any watch-file entry is empty, or when the
     /// moat devshell name is invalid.
     pub fn new(
         moat_dev_shell_name: String,
-        watch_files_fingerprint: Option<String>,
+        moat_dev_shell_fingerprint: Option<String>,
         watch_files: Vec<String>,
     ) -> Result<Self, Failure> {
-        Self::from_fields(moat_dev_shell_name, watch_files_fingerprint, watch_files)
+        Self::from_fields(moat_dev_shell_name, moat_dev_shell_fingerprint, watch_files)
             .map_err(|detail| Failure::invalid("launcher configuration").cause(detail))
     }
 
     fn from_fields(
         moat_dev_shell_name: String,
-        watch_files_fingerprint: Option<String>,
+        moat_dev_shell_fingerprint: Option<String>,
         watch_files: Vec<String>,
     ) -> Result<Self, Detail> {
         if watch_files.iter().any(String::is_empty) {
             return Err(Detail::new("watchFiles entries must be non-empty strings"));
         }
-        match (&watch_files_fingerprint, watch_files.is_empty()) {
+        match (&moat_dev_shell_fingerprint, watch_files.is_empty()) {
             (None, true) => {}
             (None, false) => {
                 return Err(Detail::new(
-                    "watchFilesFingerprint must be null only when watchFiles is empty",
+                    "moatDevShellFingerprint must be null only when watchFiles is empty",
                 ));
             }
             (Some(fingerprint), false) => {
                 if fingerprint.is_empty() || fingerprint.contains(['\r', '\n']) {
                     return Err(Detail::new(
-                        "watchFilesFingerprint must be a non-empty single-line string without CR or LF",
+                        "moatDevShellFingerprint must be a non-empty single-line string without CR or LF",
                     ));
                 }
             }
             (Some(_), true) => {
                 return Err(Detail::new(
-                    "watchFilesFingerprint must be null when watchFiles is empty",
+                    "moatDevShellFingerprint must be null when watchFiles is empty",
                 ));
             }
         }
         validate_devshell_name(&moat_dev_shell_name)?;
         Ok(Self {
-            watch_files_fingerprint,
+            moat_dev_shell_fingerprint,
             watch_files,
             moat_dev_shell_name,
         })
     }
 
-    /// Returns the authoritative watch-files fingerprint, or `None` when no
+    /// Returns the authoritative moat devshell fingerprint, or `None` when no
     /// watch files are configured.
     #[must_use]
-    pub fn watch_files_fingerprint(&self) -> Option<&str> {
-        self.watch_files_fingerprint.as_deref()
+    pub fn moat_dev_shell_fingerprint(&self) -> Option<&str> {
+        self.moat_dev_shell_fingerprint.as_deref()
     }
 
     /// Returns the configured watch files in their original order.
@@ -120,7 +120,7 @@ fn invalid_environment_variable(cause: Detail) -> Failure {
 }
 
 struct RawLauncherConfig {
-    watch_files_fingerprint: Option<String>,
+    moat_dev_shell_fingerprint: Option<String>,
     watch_files: Vec<String>,
     moat_dev_shell_name: String,
 }
@@ -134,7 +134,7 @@ impl<'de> Deserialize<'de> for RawLauncherConfig {
 
         use serde::de::{self, MapAccess, Visitor};
 
-        const FIELDS: &[&str] = &["watchFilesFingerprint", "watchFiles", "moatDevShellName"];
+        const FIELDS: &[&str] = &["moatDevShellFingerprint", "watchFiles", "moatDevShellName"];
 
         struct RawLauncherConfigVisitor;
 
@@ -149,16 +149,16 @@ impl<'de> Deserialize<'de> for RawLauncherConfig {
             where
                 A: MapAccess<'de>,
             {
-                let mut watch_files_fingerprint: Option<Option<String>> = None;
+                let mut moat_dev_shell_fingerprint: Option<Option<String>> = None;
                 let mut watch_files: Option<Vec<String>> = None;
                 let mut moat_dev_shell_name: Option<String> = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "watchFilesFingerprint" => {
-                            if watch_files_fingerprint.is_some() {
-                                return Err(de::Error::duplicate_field("watchFilesFingerprint"));
+                        "moatDevShellFingerprint" => {
+                            if moat_dev_shell_fingerprint.is_some() {
+                                return Err(de::Error::duplicate_field("moatDevShellFingerprint"));
                             }
-                            watch_files_fingerprint = Some(map.next_value()?);
+                            moat_dev_shell_fingerprint = Some(map.next_value()?);
                         }
                         "watchFiles" => {
                             if watch_files.is_some() {
@@ -175,14 +175,14 @@ impl<'de> Deserialize<'de> for RawLauncherConfig {
                         _ => return Err(de::Error::unknown_field(&key, FIELDS)),
                     }
                 }
-                let watch_files_fingerprint = watch_files_fingerprint
-                    .ok_or_else(|| de::Error::missing_field("watchFilesFingerprint"))?;
+                let moat_dev_shell_fingerprint = moat_dev_shell_fingerprint
+                    .ok_or_else(|| de::Error::missing_field("moatDevShellFingerprint"))?;
                 let watch_files =
                     watch_files.ok_or_else(|| de::Error::missing_field("watchFiles"))?;
                 let moat_dev_shell_name = moat_dev_shell_name
                     .ok_or_else(|| de::Error::missing_field("moatDevShellName"))?;
                 Ok(RawLauncherConfig {
-                    watch_files_fingerprint,
+                    moat_dev_shell_fingerprint,
                     watch_files,
                     moat_dev_shell_name,
                 })
@@ -199,7 +199,7 @@ impl TryFrom<RawLauncherConfig> for LauncherConfig {
     fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
         Self::from_fields(
             raw.moat_dev_shell_name,
-            raw.watch_files_fingerprint,
+            raw.moat_dev_shell_fingerprint,
             raw.watch_files,
         )
     }
@@ -245,12 +245,33 @@ mod tests {
             .expect("configuration should serialize with a null fingerprint");
 
         assert_eq!(
-            json, r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
+            json, r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
             "None must serialize as an explicit null fingerprint with the moat devshell name"
         );
         assert_eq!(
             LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
             config
+        );
+    }
+
+    #[test]
+    fn launcher_config_rejects_old_fingerprint_field_name() {
+        let error = LauncherConfig::parse(
+            br#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
+        )
+        .expect_err("old fingerprint field name must be rejected");
+        let message = error.to_string();
+
+        assert!(
+            message.starts_with(&format!(
+                "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+            )),
+            "parse failure must render one environment-variable summary; actual: {message:?}"
+        );
+        assert!(
+            message.contains("watchFilesFingerprint")
+                && message.contains("moatDevShellFingerprint"),
+            "parse cause should name the rejected old field and expected new field; actual: {message:?}"
         );
     }
 
@@ -267,7 +288,7 @@ mod tests {
             "parse failure must render one environment-variable summary; actual: {message:?}"
         );
         assert!(
-            message.contains("watchFilesFingerprint"),
+            message.contains("moatDevShellFingerprint"),
             "parse cause should name the missing field; actual: {message:?}"
         );
         assert!(
@@ -275,7 +296,7 @@ mod tests {
                 .source()
                 .expect("parse failure must expose its cause")
                 .to_string()
-                .contains("watchFilesFingerprint"),
+                .contains("moatDevShellFingerprint"),
             "parse cause must be exposed as the failure source"
         );
     }
@@ -283,14 +304,14 @@ mod tests {
     #[test]
     fn launcher_config_parse_reports_validation_as_single_cause() {
         let error = LauncherConfig::parse(
-            br#"{"watchFilesFingerprint":null,"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
+            br#"{"moatDevShellFingerprint":null,"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
         )
         .expect_err("null fingerprint with watch files must be rejected");
 
         assert_eq!(
             error.to_string(),
             format!(
-                "invalid environment variable {LAUNCHER_CONFIG_ENV}: watchFilesFingerprint must be null only when watchFiles is empty"
+                "invalid environment variable {LAUNCHER_CONFIG_ENV}: moatDevShellFingerprint must be null only when watchFiles is empty"
             ),
             "validation error must render one environment summary and one validation cause"
         );
@@ -299,7 +320,7 @@ mod tests {
                 .source()
                 .expect("validation failure must expose its cause")
                 .to_string(),
-            "watchFilesFingerprint must be null only when watchFiles is empty",
+            "moatDevShellFingerprint must be null only when watchFiles is empty",
             "validation cause must be exposed as the failure source"
         );
     }
@@ -310,7 +331,7 @@ mod tests {
             .expect_err("None must be rejected when watch files are configured");
         assert_eq!(
             error.to_string(),
-            "invalid launcher configuration: watchFilesFingerprint must be null only when watchFiles is empty",
+            "invalid launcher configuration: moatDevShellFingerprint must be null only when watchFiles is empty",
             "direct validation must render a structured launcher configuration failure"
         );
         assert!(
@@ -326,7 +347,7 @@ mod tests {
 
     #[test]
     fn launcher_config_parse_reports_non_utf8_value_as_environment_variable_cause() {
-        let error = LauncherConfig::parse(b"{\"watchFilesFingerprint\":\"\xff\"}")
+        let error = LauncherConfig::parse(b"{\"moatDevShellFingerprint\":\"\xff\"}")
             .expect_err("non-UTF-8 configuration must be rejected");
 
         assert_eq!(
@@ -341,57 +362,57 @@ mod tests {
         let invalid_cases = [
             (
                 "missing field",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[]}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "duplicate field",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat"}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "unknown field",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat","extra":true}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat","extra":true}"#.to_owned(),
                 "extra",
             ),
             (
                 "wrong type",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":1}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":1}"#.to_owned(),
                 "expected a string",
             ),
             (
                 "empty name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "dotted name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "whitespace name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "hash name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "quoted name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "control-character name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "leading digit name",
-                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#.to_owned(),
                 "moatDevShellName",
             ),
         ];
@@ -422,7 +443,7 @@ mod tests {
     fn launcher_config_accepts_valid_moat_devshell_name_variants() {
         for name in ["moat", "my-moat", "dev_shell", "moat's"] {
             let value = format!(
-                r#"{{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"{name}"}}"#
+                r#"{{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"{name}"}}"#
             );
             let config = LauncherConfig::parse(value.as_bytes())
                 .unwrap_or_else(|error| panic!("name {name:?} must be accepted: {error}"));
@@ -437,7 +458,7 @@ mod tests {
     #[test]
     fn launcher_config_parse_rejects_non_utf8_moat_devshell_name_value() {
         let error = LauncherConfig::parse(
-            b"{\"watchFilesFingerprint\":null,\"watchFiles\":[],\"moatDevShellName\":\"\xff\"}",
+            b"{\"moatDevShellFingerprint\":null,\"watchFiles\":[],\"moatDevShellName\":\"\xff\"}",
         )
         .expect_err("non-UTF-8 moatDevShellName must be rejected");
 

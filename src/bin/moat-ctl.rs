@@ -17,11 +17,11 @@ use nix_moat::{
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     quote,
-    watch_files::watch_files_fingerprint,
+    watch_files::moat_dev_shell_fingerprint,
 };
 
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
-const WATCH_FILES_LABEL: &str = "nix-moat.watch-files-fingerprint";
+const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 
 struct Config {
@@ -34,7 +34,7 @@ struct Config {
 }
 
 struct Fingerprints {
-    watch_files: Option<String>,
+    moat_dev_shell_fingerprint: Option<String>,
     options: String,
 }
 
@@ -60,13 +60,13 @@ fn run() -> Result<(), Failure> {
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let fingerprints = Fingerprints {
-        watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
+        moat_dev_shell_fingerprint: moat_dev_shell_fingerprint(&root, &config.watch_files)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
     let launcher_config = build_launcher_config(
         &config.moat_dev_shell_name,
         &config.watch_files,
-        fingerprints.watch_files.as_deref(),
+        fingerprints.moat_dev_shell_fingerprint.as_deref(),
     )?;
     let container = container_name(&root);
     ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
@@ -76,7 +76,7 @@ fn run() -> Result<(), Failure> {
 fn build_launcher_config(
     moat_dev_shell_name: &str,
     watch_files: &[OsString],
-    watch_files_fingerprint: Option<&str>,
+    moat_dev_shell_fingerprint: Option<&str>,
 ) -> Result<LauncherConfig, Failure> {
     let watch_files = watch_files
         .iter()
@@ -92,7 +92,7 @@ fn build_launcher_config(
         .collect::<Result<Vec<_>, _>>()?;
     LauncherConfig::new(
         moat_dev_shell_name.to_owned(),
-        watch_files_fingerprint.map(str::to_owned),
+        moat_dev_shell_fingerprint.map(str::to_owned),
         watch_files,
     )
 }
@@ -256,12 +256,13 @@ fn ensure_existing_container(
     launcher_config: &LauncherConfig,
 ) -> Result<(), Failure> {
     let running = inspect_running(container)?;
-    let current = match &fingerprints.watch_files {
+    let current = match &fingerprints.moat_dev_shell_fingerprint {
         None => false,
-        Some(watch_files_fingerprint) => {
-            let current_watch_files = inspect_label(container, WATCH_FILES_LABEL)?;
+        Some(moat_dev_shell_fingerprint) => {
+            let current_moat_dev_shell_fingerprint =
+                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
             let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-            current_watch_files == *watch_files_fingerprint
+            current_moat_dev_shell_fingerprint == *moat_dev_shell_fingerprint
                 && current_options == fingerprints.options
         }
     };
@@ -347,10 +348,10 @@ fn create_container(
     load_image(config)?;
 
     let volume = format!("{}:{}:rw", root.display(), root.display());
-    let watch_label = fingerprints
-        .watch_files
+    let moat_dev_shell_fingerprint_label = fingerprints
+        .moat_dev_shell_fingerprint
         .as_ref()
-        .map(|fingerprint| format!("{WATCH_FILES_LABEL}={fingerprint}"));
+        .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
     let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
     let mut arguments = vec![
@@ -364,9 +365,9 @@ fn create_container(
         OsStr::new(&volume),
     ];
     arguments.extend(config.podman_create_options.iter().map(OsString::as_os_str));
-    if let Some(watch_label) = &watch_label {
+    if let Some(label) = &moat_dev_shell_fingerprint_label {
         arguments.push(OsStr::new("--label"));
-        arguments.push(OsStr::new(watch_label));
+        arguments.push(OsStr::new(label));
     }
     arguments.extend([
         OsStr::new("--label"),

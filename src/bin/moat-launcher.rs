@@ -16,12 +16,12 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     quote,
-    watch_files::{normalize_watch_files, watch_files_fingerprint},
+    watch_files::{moat_dev_shell_fingerprint, normalize_watch_files},
 };
 use serde::Deserialize;
 
 struct Config {
-    watch_files_fingerprint: Option<String>,
+    moat_dev_shell_fingerprint: Option<String>,
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
 }
@@ -49,7 +49,7 @@ fn run() -> Result<(), Failure> {
         .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
 
     let cache = DevshellCache::new(&moat_dir);
-    if let Some(cached) = cache.lookup(config.watch_files_fingerprint.as_deref())
+    if let Some(cached) = cache.lookup(config.moat_dev_shell_fingerprint.as_deref())
         && restore_cached_environment(&root, &cached).is_ok()
     {
         return exec_server(&cached.env_script_path());
@@ -57,13 +57,13 @@ fn run() -> Result<(), Failure> {
 
     let staged = cache.stage()?;
     let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.scratch_dir())?;
-    if let Some(watch_files_fingerprint) = config.watch_files_fingerprint.as_deref() {
-        verify_snapshot_fingerprint(&snapshot, watch_files_fingerprint, &config.watch_files)?;
+    if let Some(moat_dev_shell_fingerprint) = config.moat_dev_shell_fingerprint.as_deref() {
+        verify_snapshot_fingerprint(&snapshot, moat_dev_shell_fingerprint, &config.watch_files)?;
     }
     let profile_target = generate_cache(&root, &snapshot, &staged, &config.moat_dev_shell_name)?;
     cache.publish(
         staged,
-        config.watch_files_fingerprint.as_deref(),
+        config.moat_dev_shell_fingerprint.as_deref(),
         &profile_target,
         |gc_root, target| register_gc_root(&root, gc_root, target),
     )?;
@@ -146,7 +146,7 @@ fn parse_config() -> Result<Config, Failure> {
     }
 
     Ok(Config {
-        watch_files_fingerprint: config.watch_files_fingerprint().map(str::to_owned),
+        moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().map(str::to_owned),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
     })
@@ -408,7 +408,7 @@ fn verify_snapshot_fingerprint(
     expected_fingerprint: &str,
     watch_files: &[OsString],
 ) -> Result<(), Failure> {
-    let fingerprint = watch_files_fingerprint(snapshot, watch_files)
+    let fingerprint = moat_dev_shell_fingerprint(snapshot, watch_files)
         .map_err(|failure| {
             Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
                 .cause(failure)
@@ -416,7 +416,7 @@ fn verify_snapshot_fingerprint(
         .ok_or_else(|| {
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
                 Detail::new(format!(
-                    "watch-files fingerprint mismatch: expected {}, found none; moat-server was not started",
+                    "moat devshell fingerprint mismatch: expected {}, found none; moat-server was not started",
                     quote(expected_fingerprint)
                 )),
             )
@@ -425,7 +425,7 @@ fn verify_snapshot_fingerprint(
         return Err(
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
                 Detail::new(format!(
-                    "watch-files fingerprint mismatch: expected {}, found {}; moat-server was not started",
+                    "moat devshell fingerprint mismatch: expected {}, found {}; moat-server was not started",
                     quote(expected_fingerprint),
                     quote(&fingerprint)
                 )),

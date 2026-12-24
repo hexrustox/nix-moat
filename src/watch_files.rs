@@ -33,7 +33,7 @@ pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, Fai
     Ok(watch_files)
 }
 
-/// Computes the watch-files fingerprint for the given project root.
+/// Computes the moat devshell fingerprint for the given project root.
 ///
 /// Returns `None` when the normalized watch-file list is empty, which signals
 /// that freshness cannot be determined and callers must treat state as stale.
@@ -44,7 +44,7 @@ pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, Fai
 ///
 /// Returns an error when a configured watch path is invalid, cannot be
 /// inspected or read, is not a regular file, or changes while being read.
-pub fn watch_files_fingerprint(
+pub fn moat_dev_shell_fingerprint(
     root: &Path,
     configured: &[OsString],
 ) -> Result<Option<String>, Failure> {
@@ -175,7 +175,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{normalize_watch_files, watch_files_fingerprint};
+    use super::{moat_dev_shell_fingerprint, normalize_watch_files};
 
     struct TempDir {
         path: PathBuf,
@@ -253,7 +253,7 @@ mod tests {
         fs::create_dir(temp.path.join("watched-dir"))
             .expect("test watch directory should be creatable");
 
-        let error = watch_files_fingerprint(&temp.path, &[watch_path("watched-dir")])
+        let error = moat_dev_shell_fingerprint(&temp.path, &[watch_path("watched-dir")])
             .expect_err("directory watch path must be rejected");
 
         assert_eq!(
@@ -270,7 +270,7 @@ mod tests {
         let _listener =
             UnixListener::bind(&socket_path).expect("test watch socket should be bindable");
 
-        let error = watch_files_fingerprint(&temp.path, &[watch_path("watched-socket")])
+        let error = moat_dev_shell_fingerprint(&temp.path, &[watch_path("watched-socket")])
             .expect_err("non-regular watch path must be rejected");
 
         assert_eq!(
@@ -286,7 +286,7 @@ mod tests {
         std::os::unix::fs::symlink("loop.lock", temp.path.join("loop.lock"))
             .expect("test watch symlink loop should be creatable");
 
-        let error = watch_files_fingerprint(&temp.path, &[watch_path("loop.lock")])
+        let error = moat_dev_shell_fingerprint(&temp.path, &[watch_path("loop.lock")])
             .expect_err("uninspectable watch file must be rejected");
 
         let message = error.to_string();
@@ -314,7 +314,7 @@ mod tests {
             return;
         }
 
-        let error = watch_files_fingerprint(&temp.path, &[watch_path("secret.lock")])
+        let error = moat_dev_shell_fingerprint(&temp.path, &[watch_path("secret.lock")])
             .expect_err("unreadable watch file must be rejected");
         fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o600))
             .expect("test watch file permissions should be restorable");

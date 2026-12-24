@@ -51,11 +51,11 @@ pub(crate) fn launcher_config_json_with_devshell_name(
     let moat_dev_shell_name = serde_json::to_string(moat_dev_shell_name)
         .expect("test moat devshell name should serialize to a JSON string");
     format!(
-        "{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}],\"moatDevShellName\":{moat_dev_shell_name}}}"
+        "{{\"moatDevShellFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}],\"moatDevShellName\":{moat_dev_shell_name}}}"
     )
 }
 
-pub(crate) fn expected_watch_files_fingerprint(entries: &[(&str, Option<&str>)]) -> String {
+pub(crate) fn expected_moat_dev_shell_fingerprint(entries: &[(&str, Option<&str>)]) -> String {
     let mut data = Vec::new();
     for (path, content) in entries {
         let path_bytes = path.as_bytes();

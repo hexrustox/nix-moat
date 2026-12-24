@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::failure::{Detail, Failure, quote};
 use crate::sha256_hex;
 
-const CACHE_FORMAT_VERSION: &str = "2";
+const CACHE_FORMAT_VERSION: &str = "3";
 const FORMAT_VERSION_KEY: &str = "format-version";
-const WATCH_FILES_FINGERPRINT_KEY: &str = "watch-files-fingerprint";
+const MOAT_DEV_SHELL_FINGERPRINT_KEY: &str = "moat-devshell-fingerprint";
 const PROFILE_TARGET_KEY: &str = "profile-target";
 
 const METADATA_FILE: &str = "metadata";
@@ -63,15 +63,15 @@ impl DevshellCache {
         }
     }
 
-    /// Looks up a usable cached environment for the expected watch-files fingerprint.
+    /// Looks up a usable cached environment for the expected moat devshell fingerprint.
     ///
-    /// Returns `None` immediately when `watch_files_fingerprint` is `None`, or
+    /// Returns `None` immediately when `moat_dev_shell_fingerprint` is `None`, or
     /// when cache metadata or artifacts are absent, malformed, incompatible,
     /// unreadable, of the wrong file type, or fail checksum or closure-path
     /// validation.
     #[must_use]
-    pub fn lookup(&self, watch_files_fingerprint: Option<&str>) -> Option<CachedEnvironment> {
-        let expected_fingerprint = watch_files_fingerprint?;
+    pub fn lookup(&self, moat_dev_shell_fingerprint: Option<&str>) -> Option<CachedEnvironment> {
+        let expected_fingerprint = moat_dev_shell_fingerprint?;
         let contents = fs::read_to_string(self.directory.join(METADATA_FILE)).ok()?;
         let metadata = parse_cache_metadata(&contents, expected_fingerprint)?;
         if !cache_files_intact(&self.directory, &metadata) {
@@ -116,11 +116,11 @@ impl DevshellCache {
     pub fn publish(
         &self,
         staged: StagedCache,
-        watch_files_fingerprint: Option<&str>,
+        moat_dev_shell_fingerprint: Option<&str>,
         profile_target: &Path,
         register_gc_root: impl FnOnce(&Path, &Path) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        staged.write_metadata(watch_files_fingerprint, profile_target)?;
+        staged.write_metadata(moat_dev_shell_fingerprint, profile_target)?;
         let metadata = self.directory.join(METADATA_FILE);
         match fs::remove_file(&metadata) {
             Ok(()) => {}
@@ -270,7 +270,7 @@ impl StagedCache {
 
     fn write_metadata(
         &self,
-        watch_files_fingerprint: Option<&str>,
+        moat_dev_shell_fingerprint: Option<&str>,
         profile_target: &Path,
     ) -> Result<(), Failure> {
         let digests = CACHE_ARTIFACTS
@@ -279,7 +279,7 @@ impl StagedCache {
             .collect::<Result<Vec<_>, _>>()?;
         write_metadata(
             &self.directory.join(METADATA_FILE),
-            watch_files_fingerprint,
+            moat_dev_shell_fingerprint,
             profile_target,
             &digests,
         )
@@ -394,9 +394,9 @@ impl CachedEnvironment {
     }
 }
 
-/// Writes moat devshell cache metadata in format version 2 layout.
+/// Writes moat devshell cache metadata in format version 3 layout.
 ///
-/// Omits the watch-files fingerprint line when `watch_files_fingerprint` is `None`.
+/// Omits the moat devshell fingerprint line when `moat_dev_shell_fingerprint` is `None`.
 ///
 /// # Errors
 ///
@@ -405,7 +405,7 @@ impl CachedEnvironment {
 /// fails.
 fn write_metadata(
     path: &Path,
-    watch_files_fingerprint: Option<&str>,
+    moat_dev_shell_fingerprint: Option<&str>,
     profile_target: &Path,
     digests: &[String],
 ) -> Result<(), Failure> {
@@ -426,10 +426,10 @@ fn write_metadata(
         );
     }
     let mut contents = format!("{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n");
-    if let Some(watch_files_fingerprint) = watch_files_fingerprint {
-        contents.push_str(WATCH_FILES_FINGERPRINT_KEY);
+    if let Some(moat_dev_shell_fingerprint) = moat_dev_shell_fingerprint {
+        contents.push_str(MOAT_DEV_SHELL_FINGERPRINT_KEY);
         contents.push('=');
-        contents.push_str(watch_files_fingerprint);
+        contents.push_str(moat_dev_shell_fingerprint);
         contents.push('\n');
     }
     contents.push_str(PROFILE_TARGET_KEY);
@@ -468,7 +468,7 @@ fn parse_closure_paths(closure: &[u8]) -> Option<Vec<PathBuf>> {
 
 fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<CacheMetadata> {
     let mut format_version: Option<&str> = None;
-    let mut watch_files_fingerprint: Option<&str> = None;
+    let mut moat_dev_shell_fingerprint: Option<&str> = None;
     let mut profile_target: Option<&str> = None;
     let mut checksums: [Option<&str>; CACHE_ARTIFACTS.len()] = [None; CACHE_ARTIFACTS.len()];
 
@@ -482,7 +482,7 @@ fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<Ca
         }
         match key {
             FORMAT_VERSION_KEY => set_once(&mut format_version, value)?,
-            WATCH_FILES_FINGERPRINT_KEY => set_once(&mut watch_files_fingerprint, value)?,
+            MOAT_DEV_SHELL_FINGERPRINT_KEY => set_once(&mut moat_dev_shell_fingerprint, value)?,
             PROFILE_TARGET_KEY => set_once(&mut profile_target, value)?,
             _ => {
                 let index = CACHE_ARTIFACTS
@@ -493,7 +493,9 @@ fn parse_cache_metadata(contents: &str, expected_fingerprint: &str) -> Option<Ca
         }
     }
 
-    if format_version? != CACHE_FORMAT_VERSION || watch_files_fingerprint? != expected_fingerprint {
+    if format_version? != CACHE_FORMAT_VERSION
+        || moat_dev_shell_fingerprint? != expected_fingerprint
+    {
         return None;
     }
     let profile_target = PathBuf::from(profile_target?);
@@ -552,7 +554,7 @@ mod tests {
     use crate::failure::{Detail, Failure, quote};
     use crate::sha256_hex;
 
-    const FINGERPRINT: &str = "watch-files-fingerprint";
+    const FINGERPRINT: &str = "known-moat-devshell-fingerprint";
     const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-profile";
     const CLOSURE_A: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-a";
     const CLOSURE_B: &str = "/nix/store/cccccccccccccccccccccccccccccccc-b";
@@ -647,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn write_metadata_matches_format_version_two_bytes() {
+    fn write_metadata_matches_format_version_three_bytes() {
         let temp = TempDir::new();
         let metadata_path = temp.path.join(METADATA_FILE);
         let digests = vec![
@@ -666,8 +668,8 @@ mod tests {
 
         let actual = fs::read_to_string(&metadata_path).expect("metadata should be readable");
         let expected = concat!(
-            "format-version=2\n",
-            "watch-files-fingerprint=known-fingerprint\n",
+            "format-version=3\n",
+            "moat-devshell-fingerprint=known-fingerprint\n",
             "profile-target=/nix/store/known-profile\n",
             "env-script-sha256=11bc47645bb7019ff254bf65c87549cd6501070e45f7acdc9b69d4e5faf079b8\n",
             "closure-paths-sha256=86157527f4e20f2dd18125c44ec965c5718250ad6615f3b93a87ed8e78712f06\n",
@@ -675,7 +677,7 @@ mod tests {
         );
         assert_eq!(
             actual, expected,
-            "metadata must preserve format version 2 byte layout; actual: {actual:?}"
+            "metadata must preserve format version 3 byte layout; actual: {actual:?}"
         );
     }
 
@@ -699,7 +701,7 @@ mod tests {
 
         let actual = fs::read_to_string(&metadata_path).expect("metadata should be readable");
         let expected = concat!(
-            "format-version=2\n",
+            "format-version=3\n",
             "profile-target=/nix/store/known-profile\n",
             "env-script-sha256=11bc47645bb7019ff254bf65c87549cd6501070e45f7acdc9b69d4e5faf079b8\n",
             "closure-paths-sha256=86157527f4e20f2dd18125c44ec965c5718250ad6615f3b93a87ed8e78712f06\n",
@@ -1194,7 +1196,7 @@ mod tests {
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(
             temp.path.join(METADATA_FILE),
-            "format-version=2\nformat-version=2\n",
+            "format-version=3\nformat-version=3\n",
         )
         .expect("duplicate-key metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
@@ -1305,11 +1307,11 @@ mod tests {
 
     #[test]
     fn lookup_misses_when_format_version_is_unsupported() {
-        for version in ["1", "999"] {
+        for version in ["1", "2", "999"] {
             let temp = TempDir::new();
             write_valid_cache(&temp.path, FINGERPRINT);
             let metadata = read_metadata(&temp.path)
-                .replace("format-version=2", &format!("format-version={version}"));
+                .replace("format-version=3", &format!("format-version={version}"));
             fs::write(temp.path.join(METADATA_FILE), metadata)
                 .expect("unsupported version metadata should be writable");
             let cache = DevshellCache::new(&temp.path);
@@ -1322,14 +1324,30 @@ mod tests {
     }
 
     #[test]
-    fn lookup_misses_when_watch_files_fingerprint_differs() {
+    fn lookup_misses_when_metadata_uses_old_fingerprint_key() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        let metadata = read_metadata(&temp.path)
+            .replace("moat-devshell-fingerprint=", "watch-files-fingerprint=");
+        fs::write(temp.path.join(METADATA_FILE), metadata)
+            .expect("old-key metadata should be writable");
+        let cache = DevshellCache::new(&temp.path);
+
+        assert!(
+            cache.lookup(Some(FINGERPRINT)).is_none(),
+            "metadata using the old watch-files-fingerprint key must be a cache miss"
+        );
+    }
+
+    #[test]
+    fn lookup_misses_when_moat_dev_shell_fingerprint_differs() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let cache = DevshellCache::new(&temp.path);
 
         assert!(
             cache.lookup(Some("different-fingerprint")).is_none(),
-            "watch-files fingerprint mismatch must be a cache miss"
+            "moat devshell fingerprint mismatch must be a cache miss"
         );
     }
 
