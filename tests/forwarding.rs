@@ -230,16 +230,6 @@ fn assert_success(output: &Output, context: &str) {
     );
 }
 
-fn assert_failure(output: &Output, context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context}; expected: nonzero exit status; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn assert_contains(haystack: &[u8], needle: &str, context: &str) {
     let needle = needle.as_bytes();
     assert!(
@@ -384,27 +374,36 @@ fn server_creates_private_moat_directory_gitignore_and_socket() {
 }
 
 #[test]
-fn client_without_command_prints_usage_and_exits_nonzero() {
+fn client_without_command_reports_invalid_invocation_and_exits_two() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
     let output = client(&root).output().expect("moat client should run");
 
-    assert_failure(&output, "moat without a command must fail");
-    assert!(
-        output.stdout.is_empty(),
-        "usage error must not write to stdout; actual: {:?}",
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "input: no command; expected: exit status 2; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"",
+        "input: no command; expected: empty stdout; actual: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert_contains(
-        &output.stderr,
-        "usage",
-        "usage error must be printed to stderr",
+    assert_eq!(
+        output.stderr,
+        b"moat: invalid invocation\nmoat: hint: usage: moat COMMAND [ARGS...]\n",
+        "input: no command; expected: structured invocation diagnostic with usage hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
 #[test]
-fn client_without_project_root_prints_error_and_exits_nonzero() {
+fn client_without_project_root_reports_invalid_environment_variable_and_exits_one() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
@@ -414,16 +413,71 @@ fn client_without_project_root_prints_error_and_exits_nonzero() {
         .output()
         .expect("moat client should run");
 
-    assert_failure(&output, "moat without NIX_MOAT_PROJECT_ROOT must fail");
-    assert_contains(
-        &output.stderr,
-        "NIX_MOAT_PROJECT_ROOT",
-        "missing environment variable error must name NIX_MOAT_PROJECT_ROOT",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "input: missing NIX_MOAT_PROJECT_ROOT; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"",
+        "input: missing NIX_MOAT_PROJECT_ROOT; expected: empty stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: invalid environment variable NIX_MOAT_PROJECT_ROOT: value is not set\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "input: missing NIX_MOAT_PROJECT_ROOT; expected: structured diagnostic with host devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
 #[test]
-fn client_with_nonexistent_project_root_prints_error_and_exits_nonzero() {
+fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits_one() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+
+    let output = client(&root)
+        .env("NIX_MOAT_PROJECT_ROOT", "")
+        .arg("anything")
+        .output()
+        .expect("moat client should run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "input: empty NIX_MOAT_PROJECT_ROOT; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"",
+        "input: empty NIX_MOAT_PROJECT_ROOT; expected: empty stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: invalid environment variable NIX_MOAT_PROJECT_ROOT: value is empty\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "input: empty NIX_MOAT_PROJECT_ROOT; expected: structured diagnostic with host devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
     let workspace = TempWorkspace::new();
     let missing_root = workspace.path().join("does-not-exist");
 
@@ -432,19 +486,34 @@ fn client_with_nonexistent_project_root_prints_error_and_exits_nonzero() {
         .output()
         .expect("moat client should run");
 
-    assert_failure(
-        &output,
-        &format!("moat with nonexistent project root {missing_root:?} must fail"),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "input: nonexistent project root {missing_root:?}; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert_contains(
-        &output.stderr,
-        "change working directory",
-        "chdir failure must be reported on stderr",
+    assert_eq!(
+        output.stdout,
+        b"",
+        "input: nonexistent project root {missing_root:?}; expected: empty stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let expected = format!(
+        "moat: cannot change working directory to '{}': No such file or directory (os error 2)\n",
+        missing_root.display()
+    );
+    assert_eq!(
+        output.stderr,
+        expected.as_bytes(),
+        "input: nonexistent project root {missing_root:?}; expected: {expected:?}; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
 #[test]
-fn client_without_server_fails_connect_with_nonzero_status() {
+fn client_without_server_reports_socket_failure_with_moat_devshell_hint_and_exits_one() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
@@ -453,11 +522,29 @@ fn client_without_server_fails_connect_with_nonzero_status() {
         .output()
         .expect("moat client should run");
 
-    assert_failure(&output, "moat without a listening server must fail");
-    assert_contains(
-        &output.stderr,
-        "connect",
-        "connect failure must be reported on stderr",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "input: no listening server; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"",
+        "input: no listening server; expected: empty stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: cannot connect to socket '.nix-moat/server.sock': No such file or directory (os error 2)\n",
+            "moat: hint: start the moat devshell to launch the server\n",
+        )
+        .as_bytes(),
+        "input: no listening server; expected: structured socket diagnostic with moat devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -1377,13 +1464,28 @@ fn client_send_failure_exits_nonzero() {
         .wait_with_output()
         .expect("moat client should finish after send failure");
 
-    assert_failure(
-        &output,
-        "input: peer closed during request send; client must exit nonzero when sending fails",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "input: peer closed during request send; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        b"",
+        "input: peer closed during request send; expected: empty stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
     assert_contains(
         &output.stderr,
-        "failed to send",
-        "input: peer closed during request send; send failure must be reported on stderr",
+        "moat: cannot send request: ",
+        "input: peer closed during request send; expected: structured send diagnostic; actual: {:?}",
+    );
+    assert_not_contains(
+        &output.stderr,
+        "moat: hint:",
+        "input: peer closed during request send; expected: no hint; actual: {:?}",
     );
 }
