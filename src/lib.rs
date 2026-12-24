@@ -102,7 +102,10 @@ pub fn command_failure(context: &str, output: &Output) -> String {
 
 pub mod ctl_config;
 pub mod devshell_cache;
+pub mod failure;
 pub mod fingerprint;
 pub mod launcher_config;
 pub mod protocol;
 pub mod watch_files;
+
+pub use failure::{CommandFailure, Detail, ExitKind, Failure, Hint, Summary, quote};
