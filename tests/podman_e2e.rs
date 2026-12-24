@@ -1,24 +1,39 @@
-//! Explicit rootless Podman warm-only check for the layered end-to-end store.
+//! Explicit rootless Podman checks for the layered end-to-end store and fresh
+//! host devshell entry.
 //!
-//! This test is ignored by default because it requires real Nix, Git, a
+//! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
-//! when a shared layer store volume is cold. Run it explicitly with:
+//! when a shared layer store volume is cold. Run the warm-only check and the
+//! end-to-end check explicitly with:
 //!
 //! ```sh
 //! cargo test --test podman_e2e -- --ignored --nocapture
 //! ```
+//!
+//! Run only the warm-only check with the filter `warm_only`, or only the
+//! end-to-end check with the filter `end_to_end`.
 
 use std::cell::RefCell;
 use std::env;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use nix_moat::hex_encode;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
+const HOST_SHELL: &str = "host";
+const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(600);
+const FIXTURE_MOAT_TOOL: &str = "moat-e2e-moat-tool";
+const FIXTURE_MOAT_OUTPUT: &str = "moat-tool";
 const DEPS_VOLUME: &str = "nix-moat-e2e-test-store-deps";
 const CRATES_VOLUME: &str = "nix-moat-e2e-test-store-crates";
 const BINARIES_VOLUME: &str = "nix-moat-e2e-test-store-binaries";
@@ -42,27 +57,28 @@ const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 
 static NEXT_STAGING_VOLUME: AtomicU64 = AtomicU64::new(0);
 static NEXT_WARM_CONTAINER: AtomicU64 = AtomicU64::new(0);
+static NEXT_RUN_VOLUME: AtomicU64 = AtomicU64::new(0);
 
-fn check_prerequisites() {
-    require_command("nix", &["--version"], "rootless Podman warm-only check");
-    require_command("git", &["--version"], "rootless Podman warm-only check");
-    require_command("podman", &["--version"], "rootless Podman warm-only check");
+fn check_prerequisites(requirement: &str) {
+    require_command("nix", &["--version"], requirement);
+    require_command("git", &["--version"], requirement);
+    require_command("podman", &["--version"], requirement);
 
     let mut command = Command::new("podman");
     command.args(["info", "--format", "{{.Host.Security.Rootless}}"]);
     let output = command.output().unwrap_or_else(|error| {
         panic!(
-            "rootless Podman warm-only check requires a working rootless Podman installation; failed to run `podman info`: {error}"
+            "{requirement} requires a working rootless Podman installation; failed to run `podman info`: {error}"
         )
     });
     assert_success(
         &output,
-        "rootless Podman warm-only check requires a working rootless Podman installation",
+        &format!("{requirement} requires a working rootless Podman installation"),
     );
     let rootless = output_text(&output.stdout).trim().to_owned();
     assert_eq!(
         rootless, "true",
-        "rootless Podman warm-only check requires Podman in rootless mode; expected: Rootless=true; actual: Rootless={rootless:?}"
+        "{requirement} requires Podman in rootless mode; expected: Rootless=true; actual: Rootless={rootless:?}"
     );
 }
 
@@ -143,9 +159,7 @@ impl TestWorkspace {
     fn new() -> Self {
         static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
         let real_podman = find_executable_on_path("podman").unwrap_or_else(|| {
-            panic!(
-                "rootless Podman warm-only check requires 'podman' on PATH to create the test workspace"
-            )
+            panic!("rootless Podman checks require 'podman' on PATH to create the test workspace")
         });
 
         let base = env::temp_dir();
@@ -244,6 +258,48 @@ impl TestWorkspace {
         self.images_to_remove
             .borrow_mut()
             .push(image_ref.to_owned());
+    }
+
+    fn container_exists(&self, name: &str) -> bool {
+        Command::new(&self.real_podman)
+            .args(["container", "exists", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn inspect_container(&self, container: &str, format: &str) -> String {
+        let output = Command::new(&self.real_podman)
+            .args(["inspect", "--format", format, container])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("failed to inspect container '{container}': {error}"));
+        assert_success(
+            &output,
+            &format!("Podman container '{container}' should be inspectable"),
+        );
+        output_text(&output.stdout).trim().to_owned()
+    }
+
+    fn container_logs(&self, container: &str) -> String {
+        let output = Command::new(&self.real_podman)
+            .args(["logs", container])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("failed to read logs for container '{container}': {error}")
+            });
+        assert_success(
+            &output,
+            &format!("Podman logs for container '{container}' should be readable"),
+        );
+        format!(
+            "{}\n{}",
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        )
     }
 }
 
@@ -380,7 +436,7 @@ fn evaluate_layer(
         project,
         key_attr,
         &format!(
-            "fixture {layer_name} layer key should be evaluable; the warm-only check requires Nix with flakes enabled"
+            "fixture {layer_name} layer key should be evaluable; the rootless Podman checks require Nix with flakes enabled"
         ),
     );
     let target = nix_eval_raw(
@@ -435,11 +491,18 @@ fn nix_eval_json_paths(project: &Path, attribute: &str, context: &str) -> Vec<St
     paths
 }
 
-fn materialize_fixture(project: &Path) {
+fn materialize_fixture(project: &Path, podman_options: &[String]) {
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture = repository.join("tests/e2e/fixture/flake.nix");
     fs::copy(&fixture, project.join("flake.nix"))
         .unwrap_or_else(|error| panic!("failed to copy fixture flake {fixture:?}: {error}"));
+    let podman_options_json = serde_json::to_string(podman_options)
+        .expect("fixture podman options should serialize as JSON");
+    fs::write(
+        project.join("podman-options.json"),
+        format!("{podman_options_json}\n"),
+    )
+    .expect("fixture podman-options.json should be writable");
     fs::write(project.join(".gitignore"), ".nix-moat/\n")
         .expect("fixture .gitignore should be writable");
 
@@ -1542,13 +1605,13 @@ fn assert_store_layers_reused_after_warm(
 #[test]
 #[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
 fn warm_only_bootstraps_shared_dependency_store_layer() {
-    check_prerequisites();
+    check_prerequisites("rootless Podman warm-only check");
     // Hold the shared lock before creating the disposable workspace so its
     // cleanup, including any newly loaded pinned image, completes before
     // another bootstrap can start.
     let _lock = StoreLayersLock::acquire();
     let workspace = TestWorkspace::new();
-    materialize_fixture(&workspace.project);
+    materialize_fixture(&workspace.project, &[]);
     let fixture = Fixture::evaluate(&workspace.project);
 
     let initial_deps = inspect_volume(&workspace, DEPS_VOLUME);
@@ -1641,5 +1704,510 @@ fn warm_only_bootstraps_shared_dependency_store_layer() {
         &first_deps_volume,
         &first_crates_volume,
         &first_binaries_volume,
+    );
+}
+
+fn unique_run_volume_name() -> String {
+    let sequence = NEXT_RUN_VOLUME.fetch_add(1, Ordering::Relaxed);
+    format!("nix-moat-e2e-run-{}-{sequence}", std::process::id())
+}
+
+fn container_name(project: &Path) -> String {
+    let name = project
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let sanitized: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed =
+        sanitized.trim_start_matches(|character: char| !character.is_ascii_alphanumeric());
+    let basename = if trimmed.is_empty() {
+        "project"
+    } else {
+        trimmed
+    };
+    let digest = Sha256::digest(project.as_os_str().as_bytes());
+    let mut id = hex_encode(&digest);
+    id.truncate(12);
+    format!("nix-moat-{basename}-{id}")
+}
+
+fn nix_develop(
+    workspace: &TestWorkspace,
+    project: &Path,
+    shell: &str,
+    command_args: &[&str],
+) -> Command {
+    let mut command = Command::new("nix");
+    command
+        .current_dir(project)
+        .arg("develop")
+        .arg(format!(".#{shell}"))
+        .arg("--command")
+        .args(command_args);
+    workspace.with_podman_wrapper(&mut command);
+    command
+}
+
+struct MoatInvocation {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: i32,
+}
+
+fn run_moat_in_host_shell(
+    workspace: &TestWorkspace,
+    project: &Path,
+    capture_name: &str,
+    moat_args: &[&str],
+) -> MoatInvocation {
+    let capture_dir = workspace.root.join("capture");
+    fs::create_dir_all(&capture_dir).expect("capture directory should be creatable");
+    let stdout_path = capture_dir.join(format!("{capture_name}.stdout"));
+    let stderr_path = capture_dir.join(format!("{capture_name}.stderr"));
+    let status_path = capture_dir.join(format!("{capture_name}.status"));
+
+    let quoted_args = moat_args
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "moat {quoted_args} >{stdout} 2>{stderr}\nstatus=$?\nprintf '%s' \"$status\" >{status}\n",
+        stdout = shell_quote(path_text(&stdout_path)),
+        stderr = shell_quote(path_text(&stderr_path)),
+        status = shell_quote(path_text(&status_path)),
+    );
+    let mut command = nix_develop(workspace, project, HOST_SHELL, &["sh", "-c", &script]);
+    let context = format!("host devshell moat invocation '{capture_name}' should succeed");
+    run_ok(&mut command, &context);
+
+    let status_text = fs::read_to_string(&status_path)
+        .unwrap_or_else(|error| panic!("failed to read moat status {status_path:?}: {error}"));
+    let status = status_text.trim().parse::<i32>().unwrap_or_else(|error| {
+        panic!(
+            "failed to parse moat exit status from {status_path:?}: {error}; actual: {status_text:?}"
+        )
+    });
+    let stdout = fs::read(&stdout_path)
+        .unwrap_or_else(|error| panic!("failed to read moat stdout {stdout_path:?}: {error}"));
+    let stderr = fs::read(&stderr_path)
+        .unwrap_or_else(|error| panic!("failed to read moat stderr {stderr_path:?}: {error}"));
+    MoatInvocation {
+        stdout,
+        stderr,
+        status,
+    }
+}
+
+fn assert_has_line(text: &str, expected: &str, context: &str) {
+    assert!(
+        text.lines().any(|line| line == expected),
+        "{context}; expected line: {expected:?}; actual text: {text:?}"
+    );
+}
+
+fn assert_mode(path: &Path, expected: u32, context: &str) {
+    let metadata = fs::symlink_metadata(path)
+        .unwrap_or_else(|error| panic!("{context}; metadata for {path:?} failed: {error}"));
+    let actual = metadata.permissions().mode() & 0o777;
+    assert_eq!(
+        actual, expected,
+        "{context}; path: {path:?}; expected: {expected:04o}; actual: {actual:04o}"
+    );
+}
+
+fn podman_subcommand_count(workspace: &TestWorkspace, subcommand: &str) -> usize {
+    let prefix = format!("{subcommand} ");
+    workspace
+        .podman_log()
+        .lines()
+        .filter(|line| *line == subcommand || line.starts_with(&prefix))
+        .count()
+}
+
+fn assert_podman_subcommand_count(
+    workspace: &TestWorkspace,
+    subcommand: &str,
+    expected: usize,
+    context: &str,
+) {
+    let actual = podman_subcommand_count(workspace, subcommand);
+    assert_eq!(
+        actual,
+        expected,
+        "{context}; expected podman '{subcommand}' calls: {expected}; actual: {actual}; podman log: {:?}",
+        workspace.podman_log()
+    );
+}
+
+fn assert_container_spec(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    container: &str,
+    run_volume: &str,
+) {
+    let project = path_text(&workspace.project);
+    assert_eq!(
+        workspace.inspect_container(container, "{{.HostConfig.Init}}"),
+        "true",
+        "container '{container}' must be created with Podman --init"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.HostConfig.AutoRemove}}"),
+        "false",
+        "container '{container}' must be created without auto-remove"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.Config.WorkingDir}}"),
+        project,
+        "container '{container}' working directory must be the canonical project root"
+    );
+    let image_name = workspace.inspect_container(container, "{{.ImageName}}");
+    assert!(
+        image_name.ends_with(&fixture.image_ref),
+        "container '{container}' must use the fixture's pinned nix-moat image; expected ImageName ending with {:?}; actual: {image_name:?}",
+        fixture.image_ref
+    );
+    let image_exists = Command::new(&workspace.real_podman)
+        .args(["image", "exists", &image_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    assert!(
+        image_exists,
+        "pinned moat image '{image_name}' must be loaded into Podman"
+    );
+
+    let mounts = workspace.inspect_container(
+        container,
+        "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}};{{end}}",
+    );
+    let mounts: Vec<&str> = mounts
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let project_mount = mounts.iter().find_map(|entry| {
+        let fields: Vec<&str> = entry.split('|').collect();
+        (fields.len() == 5
+            && fields[0] == "bind"
+            && fields[2] == project
+            && fields[3] == project
+            && fields[4] == "true")
+            .then_some(*entry)
+    });
+    assert!(
+        project_mount.is_some(),
+        "container '{container}' must bind-mount the canonical project root read-write at the same path; actual mounts: {mounts:?}"
+    );
+    let nix_mount = mounts.iter().find_map(|entry| {
+        let fields: Vec<&str> = entry.split('|').collect();
+        (fields.len() == 5
+            && fields[0] == "volume"
+            && fields[1] == run_volume
+            && fields[3] == "/nix"
+            && fields[4] == "true")
+            .then_some(*entry)
+    });
+    assert!(
+        nix_mount.is_some(),
+        "container '{container}' must mount the private per-run store volume '{run_volume}' at /nix read-write through configured Podman creation options; actual mounts: {mounts:?}"
+    );
+    assert_eq!(
+        mounts.len(),
+        2,
+        "container '{container}' must mount only the project root and private per-run store volume; actual mounts: {mounts:?}"
+    );
+}
+
+fn assert_server_created_files(moat_dir: &Path, socket: &Path) {
+    assert_mode(
+        moat_dir,
+        0o700,
+        "server must create .nix-moat/ with mode 0700",
+    );
+    let socket_metadata = fs::symlink_metadata(socket)
+        .unwrap_or_else(|error| panic!("expected moat server socket at {socket:?}: {error}"));
+    assert!(
+        socket_metadata.file_type().is_socket(),
+        "expected {socket:?} to be a Unix socket; actual file type: {:?}",
+        socket_metadata.file_type()
+    );
+    assert_mode(socket, 0o600, "server must bind the socket with mode 0600");
+
+    let gitignore_path = moat_dir.join(".gitignore");
+    let gitignore = fs::read_to_string(&gitignore_path)
+        .unwrap_or_else(|error| panic!("expected .gitignore at {gitignore_path:?}: {error}"));
+    assert!(
+        gitignore.lines().any(|line| line == "*"),
+        "expected {gitignore_path:?} to contain a '*' line; actual: {gitignore:?}"
+    );
+}
+
+fn assert_cache_published(moat_dir: &Path) {
+    for artifact in ["metadata", "env.sh", "closure-paths", "profile.export"] {
+        let path = moat_dir.join(artifact);
+        assert!(
+            path.is_file(),
+            "fresh host entry must publish the moat devshell cache artifact '{}'",
+            path.display()
+        );
+    }
+    let metadata_path = moat_dir.join("metadata");
+    let metadata = fs::read_to_string(&metadata_path)
+        .unwrap_or_else(|error| panic!("failed to read cache metadata {metadata_path:?}: {error}"));
+    assert!(
+        metadata.lines().any(|line| line == "format-version=3"),
+        "published moat devshell cache must use format version 3; metadata: {metadata:?}"
+    );
+    assert!(
+        metadata
+            .lines()
+            .any(|line| line.starts_with("moat-devshell-fingerprint=")
+                && line.len() > "moat-devshell-fingerprint=".len()),
+        "published moat devshell cache must record the active moat devshell fingerprint; metadata: {metadata:?}"
+    );
+}
+
+fn wait_for_log_line(
+    workspace: &TestWorkspace,
+    container: &str,
+    expected: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let logs = workspace.container_logs(container);
+        if logs.lines().any(|line| line == expected) {
+            return logs;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for podman logs line {expected:?} in container '{container}'; actual logs: {logs:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_server_ready(
+    workspace: &TestWorkspace,
+    container: &str,
+    socket: &Path,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let socket_private = fs::symlink_metadata(socket).is_ok_and(|metadata| {
+            metadata.file_type().is_socket() && metadata.permissions().mode() & 0o777 == 0o600
+        });
+        if socket_private {
+            match UnixStream::connect(socket) {
+                Ok(stream) => {
+                    drop(stream);
+                    return;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => panic!("failed to probe moat server socket {socket:?}: {error}"),
+            }
+        }
+
+        let running = workspace.inspect_container(container, "{{.State.Running}}");
+        if running != "true" {
+            let logs = workspace.container_logs(container);
+            panic!(
+                "moat container '{container}' stopped before server became ready at '{}'; state running={running}; logs: {logs:?}",
+                socket.display()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for moat server at '{}' in container '{container}'; container logs: {:?}",
+            socket.display(),
+            workspace.container_logs(container)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn prepare_private_store_copy(workspace: &TestWorkspace, fixture: &Fixture, run_volume: &str) {
+    workspace.podman_ok(
+        &["volume", "create", run_volume],
+        "per-run store copy volume should be creatable",
+    );
+    copy_volume(workspace, BINARIES_VOLUME, run_volume);
+    let run_volume_info = inspect_volume(workspace, run_volume)
+        .expect("per-run store copy volume should exist after copying the binaries layer");
+    assert_volume_store_paths(
+        &run_volume_info,
+        run_volume,
+        "per-run binaries copy",
+        &fixture.binaries_paths,
+        &fixture.binaries_target,
+    );
+}
+
+fn verify_fresh_host_entry(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    run_volume: &str,
+    container: &str,
+) {
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", "printf 'host-entry\\n'"],
+    );
+    let output = run_ok(
+        &mut command,
+        "fresh fixture host devshell entry should succeed",
+    );
+    assert_has_line(
+        &output_text(&output.stdout),
+        "host-entry",
+        "fixture host devshell command should run after managed lifecycle setup",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        1,
+        "fresh host devshell entry should load the pinned moat image once",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        1,
+        "fresh host devshell entry should create the moat container once",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "fresh host devshell entry should start the moat container once",
+    );
+    let podman_log = workspace.podman_log();
+    let expected_volume_option = format!("--volume {run_volume}:/nix");
+    assert!(
+        podman_log
+            .lines()
+            .any(|line| line.starts_with("create ") && line.contains(&expected_volume_option)),
+        "fresh host devshell entry should pass the private store mount through Podman creation options; expected create invocation containing {expected_volume_option:?}; podman log: {podman_log:?}"
+    );
+
+    assert!(
+        workspace.container_exists(container),
+        "fresh host devshell entry must create moat container '{container}'"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.State.Running}}"),
+        "true",
+        "fresh host devshell entry must start moat container '{container}'"
+    );
+    assert_container_spec(workspace, fixture, container, run_volume);
+}
+
+fn verify_fixture_moat_package_and_server(workspace: &TestWorkspace, container: &str) {
+    let moat_dir = workspace.project.join(".nix-moat");
+    let socket = moat_dir.join("server.sock");
+    wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
+    assert_server_created_files(&moat_dir, &socket);
+    assert_cache_published(&moat_dir);
+
+    let invocation = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        "fixture-moat-package",
+        &[FIXTURE_MOAT_TOOL],
+    );
+    assert_eq!(
+        invocation.status, 0,
+        "moat client must exit 0 after forwarding the fixture moat package; expected: 0; actual: {:?}",
+        invocation.status
+    );
+    assert!(
+        invocation.stdout.is_empty() && invocation.stderr.is_empty(),
+        "moat client must not forward command output to the host; expected empty stdout and stderr; actual stdout: {:?}, stderr: {:?}",
+        output_text(&invocation.stdout),
+        output_text(&invocation.stderr)
+    );
+    let logs = wait_for_log_line(
+        workspace,
+        container,
+        FIXTURE_MOAT_OUTPUT,
+        Duration::from_secs(30),
+    );
+    assert_has_line(
+        &logs,
+        &format!("command: {FIXTURE_MOAT_TOOL}"),
+        "moat server must log the forwarded fixture moat package command",
+    );
+    assert_has_line(
+        &logs,
+        FIXTURE_MOAT_OUTPUT,
+        "fixture moat package output must appear in the container logs",
+    );
+    assert_has_line(
+        &logs,
+        "child exited: exit status: 0",
+        "fixture moat package must exit successfully in the container logs",
+    );
+}
+
+#[test]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
+fn end_to_end_fresh_host_devshell_entry_runs_fixture_moat_package() {
+    check_prerequisites("rootless Podman end-to-end check");
+    // Hold the shared lock while bootstrapping base layers and copying the
+    // binaries layer for this run so concurrent ignored runs serialize.
+    let _lock = StoreLayersLock::acquire();
+    let workspace = TestWorkspace::new();
+    let run_volume = unique_run_volume_name();
+    workspace.track_temp_volume(&run_volume);
+    let podman_options = vec!["--volume".to_owned(), format!("{run_volume}:/nix")];
+    materialize_fixture(&workspace.project, &podman_options);
+    let fixture = Fixture::evaluate(&workspace.project);
+    bootstrap_store_layers(&workspace, &fixture);
+    prepare_private_store_copy(&workspace, &fixture, &run_volume);
+
+    let base_binaries_before = inspect_volume(&workspace, BINARIES_VOLUME)
+        .expect("binaries base layer volume should exist after bootstrap");
+    let base_binaries_snapshot_before = snapshot_volume_for_mutation(&base_binaries_before);
+
+    let container = container_name(&workspace.project);
+    workspace.track_temp_container(&container);
+    assert!(
+        !workspace.container_exists(&container),
+        "fresh fixture project should not have a pre-existing moat container; unexpected container: '{container}'"
+    );
+    if !podman_image_loaded(&workspace, &fixture.image_ref) {
+        workspace.track_image_for_cleanup(&fixture.image_ref);
+    }
+    workspace.reset_podman_log();
+    verify_fresh_host_entry(&workspace, &fixture, &run_volume, &container);
+    verify_fixture_moat_package_and_server(&workspace, &container);
+
+    let base_binaries_after = assert_binaries_volume_contents(&workspace, &fixture);
+    assert_eq!(
+        base_binaries_after.created_at, base_binaries_before.created_at,
+        "the end-to-end check must not recreate or replace the binaries base layer volume; before CreatedAt: {}, after CreatedAt: {}",
+        base_binaries_before.created_at, base_binaries_after.created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&base_binaries_after),
+        base_binaries_snapshot_before,
+        "the end-to-end check must not mutate the binaries base layer volume store or validity database"
     );
 }

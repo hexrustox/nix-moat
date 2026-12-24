@@ -10,7 +10,16 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
       layers = nix-moat.lib.nixMoat.layers pkgs;
-      moat = nix-moat.lib.nixMoat.mkMoat { inherit pkgs; };
+      moat = nix-moat.lib.nixMoat.mkMoat {
+        inherit pkgs;
+        moatPackages = [
+          (pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+            printf 'moat-tool\n'
+          '')
+        ];
+        watchFiles = [ "flake.nix" ];
+        podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
+      };
       layerStorePaths =
         layer:
         map (root: builtins.unsafeDiscardStringContext root.outPath) layer.roots
@@ -22,6 +31,10 @@
         layer-deps = layers.deps.target;
         layer-crates = layers.crates.target;
         layer-binaries = layers.binaries.target;
+      };
+      devShells.${system} = {
+        host = moat.hostDevShell;
+        moat = moat.moatDevShell;
       };
       layerKeys.${system} = {
         deps = layers.deps.key;
