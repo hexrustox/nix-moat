@@ -1,6 +1,7 @@
-{ src }:
+{ src, rustOverlay }:
 let
   version = (builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"))).package.version;
+  rustVersion = "1.100.1";
   imageName = "nix-moat";
   moatDevShellNamePattern = "[A-Za-z_][A-Za-z0-9_'-]*";
   nixConfig = ''
@@ -24,6 +25,12 @@ let
   mkPackages =
     pkgs:
     let
+      rustPkgs = pkgs.appendOverlays [ rustOverlay ];
+      rust = rustPkgs.rust-bin.stable.${rustVersion}.default;
+      rustPlatform = rustPkgs.makeRustPlatform {
+        rustc = rust;
+        cargo = rust;
+      };
       source = pkgs.lib.fileset.toSource {
         root = src;
         fileset = pkgs.lib.fileset.unions [
@@ -35,7 +42,7 @@ let
       };
       buildMoatBinary =
         name: description:
-        pkgs.rustPlatform.buildRustPackage {
+        rustPlatform.buildRustPackage {
           pname = name;
           inherit version;
           # Exclude the host devshell's clang/mold linker configuration from the
@@ -114,7 +121,7 @@ let
     };
 in
 {
-  inherit mkPackages;
+  inherit mkPackages rustVersion;
 
   mkMoat =
     {

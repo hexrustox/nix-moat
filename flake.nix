@@ -11,7 +11,10 @@
   outputs =
     { flake-parts, ... }@inputs:
     let
-      nixMoat = import ./lib { src = ./.; };
+      nixMoat = import ./lib {
+        src = ./.;
+        rustOverlay = inputs.rust-overlay.overlays.default;
+      };
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
       flake.lib = {
@@ -45,7 +48,7 @@
           devShells = {
             default = pkgs.mkShellNoCC {
               packages = with pkgs; [
-                (rust-bin.stable."1.100.1".default.override {
+                (pkgs.rust-bin.stable.${nixMoat.rustVersion}.default.override {
                   extensions = [
                     "rust-src"
                     "rust-analyzer"
