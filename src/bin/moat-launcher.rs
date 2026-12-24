@@ -5,7 +5,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -14,11 +13,11 @@ use nix_moat::{
     Detail, Failure, MOAT_DIR,
     devshell_cache::{CachedEnvironment, DevshellCache, StagedCache},
     ensure_gitignore, ensure_moat_dir,
+    evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     quote,
     watch_files::WatchFiles,
 };
-use serde::Deserialize;
 
 struct Config {
     moat_dev_shell_fingerprint: Option<String>,
@@ -57,16 +56,16 @@ fn run() -> Result<(), Failure> {
     }
 
     let staged = cache.stage()?;
-    let snapshot = prepare_evaluation_snapshot(&root, &watch_files, staged.scratch_dir())?;
-    if let Some(moat_dev_shell_fingerprint) = config.moat_dev_shell_fingerprint.as_deref() {
-        verify_snapshot_fingerprint(
-            &snapshot,
-            &config.moat_dev_shell_name,
-            moat_dev_shell_fingerprint,
-            &watch_files,
-        )?;
-    }
-    let profile_target = generate_cache(&root, &snapshot, &staged, &config.moat_dev_shell_name)?;
+    let snapshot = EvaluationSnapshot::create(
+        &root,
+        &watch_files,
+        &config.moat_dev_shell_name,
+        config.moat_dev_shell_fingerprint.as_deref(),
+        staged.scratch_dir(),
+        &NixSnapshotStore,
+    )?;
+    let profile_target =
+        generate_cache(&root, snapshot.path(), &staged, &config.moat_dev_shell_name)?;
     cache.publish(
         staged,
         config.moat_dev_shell_fingerprint.as_deref(),
@@ -156,214 +155,6 @@ fn parse_config() -> Result<Config, Failure> {
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
     })
-}
-
-fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, Failure> {
-    let output = Command::new("nix")
-        .arg("flake")
-        .arg("archive")
-        .arg("--json")
-        .arg("--no-update-lock-file")
-        .arg(".")
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| spawn_failure("nix", error))?;
-    if !output.status.success() {
-        return Err(Failure::cannot("create", "evaluation snapshot")
-            .command_failure("nix", &output)
-            .hint("ensure flake.lock is present and up to date"));
-    }
-    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| {
-        Failure::invalid("evaluation snapshot path")
-            .cause(Detail::new("nix flake archive returned non-UTF-8 output"))
-    })?;
-    let snapshot = parse_flake_archive_path(stdout)?;
-    validate_snapshot_directory(&snapshot)?;
-    Ok(snapshot)
-}
-
-fn prepare_evaluation_snapshot(
-    root: &Path,
-    watch_files: &WatchFiles,
-    staging: &Path,
-) -> Result<PathBuf, Failure> {
-    let archived = create_evaluation_snapshot(root)?;
-    let archived_metadata = fs::metadata(&archived).map_err(|error| {
-        Failure::cannot("inspect evaluation snapshot", quote(archived.display())).cause(error)
-    })?;
-    if !archived_metadata.permissions().readonly() {
-        watch_files.materialize_into(root, &archived)?;
-        return Ok(archived);
-    }
-
-    let staged = staging.join("snapshot");
-    copy_snapshot_tree(&archived, &staged)?;
-    watch_files.materialize_into(root, &staged)?;
-    import_evaluation_snapshot(root, &staged)
-}
-
-fn validate_snapshot_directory(snapshot: &Path) -> Result<(), Failure> {
-    let metadata = fs::metadata(snapshot).map_err(|error| {
-        Failure::cannot("inspect evaluation snapshot", quote(snapshot.display())).cause(error)
-    })?;
-    if !metadata.is_dir() {
-        return Err(
-            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display())))
-                .cause(Detail::new("is not a directory")),
-        );
-    }
-    Ok(())
-}
-
-fn copy_snapshot_tree(source: &Path, destination: &Path) -> Result<(), Failure> {
-    let metadata = fs::symlink_metadata(source).map_err(|error| {
-        Failure::cannot("inspect evaluation snapshot entry", quote(source.display())).cause(error)
-    })?;
-    let file_type = metadata.file_type();
-    if file_type.is_dir() {
-        fs::create_dir(destination).map_err(|error| {
-            Failure::cannot(
-                "create staged evaluation snapshot directory",
-                quote(destination.display()),
-            )
-            .cause(error)
-        })?;
-        let entries = fs::read_dir(source).map_err(|error| {
-            Failure::cannot(
-                "read evaluation snapshot directory",
-                quote(source.display()),
-            )
-            .cause(error)
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                Failure::cannot(
-                    "read evaluation snapshot directory",
-                    quote(source.display()),
-                )
-                .cause(error)
-            })?;
-            copy_snapshot_tree(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(permissions.mode() | 0o700);
-        fs::set_permissions(destination, permissions).map_err(|error| {
-            Failure::cannot(
-                "make staged evaluation snapshot directory writable",
-                quote(destination.display()),
-            )
-            .cause(error)
-        })?;
-    } else if file_type.is_symlink() {
-        let target = fs::read_link(source).map_err(|error| {
-            Failure::cannot("read evaluation snapshot symlink", quote(source.display()))
-                .cause(error)
-        })?;
-        std::os::unix::fs::symlink(&target, destination).map_err(|error| {
-            Failure::cannot(
-                "copy evaluation snapshot symlink",
-                quote_copy_paths(source, destination),
-            )
-            .cause(error)
-        })?;
-    } else if file_type.is_file() {
-        fs::copy(source, destination).map_err(|error| {
-            Failure::cannot(
-                "copy evaluation snapshot file",
-                quote_copy_paths(source, destination),
-            )
-            .cause(error)
-        })?;
-    } else {
-        return Err(Failure::invalid(format!(
-            "evaluation snapshot entry {}",
-            quote(source.display())
-        ))
-        .cause(Detail::new("has an unsupported file type")));
-    }
-    Ok(())
-}
-
-fn import_evaluation_snapshot(root: &Path, staged: &Path) -> Result<PathBuf, Failure> {
-    let output = Command::new("nix-store")
-        .arg("--add")
-        .arg(staged)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| spawn_failure("nix-store", error))?;
-    if !output.status.success() {
-        return Err(
-            Failure::cannot("import", "evaluation snapshot").command_failure("nix-store", &output)
-        );
-    }
-    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| {
-        Failure::invalid("evaluation snapshot path")
-            .cause(Detail::new("nix-store --add returned non-UTF-8 output"))
-    })?;
-    let path = stdout.trim();
-    if path.is_empty() || path.contains(['\n', '\r']) {
-        return Err(
-            Failure::invalid("evaluation snapshot path").cause(Detail::new(
-                "nix-store --add returned an empty or multiline path",
-            )),
-        );
-    }
-    let snapshot = PathBuf::from(path);
-    validate_snapshot_directory(&snapshot)?;
-    Ok(snapshot)
-}
-
-fn verify_snapshot_fingerprint(
-    snapshot: &Path,
-    moat_dev_shell_name: &str,
-    expected_fingerprint: &str,
-    watch_files: &WatchFiles,
-) -> Result<(), Failure> {
-    let fingerprint = watch_files
-        .fingerprint(snapshot, moat_dev_shell_name)
-        .map_err(|failure| {
-            Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
-                .cause(failure)
-        })?
-        .ok_or_else(|| {
-            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
-                Detail::new(format!(
-                    "moat devshell fingerprint mismatch: expected {}, found none; 'moat-server' was not started",
-                    quote(expected_fingerprint)
-                )),
-            )
-        })?;
-    if fingerprint != expected_fingerprint {
-        return Err(
-            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
-                Detail::new(format!(
-                    "moat devshell fingerprint mismatch: expected {}, found {}; 'moat-server' was not started",
-                    quote(expected_fingerprint),
-                    quote(&fingerprint)
-                )),
-            ),
-        );
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct FlakeArchive {
-    path: String,
-}
-
-fn parse_flake_archive_path(json: &str) -> Result<PathBuf, Failure> {
-    let archive: FlakeArchive = serde_json::from_str(json).map_err(|_| {
-        Failure::invalid("evaluation snapshot path")
-            .cause(Detail::new("nix flake archive returned malformed JSON"))
-    })?;
-    if archive.path.is_empty() {
-        return Err(Failure::invalid("evaluation snapshot path")
-            .cause(Detail::new("nix flake archive returned an empty path")));
-    }
-    Ok(PathBuf::from(archive.path))
 }
 
 fn generate_cache(
@@ -592,12 +383,4 @@ exec moat-server
 
 fn spawn_failure(program: &str, error: io::Error) -> Failure {
     Failure::cannot("run", quote(program)).cause(error)
-}
-
-fn quote_copy_paths(source: &Path, destination: &Path) -> String {
-    format!(
-        "{} to {}",
-        quote(source.display()),
-        quote(destination.display())
-    )
 }
