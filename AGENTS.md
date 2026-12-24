@@ -29,6 +29,8 @@ cargo test --test podman_e2e --locked -- --ignored --nocapture warm_only
 cargo test --test podman_e2e --locked -- --ignored --nocapture end_to_end
 ```
 
+Each ignored check prints phase timing lines to stderr as `nix-moat e2e phase: <slash/path>: <seconds>s`, visible with `--nocapture`, ending with a root total line. Timing is diagnostic only and does not affect the check assertions.
+
 The checks keep three base store volumes between runs: `nix-moat-e2e-test-store-deps` holds the pinned nixpkgs and rust-overlay inputs, Rust toolchain, build tools, and moat image support paths; `nix-moat-e2e-test-store-crates` adds the cargo crate sources; `nix-moat-e2e-test-store-binaries` adds the compiled project binaries. Each volume records its layer key in a Podman volume label, so stale or missing layers and the layers after them rebuild automatically when inputs change. The warm-only check exercises these stale/missing cascades deterministically and restores the valid warm base volumes afterwards. To force a cold rebuild, remove the base volumes:
 
 ```sh

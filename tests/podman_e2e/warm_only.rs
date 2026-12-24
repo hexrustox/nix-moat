@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
-    LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, REUSE_ONLY_ENV, StoreLayersLock,
+    LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, Phase, REUSE_ONLY_ENV, StoreLayersLock,
     TestWorkspace, check_prerequisites, unique_name,
 };
 use crate::layers::{
@@ -33,6 +33,7 @@ enum StaleMode {
 }
 
 pub(crate) fn run() {
+    let _root_phase = Phase::new("warm_only");
     check_prerequisites("rootless Podman warm-only check");
     let reuse_only = env::var_os(REUSE_ONLY_ENV).is_some();
     let mut lock = Some(StoreLayersLock::acquire());
@@ -97,6 +98,7 @@ fn verify_lock_serializes_second_bootstrap(
     workspace: &TestWorkspace,
     lock: &mut Option<StoreLayersLock>,
 ) {
+    let _phase = Phase::new("verify_lock_serializes_second_bootstrap");
     let probe_dir = workspace.root.join("lock-probe");
     fs::create_dir_all(&probe_dir).expect("lock probe directory should be creatable");
     let waiting_path = probe_dir.join("waiting");
@@ -128,52 +130,58 @@ fn verify_lock_serializes_second_bootstrap(
     );
 
     let observe_until = Instant::now() + LOCK_BLOCK_OBSERVATION;
-    loop {
-        assert!(
-            !acquired_path.exists(),
-            "concurrent warm-only process must block on the store-layer lock while the first bootstrap holds it; stdout: {:?}; stderr: {:?}",
-            read_lossy(&child_stdout_path),
-            read_lossy(&child_stderr_path)
-        );
-        if let Some(status) = child
-            .try_wait()
-            .expect("concurrent warm-only process status should be readable")
-        {
-            panic!(
-                "concurrent warm-only process exited before the lock was released; status: {status:?}; stdout: {:?}; stderr: {:?}",
+    {
+        let _observe_phase = Phase::new("observe_lock_blocking");
+        loop {
+            assert!(
+                !acquired_path.exists(),
+                "concurrent warm-only process must block on the store-layer lock while the first bootstrap holds it; stdout: {:?}; stderr: {:?}",
                 read_lossy(&child_stdout_path),
                 read_lossy(&child_stderr_path)
             );
+            if let Some(status) = child
+                .try_wait()
+                .expect("concurrent warm-only process status should be readable")
+            {
+                panic!(
+                    "concurrent warm-only process exited before the lock was released; status: {status:?}; stdout: {:?}; stderr: {:?}",
+                    read_lossy(&child_stdout_path),
+                    read_lossy(&child_stderr_path)
+                );
+            }
+            if Instant::now() >= observe_until {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        if Instant::now() >= observe_until {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
     }
 
-    drop(lock.take());
-    let deadline = Instant::now() + CHILD_COMPLETION_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .expect("concurrent warm-only process status should be readable")
-        {
-            break status;
-        }
+    {
+        let _wait_phase = Phase::new("wait_for_child_completion");
+        drop(lock.take());
+        let deadline = Instant::now() + CHILD_COMPLETION_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .expect("concurrent warm-only process status should be readable")
+            {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for concurrent warm-only process to finish after lock release; stdout: {:?}; stderr: {:?}",
+                read_lossy(&child_stdout_path),
+                read_lossy(&child_stderr_path)
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
         assert!(
-            Instant::now() < deadline,
-            "timed out waiting for concurrent warm-only process to finish after lock release; stdout: {:?}; stderr: {:?}",
+            status.success(),
+            "concurrent warm-only process should succeed after the lock is released; status: {status:?}; stdout: {:?}; stderr: {:?}",
             read_lossy(&child_stdout_path),
             read_lossy(&child_stderr_path)
         );
-        thread::sleep(Duration::from_millis(50));
-    };
-    assert!(
-        status.success(),
-        "concurrent warm-only process should succeed after the lock is released; status: {status:?}; stdout: {:?}; stderr: {:?}",
-        read_lossy(&child_stdout_path),
-        read_lossy(&child_stderr_path)
-    );
+    }
     assert!(
         acquired_path.exists(),
         "concurrent warm-only process should acquire the store-layer lock after it is released"
@@ -188,6 +196,7 @@ fn wait_for_lock_marker(
     child_stderr_path: &Path,
     context: &str,
 ) {
+    let _phase = Phase::new("wait_for_lock_marker");
     let deadline = Instant::now() + LOCK_MARKER_TIMEOUT;
     loop {
         if marker.exists() {
@@ -225,6 +234,7 @@ fn exercise_stale_scenario(
     mode: StaleMode,
     context: &str,
 ) {
+    let _phase = Phase::new(format!("stale_scenario/{}", LAYERS[target_index].name));
     let mut states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| crate::harness::inspect_volume(workspace, spec.volume))
@@ -264,6 +274,7 @@ fn exercise_stale_scenario(
 }
 
 fn verify_failure_cleanup(workspace: &TestWorkspace, fixture: &EvaluatedFixture) {
+    let _phase = Phase::new("verify_failure_cleanup");
     let leaking_workspace = TestWorkspace::new();
     let root = leaking_workspace.root.clone();
     let container = unique_name("nix-moat-e2e-failure-container");

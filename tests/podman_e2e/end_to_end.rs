@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
-    StoreLayersLock, TestWorkspace, check_prerequisites, inspect_volume, unique_name,
+    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, inspect_volume, unique_name,
 };
 use crate::layers::{
     LAYERS, VolumeBaseline, assert_layer_volume_contents, bootstrap_layers_with_validation,
@@ -21,6 +21,7 @@ use crate::lifecycle::{
 };
 
 pub(crate) fn run() {
+    let _root_phase = Phase::new("end_to_end");
     check_prerequisites("rootless Podman end-to-end check");
     // Hold the shared lock while bootstrapping base layers and copying the
     // binaries layer for this run so concurrent ignored runs serialize.

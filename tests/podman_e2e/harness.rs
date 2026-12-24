@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nix_moat::hex_encode;
 use serde_json::Value;
@@ -27,6 +27,43 @@ pub(crate) const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    static PHASE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct Phase {
+    path: String,
+    started: Instant,
+}
+
+impl Phase {
+    pub(crate) fn new(label: impl Into<String>) -> Self {
+        let started = Instant::now();
+        let label = label.into();
+        let path = PHASE_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let path = if stack.is_empty() {
+                label.clone()
+            } else {
+                format!("{}/{}", stack.join("/"), label)
+            };
+            stack.push(label);
+            path
+        });
+        Self { path, started }
+    }
+}
+
+impl Drop for Phase {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        PHASE_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+        eprintln!("nix-moat e2e phase: {}: {elapsed:.3}s", self.path);
+    }
+}
+
 pub(crate) fn unique_name(prefix: &str) -> String {
     let counter = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -36,6 +73,7 @@ pub(crate) fn unique_name(prefix: &str) -> String {
 }
 
 pub(crate) fn check_prerequisites(requirement: &str) {
+    let _phase = Phase::new("check_prerequisites");
     require_command("nix", &["--version"], requirement);
     require_command("nix-store", &["--version"], requirement);
     require_command("git", &["--version"], requirement);
@@ -81,6 +119,7 @@ pub(crate) struct StoreLayersLock {
 
 impl StoreLayersLock {
     pub(crate) fn acquire() -> Self {
+        let _phase = Phase::new("acquire_layers_lock");
         write_marker_from_env(LOCK_WAITING_MARKER_ENV);
         let path = store_layers_lock_path();
         let file = OpenOptions::new()
@@ -159,6 +198,7 @@ pub(crate) struct TestWorkspace {
 impl TestWorkspace {
     pub(crate) fn new() -> Self {
         static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+        let _phase = Phase::new("create_workspace");
         let real_podman = find_executable_on_path("podman").unwrap_or_else(|| {
             panic!("rootless Podman checks require 'podman' on PATH to create the test workspace")
         });
@@ -342,18 +382,23 @@ impl TestWorkspace {
 
 impl Drop for TestWorkspace {
     fn drop(&mut self) {
+        let _cleanup = Phase::new("cleanup");
         for container in self.containers_to_remove.borrow().iter() {
+            let _phase = Phase::new(format!("container/{container}"));
             let _ = run_quiet_podman(&self.real_podman, &["rm", "--force", container]);
         }
         for volume in self.volumes_to_remove.borrow().iter() {
+            let _phase = Phase::new(format!("volume/{volume}"));
             let _ = run_quiet_podman(&self.real_podman, &["volume", "rm", "--force", volume]);
         }
         for image_ref in self.images_to_remove.borrow().iter() {
+            let _phase = Phase::new(format!("image/{image_ref}"));
             let local_ref = format!("localhost/{image_ref}");
             for reference in [image_ref, &local_ref] {
                 let _ = run_quiet_podman(&self.real_podman, &["rmi", "--force", reference]);
             }
         }
+        let _phase = Phase::new("workspace");
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -486,6 +531,7 @@ pub(crate) fn assert_reuse_without_layer_work(workspace: &TestWorkspace, context
 
 #[derive(Clone)]
 pub(crate) struct VolumeInfo {
+    pub(crate) name: String,
     pub(crate) label: Option<String>,
     pub(crate) created_at: String,
     pub(crate) mountpoint: PathBuf,
@@ -536,6 +582,7 @@ pub(crate) fn inspect_volume(workspace: &TestWorkspace, name: &str) -> Option<Vo
             PathBuf::from,
         );
     Some(VolumeInfo {
+        name: name.to_owned(),
         label,
         created_at,
         mountpoint,

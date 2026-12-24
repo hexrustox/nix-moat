@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::harness::{output_text, run_ok};
+use crate::harness::{Phase, output_text, run_ok};
 use crate::layers::LAYERS;
 
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
@@ -24,6 +24,7 @@ pub(crate) struct EvaluatedFixture {
 
 impl EvaluatedFixture {
     pub(crate) fn evaluate(project: &Path) -> Self {
+        let _phase = Phase::new("evaluate_fixture");
         let layers = LAYERS
             .iter()
             .map(|spec| {
@@ -74,6 +75,7 @@ fn evaluate_layer(
     paths_attr: &str,
     target_attr: &str,
 ) -> EvaluatedLayer {
+    let _phase = Phase::new(format!("evaluate_layer/{layer_name}"));
     let key = nix_eval_raw(
         project,
         key_attr,
@@ -107,6 +109,7 @@ fn evaluate_layer(
 }
 
 fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
+    let _phase = Phase::new(format!("nix_eval/{attribute}"));
     let mut command = Command::new("nix");
     command
         .current_dir(project)
@@ -116,6 +119,7 @@ fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
 }
 
 pub(crate) fn nix_eval_json_paths(project: &Path, attribute: &str, context: &str) -> Vec<String> {
+    let _phase = Phase::new(format!("nix_eval/{attribute}"));
     let mut command = Command::new("nix");
     command
         .current_dir(project)
@@ -134,6 +138,7 @@ pub(crate) fn nix_eval_json_paths(project: &Path, attribute: &str, context: &str
 }
 
 pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
+    let _phase = Phase::new("materialize_fixture");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture = repository.join("tests/e2e/fixture/flake.nix");
     fs::copy(&fixture, project.join("flake.nix"))
@@ -186,10 +191,13 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
 
     let mut lock_command = Command::new("nix");
     lock_command.current_dir(project).args(["flake", "lock"]);
-    run_ok(
-        &mut lock_command,
-        "fixture flake.lock should be generated from the local nix-moat input; generating a cold lock requires network access or configured substituters",
-    );
+    {
+        let _lock_phase = Phase::new("flake_lock");
+        run_ok(
+            &mut lock_command,
+            "fixture flake.lock should be generated from the local nix-moat input; generating a cold lock requires network access or configured substituters",
+        );
+    }
     run_git(
         project,
         &["add", "flake.lock"],

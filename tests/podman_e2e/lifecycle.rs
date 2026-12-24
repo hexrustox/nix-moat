@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
-    FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, SERVER_READY_TIMEOUT, TestWorkspace,
+    FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase, SERVER_READY_TIMEOUT, TestWorkspace,
     assert_has_line, assert_nix_store_invocation_count, assert_podman_subcommand_count,
     inspect_volume, log_line_count, output_text, path_text, run_ok, sha256_hex, shell_quote,
 };
@@ -83,6 +83,7 @@ fn assert_lifecycle_work(workspace: &TestWorkspace, context: &str, expected: Lif
 }
 
 fn run_host_entry(workspace: &TestWorkspace, marker: &str, context: &str) -> Output {
+    let _phase = Phase::new(format!("host_entry/{marker}"));
     workspace.reset_tool_logs();
     let script = format!("printf '{marker}\\n'");
     let mut command = nix_develop(
@@ -123,6 +124,7 @@ pub(crate) fn verify_fresh_host_entry(
     run_volume: &str,
     container: &str,
 ) {
+    let _phase = Phase::new("verify_fresh_host_entry");
     let run_volume_before = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
         panic!("per-run store copy volume '{run_volume}' should exist before fresh host entry")
     });
@@ -170,6 +172,7 @@ fn verify_fresh_entry_store_usage(
     store_before: &BTreeMap<String, StoreEntryState>,
     warmed_paths: &[&str],
 ) {
+    let _phase = Phase::new("verify_fresh_entry_store_usage");
     let run_volume_after = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
         panic!("per-run store copy volume '{run_volume}' should exist after fresh host entry")
     });
@@ -279,6 +282,7 @@ pub(crate) fn verify_running_container_reuse(
     container: &str,
     container_id: &str,
 ) {
+    let _phase = Phase::new("verify_running_container_reuse");
     let _ = run_host_entry(
         workspace,
         "reentered-running",
@@ -306,15 +310,19 @@ pub(crate) fn verify_stopped_container_restart(
     container: &str,
     container_id: &str,
 ) {
-    workspace.podman_ok(
-        &["stop", "--time", "2", container],
-        "stopping the moat container should succeed",
-    );
-    let stopped_running = workspace.inspect_container(container, "{{.State.Running}}");
-    assert_eq!(
-        stopped_running, "false",
-        "moat container '{container}' should be stopped before testing restart; expected running: false; actual running: {stopped_running}"
-    );
+    let _phase = Phase::new("verify_stopped_container_restart");
+    {
+        let _stop_phase = Phase::new("stop_container");
+        workspace.podman_ok(
+            &["stop", "--time", "2", container],
+            "stopping the moat container should succeed",
+        );
+        let stopped_running = workspace.inspect_container(container, "{{.State.Running}}");
+        assert_eq!(
+            stopped_running, "false",
+            "moat container '{container}' should be stopped before testing restart; expected running: false; actual running: {stopped_running}"
+        );
+    }
 
     let _ = run_host_entry(
         workspace,
@@ -345,19 +353,23 @@ pub(crate) fn verify_manual_teardown_recreates_container(
     old_container_id: &str,
     run_volume: &str,
 ) -> MoatDevshellCacheSnapshot {
+    let _phase = Phase::new("verify_manual_teardown_recreates_container");
     let moat_dir = workspace.project.join(".nix-moat");
     assert_cache_published(&moat_dir);
     let preserved_cache =
         snapshot_moat_devshell_cache(&workspace.project, "before manual teardown");
 
-    workspace.podman_ok(
-        &["rm", "--force", container],
-        "manual teardown should remove the moat container",
-    );
-    assert!(
-        !workspace.container_exists(container),
-        "manual teardown must remove the moat container; expected missing: '{container}'; actual: container still exists"
-    );
+    {
+        let _remove_phase = Phase::new("remove_container");
+        workspace.podman_ok(
+            &["rm", "--force", container],
+            "manual teardown should remove the moat container",
+        );
+        assert!(
+            !workspace.container_exists(container),
+            "manual teardown must remove the moat container; expected missing: '{container}'; actual: container still exists"
+        );
+    }
     let after_teardown = snapshot_moat_devshell_cache(&workspace.project, "after manual teardown");
     assert_eq!(
         after_teardown, preserved_cache,
@@ -400,6 +412,7 @@ pub(crate) fn verify_fixture_moat_package_and_server(
     expected_invocations: usize,
     preserved_cache: Option<&MoatDevshellCacheSnapshot>,
 ) {
+    let _phase = Phase::new(format!("verify_fixture_moat_package/{capture_name}"));
     let moat_dir = workspace.project.join(".nix-moat");
     let socket = moat_dir.join("server.sock");
     wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
@@ -461,6 +474,7 @@ fn run_moat_in_host_shell(
     capture_name: &str,
     moat_args: &[&str],
 ) -> MoatInvocation {
+    let _phase = Phase::new(format!("moat_in_host_shell/{capture_name}"));
     let capture_dir = workspace.root.join("capture");
     fs::create_dir_all(&capture_dir).expect("capture directory should be creatable");
     let stdout_path = capture_dir.join(format!("{capture_name}.stdout"));
@@ -528,6 +542,7 @@ fn wait_for_fixture_moat_invocations(
     expected_invocations: usize,
     timeout: Duration,
 ) -> (String, FixtureInvocationCounts) {
+    let _phase = Phase::new("wait_for_moat_invocations");
     let deadline = Instant::now() + timeout;
     loop {
         let logs = workspace.container_logs(container);
@@ -549,6 +564,7 @@ fn wait_for_server_ready(
     socket: &Path,
     timeout: Duration,
 ) {
+    let _phase = Phase::new("wait_for_server_ready");
     let deadline = Instant::now() + timeout;
     loop {
         match UnixStream::connect(socket) {
@@ -632,6 +648,7 @@ pub(crate) struct MoatDevshellCacheSnapshot {
 }
 
 fn snapshot_moat_devshell_cache(project: &Path, context: &str) -> MoatDevshellCacheSnapshot {
+    let _phase = Phase::new("snapshot_moat_devshell_cache");
     let moat_dir = project.join(".nix-moat");
     let mut files = Vec::new();
     for artifact in CACHE_ARTIFACTS {

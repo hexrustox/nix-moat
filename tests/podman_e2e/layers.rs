@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
-    LAYER_KEY_LABEL, TestWorkspace, assert_reuse_without_layer_work, assert_success,
+    LAYER_KEY_LABEL, Phase, TestWorkspace, assert_reuse_without_layer_work, assert_success,
     inspect_volume, output_text, path_text, run_ok, run_quiet_podman, sha256_hex, unique_name,
 };
 
@@ -147,6 +147,7 @@ pub(crate) struct VolumeMutationSnapshot {
 pub(crate) fn store_entry_manifest(
     volume: &crate::harness::VolumeInfo,
 ) -> BTreeMap<String, StoreEntryState> {
+    let _phase = Phase::new("store_entry_manifest");
     let store_dir = volume.mountpoint.join("store");
     let mut entries = BTreeMap::new();
     for entry in fs::read_dir(&store_dir).unwrap_or_else(|error| {
@@ -198,6 +199,7 @@ pub(crate) fn store_entry_manifest(
 pub(crate) fn snapshot_volume_for_mutation(
     volume: &crate::harness::VolumeInfo,
 ) -> VolumeMutationSnapshot {
+    let _phase = Phase::new(format!("snapshot_volume/{}", volume.name));
     let store_entries = store_entry_manifest(volume);
     let state_dir = volume.mountpoint.join("var/nix");
     let db_path = state_dir.join("db/db.sqlite");
@@ -206,24 +208,28 @@ pub(crate) fn snapshot_volume_for_mutation(
         "Nix validity database '{}' should exist before snapshotting mutation state",
         db_path.display()
     );
-    let output = Command::new("nix-store")
-        .arg("--dump-db")
-        .env("NIX_STATE_DIR", &state_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "failed to dump Nix validity database '{}' for mutation snapshot: {error}",
+    let output = {
+        let _dump_phase = Phase::new("dump_validity_db");
+        let output = Command::new("nix-store")
+            .arg("--dump-db")
+            .env("NIX_STATE_DIR", &state_dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to dump Nix validity database '{}' for mutation snapshot: {error}",
+                    db_path.display()
+                )
+            });
+        assert_success(
+            &output,
+            &format!(
+                "failed to dump Nix validity database '{}' for mutation snapshot",
                 db_path.display()
-            )
-        });
-    assert_success(
-        &output,
-        &format!(
-            "failed to dump Nix validity database '{}' for mutation snapshot",
-            db_path.display()
-        ),
-    );
+            ),
+        );
+        output
+    };
     VolumeMutationSnapshot {
         store_entries,
         validity_db_dump_sha256: sha256_hex(&output.stdout),
@@ -263,6 +269,7 @@ fn assert_store_paths_in_volume(
     paths: &[&str],
     context: &str,
 ) {
+    let _phase = Phase::new(format!("store_path_checks/{volume_name}"));
     for store_path in paths {
         let relative = store_path.strip_prefix("/nix/").unwrap_or_else(|| {
             panic!("{context}; expected store path under /nix; actual: {store_path:?}")
@@ -283,6 +290,7 @@ fn verify_volume_store_paths(
     paths: &[&str],
     context: &str,
 ) {
+    let _phase = Phase::new(format!("store_verify/{volume}"));
     let volume_mount = format!("{volume}:/nix");
     let mut args: Vec<OsString> = vec![
         "run".into(),
@@ -318,6 +326,7 @@ pub(crate) fn assert_volume_store_contents(
     paths: &[&str],
     context: &str,
 ) -> crate::harness::VolumeInfo {
+    let _phase = Phase::new(format!("check_volume/{volume_name}"));
     let volume = inspect_volume(workspace, volume_name)
         .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
     assert_store_paths_in_volume(&volume, volume_name, paths, context);
@@ -339,6 +348,7 @@ pub(crate) fn assert_layer_volume_contents(
     context: &str,
 ) -> crate::harness::VolumeInfo {
     let spec = &LAYERS[layer_index];
+    let _phase = Phase::new(format!("check_layer/{}", spec.name));
     let expected_key = fixture.layer(layer_index).key.as_str();
     let existing = inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
         panic!(
@@ -364,6 +374,7 @@ pub(crate) fn bootstrap_layers_with_validation(
     fixture: &EvaluatedFixture,
     context: &str,
 ) -> Vec<crate::harness::VolumeInfo> {
+    let _phase = Phase::new("bootstrap_layers");
     let states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| inspect_volume(workspace, spec.volume))
@@ -378,6 +389,7 @@ pub(crate) fn reuse_layers_without_work(
     fixture: &EvaluatedFixture,
     context: &str,
 ) -> Vec<crate::harness::VolumeInfo> {
+    let _phase = Phase::new("reuse_layers");
     let states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| inspect_volume(workspace, spec.volume))
@@ -573,6 +585,7 @@ fn bootstrap_layer(
     source_outcome: Option<BootstrapOutcome>,
 ) -> BootstrapOutcome {
     let spec = &LAYERS[layer_index];
+    let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
     let state = inspect_volume(workspace, spec.volume);
     let label_matches = state.as_ref().and_then(|volume| volume.label.as_deref())
         == Some(fixture.layer(layer_index).key.as_str());
@@ -620,38 +633,46 @@ pub(crate) fn ensure_pinned_image_in_workspace(
 }
 
 fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> String {
+    let _phase = Phase::new("ensure_pinned_image");
     if podman_image_loaded(workspace, &fixture.image_ref) {
         return loaded_image_reference(workspace, &fixture.image_ref);
     }
 
-    let mut build = Command::new("nix");
-    build.current_dir(&workspace.project).args([
-        "build",
-        "--no-link",
-        "--print-out-paths",
-        "--no-write-lock-file",
-        IMAGE_PACKAGE_ATTR,
-    ]);
-    let output = run_ok(
-        &mut build,
-        "pinned fixture moat image should build; a cold build requires network access or configured substituters",
-    );
-    let image_path = output_text(&output.stdout).trim().to_owned();
-    assert!(
-        !image_path.is_empty() && PathBuf::from(&image_path).is_file(),
-        "built pinned fixture moat image should be a file; actual: {image_path:?}"
-    );
+    let image_path = {
+        let _build_phase = Phase::new("build_image");
+        let mut build = Command::new("nix");
+        build.current_dir(&workspace.project).args([
+            "build",
+            "--no-link",
+            "--print-out-paths",
+            "--no-write-lock-file",
+            IMAGE_PACKAGE_ATTR,
+        ]);
+        let output = run_ok(
+            &mut build,
+            "pinned fixture moat image should build; a cold build requires network access or configured substituters",
+        );
+        let image_path = output_text(&output.stdout).trim().to_owned();
+        assert!(
+            !image_path.is_empty() && PathBuf::from(&image_path).is_file(),
+            "built pinned fixture moat image should be a file; actual: {image_path:?}"
+        );
+        image_path
+    };
 
     workspace.track_image_for_cleanup(&fixture.image_ref);
-    workspace.podman_ok(
-        &["load", "-i", &image_path],
-        "pinned fixture moat image should load into Podman",
-    );
-    assert!(
-        podman_image_loaded(workspace, &fixture.image_ref),
-        "pinned fixture moat image {:?} should be loaded after `podman load -i {image_path}`",
-        fixture.image_ref
-    );
+    {
+        let _load_phase = Phase::new("load_image");
+        workspace.podman_ok(
+            &["load", "-i", &image_path],
+            "pinned fixture moat image should load into Podman",
+        );
+        assert!(
+            podman_image_loaded(workspace, &fixture.image_ref),
+            "pinned fixture moat image {:?} should be loaded after `podman load -i {image_path}`",
+            fixture.image_ref
+        );
+    }
     loaded_image_reference(workspace, &fixture.image_ref)
 }
 
@@ -681,6 +702,7 @@ fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> Str
 }
 
 fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &LayerSpec) {
+    let _phase = Phase::new(format!("warm_layer/{}", spec.name));
     let container = unique_name(&format!("nix-moat-e2e-warm-{}", spec.name));
     workspace.track_temp_container(&container);
 
@@ -739,6 +761,7 @@ fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &L
 }
 
 pub(crate) fn copy_volume(workspace: &TestWorkspace, source: &str, destination: &str) {
+    let _phase = Phase::new(format!("copy_volume/{source}->{destination}"));
     let mut export = workspace
         .podman_command(&["volume", "export", source])
         .stdin(Stdio::null())
@@ -824,6 +847,7 @@ pub(crate) fn prepare_private_store_copy(
     fixture: &EvaluatedFixture,
     run_volume: &str,
 ) {
+    let _phase = Phase::new("prepare_private_store_copy");
     assert!(
         !workspace.volume_exists(run_volume),
         "per-run store copy volume '{run_volume}' should not already exist before copying"
