@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::devshell_name::{MOAT_DEVSHELL_NAME_FIELD, validate_devshell_name};
+use crate::devshell_name::validate_devshell_name;
 use crate::failure::{Detail, Failure};
 
 /// Environment variable carrying the moat launcher configuration.
@@ -63,7 +63,7 @@ impl LauncherConfig {
                 ));
             }
         }
-        validate_devshell_name(MOAT_DEVSHELL_NAME_FIELD, &moat_dev_shell_name)?;
+        validate_devshell_name(&moat_dev_shell_name)?;
         Ok(Self {
             watch_files_fingerprint,
             watch_files,

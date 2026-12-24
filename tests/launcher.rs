@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::{expected_watch_files_fingerprint, launcher_config_json_with_name};
+use common::{expected_watch_files_fingerprint, launcher_config_json_with_devshell_name};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
@@ -198,7 +198,7 @@ impl Workspace {
         let mut command = self.base_command();
         command.env(
             "NIX_MOAT_LAUNCHER_CONFIG",
-            launcher_config_json_with_name(moat_dev_shell_name, fingerprint, watch_files),
+            launcher_config_json_with_devshell_name(moat_dev_shell_name, fingerprint, watch_files),
         );
         command
     }

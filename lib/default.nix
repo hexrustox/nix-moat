@@ -9,14 +9,17 @@ let
     build-users-group =
   '';
 
+  quoteMessageValue =
+    value: if builtins.length (builtins.split "'" value) > 1 then "\"${value}\"" else "'${value}'";
+
   validateMoatDevShellName =
     name:
     if builtins.isString name && builtins.match moatDevShellNamePattern name != null then
       name
     else if builtins.isString name then
-      throw "mkMoat: invalid moatDevShellName ${builtins.toJSON name}: must match ${moatDevShellNamePattern}"
+      throw "mkMoat: invalid moatDevShellName ${quoteMessageValue name}: must match ${quoteMessageValue moatDevShellNamePattern}"
     else
-      throw "mkMoat: moatDevShellName must be a string matching ${moatDevShellNamePattern}";
+      throw "mkMoat: invalid moatDevShellName: must be a string matching ${quoteMessageValue moatDevShellNamePattern}";
 
   mkPackages =
     pkgs:

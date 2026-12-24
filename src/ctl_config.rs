@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::devshell_name::{MOAT_DEVSHELL_NAME_FIELD, validate_devshell_name};
+use crate::devshell_name::validate_devshell_name;
 use crate::failure::{Detail, Failure};
 
 /// Environment variable carrying the host lifecycle-manager configuration.
@@ -58,7 +58,7 @@ impl CtlConfig {
         ensure_non_empty("imagePath", &image_path)?;
         ensure_non_empty("imageDrv", &image_drv)?;
         ensure_non_empty_entries("watchFiles", &watch_files)?;
-        validate_devshell_name(MOAT_DEVSHELL_NAME_FIELD, &moat_dev_shell_name)?;
+        validate_devshell_name(&moat_dev_shell_name)?;
         ensure_non_empty_entries("podmanCreateOptions", &podman_create_options)?;
         Ok(Self {
             image_ref,

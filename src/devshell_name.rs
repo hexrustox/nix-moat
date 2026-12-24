@@ -2,15 +2,10 @@
 
 use crate::failure::Detail;
 
-/// Configuration field carrying the moat devshell output name.
-pub const MOAT_DEVSHELL_NAME_FIELD: &str = "moatDevShellName";
-
-/// Default flake output name for the moat devshell.
-pub const DEFAULT_MOAT_DEVSHELL_NAME: &str = "moat";
+const MOAT_DEVSHELL_NAME_PATTERN: &str = "[A-Za-z_][A-Za-z0-9_'-]*";
 
 /// Returns whether `name` is a valid single Nix output identifier.
-#[must_use]
-pub fn is_valid_devshell_name(name: &str) -> bool {
+fn is_valid_devshell_name(name: &str) -> bool {
     let mut characters = name.chars();
     let Some(first) = characters.next() else {
         return false;
@@ -22,18 +17,18 @@ pub fn is_valid_devshell_name(name: &str) -> bool {
         .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '\'' | '-'))
 }
 
-/// Validates a moat devshell output name for the named configuration field.
+/// Validates a configured moat devshell output name.
 ///
 /// # Errors
 ///
-/// Returns a detail naming `field` when `value` does not match
+/// Returns a detail naming `moatDevShellName` when `value` does not match
 /// `[A-Za-z_][A-Za-z0-9_'-]*`.
-pub fn validate_devshell_name(field: &str, value: &str) -> Result<(), Detail> {
+pub fn validate_devshell_name(value: &str) -> Result<(), Detail> {
     if is_valid_devshell_name(value) {
         Ok(())
     } else {
         Err(Detail::new(format!(
-            "{field} must match [A-Za-z_][A-Za-z0-9_'-]*"
+            "moatDevShellName must match {MOAT_DEVSHELL_NAME_PATTERN}"
         )))
     }
 }
@@ -87,8 +82,8 @@ mod tests {
 
     #[test]
     fn validation_detail_names_the_configuration_field() {
-        let detail = validate_devshell_name("moatDevShellName", "moat.shell")
-            .expect_err("dotted name must be rejected");
+        let detail =
+            validate_devshell_name("moat.shell").expect_err("dotted name must be rejected");
 
         assert_eq!(
             detail.to_string(),

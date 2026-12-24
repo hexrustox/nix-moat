@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::{expected_watch_files_fingerprint, launcher_config_json_with_name, sha256_hex};
+use common::{
+    expected_watch_files_fingerprint, launcher_config_json_with_devshell_name, sha256_hex,
+};
 
 const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 const IMAGE_REF: &str = "nix-moat:test-image";
@@ -28,7 +30,7 @@ const EMPTY_OPTIONS_FINGERPRINT: &str =
     "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119";
 
 fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&str]) -> String {
-    launcher_config_json_with_name("moat", fingerprint, watch_files)
+    launcher_config_json_with_devshell_name("moat", fingerprint, watch_files)
 }
 
 struct Workspace {
@@ -787,7 +789,7 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
         &output,
         "fresh entry with a custom moat devshell name should succeed",
     );
-    let expected_config = launcher_config_json_with_name("my-moat", None, &[]);
+    let expected_config = launcher_config_json_with_devshell_name("my-moat", None, &[]);
     let create = workspace
         .podman_calls()
         .into_iter()

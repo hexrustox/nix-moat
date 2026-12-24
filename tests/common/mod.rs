@@ -30,7 +30,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-pub(crate) fn launcher_config_json_with_name(
+pub(crate) fn launcher_config_json_with_devshell_name(
     moat_dev_shell_name: &str,
     fingerprint: Option<&str>,
     watch_files: &[&str],
