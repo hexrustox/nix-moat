@@ -1,0 +1,721 @@
+//! Container lifecycle, host devshell re-entry, moat client forwarding, and
+//! moat devshell cache observations for the end-to-end check.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::fixture::EvaluatedFixture;
+use crate::harness::{
+    FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, SERVER_READY_TIMEOUT, TestWorkspace,
+    assert_has_line, assert_nix_store_invocation_count, assert_podman_subcommand_count,
+    inspect_volume, log_line_count, output_text, path_text, run_ok, sha256_hex, shell_quote,
+};
+use crate::layers::{
+    StoreEntryState, all_layer_store_paths, assert_volume_store_contents, podman_image_exists,
+    store_entry_manifest, store_entry_package_name, store_path_basename,
+};
+
+const CACHE_ARTIFACTS: [&str; 4] = ["metadata", "env.sh", "closure-paths", "profile.export"];
+const CACHE_PROFILE_LINK: &str = "profile";
+
+#[derive(Debug, Clone, Copy)]
+struct LifecycleWork {
+    image_realizations: usize,
+    image_loads: usize,
+    container_creates: usize,
+    container_starts: usize,
+}
+
+impl LifecycleWork {
+    const NONE: Self = Self {
+        image_realizations: 0,
+        image_loads: 0,
+        container_creates: 0,
+        container_starts: 0,
+    };
+
+    const CREATE_FROM_IMAGE: Self = Self {
+        image_realizations: 1,
+        image_loads: 1,
+        container_creates: 1,
+        container_starts: 1,
+    };
+
+    const START_EXISTING: Self = Self {
+        image_realizations: 0,
+        image_loads: 0,
+        container_creates: 0,
+        container_starts: 1,
+    };
+}
+
+fn assert_lifecycle_work(workspace: &TestWorkspace, context: &str, expected: LifecycleWork) {
+    assert_nix_store_invocation_count(
+        workspace,
+        expected.image_realizations,
+        &format!("{context}; pinned moat image realization count"),
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        expected.image_loads,
+        &format!("{context}; pinned moat image load count"),
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        expected.container_creates,
+        &format!("{context}; container creation count"),
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        expected.container_starts,
+        &format!("{context}; container start count"),
+    );
+}
+
+fn run_host_entry(workspace: &TestWorkspace, marker: &str, context: &str) -> Output {
+    workspace.reset_tool_logs();
+    let script = format!("printf '{marker}\\n'");
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", &script],
+    );
+    let output = run_ok(&mut command, context);
+    assert_has_line(
+        &output_text(&output.stdout),
+        marker,
+        &format!("{context}; fixture host devshell command should run"),
+    );
+    output
+}
+
+fn nix_develop(
+    workspace: &TestWorkspace,
+    project: &Path,
+    shell: &str,
+    command_args: &[&str],
+) -> Command {
+    let mut command = Command::new("nix");
+    command
+        .current_dir(project)
+        .arg("develop")
+        .arg(format!(".#{shell}"))
+        .arg("--command")
+        .args(command_args);
+    workspace.with_tool_wrappers(&mut command);
+    command
+}
+
+pub(crate) fn verify_fresh_host_entry(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    run_volume: &str,
+    container: &str,
+) {
+    let run_volume_before = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
+        panic!("per-run store copy volume '{run_volume}' should exist before fresh host entry")
+    });
+    let store_before = store_entry_manifest(&run_volume_before);
+    let warmed_paths = all_layer_store_paths(fixture);
+
+    let _ = run_host_entry(
+        workspace,
+        "host-entry",
+        "fresh fixture host devshell entry should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "fresh host devshell entry",
+        LifecycleWork::CREATE_FROM_IMAGE,
+    );
+    let podman_log = workspace.podman_log();
+    let expected_volume_option = format!("--volume {run_volume}:/nix");
+    assert!(
+        podman_log
+            .lines()
+            .any(|line| line.starts_with("create ") && line.contains(&expected_volume_option)),
+        "fresh host devshell entry should pass the private store mount through Podman creation options; expected create invocation containing {expected_volume_option:?}; podman log: {podman_log:?}"
+    );
+
+    assert!(
+        workspace.container_exists(container),
+        "fresh host devshell entry must create moat container '{container}'"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.State.Running}}"),
+        "true",
+        "fresh host devshell entry must start moat container '{container}'"
+    );
+    assert_container_spec(workspace, fixture, container, run_volume);
+    let socket = workspace.project.join(".nix-moat/server.sock");
+    wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
+    verify_fresh_entry_store_usage(workspace, fixture, run_volume, &store_before, &warmed_paths);
+}
+
+fn verify_fresh_entry_store_usage(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    run_volume: &str,
+    store_before: &BTreeMap<String, StoreEntryState>,
+    warmed_paths: &[&str],
+) {
+    let run_volume_after = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
+        panic!("per-run store copy volume '{run_volume}' should exist after fresh host entry")
+    });
+    let store_after = store_entry_manifest(&run_volume_after);
+    for store_path in warmed_paths {
+        let basename = store_path_basename(store_path);
+        let before = store_before.get(basename).unwrap_or_else(|| {
+            panic!(
+                "pre-populated per-run store should contain warmed layer path '{store_path}' before fresh host entry"
+            )
+        });
+        let after = store_after.get(basename).unwrap_or_else(|| {
+            panic!(
+                "fresh host entry should keep warmed layer path '{store_path}' in the per-run store"
+            )
+        });
+        assert_eq!(
+            after, before,
+            "fresh host entry must not rewrite, rebuild, or replace pre-populated warmed layer store path '{store_path}'"
+        );
+    }
+
+    let fixture_package_paths = &fixture.fixture_moat_package_paths;
+    for store_path in fixture_package_paths {
+        let basename = store_path_basename(store_path);
+        assert!(
+            !store_before.contains_key(basename),
+            "fixture moat package '{store_path}' should be built by fresh host entry, not pre-populated in the binaries layer copy"
+        );
+        assert!(
+            store_after.contains_key(basename),
+            "fresh host entry should build fixture moat package '{store_path}' into the per-run store"
+        );
+    }
+
+    let warmed_package_names: BTreeSet<&str> = warmed_paths
+        .iter()
+        .filter_map(|path| store_entry_package_name(store_path_basename(path)))
+        .filter(|name| *name != "source")
+        .collect();
+    let added_entries: Vec<&str> = store_after
+        .keys()
+        .filter(|name| !store_before.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    for entry_name in &added_entries {
+        if let Some(package_name) = store_entry_package_name(entry_name)
+            && warmed_package_names.contains(package_name)
+        {
+            panic!(
+                "fresh host entry must only build fixture moat packages, not new warmed dependency or project binary store entries; unexpected added entry '{entry_name}' for warmed package '{package_name}'; added entries: {added_entries:?}"
+            );
+        }
+    }
+
+    let mut all_paths = warmed_paths.to_vec();
+    all_paths.extend(fixture_package_paths.iter().map(String::as_str));
+    let _ = assert_volume_store_contents(
+        workspace,
+        fixture,
+        run_volume,
+        &all_paths,
+        "fresh host entry should use the pre-populated store and preserve warmed dependencies and project binaries while building fixture moat packages",
+    );
+}
+
+fn assert_container_spec(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    container: &str,
+    run_volume: &str,
+) {
+    let image_name = workspace.inspect_container(container, "{{.ImageName}}");
+    assert!(
+        image_name.ends_with(&fixture.image_ref),
+        "container '{container}' must use the fixture's pinned nix-moat image; expected ImageName ending with {:?}; actual: {image_name:?}",
+        fixture.image_ref
+    );
+    assert!(
+        podman_image_exists(workspace, &image_name),
+        "pinned moat image '{image_name}' must be loaded into Podman"
+    );
+
+    let mounts = workspace.inspect_container(
+        container,
+        "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}};{{end}}",
+    );
+    let nix_mount = mounts
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .find(|entry| {
+            let fields: Vec<&str> = entry.split('|').collect();
+            fields.len() == 5
+                && fields[0] == "volume"
+                && fields[1] == run_volume
+                && fields[3] == "/nix"
+                && fields[4] == "true"
+        });
+    assert!(
+        nix_mount.is_some(),
+        "container '{container}' must mount the private per-run store volume '{run_volume}' at /nix read-write through configured Podman creation options; actual mounts: {mounts:?}"
+    );
+}
+
+pub(crate) fn verify_running_container_reuse(
+    workspace: &TestWorkspace,
+    container: &str,
+    container_id: &str,
+) {
+    let _ = run_host_entry(
+        workspace,
+        "reentered-running",
+        "re-entering the fixture host devshell with a running moat container should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "re-entering host devshell with a running moat container",
+        LifecycleWork::NONE,
+    );
+    let actual_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_eq!(
+        actual_container_id, container_id,
+        "re-entering host devshell with a running moat container must reuse the same container; expected container id: {container_id}; actual container id: {actual_container_id}"
+    );
+    let actual_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        actual_running, "true",
+        "reused moat container '{container}' must remain running; expected running: true; actual running: {actual_running}"
+    );
+}
+
+pub(crate) fn verify_stopped_container_restart(
+    workspace: &TestWorkspace,
+    container: &str,
+    container_id: &str,
+) {
+    workspace.podman_ok(
+        &["stop", "--time", "2", container],
+        "stopping the moat container should succeed",
+    );
+    let stopped_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        stopped_running, "false",
+        "moat container '{container}' should be stopped before testing restart; expected running: false; actual running: {stopped_running}"
+    );
+
+    let _ = run_host_entry(
+        workspace,
+        "reentered-stopped",
+        "re-entering the fixture host devshell with a stopped moat container should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "re-entering host devshell with a stopped moat container",
+        LifecycleWork::START_EXISTING,
+    );
+    let actual_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_eq!(
+        actual_container_id, container_id,
+        "re-entering host devshell with a stopped moat container must start the same container; expected container id: {container_id}; actual container id: {actual_container_id}"
+    );
+    let actual_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        actual_running, "true",
+        "restarted moat container '{container}' must be running; expected running: true; actual running: {actual_running}"
+    );
+}
+
+pub(crate) fn verify_manual_teardown_recreates_container(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    container: &str,
+    old_container_id: &str,
+    run_volume: &str,
+) -> MoatDevshellCacheSnapshot {
+    let moat_dir = workspace.project.join(".nix-moat");
+    assert_cache_published(&moat_dir);
+    let preserved_cache =
+        snapshot_moat_devshell_cache(&workspace.project, "before manual teardown");
+
+    workspace.podman_ok(
+        &["rm", "--force", container],
+        "manual teardown should remove the moat container",
+    );
+    assert!(
+        !workspace.container_exists(container),
+        "manual teardown must remove the moat container; expected missing: '{container}'; actual: container still exists"
+    );
+    let after_teardown = snapshot_moat_devshell_cache(&workspace.project, "after manual teardown");
+    assert_eq!(
+        after_teardown, preserved_cache,
+        "manual teardown must leave the moat devshell cache intact; expected preserved cache: {preserved_cache:?}; actual cache: {after_teardown:?}"
+    );
+
+    let _ = run_host_entry(
+        workspace,
+        "reentered-teardown",
+        "re-entering the fixture host devshell after manual teardown should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "re-entering host devshell after manual teardown",
+        LifecycleWork::CREATE_FROM_IMAGE,
+    );
+    assert!(
+        workspace.container_exists(container),
+        "re-entering host devshell after manual teardown must create a new moat container '{container}'"
+    );
+    let new_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_ne!(
+        new_container_id, old_container_id,
+        "manual teardown and host devshell re-entry must create a moat container with a different container ID; old container id: {old_container_id}; new container id: {new_container_id}"
+    );
+    let actual_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        actual_running, "true",
+        "new moat container '{container}' must be running after manual teardown and host devshell re-entry; expected running: true; actual running: {actual_running}"
+    );
+    assert_container_spec(workspace, fixture, container, run_volume);
+
+    preserved_cache
+}
+
+pub(crate) fn verify_fixture_moat_package_and_server(
+    workspace: &TestWorkspace,
+    container: &str,
+    capture_name: &str,
+    expected_invocations: usize,
+    preserved_cache: Option<&MoatDevshellCacheSnapshot>,
+) {
+    let moat_dir = workspace.project.join(".nix-moat");
+    let socket = moat_dir.join("server.sock");
+    wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
+    assert_cache_published(&moat_dir);
+    if let Some(preserved_cache) = preserved_cache {
+        assert_moat_devshell_cache_restored(
+            &workspace.project,
+            preserved_cache,
+            "manual teardown and host devshell re-entry must restore the preserved moat devshell cache rather than regenerate it",
+        );
+    }
+
+    let invocation = run_moat_in_host_shell(
+        workspace,
+        &workspace.project,
+        capture_name,
+        &[FIXTURE_MOAT_TOOL],
+    );
+    assert_eq!(
+        invocation.status,
+        0,
+        "moat client must exit 0 after forwarding the fixture moat package; actual status: {}; stdout: {:?}; stderr: {:?}",
+        invocation.status,
+        output_text(&invocation.stdout),
+        output_text(&invocation.stderr)
+    );
+    let (logs, counts) = wait_for_fixture_moat_invocations(
+        workspace,
+        container,
+        expected_invocations,
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        counts.commands, expected_invocations,
+        "moat server must log {expected_invocations} forwarded fixture moat package commands; actual command count: {}; container logs: {logs:?}",
+        counts.commands
+    );
+    assert_eq!(
+        counts.outputs, expected_invocations,
+        "fixture moat package output must appear once per forwarded command in the container logs; actual output count: {}; container logs: {logs:?}",
+        counts.outputs
+    );
+    assert_eq!(
+        counts.exits, expected_invocations,
+        "fixture moat package must exit successfully once per forwarded command in the container logs; actual successful child exit count: {}; container logs: {logs:?}",
+        counts.exits
+    );
+}
+
+struct MoatInvocation {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: i32,
+}
+
+fn run_moat_in_host_shell(
+    workspace: &TestWorkspace,
+    project: &Path,
+    capture_name: &str,
+    moat_args: &[&str],
+) -> MoatInvocation {
+    let capture_dir = workspace.root.join("capture");
+    fs::create_dir_all(&capture_dir).expect("capture directory should be creatable");
+    let stdout_path = capture_dir.join(format!("{capture_name}.stdout"));
+    let stderr_path = capture_dir.join(format!("{capture_name}.stderr"));
+    let status_path = capture_dir.join(format!("{capture_name}.status"));
+
+    let quoted_args = moat_args
+        .iter()
+        .map(|argument| shell_quote(argument))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "moat {quoted_args} >{stdout} 2>{stderr}\nstatus=$?\nprintf '%s' \"$status\" >{status}\n",
+        stdout = shell_quote(path_text(&stdout_path)),
+        stderr = shell_quote(path_text(&stderr_path)),
+        status = shell_quote(path_text(&status_path)),
+    );
+    let mut command = nix_develop(workspace, project, HOST_SHELL, &["sh", "-c", &script]);
+    let context = format!("host devshell moat invocation '{capture_name}' should succeed");
+    run_ok(&mut command, &context);
+
+    let status_text = fs::read_to_string(&status_path)
+        .unwrap_or_else(|error| panic!("failed to read moat status {status_path:?}: {error}"));
+    let status = status_text.trim().parse::<i32>().unwrap_or_else(|error| {
+        panic!(
+            "failed to parse moat exit status from {status_path:?}: {error}; actual: {status_text:?}"
+        )
+    });
+    let stdout = fs::read(&stdout_path)
+        .unwrap_or_else(|error| panic!("failed to read moat stdout {stdout_path:?}: {error}"));
+    let stderr = fs::read(&stderr_path)
+        .unwrap_or_else(|error| panic!("failed to read moat stderr {stderr_path:?}: {error}"));
+    MoatInvocation {
+        stdout,
+        stderr,
+        status,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FixtureInvocationCounts {
+    commands: usize,
+    outputs: usize,
+    exits: usize,
+}
+
+impl FixtureInvocationCounts {
+    fn from_logs(logs: &str) -> Self {
+        let command_line = format!("command: {FIXTURE_MOAT_TOOL}");
+        Self {
+            commands: log_line_count(logs, &command_line),
+            outputs: log_line_count(logs, FIXTURE_MOAT_OUTPUT),
+            exits: log_line_count(logs, "child exited: exit status: 0"),
+        }
+    }
+
+    fn at_least(self, expected: usize) -> bool {
+        self.commands >= expected && self.outputs >= expected && self.exits >= expected
+    }
+}
+
+fn wait_for_fixture_moat_invocations(
+    workspace: &TestWorkspace,
+    container: &str,
+    expected_invocations: usize,
+    timeout: Duration,
+) -> (String, FixtureInvocationCounts) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let logs = workspace.container_logs(container);
+        let counts = FixtureInvocationCounts::from_logs(&logs);
+        if counts.at_least(expected_invocations) {
+            return (logs, counts);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {expected_invocations} fixture moat package invocations in container '{container}'; expected at least {expected_invocations} occurrences of {FIXTURE_MOAT_TOOL:?}, {FIXTURE_MOAT_OUTPUT:?}, and \"child exited: exit status: 0\"; actual counts: {counts:?}; actual logs: {logs:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_server_ready(
+    workspace: &TestWorkspace,
+    container: &str,
+    socket: &Path,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => {
+                drop(stream);
+                return;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) => {}
+            Err(error) => panic!("failed to probe moat server socket {socket:?}: {error}"),
+        }
+
+        let running = workspace.inspect_container(container, "{{.State.Running}}");
+        if running != "true" {
+            let logs = workspace.container_logs(container);
+            panic!(
+                "moat container '{container}' stopped before server became ready at '{}'; state running={running}; logs: {logs:?}",
+                socket.display()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for moat server at '{}' in container '{container}'; container logs: {:?}",
+            socket.display(),
+            workspace.container_logs(container)
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn assert_cache_published(moat_dir: &Path) {
+    for artifact in CACHE_ARTIFACTS {
+        let path = moat_dir.join(artifact);
+        assert!(
+            path.is_file(),
+            "moat devshell cache artifact '{}' should be published",
+            path.display()
+        );
+    }
+    let profile_path = moat_dir.join(CACHE_PROFILE_LINK);
+    let profile_metadata = fs::symlink_metadata(&profile_path).unwrap_or_else(|error| {
+        panic!(
+            "moat devshell cache profile link '{}' should be published: {error}",
+            profile_path.display()
+        )
+    });
+    assert!(
+        profile_metadata.file_type().is_symlink(),
+        "moat devshell cache profile '{}' should be a symlink",
+        profile_path.display()
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreservedCacheFile {
+    path: PathBuf,
+    len: u64,
+    mode: u32,
+    device: u64,
+    inode: u64,
+    modified: SystemTime,
+    sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreservedCacheLink {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    modified: SystemTime,
+    target: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MoatDevshellCacheSnapshot {
+    files: Vec<PreservedCacheFile>,
+    profile: PreservedCacheLink,
+}
+
+fn snapshot_moat_devshell_cache(project: &Path, context: &str) -> MoatDevshellCacheSnapshot {
+    let moat_dir = project.join(".nix-moat");
+    let mut files = Vec::new();
+    for artifact in CACHE_ARTIFACTS {
+        let path = moat_dir.join(artifact);
+        let metadata = fs::symlink_metadata(&path).unwrap_or_else(|error| {
+            panic!(
+                "{context}; expected moat devshell cache artifact '{}' to exist: {error}",
+                path.display()
+            )
+        });
+        assert!(
+            metadata.file_type().is_file(),
+            "{context}; expected moat devshell cache artifact '{}' to be a regular file; actual file type: {:?}",
+            path.display(),
+            metadata.file_type()
+        );
+        let contents = fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "{context}; failed to read moat devshell cache artifact '{}': {error}",
+                path.display()
+            )
+        });
+        let modified = metadata.modified().unwrap_or_else(|error| {
+            panic!(
+                "{context}; failed to read modification time of cache artifact '{}': {error}",
+                path.display()
+            )
+        });
+        files.push(PreservedCacheFile {
+            path,
+            len: metadata.len(),
+            mode: metadata.permissions().mode() & 0o777,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified,
+            sha256: sha256_hex(&contents),
+        });
+    }
+
+    let profile_path = moat_dir.join(CACHE_PROFILE_LINK);
+    let profile_metadata = fs::symlink_metadata(&profile_path).unwrap_or_else(|error| {
+        panic!(
+            "{context}; expected moat devshell cache profile link '{}' to exist: {error}",
+            profile_path.display()
+        )
+    });
+    assert!(
+        profile_metadata.file_type().is_symlink(),
+        "{context}; expected moat devshell cache profile '{}' to be a symlink; actual file type: {:?}",
+        profile_path.display(),
+        profile_metadata.file_type()
+    );
+    let profile_modified = profile_metadata.modified().unwrap_or_else(|error| {
+        panic!(
+            "{context}; failed to read modification time of cache profile link '{}': {error}",
+            profile_path.display()
+        )
+    });
+    let profile_target = fs::read_link(&profile_path).unwrap_or_else(|error| {
+        panic!(
+            "{context}; failed to read moat devshell cache profile link '{}': {error}",
+            profile_path.display()
+        )
+    });
+    MoatDevshellCacheSnapshot {
+        files,
+        profile: PreservedCacheLink {
+            path: profile_path,
+            device: profile_metadata.dev(),
+            inode: profile_metadata.ino(),
+            modified: profile_modified,
+            target: profile_target,
+        },
+    }
+}
+
+fn assert_moat_devshell_cache_restored(
+    project: &Path,
+    preserved: &MoatDevshellCacheSnapshot,
+    context: &str,
+) {
+    let restored = snapshot_moat_devshell_cache(project, context);
+    assert_eq!(
+        restored, *preserved,
+        "{context}; expected the preserved moat devshell cache files and profile link to remain untouched rather than be regenerated"
+    );
+}
