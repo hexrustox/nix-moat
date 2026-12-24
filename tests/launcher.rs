@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::{expected_watch_files_fingerprint, launcher_config_json};
+use common::{expected_watch_files_fingerprint, launcher_config_json_with_name};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
@@ -178,10 +178,27 @@ impl Workspace {
         fingerprint: Option<&str>,
         watch_files: &[&str],
     ) -> Command {
+        self.launcher_with_optional_fingerprint_and_name("moat", fingerprint, watch_files)
+    }
+
+    fn launcher_with_moat_devshell_name(&self, moat_dev_shell_name: &str) -> Command {
+        self.launcher_with_optional_fingerprint_and_name(
+            moat_dev_shell_name,
+            Some(WATCH_FILES_FINGERPRINT),
+            WATCH_FILES,
+        )
+    }
+
+    fn launcher_with_optional_fingerprint_and_name(
+        &self,
+        moat_dev_shell_name: &str,
+        fingerprint: Option<&str>,
+        watch_files: &[&str],
+    ) -> Command {
         let mut command = self.base_command();
         command.env(
             "NIX_MOAT_LAUNCHER_CONFIG",
-            launcher_config_json(fingerprint, watch_files),
+            launcher_config_json_with_name(moat_dev_shell_name, fingerprint, watch_files),
         );
         command
     }
@@ -474,7 +491,7 @@ while [ $# -gt 0 ]; do
       profile=$2
       shift 2
       ;;
-    *#moat)
+    *#*)
       installable=$1
       shift
       ;;
@@ -488,6 +505,14 @@ done
 if [ -z "$profile" ] || [ -z "$installable" ]; then
   printf 'missing --profile or flake installable argument\n' >&2
   exit 1
+fi
+
+if [ -n "${FAKE_NIX_AVAILABLE_OUTPUT:-}" ]; then
+  attribute=${installable##*#}
+  if [ "$attribute" != "$FAKE_NIX_AVAILABLE_OUTPUT" ]; then
+    printf "error: flake '%s' does not provide attribute '%s'\n" "${installable%%#*}" "$attribute" >&2
+    exit 1
+  fi
 fi
 
 ln -s "$FAKE_PROFILE_TARGET" "${profile}-1-link"
@@ -683,35 +708,56 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
         (
             "duplicate fingerprint field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
             "watchFilesFingerprint",
         ),
         (
             "duplicate watch files field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"watchFiles":["flake.nix"]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
             "watchFiles",
         ),
         (
+            "duplicate moatDevShellName field",
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","moatDevShellName":"moat"}}"#
+            )),
+            "moatDevShellName",
+        ),
+        (
             "unknown field",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"extra":true}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","extra":true}}"#
             )),
             "extra",
         ),
         (
             "trailing data",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"]}} {{}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}} {{}}"#
             )),
             "trailing",
         ),
         (
             "malformed UTF-8",
             OsString::from_vec(
-                b"{\"watchFilesFingerprint\":\"\xff\",\"watchFiles\":[\"flake.nix\"]}".to_vec(),
+                b"{\"watchFilesFingerprint\":\"\xff\",\"watchFiles\":[\"flake.nix\"],\"moatDevShellName\":\"moat\"}".to_vec(),
+            ),
+            "UTF-8",
+        ),
+        (
+            "malformed UTF-8 moatDevShellName",
+            OsString::from_vec(
+                format!(
+                    r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":""#
+                )
+                .into_bytes()
+                .into_iter()
+                .chain([0xff])
+                .chain("}".bytes())
+                .collect(),
             ),
             "UTF-8",
         ),
@@ -719,70 +765,154 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
 }
 
 fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
+    let mut cases = invalid_launcher_watch_schema_cases();
+    cases.extend(invalid_launcher_moat_devshell_name_schema_cases());
+    cases
+}
+
+fn invalid_launcher_watch_schema_cases() -> Vec<InvalidLauncherConfigCase> {
     let fp = WATCH_FILES_FINGERPRINT;
     vec![
         (
             "missing fingerprint field",
-            OsString::from(r#"{"watchFiles":[]}"#),
+            OsString::from(r#"{"watchFiles":[],"moatDevShellName":"moat"}"#),
             "watchFilesFingerprint",
         ),
         (
             "missing watch files field",
-            OsString::from(format!(r#"{{"watchFilesFingerprint":"{fp}"}}"#)),
+            OsString::from(format!(
+                r#"{{"watchFilesFingerprint":"{fp}","moatDevShellName":"moat"}}"#
+            )),
             "watchFiles",
         ),
         (
             "wrong fingerprint type",
-            OsString::from(r#"{"watchFilesFingerprint":1,"watchFiles":["flake.nix"]}"#),
+            OsString::from(
+                r#"{"watchFilesFingerprint":1,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+            ),
             "expected a string",
         ),
         (
             "non-array watch files",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":"a.lock"}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":"a.lock","moatDevShellName":"moat"}}"#
             )),
             "expected a sequence",
         ),
         (
             "wrong watch file entry type",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[1]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[1],"moatDevShellName":"moat"}}"#
             )),
             "expected a string",
         ),
         (
             "empty fingerprint",
-            OsString::from(r#"{"watchFilesFingerprint":"","watchFiles":["flake.nix"]}"#),
+            OsString::from(
+                r#"{"watchFilesFingerprint":"","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+            ),
             "watchFilesFingerprint",
         ),
         (
             "fingerprint containing CR",
-            OsString::from(r#"{"watchFilesFingerprint":"line\rbreak","watchFiles":["flake.nix"]}"#),
+            OsString::from(
+                r#"{"watchFilesFingerprint":"line\rbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+            ),
             "watchFilesFingerprint",
         ),
         (
             "fingerprint containing LF",
-            OsString::from(r#"{"watchFilesFingerprint":"line\nbreak","watchFiles":["flake.nix"]}"#),
+            OsString::from(
+                r#"{"watchFilesFingerprint":"line\nbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+            ),
             "watchFilesFingerprint",
         ),
         (
             "empty watch file entry",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[""]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[""],"moatDevShellName":"moat"}}"#
             )),
             "watchFiles",
         ),
         (
             "null fingerprint with non-empty watch files",
-            OsString::from(r#"{"watchFilesFingerprint":null,"watchFiles":["flake.nix"]}"#),
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+            ),
             "watchFilesFingerprint",
         ),
         (
             "digest fingerprint with empty watch files",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[]}}"#
+                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":[],"moatDevShellName":"moat"}}"#
             )),
             "watchFilesFingerprint",
+        ),
+    ]
+}
+
+fn invalid_launcher_moat_devshell_name_schema_cases() -> Vec<InvalidLauncherConfigCase> {
+    vec![
+        (
+            "missing moatDevShellName field",
+            OsString::from(r#"{"watchFilesFingerprint":null,"watchFiles":[]}"#),
+            "moatDevShellName",
+        ),
+        (
+            "wrong moatDevShellName type",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":1}"#,
+            ),
+            "expected a string",
+        ),
+        (
+            "empty moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#,
+            ),
+            "moatDevShellName",
+        ),
+        (
+            "dotted moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#,
+            ),
+            "moatDevShellName",
+        ),
+        (
+            "whitespace moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#,
+            ),
+            "moatDevShellName",
+        ),
+        (
+            "hash moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#,
+            ),
+            "moatDevShellName",
+        ),
+        (
+            "quoted moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#,
+            ),
+            "moatDevShellName",
+        ),
+        (
+            "control-character moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#,
+            ),
+            "moatDevShellName",
+        ),
+        (
+            "leading-digit moatDevShellName",
+            OsString::from(
+                r#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#,
+            ),
+            "moatDevShellName",
         ),
     ]
 }
@@ -950,6 +1080,82 @@ fn first_start_generates_devshell_cache_with_nix_and_nix_store() {
         workspace.nix_store_calls(),
         expected_nix_store_calls,
         "launcher must record the closure, export the profile target, and register the final profile GC root"
+    );
+}
+
+#[test]
+fn custom_moat_devshell_name_selects_that_flake_output() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher_with_moat_devshell_name("my-moat")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "first start with a custom moat devshell name should succeed",
+    );
+    let print_calls = workspace.print_dev_env_calls();
+    assert_eq!(
+        print_calls.len(),
+        1,
+        "custom moat devshell name must invoke nix print-dev-env exactly once; actual calls: {print_calls:?}"
+    );
+    let installable = print_calls[0]
+        .get(3)
+        .expect("print-dev-env must pass an installable");
+    assert!(
+        installable.starts_with(&workspace.snapshot_root.display().to_string())
+            && installable.ends_with("#my-moat"),
+        "nix print-dev-env must evaluate the configured moat devshell output #my-moat; actual: {installable:?}"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "custom moat devshell output must start moat-server"
+    );
+}
+
+#[test]
+fn missing_moat_devshell_output_fails_without_starting_moat_server() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher_with_moat_devshell_name("missing-shell")
+        .env("FAKE_NIX_AVAILABLE_OUTPUT", "moat")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(
+        &output,
+        "missing moat devshell output must fail through the nix command-failure path",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(
+            "moat-launcher: cannot regenerate moat devshell cache: 'nix' exited with status 1\n"
+        ) && stderr.contains("does not provide attribute 'missing-shell'"),
+        "missing output error must report the existing command failure and raw nix stderr; actual: {stderr:?}"
+    );
+    let print_calls = workspace.print_dev_env_calls();
+    assert_eq!(
+        print_calls.len(),
+        1,
+        "missing moat devshell output must attempt nix print-dev-env once; actual calls: {print_calls:?}"
+    );
+    let installable = print_calls[0]
+        .get(3)
+        .expect("print-dev-env must pass an installable");
+    assert!(
+        installable.ends_with("#missing-shell"),
+        "missing output failure must evaluate the configured moat devshell output; actual: {installable:?}"
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+        "missing moat devshell output must not run moatShellHook or start moat-server"
+    );
+    assert!(
+        !workspace.project.join(".nix-moat/metadata").exists(),
+        "missing moat devshell output must not publish cache metadata"
     );
 }
 

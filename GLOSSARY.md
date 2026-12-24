@@ -25,7 +25,7 @@ The devshell entered on the **host** for a project. Its managed lifecycle ensure
 _Avoid_: Outer shell, wrapper shell
 
 **Moat devshell**:
-The project devshell exposed as `devShells.<system>.moat` and run inside the **moat container**. It provides the **moat server** and the project's **moat packages**.
+The project devshell exposed as `devShells.<system>.<moat devshell name>` and run inside the **moat container**. It provides the **moat server** and the project's **moat packages**.
 _Avoid_: Inner devshell, container shell
 
 **Moat launcher**:
@@ -75,6 +75,10 @@ _Avoid_: System packages, local tools
 **Moat packages**:
 The packages passed to `mkMoat` as `moatPackages` and made available only in the **moat devshell** inside the **moat container**.
 _Avoid_: Container packages, runtime tools
+
+**Moat devshell name** (`moatDevShellName`):
+The flake output name of the **moat devshell**, defaulting to `moat`. It must match `[A-Za-z_][A-Za-z0-9_'-]*`.
+_Avoid_: Devshell output, shell name
 
 **Host shellHook** (`shellHook`):
 Optional project-provided setup commands that run in the **host devshell** after nix-moat's managed host setup.

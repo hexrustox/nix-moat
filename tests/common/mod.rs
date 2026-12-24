@@ -30,7 +30,11 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-pub(crate) fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&str]) -> String {
+pub(crate) fn launcher_config_json_with_name(
+    moat_dev_shell_name: &str,
+    fingerprint: Option<&str>,
+    watch_files: &[&str],
+) -> String {
     let fingerprint = match fingerprint {
         Some(fingerprint) => serde_json::to_string(fingerprint)
             .expect("test fingerprint should serialize to a JSON string"),
@@ -44,7 +48,11 @@ pub(crate) fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&st
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}]}}")
+    let moat_dev_shell_name = serde_json::to_string(moat_dev_shell_name)
+        .expect("test moat devshell name should serialize to a JSON string");
+    format!(
+        "{{\"watchFilesFingerprint\":{fingerprint},\"watchFiles\":[{watch_files}],\"moatDevShellName\":{moat_dev_shell_name}}}"
+    )
 }
 
 pub(crate) fn expected_watch_files_fingerprint(entries: &[(&str, Option<&str>)]) -> String {

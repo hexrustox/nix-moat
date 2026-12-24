@@ -29,6 +29,7 @@ struct Config {
     store_path: PathBuf,
     derivation: OsString,
     watch_files: Vec<OsString>,
+    moat_dev_shell_name: String,
     podman_create_options: Vec<OsString>,
 }
 
@@ -62,14 +63,18 @@ fn run() -> Result<(), Failure> {
         watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
-    let launcher_config =
-        build_launcher_config(&config.watch_files, fingerprints.watch_files.as_deref())?;
+    let launcher_config = build_launcher_config(
+        &config.moat_dev_shell_name,
+        &config.watch_files,
+        fingerprints.watch_files.as_deref(),
+    )?;
     let container = container_name(&root);
     ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
     print_assignments(&root, &container)
 }
 
 fn build_launcher_config(
+    moat_dev_shell_name: &str,
     watch_files: &[OsString],
     watch_files_fingerprint: Option<&str>,
 ) -> Result<LauncherConfig, Failure> {
@@ -85,7 +90,11 @@ fn build_launcher_config(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    LauncherConfig::new(watch_files_fingerprint.map(str::to_owned), watch_files)
+    LauncherConfig::new(
+        moat_dev_shell_name.to_owned(),
+        watch_files_fingerprint.map(str::to_owned),
+        watch_files,
+    )
 }
 
 fn parse_config() -> Result<Config, Failure> {
@@ -108,6 +117,7 @@ fn parse_config() -> Result<Config, Failure> {
         store_path: PathBuf::from(config.image_path()),
         derivation: OsString::from(config.image_drv()),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
+        moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
         podman_create_options: config
             .podman_create_options()
             .iter()

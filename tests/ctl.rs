@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod common;
 
-use common::{expected_watch_files_fingerprint, launcher_config_json, sha256_hex};
+use common::{expected_watch_files_fingerprint, launcher_config_json_with_name, sha256_hex};
 
 const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 const IMAGE_REF: &str = "nix-moat:test-image";
@@ -26,6 +26,10 @@ const EMPTY_WATCH_FILES_FINGERPRINT: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const EMPTY_OPTIONS_FINGERPRINT: &str =
     "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119";
+
+fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&str]) -> String {
+    launcher_config_json_with_name("moat", fingerprint, watch_files)
+}
 
 struct Workspace {
     root: PathBuf,
@@ -117,6 +121,22 @@ impl Workspace {
                 image_drv,
                 watch_files,
                 podman_create_options,
+            ),
+        );
+        command
+    }
+
+    fn command_with_moat_devshell_name(&self, cwd: &Path, moat_dev_shell_name: &str) -> Command {
+        let mut command = self.base_command(cwd);
+        command.env(
+            "NIX_MOAT_CTL_CONFIG",
+            ctl_config_json_with_name(
+                moat_dev_shell_name,
+                IMAGE_REF,
+                IMAGE_PATH,
+                IMAGE_DRV,
+                &[],
+                &[],
             ),
         );
         command
@@ -749,6 +769,38 @@ fn fresh_entry_selects_launcher_and_passes_current_watch_files_fingerprint() {
     assert!(
         !project.join(".nix-moat").exists(),
         "moat-ctl must not read or modify .nix-moat while creating the container"
+    );
+}
+
+#[test]
+fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+
+    let output = workspace
+        .command_with_moat_devshell_name(&project, "my-moat")
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "fresh entry with a custom moat devshell name should succeed",
+    );
+    let expected_config = launcher_config_json_with_name("my-moat", None, &[]);
+    let create = workspace
+        .podman_calls()
+        .into_iter()
+        .find(|call| call.first().is_some_and(|arg| arg == "create"))
+        .expect("fresh entry must create a container");
+    assert!(
+        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
+        "create must pass the configured moat devshell name in launcher configuration; actual create args: {create:?}"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(expected_config),
+        "created container environment must record the configured moat devshell name"
     );
 }
 
@@ -2774,11 +2826,30 @@ fn ctl_config_json(
     watch_files: &[&str],
     podman_create_options: &[&str],
 ) -> String {
+    ctl_config_json_with_name(
+        "moat",
+        image_ref,
+        image_path,
+        image_drv,
+        watch_files,
+        podman_create_options,
+    )
+}
+
+fn ctl_config_json_with_name(
+    moat_dev_shell_name: &str,
+    image_ref: &str,
+    image_path: &str,
+    image_drv: &str,
+    watch_files: &[&str],
+    podman_create_options: &[&str],
+) -> String {
     serde_json::json!({
         "imageRef": image_ref,
         "imagePath": image_path,
         "imageDrv": image_drv,
         "watchFiles": watch_files,
+        "moatDevShellName": moat_dev_shell_name,
         "podmanCreateOptions": podman_create_options,
     })
     .to_string()
@@ -2792,6 +2863,7 @@ fn base_ctl_config_value() -> serde_json::Value {
         "imagePath": IMAGE_PATH,
         "imageDrv": IMAGE_DRV,
         "watchFiles": [],
+        "moatDevShellName": "moat",
         "podmanCreateOptions": [],
     })
 }
@@ -2812,21 +2884,28 @@ fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
         (
             "duplicate imageRef field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}}"#
             )),
             "imageRef",
         ),
         (
             "duplicate watchFiles field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}}"#
             )),
             "watchFiles",
         ),
         (
+            "duplicate moatDevShellName field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+            )),
+            "moatDevShellName",
+        ),
+        (
             "unknown field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"podmanCreateOptions":[],"extra":true}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"extra":true}}"#
             )),
             "extra",
         ),
@@ -2843,17 +2922,33 @@ fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
             OsString::from_vec(b"{\"imageRef\":\"\xff\"}".to_vec()),
             "UTF-8",
         ),
+        (
+            "malformed UTF-8 moatDevShellName",
+            OsString::from_vec(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":""#
+            ).into_bytes().into_iter().chain([0xff]).chain(
+                r#"","podmanCreateOptions":[]}"#.bytes()
+            ).collect()),
+            "UTF-8",
+        ),
     ]
 }
 
 fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
-    let mut cases = Vec::new();
+    let mut cases = invalid_ctl_config_missing_field_cases();
+    cases.extend(invalid_ctl_config_field_cases());
+    cases.extend(invalid_ctl_config_moat_devshell_name_cases());
+    cases
+}
 
+fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = Vec::new();
     for field in [
         "imageRef",
         "imagePath",
         "imageDrv",
         "watchFiles",
+        "moatDevShellName",
         "podmanCreateOptions",
     ] {
         let mut value = base_ctl_config_value();
@@ -2863,7 +2958,11 @@ fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
             .remove(field);
         cases.push(("missing field", OsString::from(value.to_string()), field));
     }
+    cases
+}
 
+fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = Vec::new();
     for (label, field, invalid_value, expected_detail) in [
         (
             "wrong imageRef type",
@@ -2893,6 +2992,12 @@ fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
             "wrong watchFiles entry type",
             "watchFiles",
             serde_json::json!([1]),
+            "expected a string",
+        ),
+        (
+            "wrong moatDevShellName type",
+            "moatDevShellName",
+            serde_json::json!(1),
             "expected a string",
         ),
         (
@@ -2942,7 +3047,24 @@ fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
         value[field] = invalid_value;
         cases.push((label, OsString::from(value.to_string()), expected_detail));
     }
+    cases
+}
 
+fn invalid_ctl_config_moat_devshell_name_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = Vec::new();
+    for (label, invalid_value) in [
+        ("empty moatDevShellName", ""),
+        ("dotted moatDevShellName", "my.moat"),
+        ("whitespace moatDevShellName", "my moat"),
+        ("hash moatDevShellName", "moat#shell"),
+        ("quoted moatDevShellName", "moat\"shell"),
+        ("control-character moatDevShellName", "moat\nshell"),
+        ("leading-digit moatDevShellName", "1moat"),
+    ] {
+        let mut value = base_ctl_config_value();
+        value["moatDevShellName"] = serde_json::json!(invalid_value);
+        cases.push((label, OsString::from(value.to_string()), "moatDevShellName"));
+    }
     cases
 }
 

@@ -23,6 +23,7 @@ use serde::Deserialize;
 struct Config {
     watch_files_fingerprint: Option<String>,
     watch_files: Vec<OsString>,
+    moat_dev_shell_name: String,
 }
 
 fn main() -> ExitCode {
@@ -59,7 +60,7 @@ fn run() -> Result<(), Failure> {
     if let Some(watch_files_fingerprint) = config.watch_files_fingerprint.as_deref() {
         verify_snapshot_fingerprint(&snapshot, watch_files_fingerprint, &config.watch_files)?;
     }
-    let profile_target = generate_cache(&root, &snapshot, &staged)?;
+    let profile_target = generate_cache(&root, &snapshot, &staged, &config.moat_dev_shell_name)?;
     cache.publish(
         staged,
         config.watch_files_fingerprint.as_deref(),
@@ -147,6 +148,7 @@ fn parse_config() -> Result<Config, Failure> {
     Ok(Config {
         watch_files_fingerprint: config.watch_files_fingerprint().map(str::to_owned),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
+        moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
     })
 }
 
@@ -450,9 +452,20 @@ fn parse_flake_archive_path(json: &str) -> Result<PathBuf, Failure> {
     Ok(PathBuf::from(archive.path))
 }
 
-fn generate_cache(root: &Path, snapshot: &Path, staged: &StagedCache) -> Result<PathBuf, Failure> {
+fn generate_cache(
+    root: &Path,
+    snapshot: &Path,
+    staged: &StagedCache,
+    moat_dev_shell_name: &str,
+) -> Result<PathBuf, Failure> {
     let env_script = staged.create_env_script()?;
-    run_nix_print_dev_env(root, snapshot, &staged.profile_link_path(), env_script)?;
+    run_nix_print_dev_env(
+        root,
+        snapshot,
+        &staged.profile_link_path(),
+        env_script,
+        moat_dev_shell_name,
+    )?;
     let profile_target = staged.resolve_profile_target()?;
     let closure_paths = query_closure_paths(root, &profile_target)?;
     staged.write_closure_paths(&closure_paths)?;
@@ -466,9 +479,11 @@ fn run_nix_print_dev_env(
     snapshot: &Path,
     staging_profile: &Path,
     env_script: File,
+    moat_dev_shell_name: &str,
 ) -> Result<(), Failure> {
     let mut installable = snapshot.as_os_str().to_owned();
-    installable.push("#moat");
+    installable.push("#");
+    installable.push(moat_dev_shell_name);
     let output = Command::new("nix")
         .arg("print-dev-env")
         .arg("--profile")
