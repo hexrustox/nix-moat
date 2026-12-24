@@ -162,7 +162,7 @@ impl EvaluationSnapshot {
         moat_dev_shell_name: &str,
         expected_fingerprint: Option<&str>,
         scratch_dir: &Path,
-        store: &dyn SnapshotStore,
+        store: &impl SnapshotStore,
     ) -> Result<Self, Failure> {
         let archived = store.archive_flake_source(project_root)?;
         let archived_metadata = fs::metadata(&archived).map_err(|error| {
@@ -307,45 +307,10 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{EvaluationSnapshot, SnapshotStore};
     use crate::failure::{Detail, Failure};
-    use crate::watch_files::WatchFiles;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let base = std::env::temp_dir();
-            for _ in 0..1_000 {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let path = base.join(format!(
-                    "nix-moat-evaluation-snapshot-test-{}-{id}",
-                    std::process::id()
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        panic!(
-                            "failed to create temp evaluation-snapshot directory under {base:?}: {error}"
-                        );
-                    }
-                }
-            }
-            panic!("failed to create unique temp evaluation-snapshot directory under {base:?}");
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::test_support::{TempDir, watch_files};
 
     struct FakeSnapshotStore {
         archive_path: PathBuf,
@@ -434,12 +399,6 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| staged_snapshot.to_path_buf()))
         }
-    }
-
-    fn watch_files(paths: &[&str]) -> WatchFiles {
-        let configured: Vec<std::ffi::OsString> =
-            paths.iter().map(std::ffi::OsString::from).collect();
-        WatchFiles::new(&configured).expect("test watch paths should validate")
     }
 
     #[test]

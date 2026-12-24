@@ -150,7 +150,7 @@ struct RegularWatchFile {
 }
 
 impl RegularWatchFile {
-    fn open(&self) -> io::Result<Option<File>> {
+    fn open_if_present(&self) -> io::Result<Option<File>> {
         match File::open(&self.path) {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -206,7 +206,7 @@ fn fingerprint_watch_file(
     // Open before writing the entry header so a file that disappears between
     // metadata inspection and opening is still fingerprinted as missing.
     let Some(file) = regular
-        .open()
+        .open_if_present()
         .map_err(|error| Failure::cannot("read watch file", quote(&display)).cause(error))?
     else {
         write_missing_watch_file(fingerprint, configured)?;
@@ -262,7 +262,7 @@ fn materialize_watch_file(root: &Path, snapshot: &Path, watch_file: &OsStr) -> R
     }
 
     let Some(mut source) = regular
-        .open()
+        .open_if_present()
         .map_err(|error| copy_watch_file_failure(&display, snapshot, error))?
     else {
         return remove_snapshot_watch_file(&destination, watch_file);
@@ -326,52 +326,12 @@ mod tests {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::WatchFiles;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let base = std::env::temp_dir();
-            for _ in 0..1_000 {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let path = base.join(format!(
-                    "nix-moat-watch-files-test-{}-{id}",
-                    std::process::id()
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        panic!(
-                            "failed to create temp watch-files directory under {base:?}: {error}"
-                        );
-                    }
-                }
-            }
-            panic!("failed to create unique temp watch-files directory under {base:?}");
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::test_support::{TempDir, watch_files};
 
     fn watch_path(path: &str) -> OsString {
         OsString::from(path)
-    }
-
-    fn watch_files(paths: &[&str]) -> WatchFiles {
-        let configured: Vec<OsString> = paths.iter().map(OsString::from).collect();
-        WatchFiles::new(&configured).expect("test watch paths should validate")
     }
 
     #[test]

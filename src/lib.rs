@@ -98,4 +98,7 @@ pub mod launcher_config;
 pub mod protocol;
 pub mod watch_files;
 
+#[cfg(test)]
+mod test_support;
+
 pub use failure::{CommandFailure, Detail, ExitKind, Failure, Hint, Summary, quote};
