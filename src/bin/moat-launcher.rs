@@ -32,12 +32,8 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            let rendered = failure.render_cli(env!("CARGO_BIN_NAME"));
-            let mut stderr = io::stderr().lock();
-            let _ = stderr.write_all(rendered.as_bytes());
-            if !rendered.ends_with('\n') {
-                let _ = writeln!(stderr);
-            }
+            let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
+            let _ = io::stderr().lock().write_all(rendered.as_bytes());
             ExitCode::from(failure.exit_code())
         }
     }
@@ -98,13 +94,14 @@ fn restore_cached_environment(
             .map(|path| quote(path.display()))
             .collect();
         if !still_missing.is_empty() {
-            return Err(Failure::cannot(
-                "restore moat devshell closure paths",
-                still_missing.join(", "),
-            )
-            .cause(Detail::new(
-                "nix-store --realise did not restore every missing path",
-            )));
+            return Err(
+                Failure::cannot("restore", "moat devshell closure paths").cause(Detail::new(
+                    format!(
+                        "nix-store --realise did not restore {}",
+                        still_missing.join(", ")
+                    ),
+                )),
+            );
         }
     }
 
@@ -275,11 +272,7 @@ fn copy_snapshot_tree(source: &Path, destination: &Path) -> Result<(), Failure> 
         std::os::unix::fs::symlink(&target, destination).map_err(|error| {
             Failure::cannot(
                 "copy evaluation snapshot symlink",
-                format!(
-                    "{} to {}",
-                    quote(source.display()),
-                    quote(destination.display())
-                ),
+                quote_copy_paths(source, destination),
             )
             .cause(error)
         })?;
@@ -287,11 +280,7 @@ fn copy_snapshot_tree(source: &Path, destination: &Path) -> Result<(), Failure> 
         fs::copy(source, destination).map_err(|error| {
             Failure::cannot(
                 "copy evaluation snapshot file",
-                format!(
-                    "{} to {}",
-                    quote(source.display()),
-                    quote(destination.display())
-                ),
+                quote_copy_paths(source, destination),
             )
             .cause(error)
         })?;
@@ -442,7 +431,8 @@ fn verify_snapshot_fingerprint(
         .ok_or_else(|| {
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
                 Detail::new(format!(
-                    "watch-files fingerprint mismatch: expected {expected_fingerprint}, found none; moat-server was not started"
+                    "watch-files fingerprint mismatch: expected {}, found none; moat-server was not started",
+                    quote(expected_fingerprint)
                 )),
             )
         })?;
@@ -450,7 +440,9 @@ fn verify_snapshot_fingerprint(
         return Err(
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
                 Detail::new(format!(
-                    "watch-files fingerprint mismatch: expected {expected_fingerprint}, found {fingerprint}; moat-server was not started"
+                    "watch-files fingerprint mismatch: expected {}, found {}; moat-server was not started",
+                    quote(expected_fingerprint),
+                    quote(&fingerprint)
                 )),
             ),
         );
@@ -756,4 +748,12 @@ exec moat-server
 
 fn spawn_failure(program: &str, error: io::Error) -> Failure {
     Failure::cannot("run", quote(program)).cause(error)
+}
+
+fn quote_copy_paths(source: &Path, destination: &Path) -> String {
+    format!(
+        "{} to {}",
+        quote(source.display()),
+        quote(destination.display())
+    )
 }

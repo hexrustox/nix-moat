@@ -457,8 +457,12 @@ if [ "$1" != "print-dev-env" ]; then
 fi
 
 if [ "${FAKE_NIX_FAIL_PRINT_DEV_ENV:-0}" = "1" ]; then
-  printf 'fake nix print-dev-env failure\n' >&2
-  exit 1
+  if [ "${FAKE_NIX_PRINT_DEV_ENV_STDERR+x}" = x ]; then
+    printf '%s' "$FAKE_NIX_PRINT_DEV_ENV_STDERR" >&2
+  else
+    printf 'fake nix print-dev-env failure\n' >&2
+  fi
+  exit "${FAKE_NIX_PRINT_DEV_ENV_STATUS:-1}"
 fi
 
 profile=""
@@ -1603,6 +1607,27 @@ fn external_command_failure_preserves_raw_stderr_between_diagnostic_and_hint() {
         String::from_utf8_lossy(&output.stderr),
         expected,
         "raw stderr must appear verbatim after the main diagnostic and before the hint"
+    );
+}
+
+#[test]
+fn external_command_failure_without_hint_preserves_unterminated_stderr() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_FAIL_PRINT_DEV_ENV", "1")
+        .env("FAKE_NIX_PRINT_DEV_ENV_STDERR", "unterminated")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(&output, "failed nix print-dev-env must fail startup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: cannot regenerate moat devshell cache: 'nix' exited with status 1\n",
+            "unterminated",
+        ),
+        "unterminated raw stderr without a hint must be preserved without appending a newline"
     );
 }
 

@@ -268,6 +268,26 @@ impl Failure {
         self.kind.exit_code()
     }
 
+    /// Renders this failure for a CLI boundary as a complete diagnostic line
+    /// block.
+    ///
+    /// This matches [`Failure::render_cli`] and appends a trailing newline
+    /// unless the diagnostic ends with unterminated captured stderr and no
+    /// hint follows.
+    #[must_use]
+    pub fn render_cli_line(&self, program: &str) -> String {
+        let mut rendered = self.render_cli(program);
+        let preserves_unterminated_stderr = self.hint.is_none()
+            && self
+                .stderr
+                .as_ref()
+                .is_some_and(|stderr| !stderr.ends_with('\n'));
+        if !preserves_unterminated_stderr && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered
+    }
+
     /// Renders this failure for a CLI boundary invoked as `program`.
     ///
     /// The result contains the prefixed plain failure, then the verbatim
@@ -571,6 +591,51 @@ mod tests {
                 "moat: hint: check NIX_MOAT_CONFIG",
             ),
             "empty captured stderr must not produce a blank block"
+        );
+    }
+
+    #[test]
+    fn render_cli_line_terminates_plain_diagnostic() {
+        let failure = Failure::invalid("configuration");
+
+        assert_eq!(
+            failure.render_cli_line("moat"),
+            "moat: invalid configuration\n",
+            "complete diagnostic rendering must terminate plain diagnostics with a newline"
+        );
+    }
+
+    #[test]
+    fn render_cli_line_preserves_unterminated_stderr_without_hint() {
+        let failure = Failure::invalid("watch file 'src/foo.rs'").stderr(b"raw output");
+
+        assert_eq!(
+            failure.render_cli_line("moat"),
+            "moat: invalid watch file 'src/foo.rs'\nraw output",
+            "complete diagnostic rendering must not append bytes after unterminated stderr without a hint"
+        );
+    }
+
+    #[test]
+    fn render_cli_line_terminates_after_hint_or_terminated_stderr() {
+        let with_hint = Failure::invalid("watch file 'src/foo.rs'")
+            .stderr(b"raw output")
+            .hint("fix the file");
+        assert_eq!(
+            with_hint.render_cli_line("moat"),
+            concat!(
+                "moat: invalid watch file 'src/foo.rs'\n",
+                "raw output\n",
+                "moat: hint: fix the file\n",
+            ),
+            "complete diagnostic rendering must terminate the hint line"
+        );
+
+        let terminated = Failure::invalid("watch file 'src/foo.rs'").stderr(b"raw output\n");
+        assert_eq!(
+            terminated.render_cli_line("moat"),
+            "moat: invalid watch file 'src/foo.rs'\nraw output\n",
+            "complete diagnostic rendering must not append an extra newline after terminated stderr"
         );
     }
 
