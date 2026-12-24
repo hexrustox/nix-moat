@@ -1,9 +1,11 @@
 //! Strict environment configuration JSON parsing shared by configuration modules.
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use std::marker::PhantomData;
 
-use crate::failure::{Detail, Failure};
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, Deserializer, Visitor};
+
+use crate::failure::{Detail, Failure, quote};
 
 pub(crate) fn parse<T>(environment_variable: &str, value: &[u8]) -> Result<T, Failure>
 where
@@ -15,22 +17,160 @@ where
             Detail::new("value is not valid UTF-8"),
         )
     })?;
-    serde_json::from_str(text).map_err(|error| {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = T::deserialize(ObjectDeserializer {
+        inner: &mut deserializer,
+    });
+    let parsed = value.and_then(|value| {
+        deserializer.end()?;
+        Ok(value)
+    });
+    parsed.map_err(|error| {
         invalid_environment_variable(environment_variable, Detail::new(error.to_string()))
     })
 }
 
-/// Wrapper distinguishing an absent field from a present value, including `null`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RequiredField<T>(Option<T>);
+/// Enforces a top-level JSON object while preserving the target type's own
+/// deserializer and diagnostics.
+struct ObjectDeserializer<D> {
+    inner: D,
+}
 
-impl<T> Default for RequiredField<T> {
-    fn default() -> Self {
-        Self(None)
+macro_rules! forward_deserialize {
+    ($($method:ident),* $(,)?) => {
+        $(
+            fn $method<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+            where
+                V: Visitor<'de>,
+            {
+                self.inner.$method(visitor)
+            }
+        )*
+    };
+}
+
+impl<'de, D> Deserializer<'de> for ObjectDeserializer<D>
+where
+    D: Deserializer<'de>,
+{
+    type Error = D::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_map(visitor)
+    }
+
+    forward_deserialize!(
+        deserialize_bool,
+        deserialize_i8,
+        deserialize_i16,
+        deserialize_i32,
+        deserialize_i64,
+        deserialize_i128,
+        deserialize_u8,
+        deserialize_u16,
+        deserialize_u32,
+        deserialize_u64,
+        deserialize_u128,
+        deserialize_f32,
+        deserialize_f64,
+        deserialize_char,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_option,
+        deserialize_unit,
+        deserialize_seq,
+        deserialize_map,
+        deserialize_identifier,
+        deserialize_ignored_any,
+    );
+
+    fn deserialize_unit_struct<V>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_unit_struct(name, visitor)
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_newtype_struct(name, visitor)
+    }
+
+    fn deserialize_tuple<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_tuple(len, visitor)
+    }
+
+    fn deserialize_tuple_struct<V>(
+        self,
+        name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_tuple_struct(name, len, visitor)
+    }
+
+    fn deserialize_struct<V>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_map(visitor)
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        self.inner.deserialize_enum(name, variants, visitor)
     }
 }
 
-impl<'de, T> Deserialize<'de> for RequiredField<T>
+/// Provides the JSON field name used in required-field diagnostics.
+pub(crate) trait FieldName {
+    const NAME: &'static str;
+}
+
+/// Wrapper distinguishing an absent field from a present value, including `null`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequiredField<F, T>(Option<T>, PhantomData<F>);
+
+impl<F, T> Default for RequiredField<F, T> {
+    fn default() -> Self {
+        Self(None, PhantomData)
+    }
+}
+
+impl<'de, F, T> Deserialize<'de> for RequiredField<F, T>
 where
     T: Deserialize<'de>,
 {
@@ -38,15 +178,18 @@ where
     where
         D: Deserializer<'de>,
     {
-        T::deserialize(deserializer).map(|value| Self(Some(value)))
+        T::deserialize(deserializer).map(|value| Self(Some(value), PhantomData))
     }
 }
 
-impl<T> RequiredField<T> {
-    /// Returns the present value, or a missing-field detail naming `field`.
-    pub(crate) fn require(self, field: &str) -> Result<T, Detail> {
+impl<F, T> RequiredField<F, T>
+where
+    F: FieldName,
+{
+    /// Returns the present value, or a missing-field detail naming `F`.
+    pub(crate) fn require(self) -> Result<T, Detail> {
         self.0
-            .ok_or_else(|| Detail::new(format!("missing field `{field}`")))
+            .ok_or_else(|| Detail::new(format!("missing field {}", quote(F::NAME))))
     }
 }
 
@@ -60,7 +203,7 @@ mod tests {
 
     use serde::Deserialize;
 
-    use super::{RequiredField, parse};
+    use super::{FieldName, RequiredField, parse};
 
     const TEST_ENVIRONMENT_VARIABLE: &str = "NIX_MOAT_TEST_CONFIG";
 
@@ -70,51 +213,53 @@ mod tests {
         name: String,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct FingerprintField;
+
+    impl FieldName for FingerprintField {
+        const NAME: &'static str = "fingerprint";
+    }
+
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RequiredFieldConfig {
         #[serde(default)]
-        fingerprint: RequiredField<Option<String>>,
+        fingerprint: RequiredField<FingerprintField, Option<String>>,
     }
+
+    type RequiredFieldCase = (&'static str, &'static [u8], Result<Option<String>, String>);
 
     #[test]
     fn parse_distinguishes_missing_required_field_from_explicit_null() {
-        let missing: RequiredFieldConfig = parse(TEST_ENVIRONMENT_VARIABLE, b"{}")
-            .expect("missing required field must deserialize as an absent marker");
-        let error = missing
-            .fingerprint
-            .require("fingerprint")
-            .expect_err("absent required field must be rejected");
+        let cases: [RequiredFieldCase; 3] = [
+            (
+                "absent required field",
+                b"{}",
+                Err("missing field 'fingerprint'".to_owned()),
+            ),
+            ("explicit null", br#"{"fingerprint":null}"#, Ok(None)),
+            (
+                "present value",
+                br#"{"fingerprint":"value"}"#,
+                Ok(Some("value".to_owned())),
+            ),
+        ];
 
-        assert_eq!(
-            error.to_string(),
-            "missing field `fingerprint`",
-            "absent required field must name the field in its diagnostic"
-        );
-
-        let explicit_null: RequiredFieldConfig =
-            parse(TEST_ENVIRONMENT_VARIABLE, br#"{"fingerprint":null}"#)
-                .expect("explicit null must deserialize as a present value");
-        assert_eq!(
-            explicit_null
+        for (label, input, expected) in cases {
+            let config: RequiredFieldConfig = parse(TEST_ENVIRONMENT_VARIABLE, input)
+                .unwrap_or_else(|error| panic!("{label} must deserialize: {error}"));
+            let actual = config
                 .fingerprint
-                .require("fingerprint")
-                .expect("explicit null must satisfy the required field"),
-            None,
-            "explicit null must remain distinguishable from an absent field"
-        );
+                .require()
+                .map_err(|detail| detail.to_string());
 
-        let present: RequiredFieldConfig =
-            parse(TEST_ENVIRONMENT_VARIABLE, br#"{"fingerprint":"value"}"#)
-                .expect("present value must deserialize");
-        assert_eq!(
-            present
-                .fingerprint
-                .require("fingerprint")
-                .expect("present value must satisfy the required field"),
-            Some("value".to_owned()),
-            "present field must preserve its value"
-        );
+            assert_eq!(
+                actual,
+                expected,
+                "{label} must preserve missing-versus-null behavior; input: {:?}; expected: {expected:?}; actual: {actual:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
     }
 
     #[test]
@@ -133,14 +278,28 @@ mod tests {
 
     #[test]
     fn parse_enforces_strictness_matrix() {
-        let invalid_cases: [(&str, &[u8], &str); 8] = [
+        let invalid_cases: [(&str, &[u8], &str); 10] = [
             (
                 "non-UTF-8 input",
                 b"{\"name\":\"\xff\"}",
                 "value is not valid UTF-8",
             ),
             ("malformed JSON", b"{", "EOF while parsing"),
-            ("non-object JSON", b"null", "invalid type: null"),
+            (
+                "non-object null JSON",
+                b"null",
+                "invalid type: null, expected struct TestConfig",
+            ),
+            (
+                "non-object array JSON",
+                b"[]",
+                "invalid type: sequence, expected struct TestConfig",
+            ),
+            (
+                "non-object string JSON",
+                br#""moat""#,
+                "invalid type: string \"moat\", expected struct TestConfig",
+            ),
             (
                 "duplicate field",
                 br#"{"name":"moat","name":"moat"}"#,
@@ -188,25 +347,5 @@ mod tests {
                 "{label} must expose serde detail {expected_detail:?}; actual cause: {cause:?}"
             );
         }
-    }
-
-    #[test]
-    fn parse_wraps_failure_with_environment_variable_summary_and_source() {
-        let error = parse::<TestConfig>(TEST_ENVIRONMENT_VARIABLE, b"{\"name\":\"\xff\"}")
-            .expect_err("non-UTF-8 configuration must be rejected");
-
-        assert_eq!(
-            error.to_string(),
-            "invalid environment variable NIX_MOAT_TEST_CONFIG: value is not valid UTF-8",
-            "parse failure must render the environment-variable summary and cause"
-        );
-        assert_eq!(
-            error
-                .source()
-                .expect("parse failure must expose its cause")
-                .to_string(),
-            "value is not valid UTF-8",
-            "parse failure must expose the parse detail as its source"
-        );
     }
 }

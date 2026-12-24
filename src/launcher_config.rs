@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config_json::{self, RequiredField};
+use crate::config_json::{self, FieldName, RequiredField};
 use crate::devshell_name::validate_devshell_name;
 use crate::failure::{Detail, Failure};
 
@@ -113,27 +113,50 @@ impl LauncherConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MoatDevShellFingerprintField;
+
+impl FieldName for MoatDevShellFingerprintField {
+    const NAME: &'static str = "moatDevShellFingerprint";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchFilesField;
+
+impl FieldName for WatchFilesField {
+    const NAME: &'static str = "watchFiles";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MoatDevShellNameField;
+
+impl FieldName for MoatDevShellNameField {
+    const NAME: &'static str = "moatDevShellName";
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(
+    deny_unknown_fields,
+    rename_all = "camelCase",
+    expecting = "launcher configuration JSON object"
+)]
 struct RawLauncherConfig {
     #[serde(default)]
-    moat_dev_shell_fingerprint: RequiredField<Option<String>>,
-    watch_files: Vec<String>,
-    moat_dev_shell_name: String,
+    moat_dev_shell_fingerprint: RequiredField<MoatDevShellFingerprintField, Option<String>>,
+    #[serde(default)]
+    watch_files: RequiredField<WatchFilesField, Vec<String>>,
+    #[serde(default)]
+    moat_dev_shell_name: RequiredField<MoatDevShellNameField, String>,
 }
 
 impl TryFrom<RawLauncherConfig> for LauncherConfig {
     type Error = Detail;
 
     fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
-        let moat_dev_shell_fingerprint = raw
-            .moat_dev_shell_fingerprint
-            .require("moatDevShellFingerprint")?;
-        Self::from_fields(
-            raw.moat_dev_shell_name,
-            moat_dev_shell_fingerprint,
-            raw.watch_files,
-        )
+        let moat_dev_shell_fingerprint = raw.moat_dev_shell_fingerprint.require()?;
+        let watch_files = raw.watch_files.require()?;
+        let moat_dev_shell_name = raw.moat_dev_shell_name.require()?;
+        Self::from_fields(moat_dev_shell_name, moat_dev_shell_fingerprint, watch_files)
     }
 }
 
@@ -208,25 +231,90 @@ mod tests {
     }
 
     #[test]
-    fn launcher_config_rejects_missing_fingerprint_field() {
-        let error = LauncherConfig::parse(br#"{"watchFiles":[],"moatDevShellName":"moat"}"#)
-            .expect_err("missing fingerprint field must be rejected");
-
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "invalid environment variable {LAUNCHER_CONFIG_ENV}: missing field `moatDevShellFingerprint`"
+    fn launcher_config_rejects_missing_required_fields_in_schema_order() {
+        let cases = [
+            ("all fields missing", "{}", "moatDevShellFingerprint"),
+            (
+                "name present",
+                r#"{"moatDevShellName":"moat"}"#,
+                "moatDevShellFingerprint",
             ),
-            "parse failure must name the missing fingerprint field as a single cause"
-        );
-        assert_eq!(
-            error
+            (
+                "watch files and name present",
+                r#"{"watchFiles":[],"moatDevShellName":"moat"}"#,
+                "moatDevShellFingerprint",
+            ),
+            (
+                "fingerprint present as null and name present",
+                r#"{"moatDevShellFingerprint":null,"moatDevShellName":"moat"}"#,
+                "watchFiles",
+            ),
+            (
+                "fingerprint present as null and watch files present",
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[]}"#,
+                "moatDevShellName",
+            ),
+        ];
+
+        for (label, value, field) in cases {
+            let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
+            let detail = format!("missing field '{field}'");
+
+            assert_eq!(
+                error.to_string(),
+                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {detail}"),
+                "{label} must report the first absent field in schema order"
+            );
+            assert_eq!(
+                error
+                    .source()
+                    .expect("parse failure must expose its cause")
+                    .to_string(),
+                detail,
+                "{label} must expose the missing-field cause"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_config_rejects_non_object_json_with_launcher_wording() {
+        let cases = [
+            (
+                "null",
+                "null",
+                "invalid type: null, expected launcher configuration JSON object",
+            ),
+            (
+                "array",
+                "[]",
+                "invalid type: sequence, expected launcher configuration JSON object",
+            ),
+            (
+                "string",
+                r#""moat""#,
+                r#"invalid type: string "moat", expected launcher configuration JSON object"#,
+            ),
+        ];
+
+        for (label, value, expected_detail) in cases {
+            let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
+            let message = error.to_string();
+            let cause = error
                 .source()
                 .expect("parse failure must expose its cause")
-                .to_string(),
-            "missing field `moatDevShellFingerprint`",
-            "parse cause must be exposed as the failure source"
-        );
+                .to_string();
+
+            assert!(
+                message.starts_with(&format!(
+                    "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+                )),
+                "{label} must render one environment-variable summary; actual: {message:?}"
+            );
+            assert!(
+                cause.contains(expected_detail),
+                "{label} must preserve the launcher-object expectation {expected_detail:?}; actual cause: {cause:?}"
+            );
+        }
     }
 
     #[test]
