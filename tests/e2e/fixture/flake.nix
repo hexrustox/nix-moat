@@ -21,14 +21,17 @@
         image = moat.image;
         layer-deps = layers.deps.target;
         layer-crates = layers.crates.target;
+        layer-binaries = layers.binaries.target;
       };
       layerKeys.${system} = {
         deps = layers.deps.key;
         crates = layers.crates.key;
+        binaries = layers.binaries.key;
       };
       layerPaths.${system} = {
         deps = layerStorePaths layers.deps;
         crates = layerStorePaths layers.crates;
+        binaries = layerStorePaths layers.binaries;
       };
     };
 }
