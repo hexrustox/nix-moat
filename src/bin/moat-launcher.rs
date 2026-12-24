@@ -12,10 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
-    devshell_cache::{
-        CachedEnvironment, DevshellCache, ENV_SCRIPT_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE,
-        StagedCache,
-    },
+    devshell_cache::{CachedEnvironment, DevshellCache, StagedCache},
     ensure_gitignore, ensure_moat_dir,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     quote,
@@ -52,33 +49,27 @@ fn run() -> Result<(), Failure> {
 
     let cache = DevshellCache::new(&moat_dir);
     if let Some(cached) = cache.lookup(config.watch_files_fingerprint.as_deref())
-        && restore_cached_environment(&root, &moat_dir, &cached).is_ok()
+        && restore_cached_environment(&root, &cached).is_ok()
     {
-        return exec_server(&moat_dir.join(ENV_SCRIPT_FILE));
+        return exec_server(&cached.env_script_path());
     }
 
     let staged = cache.stage()?;
-    let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.path())?;
+    let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.scratch_dir())?;
     if let Some(watch_files_fingerprint) = config.watch_files_fingerprint.as_deref() {
         verify_snapshot_fingerprint(&snapshot, watch_files_fingerprint, &config.watch_files)?;
     }
-    let profile_target = generate_cache(
-        &root,
-        &snapshot,
-        &staged,
+    let profile_target = generate_cache(&root, &snapshot, &staged)?;
+    cache.publish(
+        staged,
         config.watch_files_fingerprint.as_deref(),
+        &profile_target,
+        |gc_root, profile_target| register_gc_root(&root, gc_root, profile_target),
     )?;
-    cache.publish(staged, |gc_root| {
-        register_gc_root(&root, gc_root, &profile_target)
-    })?;
-    exec_server(&moat_dir.join(ENV_SCRIPT_FILE))
+    exec_server(&cache.env_script_path())
 }
 
-fn restore_cached_environment(
-    root: &Path,
-    moat_dir: &Path,
-    cached: &CachedEnvironment,
-) -> Result<(), Failure> {
+fn restore_cached_environment(root: &Path, cached: &CachedEnvironment) -> Result<(), Failure> {
     let missing_closure_paths: Vec<&Path> = cached
         .closure_paths()
         .iter()
@@ -108,7 +99,7 @@ fn restore_cached_environment(
     let profile_target = cached.profile_target();
     let profile_missing = fs::metadata(profile_target).is_err();
     if profile_missing {
-        import_profile_target(root, &moat_dir.join(PROFILE_EXPORT_FILE))?;
+        import_profile_target(root, &cached.profile_export_path())?;
         if fs::metadata(profile_target).is_err() {
             return Err(Failure::cannot(
                 "restore moat devshell profile target",
@@ -120,11 +111,11 @@ fn restore_cached_environment(
         }
     }
 
-    let profile_root = moat_dir.join(PROFILE_ROOT_FILE);
-    let profile_root_is_current = profile_root_matches(&profile_root, profile_target);
+    let profile_root = cached.profile_root_path();
+    let profile_root_is_current = cached.profile_root_matches();
     if closure_missing || profile_missing || !profile_root_is_current {
         register_gc_root(root, &profile_root, profile_target)?;
-        if !profile_root_matches(&profile_root, profile_target) {
+        if !cached.profile_root_matches() {
             return Err(Failure::cannot(
                 "verify moat devshell GC root",
                 quote(profile_root.display()),
@@ -136,14 +127,6 @@ fn restore_cached_environment(
         }
     }
     Ok(())
-}
-
-fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
-    match fs::symlink_metadata(profile_root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {}
-        _ => return false,
-    }
-    matches!(resolve_profile_target(profile_root), Ok(resolved) if resolved == profile_target)
 }
 
 fn parse_config() -> Result<Config, Failure> {
@@ -467,21 +450,14 @@ fn parse_flake_archive_path(json: &str) -> Result<PathBuf, Failure> {
     Ok(PathBuf::from(archive.path))
 }
 
-fn generate_cache(
-    root: &Path,
-    snapshot: &Path,
-    staged: &StagedCache,
-    watch_files_fingerprint: Option<&str>,
-) -> Result<PathBuf, Failure> {
-    let staging_profile = staged.profile_root_path();
-    let env_script = staged.env_script_path();
-    let closure_paths = staged.closure_paths_path();
-    let profile_export = staged.profile_export_path();
-    run_nix_print_dev_env(root, snapshot, &staging_profile, &env_script)?;
-    let profile_target = resolve_profile_target(&staging_profile)?;
-    write_closure_paths(root, &profile_target, &closure_paths)?;
+fn generate_cache(root: &Path, snapshot: &Path, staged: &StagedCache) -> Result<PathBuf, Failure> {
+    let env_script = staged.create_env_script()?;
+    run_nix_print_dev_env(root, snapshot, &staged.profile_link_path(), env_script)?;
+    let profile_target = staged.resolve_profile_target()?;
+    let closure_paths = query_closure_paths(root, &profile_target)?;
+    staged.write_closure_paths(&closure_paths)?;
+    let profile_export = staged.create_profile_export()?;
     export_profile_target(root, &profile_target, &profile_export)?;
-    staged.write_metadata(watch_files_fingerprint, &profile_target)?;
     Ok(profile_target)
 }
 
@@ -489,15 +465,8 @@ fn run_nix_print_dev_env(
     root: &Path,
     snapshot: &Path,
     staging_profile: &Path,
-    env_script: &Path,
+    env_script: File,
 ) -> Result<(), Failure> {
-    let output_file = File::create(env_script).map_err(|error| {
-        Failure::cannot(
-            "create staged environment script",
-            quote(env_script.display()),
-        )
-        .cause(error)
-    })?;
     let mut installable = snapshot.as_os_str().to_owned();
     installable.push("#moat");
     let output = Command::new("nix")
@@ -507,7 +476,7 @@ fn run_nix_print_dev_env(
         .arg(installable)
         .current_dir(root)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(output_file))
+        .stdout(Stdio::from(env_script))
         .stderr(Stdio::piped())
         .output()
         .map_err(|error| spawn_failure("nix", error))?;
@@ -519,49 +488,7 @@ fn run_nix_print_dev_env(
     Ok(())
 }
 
-fn resolve_profile_target(profile_path: &Path) -> Result<PathBuf, Failure> {
-    let mut current = profile_path.to_path_buf();
-    for _ in 0..16 {
-        match fs::read_link(&current) {
-            Ok(target) => {
-                current = if target.is_absolute() {
-                    target
-                } else {
-                    current
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(target)
-                };
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
-                ) =>
-            {
-                return Ok(current);
-            }
-            Err(error) => {
-                return Err(Failure::cannot(
-                    "resolve devshell profile target",
-                    quote(profile_path.display()),
-                )
-                .cause(error));
-            }
-        }
-    }
-    Err(Failure::cannot(
-        "resolve devshell profile target",
-        quote(profile_path.display()),
-    )
-    .cause(Detail::new("symlink chain is too deep")))
-}
-
-fn write_closure_paths(
-    root: &Path,
-    profile_target: &Path,
-    output_path: &Path,
-) -> Result<(), Failure> {
+fn query_closure_paths(root: &Path, profile_target: &Path) -> Result<Vec<PathBuf>, Failure> {
     let output = Command::new("nix-store")
         .arg("--query")
         .arg("--requisites")
@@ -585,16 +512,9 @@ fn write_closure_paths(
         if line.is_empty() || line == target_bytes {
             continue;
         }
-        closure.extend_from_slice(line);
-        closure.push(b'\n');
+        closure.push(PathBuf::from(OsStr::from_bytes(line)));
     }
-    fs::write(output_path, closure).map_err(|error| {
-        Failure::cannot(
-            "write staged closure path list",
-            quote(output_path.display()),
-        )
-        .cause(error)
-    })
+    Ok(closure)
 }
 
 fn realize_closure_paths(root: &Path, paths: &[&Path]) -> Result<(), Failure> {
@@ -636,17 +556,17 @@ fn import_profile_target(root: &Path, profile_export: &Path) -> Result<(), Failu
 fn export_profile_target(
     root: &Path,
     profile_target: &Path,
-    output_path: &Path,
+    output_file: &File,
 ) -> Result<(), Failure> {
-    let output_file = File::create(output_path).map_err(|error| {
-        Failure::cannot("create staged profile export", quote(output_path.display())).cause(error)
-    })?;
+    let export_output = output_file
+        .try_clone()
+        .map_err(|error| Failure::cannot("inspect", "staged profile export").cause(error))?;
     let output = Command::new("nix-store")
         .arg("--export")
         .arg(profile_target)
         .current_dir(root)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(output_file))
+        .stdout(Stdio::from(export_output))
         .stderr(Stdio::piped())
         .output()
         .map_err(|error| spawn_failure("nix-store", error))?;
@@ -657,14 +577,9 @@ fn export_profile_target(
         )
         .command_failure("nix-store", &output));
     }
-    let export_length = fs::metadata(output_path)
-        .map_err(|error| {
-            Failure::cannot(
-                "inspect staged profile export",
-                quote(output_path.display()),
-            )
-            .cause(error)
-        })?
+    let export_length = output_file
+        .metadata()
+        .map_err(|error| Failure::cannot("inspect", "staged profile export").cause(error))?
         .len();
     if export_length == 0 {
         return Err(Failure::cannot(

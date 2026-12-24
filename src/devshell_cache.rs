@@ -1,7 +1,8 @@
 //! Project-scoped moat devshell cache format, lookup, integrity validation, staging, and publication.
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -14,21 +15,14 @@ const FORMAT_VERSION_KEY: &str = "format-version";
 const WATCH_FILES_FINGERPRINT_KEY: &str = "watch-files-fingerprint";
 const PROFILE_TARGET_KEY: &str = "profile-target";
 
-/// Metadata file name inside the moat devshell cache directory.
-pub const METADATA_FILE: &str = "metadata";
+const METADATA_FILE: &str = "metadata";
+const PROFILE_ROOT_FILE: &str = "profile";
 
-/// Profile GC root symlink name inside the moat devshell cache directory.
-pub const PROFILE_ROOT_FILE: &str = "profile";
-
-/// Description of one moat devshell cache artifact.
 #[derive(Debug, Clone, Copy)]
-pub struct CacheArtifact {
-    /// File name inside the cache directory.
-    pub file: &'static str,
-    /// Metadata key holding the artifact's SHA-256 checksum.
-    pub checksum_key: &'static str,
-    /// Human-readable description used in diagnostics.
-    pub description: &'static str,
+struct CacheArtifact {
+    file: &'static str,
+    checksum_key: &'static str,
+    description: &'static str,
 }
 
 const ENV_SCRIPT: CacheArtifact = CacheArtifact {
@@ -49,17 +43,10 @@ const PROFILE_EXPORT: CacheArtifact = CacheArtifact {
     description: "profile export",
 };
 
-/// Environment script file name inside the cache directory.
-pub const ENV_SCRIPT_FILE: &str = ENV_SCRIPT.file;
-
-/// Closure path list file name inside the cache directory.
-pub const CLOSURE_PATHS_FILE: &str = CLOSURE_PATHS.file;
-
-/// Profile export file name inside the cache directory.
-pub const PROFILE_EXPORT_FILE: &str = PROFILE_EXPORT.file;
-
-/// Artifacts whose presence and checksums make a cache usable.
-pub const CACHE_ARTIFACTS: [CacheArtifact; 3] = [ENV_SCRIPT, CLOSURE_PATHS, PROFILE_EXPORT];
+const ENV_SCRIPT_FILE: &str = ENV_SCRIPT.file;
+const CLOSURE_PATHS_FILE: &str = CLOSURE_PATHS.file;
+const PROFILE_EXPORT_FILE: &str = PROFILE_EXPORT.file;
+const CACHE_ARTIFACTS: [CacheArtifact; 3] = [ENV_SCRIPT, CLOSURE_PATHS, PROFILE_EXPORT];
 
 /// Moat devshell cache bound to one project cache directory.
 #[derive(Debug)]
@@ -93,9 +80,16 @@ impl DevshellCache {
         let closure = fs::read(self.directory.join(CLOSURE_PATHS_FILE)).ok()?;
         let closure_paths = parse_closure_paths(&closure)?;
         Some(CachedEnvironment {
+            directory: self.directory.clone(),
             profile_target: metadata.profile_target,
             closure_paths,
         })
+    }
+
+    /// Returns the published environment script path.
+    #[must_use]
+    pub fn env_script_path(&self) -> PathBuf {
+        self.directory.join(ENV_SCRIPT_FILE)
     }
 
     /// Creates a private staging directory for generating a new cache.
@@ -107,25 +101,30 @@ impl DevshellCache {
         StagedCache::create(&self.directory)
     }
 
-    /// Publishes a staged cache into this cache directory.
+    /// Atomically publishes a staged cache into this cache directory.
     ///
-    /// Invalidates existing metadata first, publishes artifacts derived from the
-    /// artifact table, invokes `register_gc_root` with the profile GC root path,
+    /// Writes staged metadata with artifact checksums, invalidates existing
+    /// metadata, publishes artifacts derived from the artifact table, invokes
+    /// `register_gc_root` with the profile GC root path and `profile_target`,
     /// and publishes metadata last.
     ///
     /// # Errors
     ///
-    /// Returns an error when invalidating metadata, publishing an artifact or
-    /// metadata, or the GC-root registration callback fails.
+    /// Returns an error when hashing or writing staged metadata, invalidating
+    /// metadata, publishing an artifact or metadata, or the GC-root registration
+    /// callback fails.
     pub fn publish(
         &self,
         staged: StagedCache,
-        register_gc_root: impl FnOnce(&Path) -> Result<(), Failure>,
+        watch_files_fingerprint: Option<&str>,
+        profile_target: &Path,
+        register_gc_root: impl FnOnce(&Path, &Path) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
+        staged.write_metadata(watch_files_fingerprint, profile_target)?;
         let metadata = self.directory.join(METADATA_FILE);
         match fs::remove_file(&metadata) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(Failure::cannot(
                     "invalidate cache metadata",
@@ -136,10 +135,10 @@ impl DevshellCache {
         }
 
         for artifact in &CACHE_ARTIFACTS {
-            publish_file(staged.path(), &self.directory, artifact.file)?;
+            publish_file(&staged.directory, &self.directory, artifact.file)?;
         }
-        register_gc_root(&self.directory.join(PROFILE_ROOT_FILE))?;
-        let result = publish_file(staged.path(), &self.directory, METADATA_FILE);
+        register_gc_root(&self.directory.join(PROFILE_ROOT_FILE), profile_target)?;
+        let result = publish_file(&staged.directory, &self.directory, METADATA_FILE);
         drop(staged);
         result
     }
@@ -195,58 +194,76 @@ impl StagedCache {
         .cause(Detail::new("all candidate directories already exist")))
     }
 
-    /// Returns the staging directory path.
+    /// Returns the private scratch directory for generation intermediates.
+    ///
+    /// The directory is removed when this staged cache is dropped.
     #[must_use]
-    pub fn path(&self) -> &Path {
+    pub fn scratch_dir(&self) -> &Path {
         &self.directory
     }
 
-    /// Returns the staged path for `artifact`.
-    #[must_use]
-    pub fn artifact_path(&self, artifact: &CacheArtifact) -> PathBuf {
+    fn artifact_path(&self, artifact: &CacheArtifact) -> PathBuf {
         self.directory.join(artifact.file)
     }
 
-    /// Returns the staged environment script path.
-    #[must_use]
-    pub fn env_script_path(&self) -> PathBuf {
-        self.artifact_path(&ENV_SCRIPT)
-    }
-
-    /// Returns the staged closure path list path.
-    #[must_use]
-    pub fn closure_paths_path(&self) -> PathBuf {
-        self.artifact_path(&CLOSURE_PATHS)
-    }
-
-    /// Returns the staged profile export path.
-    #[must_use]
-    pub fn profile_export_path(&self) -> PathBuf {
-        self.artifact_path(&PROFILE_EXPORT)
-    }
-
-    /// Returns the staged profile GC root path.
-    #[must_use]
-    pub fn profile_root_path(&self) -> PathBuf {
-        self.directory.join(PROFILE_ROOT_FILE)
-    }
-
-    /// Returns the staged metadata path.
-    #[must_use]
-    pub fn metadata_path(&self) -> PathBuf {
-        self.directory.join(METADATA_FILE)
-    }
-
-    /// Writes metadata with checksums for all staged artifacts.
-    ///
-    /// Omits the watch-files fingerprint line when `watch_files_fingerprint` is
-    /// `None`.
+    /// Creates the staged environment script.
     ///
     /// # Errors
     ///
-    /// Returns an error when an artifact cannot be read or metadata cannot be
-    /// written.
-    pub fn write_metadata(
+    /// Returns an error when the environment script cannot be created.
+    pub fn create_env_script(&self) -> Result<File, Failure> {
+        let path = self.artifact_path(&ENV_SCRIPT);
+        File::create(&path).map_err(|error| {
+            Failure::cannot("create staged environment script", quote(path.display())).cause(error)
+        })
+    }
+
+    /// Returns the staged profile link path passed to `nix print-dev-env`.
+    #[must_use]
+    pub fn profile_link_path(&self) -> PathBuf {
+        self.directory.join(PROFILE_ROOT_FILE)
+    }
+
+    /// Writes the staged closure path list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the closure path list cannot be written.
+    pub fn write_closure_paths(&self, paths: &[PathBuf]) -> Result<(), Failure> {
+        let mut contents = Vec::new();
+        for path in paths {
+            contents.extend_from_slice(path.as_os_str().as_bytes());
+            contents.push(b'\n');
+        }
+        let path = self.artifact_path(&CLOSURE_PATHS);
+        fs::write(&path, contents).map_err(|error| {
+            Failure::cannot("write staged closure path list", quote(path.display())).cause(error)
+        })
+    }
+
+    /// Creates the staged profile export.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the profile export cannot be created.
+    pub fn create_profile_export(&self) -> Result<File, Failure> {
+        let path = self.artifact_path(&PROFILE_EXPORT);
+        File::create(&path).map_err(|error| {
+            Failure::cannot("create staged profile export", quote(path.display())).cause(error)
+        })
+    }
+
+    /// Resolves the staged profile link to its Nix store target.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the staged profile link cannot be resolved or its
+    /// symlink chain is too deep.
+    pub fn resolve_profile_target(&self) -> Result<PathBuf, Failure> {
+        resolve_profile_target(&self.profile_link_path())
+    }
+
+    fn write_metadata(
         &self,
         watch_files_fingerprint: Option<&str>,
         profile_target: &Path,
@@ -256,12 +273,50 @@ impl StagedCache {
             .map(|artifact| hash_staged_file(&self.artifact_path(artifact), artifact.description))
             .collect::<Result<Vec<_>, _>>()?;
         write_metadata(
-            &self.metadata_path(),
+            &self.directory.join(METADATA_FILE),
             watch_files_fingerprint,
             profile_target,
             &digests,
         )
     }
+}
+
+fn resolve_profile_target(profile_path: &Path) -> Result<PathBuf, Failure> {
+    let mut current = profile_path.to_path_buf();
+    for _ in 0..16 {
+        match fs::read_link(&current) {
+            Ok(target) => {
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                return Ok(current);
+            }
+            Err(error) => {
+                return Err(Failure::cannot(
+                    "resolve devshell profile target",
+                    quote(profile_path.display()),
+                )
+                .cause(error));
+            }
+        }
+    }
+    Err(Failure::cannot(
+        "resolve devshell profile target",
+        quote(profile_path.display()),
+    )
+    .cause(Detail::new("symlink chain is too deep")))
 }
 
 fn hash_staged_file(path: &Path, description: &str) -> Result<String, Failure> {
@@ -285,11 +340,42 @@ struct CacheMetadata {
 /// Cached moat devshell environment returned by a successful lookup.
 #[derive(Debug)]
 pub struct CachedEnvironment {
+    directory: PathBuf,
     profile_target: PathBuf,
     closure_paths: Vec<PathBuf>,
 }
 
 impl CachedEnvironment {
+    /// Returns the cached environment script path.
+    #[must_use]
+    pub fn env_script_path(&self) -> PathBuf {
+        self.directory.join(ENV_SCRIPT_FILE)
+    }
+
+    /// Returns the cached profile export path.
+    #[must_use]
+    pub fn profile_export_path(&self) -> PathBuf {
+        self.directory.join(PROFILE_EXPORT_FILE)
+    }
+
+    /// Returns the cached profile GC root path.
+    #[must_use]
+    pub fn profile_root_path(&self) -> PathBuf {
+        self.directory.join(PROFILE_ROOT_FILE)
+    }
+
+    /// Returns whether the cached profile GC root resolves to the cached profile
+    /// target.
+    #[must_use]
+    pub fn profile_root_matches(&self) -> bool {
+        let profile_root = self.profile_root_path();
+        match fs::symlink_metadata(&profile_root) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {}
+            _ => return false,
+        }
+        matches!(resolve_profile_target(&profile_root), Ok(resolved) if resolved == self.profile_target)
+    }
+
     /// Returns the cached profile target path.
     #[must_use]
     pub fn profile_target(&self) -> &Path {
@@ -312,7 +398,7 @@ impl CachedEnvironment {
 /// Returns an error when the profile target is not valid UTF-8, when the
 /// checksum count does not match the cache artifacts, or when writing `path`
 /// fails.
-pub fn write_metadata(
+fn write_metadata(
     path: &Path,
     watch_files_fingerprint: Option<&str>,
     profile_target: &Path,
@@ -450,12 +536,13 @@ fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
 mod tests {
     use std::error::Error;
     use std::fs;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
         CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, ENV_SCRIPT_FILE, METADATA_FILE,
-        PROFILE_EXPORT_FILE, StagedCache, write_metadata,
+        PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, StagedCache, write_metadata,
     };
     use crate::failure::{Detail, Failure, quote};
     use crate::sha256_hex;
@@ -533,22 +620,24 @@ mod tests {
 
     fn prepare_staged_cache(
         cache: &DevshellCache,
-        fingerprint: &str,
-        profile_target: &Path,
         env_script: &[u8],
-        closure: &[u8],
+        closure_paths: &[PathBuf],
         profile_export: &[u8],
     ) -> StagedCache {
         let staged = cache.stage().expect("staging should succeed");
-        fs::write(staged.env_script_path(), env_script)
-            .expect("staged environment script should be writable");
-        fs::write(staged.closure_paths_path(), closure)
-            .expect("staged closure paths should be writable");
-        fs::write(staged.profile_export_path(), profile_export)
-            .expect("staged profile export should be writable");
         staged
-            .write_metadata(Some(fingerprint), profile_target)
-            .expect("staged metadata should be writable");
+            .create_env_script()
+            .expect("staged environment script should be creatable")
+            .write_all(env_script)
+            .expect("staged environment script should be writable");
+        staged
+            .write_closure_paths(closure_paths)
+            .expect("staged closure paths should be writable");
+        staged
+            .create_profile_export()
+            .expect("staged profile export should be creatable")
+            .write_all(profile_export)
+            .expect("staged profile export should be writable");
         staged
     }
 
@@ -656,13 +745,16 @@ mod tests {
 
     fn fail_generation(cache: &DevshellCache) -> Result<(), Failure> {
         let staged = cache.stage()?;
-        fs::write(staged.env_script_path(), b"partial")
+        staged
+            .create_env_script()
+            .expect("partial environment script should be creatable")
+            .write_all(b"partial")
             .expect("partial artifact should be writable");
         Err(Failure::cannot("generate", "cache").cause(Detail::new("generation failed")))
     }
 
     #[test]
-    fn stage_creates_private_unique_directory_with_artifact_paths_and_cleans_up_on_drop() {
+    fn stage_creates_private_unique_scratch_directory_and_cleans_up_on_drop() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new();
@@ -675,7 +767,7 @@ mod tests {
         let staged = cache
             .stage()
             .expect("staging should retry past a taken name");
-        let staging_dir = staged.path().to_path_buf();
+        let staging_dir = staged.scratch_dir().to_path_buf();
 
         assert!(
             staging_dir.starts_with(&temp.path),
@@ -686,29 +778,9 @@ mod tests {
             "staging must retry with a unique name instead of reusing an existing directory"
         );
         assert_eq!(
-            staged.env_script_path(),
-            staging_dir.join(ENV_SCRIPT_FILE),
-            "environment script path must be provided inside staging"
-        );
-        assert_eq!(
-            staged.closure_paths_path(),
-            staging_dir.join(CLOSURE_PATHS_FILE),
-            "closure path list path must be provided inside staging"
-        );
-        assert_eq!(
-            staged.profile_export_path(),
-            staging_dir.join(PROFILE_EXPORT_FILE),
-            "profile export path must be provided inside staging"
-        );
-        assert_eq!(
-            staged.profile_root_path(),
-            staging_dir.join("profile"),
-            "profile GC root path must be provided inside staging"
-        );
-        assert_eq!(
-            staged.metadata_path(),
-            staging_dir.join(METADATA_FILE),
-            "metadata path must be provided inside staging"
+            staged.profile_link_path(),
+            staging_dir.join(PROFILE_ROOT_FILE),
+            "staged profile link must live inside staging"
         );
         let mode = fs::symlink_metadata(&staging_dir)
             .expect("staging metadata should be readable")
@@ -717,7 +789,40 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o700, "staging directory must be private");
 
-        fs::write(staged.env_script_path(), b"staged").expect("staged artifact should be writable");
+        staged
+            .create_env_script()
+            .expect("staged environment script should be creatable")
+            .write_all(b"staged")
+            .expect("staged environment script should be writable");
+        staged
+            .write_closure_paths(&[PathBuf::from(CLOSURE_A)])
+            .expect("staged closure paths should be writable");
+        staged
+            .create_profile_export()
+            .expect("staged profile export should be creatable")
+            .write_all(b"export")
+            .expect("staged profile export should be writable");
+        assert_eq!(
+            fs::read_to_string(staging_dir.join(ENV_SCRIPT_FILE))
+                .ok()
+                .as_deref(),
+            Some("staged"),
+            "staged environment script must be written inside staging"
+        );
+        assert_eq!(
+            fs::read_to_string(staging_dir.join(CLOSURE_PATHS_FILE))
+                .ok()
+                .as_deref(),
+            Some(format!("{CLOSURE_A}\n").as_str()),
+            "staged closure path list must be written inside staging"
+        );
+        assert_eq!(
+            fs::read_to_string(staging_dir.join(PROFILE_EXPORT_FILE))
+                .ok()
+                .as_deref(),
+            Some("export"),
+            "staged profile export must be written inside staging"
+        );
         drop(staged);
 
         assert!(
@@ -768,13 +873,11 @@ mod tests {
         let new_closure = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-new";
         let staged = prepare_staged_cache(
             &cache,
-            "new-fingerprint",
-            Path::new(new_profile),
             b"new environment script",
-            format!("{new_closure}\n").as_bytes(),
+            &[PathBuf::from(new_closure)],
             b"new profile export",
         );
-        let staging_dir = staged.path().to_path_buf();
+        let staging_dir = staged.scratch_dir().to_path_buf();
         let metadata_path = temp.path.join(METADATA_FILE);
         let gc_root_path = temp.path.join("profile");
         let mut callback_calls = 0;
@@ -782,34 +885,40 @@ mod tests {
         let mut artifacts_published_during_callback = false;
 
         cache
-            .publish(staged, |gc_root| {
-                callback_calls += 1;
-                metadata_absent_during_callback = !metadata_path.exists();
-                artifacts_published_during_callback =
-                    fs::read_to_string(temp.path.join(ENV_SCRIPT_FILE))
-                        .ok()
-                        .as_deref()
-                        == Some("new environment script")
-                        && fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE))
+            .publish(
+                staged,
+                Some("new-fingerprint"),
+                Path::new(new_profile),
+                |gc_root, profile_target| {
+                    callback_calls += 1;
+                    metadata_absent_during_callback = !metadata_path.exists();
+                    artifacts_published_during_callback =
+                        fs::read_to_string(temp.path.join(ENV_SCRIPT_FILE))
                             .ok()
                             .as_deref()
-                            == Some(format!("{new_closure}\n").as_str())
-                        && fs::read_to_string(temp.path.join(PROFILE_EXPORT_FILE))
-                            .ok()
-                            .as_deref()
-                            == Some("new profile export");
-                if gc_root != gc_root_path {
-                    return Err(Failure::cannot(
-                        "register",
-                        format!("GC root {}", quote(gc_root.display())),
-                    )
-                    .cause(Detail::new(format!(
-                        "callback received unexpected GC root {}",
-                        quote(gc_root_path.display())
-                    ))));
-                }
-                Ok(())
-            })
+                            == Some("new environment script")
+                            && fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE))
+                                .ok()
+                                .as_deref()
+                                == Some(format!("{new_closure}\n").as_str())
+                            && fs::read_to_string(temp.path.join(PROFILE_EXPORT_FILE))
+                                .ok()
+                                .as_deref()
+                                == Some("new profile export");
+                    if gc_root != gc_root_path || profile_target != Path::new(new_profile) {
+                        return Err(Failure::cannot(
+                            "register",
+                            format!("GC root {}", quote(gc_root.display())),
+                        )
+                        .cause(Detail::new(format!(
+                            "callback received unexpected GC root {} or profile target {}",
+                            quote(gc_root_path.display()),
+                            quote(new_profile)
+                        ))));
+                    }
+                    Ok(())
+                },
+            )
             .expect("publication should succeed");
 
         assert_eq!(
@@ -854,19 +963,22 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let staged = prepare_staged_cache(
             &cache,
-            "new-fingerprint",
-            Path::new(PROFILE_TARGET),
             b"new environment script",
-            format!("{CLOSURE_A}\n").as_bytes(),
+            &[PathBuf::from(CLOSURE_A)],
             b"new profile export",
         );
-        let staging_dir = staged.path().to_path_buf();
+        let staging_dir = staged.scratch_dir().to_path_buf();
 
         let error = cache
-            .publish(staged, |_| {
-                Err(Failure::cannot("register", "moat devshell GC root")
-                    .cause(Detail::new("gc root registration failed")))
-            })
+            .publish(
+                staged,
+                Some("new-fingerprint"),
+                Path::new(PROFILE_TARGET),
+                |_, _| {
+                    Err(Failure::cannot("register", "moat devshell GC root")
+                        .cause(Detail::new("gc root registration failed")))
+                },
+            )
             .expect_err("a failing GC-root callback must abort publication");
 
         assert_eq!(
@@ -900,15 +1012,18 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let staged = prepare_staged_cache(
             &cache,
-            "new-fingerprint",
-            Path::new(PROFILE_TARGET),
             b"new environment script",
-            format!("{CLOSURE_A}\n").as_bytes(),
+            &[PathBuf::from(CLOSURE_A)],
             b"new profile export",
         );
 
         let error = cache
-            .publish(staged, |_| Ok(()))
+            .publish(
+                staged,
+                Some("new-fingerprint"),
+                Path::new(PROFILE_TARGET),
+                |_, _| Ok(()),
+            )
             .expect_err("publication must fail when an artifact cannot be replaced");
         let message = error.to_string();
 
