@@ -12,26 +12,11 @@ let
       ;
   };
   inherit (buildPlan)
-    version
     rustVersion
     imageName
-    nixConfig
     ;
 
-  mkPackages =
-    pkgs:
-    let
-      plan = buildPlan.mkBuildPlan pkgs;
-    in
-    {
-      inherit (plan)
-        image
-        moat
-        moat-launcher
-        moat-ctl
-        moat-server
-        ;
-    };
+  mkPackages = pkgs: (buildPlan.mkBuildPlan pkgs).packages;
 
   layers = pkgs: (buildPlan.mkBuildPlan pkgs).layers;
 in
