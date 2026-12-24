@@ -16,7 +16,7 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     quote,
-    watch_files::{moat_dev_shell_fingerprint, normalize_watch_files},
+    watch_files::WatchFiles,
 };
 use serde::Deserialize;
 
@@ -39,6 +39,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Failure> {
     let config = parse_config()?;
+    let watch_files = WatchFiles::new(&config.watch_files)?;
     let root =
         env::current_dir().map_err(|error| Failure::cannot("read", "project root").cause(error))?;
     let moat_dir = root.join(MOAT_DIR);
@@ -56,13 +57,13 @@ fn run() -> Result<(), Failure> {
     }
 
     let staged = cache.stage()?;
-    let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.scratch_dir())?;
+    let snapshot = prepare_evaluation_snapshot(&root, &watch_files, staged.scratch_dir())?;
     if let Some(moat_dev_shell_fingerprint) = config.moat_dev_shell_fingerprint.as_deref() {
         verify_snapshot_fingerprint(
             &snapshot,
             &config.moat_dev_shell_name,
             moat_dev_shell_fingerprint,
-            &config.watch_files,
+            &watch_files,
         )?;
     }
     let profile_target = generate_cache(&root, &snapshot, &staged, &config.moat_dev_shell_name)?;
@@ -184,7 +185,7 @@ fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, Failure> {
 
 fn prepare_evaluation_snapshot(
     root: &Path,
-    watch_files: &[OsString],
+    watch_files: &WatchFiles,
     staging: &Path,
 ) -> Result<PathBuf, Failure> {
     let archived = create_evaluation_snapshot(root)?;
@@ -317,10 +318,10 @@ fn import_evaluation_snapshot(root: &Path, staged: &Path) -> Result<PathBuf, Fai
 fn copy_watch_files_into_snapshot(
     root: &Path,
     snapshot: &Path,
-    configured: &[OsString],
+    watch_files: &WatchFiles,
 ) -> Result<(), Failure> {
-    for watch_file in normalize_watch_files(configured)? {
-        copy_watch_file_into_snapshot(root, snapshot, watch_file)?;
+    for watch_file in watch_files.paths() {
+        copy_watch_file_into_snapshot(root, snapshot, watch_file.as_os_str())?;
     }
     Ok(())
 }
@@ -412,9 +413,10 @@ fn verify_snapshot_fingerprint(
     snapshot: &Path,
     moat_dev_shell_name: &str,
     expected_fingerprint: &str,
-    watch_files: &[OsString],
+    watch_files: &WatchFiles,
 ) -> Result<(), Failure> {
-    let fingerprint = moat_dev_shell_fingerprint(snapshot, moat_dev_shell_name, watch_files)
+    let fingerprint = watch_files
+        .fingerprint(snapshot, moat_dev_shell_name)
         .map_err(|failure| {
             Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
                 .cause(failure)

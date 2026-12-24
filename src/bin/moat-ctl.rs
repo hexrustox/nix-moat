@@ -17,7 +17,7 @@ use nix_moat::{
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     quote,
-    watch_files::moat_dev_shell_fingerprint,
+    watch_files::WatchFiles,
 };
 
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
@@ -59,12 +59,9 @@ fn run() -> Result<(), Failure> {
     let config = parse_config()?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
+    let watch_files = WatchFiles::new(&config.watch_files)?;
     let fingerprints = Fingerprints {
-        moat_dev_shell_fingerprint: moat_dev_shell_fingerprint(
-            &root,
-            &config.moat_dev_shell_name,
-            &config.watch_files,
-        )?,
+        moat_dev_shell_fingerprint: watch_files.fingerprint(&root, &config.moat_dev_shell_name)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
     let launcher_config = build_launcher_config(
