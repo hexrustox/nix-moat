@@ -6,7 +6,6 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
-use std::process::Output;
 
 use sha2::{Digest, Sha256};
 
@@ -87,17 +86,6 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex_encode(&digest)
-}
-
-/// Formats a failed external command, including trimmed stderr detail when present.
-pub fn command_failure(context: &str, output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        format!("{context} ({})", output.status)
-    } else {
-        format!("{context}: {detail}")
-    }
 }
 
 pub mod ctl_config;

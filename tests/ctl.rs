@@ -322,8 +322,12 @@ for arg in "$@"; do
 done
 
 fail() {
-  printf '%s\n' "$1" >&2
-  exit 1
+  if [ -n "${FAKE_PODMAN_FAIL_STDERR+x}" ]; then
+    printf '%s' "$FAKE_PODMAN_FAIL_STDERR" >&2
+  else
+    printf '%s\n' "$1" >&2
+  fi
+  exit "${FAKE_PODMAN_FAIL_STATUS:-1}"
 }
 
 subcommand=$1
@@ -474,8 +478,12 @@ for arg in "$@"; do
 done
 
 if [ "${FAKE_NIX_STORE_FAIL:-0}" = "1" ]; then
-  printf 'fake nix-store failure\n' >&2
-  exit 1
+  if [ -n "${FAKE_NIX_STORE_FAIL_STDERR+x}" ]; then
+    printf '%s' "$FAKE_NIX_STORE_FAIL_STDERR" >&2
+  else
+    printf 'fake nix-store failure\n' >&2
+  fi
+  exit "${FAKE_NIX_STORE_FAIL_STATUS:-1}"
 fi
 
 if [ "$1" != "--realise" ]; then
@@ -506,26 +514,33 @@ fn string_args(args: &[&str]) -> Vec<String> {
 }
 
 fn assert_success(output: &Output, context: &str) {
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(0),
         "{context}; expected exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; successful run must not write to stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn assert_failure(output: &Output, context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context}; expected nonzero exit status; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{context}; expected exit status 1; actual: status {:?}, stdout: {:?}, stderr: {:?}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).starts_with("nix-moat: "),
-        "{context}; expected stderr prefixed with 'nix-moat: '; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr).starts_with("moat-ctl: "),
+        "{context}; expected stderr prefixed with 'moat-ctl: '; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
@@ -843,7 +858,7 @@ fn absolute_and_escaping_watch_paths_fail_before_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let cases = [
-        ("/etc/passwd", "must be relative"),
+        ("/etc/passwd", "must be relative to the project root"),
         ("..", "escapes the project root"),
         ("../outside", "escapes the project root"),
         ("nested/../../outside", "escapes the project root"),
@@ -859,12 +874,10 @@ fn absolute_and_escaping_watch_paths_fail_before_invoking_tools() {
             &output,
             &format!("watch path {watch_file:?} should be rejected"),
         );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("watch file")
-                && stderr.contains(expected_detail)
-                && stderr.contains(watch_file),
-            "watch path {watch_file:?} error should name the path and rejection reason; actual: {stderr:?}"
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!("moat-ctl: invalid watch file path '{watch_file}': {expected_detail}\n"),
+            "watch path {watch_file:?} error must name the path and rejection reason in standard format"
         );
     }
 
@@ -1032,12 +1045,10 @@ fn directory_watch_path_fails_clearly_before_invoking_tools() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "directory watch path must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("watch file")
-            && stderr.contains("watched-dir")
-            && stderr.contains("directory"),
-        "directory watch path error should identify the path and directory rejection; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "moat-ctl: invalid watch file 'watched-dir': is a directory\n",
+        "directory watch path error must identify the path and directory rejection in standard format"
     );
     assert!(
         workspace.podman_calls().is_empty(),
@@ -1073,7 +1084,7 @@ fn unreadable_watch_path_fails_clearly_before_invoking_tools() {
     assert_failure(&output, "unreadable watch path must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("watch file") && stderr.contains("secret.lock") && stderr.contains("read"),
+        stderr.starts_with("moat-ctl: cannot read watch file 'secret.lock': "),
         "unreadable watch path error should identify the path and read failure; actual: {stderr:?}"
     );
     assert!(
@@ -1551,10 +1562,12 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
         &output,
         "stop failure for outdated container must fail setup",
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("stop") && stderr.contains(&container),
-        "stop failure error must mention stopping the container; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot stop outdated container '{container}': 'podman' exited with status 1\nfake podman stop failure\n"
+        ),
+        "stop failure must name the container, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -1593,10 +1606,12 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
         &output,
         "removal failure for outdated container must fail setup",
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("remove") && stderr.contains(&container),
-        "removal failure error must mention removing the container; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot remove outdated container '{container}': 'podman' exited with status 1\nfake podman rm failure\n"
+        ),
+        "removal failure must name the container, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -1707,10 +1722,14 @@ fn missing_flake_nix_fails_clearly_without_invoking_tools() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "missing flake.nix must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("flake.nix"),
-        "missing flake error must mention flake.nix; actual: {stderr:?}"
+    let canonical = fs::canonicalize(&directory).expect("directory should canonicalize");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot find flake.nix in '{}' or any parent directory\n",
+            canonical.display()
+        ),
+        "missing flake error must identify the searched directory in standard format"
     );
     assert!(
         workspace.podman_calls().is_empty(),
@@ -1819,8 +1838,9 @@ fn missing_podman_reports_clear_error_and_fails() {
     assert_failure(&output, "missing podman must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("podman"),
-        "missing podman error must mention podman; actual: {stderr:?}"
+        stderr.starts_with("moat-ctl: cannot run 'podman': ")
+            && stderr.contains("No such file or directory"),
+        "missing podman error must report running podman with the operating-system cause; actual: {stderr:?}"
     );
     assert!(
         !workspace.container_exists(&expected_container_name("project", &project)),
@@ -1845,8 +1865,9 @@ fn missing_nix_store_reports_clear_error_and_fails() {
     assert_failure(&output, "missing nix-store must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("nix-store"),
-        "missing nix-store error must mention nix-store; actual: {stderr:?}"
+        stderr.starts_with("moat-ctl: cannot run 'nix-store': ")
+            && stderr.contains("No such file or directory"),
+        "missing nix-store error must report running nix-store with the operating-system cause; actual: {stderr:?}"
     );
     let container = expected_container_name("project", &project);
     assert_eq!(
@@ -1873,10 +1894,12 @@ fn nix_store_realize_failure_reports_error_and_aborts_before_image_load() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "image realization failure must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("realize") && stderr.contains(IMAGE_REF),
-        "realization error must mention realizing the image reference; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot realize pinned image '{IMAGE_REF}' from '{IMAGE_DRV}': 'nix-store' exited with status 1\nfake nix-store failure\n"
+        ),
+        "realization failure must identify the image, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -1902,10 +1925,12 @@ fn image_load_failure_reports_error_and_aborts_before_create() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "image load failure must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("load") && stderr.contains(IMAGE_REF),
-        "load error must mention loading the image reference; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot load pinned image '{IMAGE_REF}' into Podman: 'podman' exited with status 1\nfake podman load failure\n"
+        ),
+        "load failure must identify the image, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -1937,10 +1962,12 @@ fn container_exists_failure_status_reports_error_without_other_tool_calls() {
         &output,
         "unexpected container-exists status must fail setup",
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("exists") && stderr.contains("exited 2"),
-        "exists failure must mention the check and Podman exit status; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot check whether container '{container}' exists: 'podman' exited with status 2\n"
+        ),
+        "exists failure must mention the check and Podman exit status and omit empty stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -1950,6 +1977,80 @@ fn container_exists_failure_status_reports_error_without_other_tool_calls() {
     assert!(
         workspace.nix_store_calls().is_empty(),
         "exists failure must not realize the image"
+    );
+}
+
+#[test]
+fn external_command_failure_preserves_raw_stderr_verbatim() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_container_running(&container, true);
+    let raw_stderr = "\n  indented line\n\tTabbed\n\n";
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+        .env("FAKE_PODMAN_FAIL_STATUS", "23")
+        .env("FAKE_PODMAN_FAIL_STDERR", raw_stderr)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "external command failure must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 23\n{raw_stderr}"
+        ),
+        "raw stderr must appear verbatim after the main diagnostic"
+    );
+}
+
+#[test]
+fn external_command_failure_without_hint_preserves_unterminated_stderr() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_container_running(&container, true);
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+        .env("FAKE_PODMAN_FAIL_STDERR", "unterminated")
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "external command failure must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 1\nunterminated"
+        ),
+        "unterminated raw stderr without a hint must be preserved without appending a newline"
+    );
+}
+
+#[test]
+fn external_command_failure_omits_empty_stderr_block() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_container_running(&container, true);
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+        .env("FAKE_PODMAN_FAIL_STDERR", "")
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "external command failure must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 1\n"
+        ),
+        "empty captured stderr must not render a blank stderr block"
     );
 }
 
@@ -1967,10 +2068,12 @@ fn inspect_failure_reports_error_and_leaves_existing_container_untouched() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "inspection failure must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("inspect") && stderr.contains(&container),
-        "inspection error must name the failed inspection and container; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 1\nfake podman inspect failure\n"
+        ),
+        "inspection error must name the failed operation, container, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -2003,10 +2106,12 @@ fn create_failure_reports_error_and_does_not_start_container() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "container creation failure must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("create") && stderr.contains(&container),
-        "creation error must mention creating the container; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot create container '{container}' from image '{IMAGE_REF}': 'podman' exited with status 1\nfake podman create failure\n"
+        ),
+        "creation error must name the container, image, tool status, and raw stderr"
     );
     assert!(
         workspace
@@ -2035,10 +2140,12 @@ fn start_failure_for_new_container_reports_error() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "starting a new container failure must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("start") && stderr.contains(&container),
-        "new-container start error must mention starting the container; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot start newly created container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
+        ),
+        "new-container start error must name the container, tool status, and raw stderr"
     );
     assert!(
         workspace.container_exists(&container),
@@ -2069,10 +2176,12 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
         &output,
         "starting an existing stopped container failure must fail setup",
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("start") && stderr.contains(&container),
-        "existing-container start error must mention starting the container; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot start existing container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
+        ),
+        "existing-container start error must name the container, tool status, and raw stderr"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -2128,10 +2237,12 @@ fn forbidden_podman_create_options_fail_before_invoking_tools() {
             &output,
             &format!("forbidden podman create option {option:?} should be rejected"),
         );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(option) && stderr.contains("podman"),
-            "forbidden option error should name the rejected token and Podman options; actual: {stderr:?}"
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "moat-ctl: invalid podman create option '{option}': is not allowed because nix-moat manages container identity and persistence\n"
+            ),
+            "forbidden option error must name the rejected token in standard format"
         );
     }
 
@@ -2863,10 +2974,13 @@ fn missing_ctl_config_fails_even_with_command_line_arguments() {
         &output,
         "missing NIX_MOAT_CTL_CONFIG must fail even when old flags are passed",
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("NIX_MOAT_CTL_CONFIG"),
-        "missing configuration error must name NIX_MOAT_CTL_CONFIG; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: value is not set\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "missing configuration error must name the environment variable and include the host-devshell hint"
     );
     assert!(
         workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
@@ -2896,6 +3010,10 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
         assert!(
             stderr.contains("NIX_MOAT_CTL_CONFIG") && stderr.contains(expected_detail),
             "{label} error must name NIX_MOAT_CTL_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("moat-ctl: hint: enter the host devshell"),
+            "{label} error must include the host-devshell hint; actual: {stderr:?}"
         );
         assert!(
             workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
@@ -2931,8 +3049,9 @@ fn invalid_ctl_config_preserves_existing_cache() {
     assert_failure(&output, "malformed configuration must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("NIX_MOAT_CTL_CONFIG"),
-        "malformed configuration error must name NIX_MOAT_CTL_CONFIG; actual: {stderr:?}"
+        stderr.contains("NIX_MOAT_CTL_CONFIG")
+            && stderr.contains("moat-ctl: hint: enter the host devshell"),
+        "malformed configuration error must name NIX_MOAT_CTL_CONFIG and include the host-devshell hint; actual: {stderr:?}"
     );
     cache.assert_intact("malformed configuration failure");
     assert!(

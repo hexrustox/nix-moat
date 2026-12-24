@@ -11,11 +11,12 @@ use std::process::{Command, ExitCode, Output, Stdio};
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    command_failure,
+    Detail, Failure,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
     fingerprint::Fingerprint,
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    quote,
     watch_files::watch_files_fingerprint,
 };
 
@@ -45,20 +46,20 @@ impl Config {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            let _ = writeln!(io::stderr().lock(), "nix-moat: {message}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
+            let _ = io::stderr().lock().write_all(rendered.as_bytes());
+            ExitCode::from(failure.exit_code())
         }
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Failure> {
     let config = parse_config()?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let fingerprints = Fingerprints {
-        watch_files: watch_files_fingerprint(&root, &config.watch_files)
-            .map_err(|failure| failure.to_string())?,
+        watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
     let launcher_config =
@@ -71,26 +72,30 @@ fn run() -> Result<(), String> {
 fn build_launcher_config(
     watch_files: &[OsString],
     watch_files_fingerprint: Option<&str>,
-) -> Result<LauncherConfig, String> {
+) -> Result<LauncherConfig, Failure> {
     let watch_files = watch_files
         .iter()
         .map(|watch_file| {
             watch_file.to_str().map(str::to_owned).ok_or_else(|| {
-                format!(
-                    "watch file '{}' is not valid UTF-8 for launcher configuration",
-                    watch_file.to_string_lossy()
-                )
+                Failure::invalid(format!(
+                    "watch file {}",
+                    quote(watch_file.to_string_lossy())
+                ))
+                .cause(Detail::new("is not valid UTF-8 for launcher configuration"))
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     LauncherConfig::new(watch_files_fingerprint.map(str::to_owned), watch_files)
-        .map_err(|failure| failure.to_string())
 }
 
-fn parse_config() -> Result<Config, String> {
-    let value = env::var_os(CTL_CONFIG_ENV)
-        .ok_or_else(|| format!("missing required {CTL_CONFIG_ENV} environment variable"))?;
-    let config = CtlConfig::parse(value.as_bytes()).map_err(|failure| failure.to_string())?;
+fn parse_config() -> Result<Config, Failure> {
+    let value = env::var_os(CTL_CONFIG_ENV).ok_or_else(|| {
+        Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}"))
+            .cause(Detail::new("value is not set"))
+            .hint("enter the host devshell")
+    })?;
+    let config = CtlConfig::parse(value.as_bytes())
+        .map_err(|failure| failure.hint("enter the host devshell"))?;
 
     // SAFETY: `moat-ctl` is single-threaded while reading its startup
     // configuration, so no other code accesses the process environment.
@@ -111,7 +116,7 @@ fn parse_config() -> Result<Config, String> {
     })
 }
 
-fn validate_podman_create_options(options: &[OsString]) -> Result<(), String> {
+fn validate_podman_create_options(options: &[OsString]) -> Result<(), Failure> {
     for option in options {
         let bytes = option.as_os_str().as_bytes();
         for forbidden in ["--name", "--rm", "--replace"] {
@@ -121,39 +126,41 @@ fn validate_podman_create_options(options: &[OsString]) -> Result<(), String> {
                     .strip_prefix(forbidden_bytes)
                     .is_some_and(|rest| rest.starts_with(b"="))
             {
-                return Err(format!(
-                    "podman create option '{}' is not allowed because nix-moat manages container identity and persistence",
-                    option.to_string_lossy()
-                ));
+                return Err(Failure::invalid(format!(
+                    "podman create option {}",
+                    quote(option.to_string_lossy())
+                ))
+                .cause(Detail::new(
+                    "is not allowed because nix-moat manages container identity and persistence",
+                )));
             }
         }
     }
     Ok(())
 }
 
-fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, String> {
+fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, Failure> {
     let mut fingerprint = Fingerprint::new();
-    let count = u32::try_from(options.len())
-        .map_err(|_| "too many podman create options to fingerprint".to_owned())?;
-    fingerprint
-        .write_bytes(&count.to_le_bytes())
-        .map_err(|failure| failure.to_string())?;
+    let count = u32::try_from(options.len()).map_err(|_| {
+        Failure::cannot("fingerprint", "podman create options")
+            .cause(Detail::new("too many options for the 32-bit length prefix"))
+    })?;
+    fingerprint.write_bytes(&count.to_le_bytes())?;
     for option in options {
-        fingerprint
-            .write_length_prefixed(option.as_bytes())
-            .map_err(|failure| failure.to_string())?;
+        fingerprint.write_length_prefixed(option.as_bytes())?;
     }
     Ok(fingerprint.finish())
 }
 
-fn discover_project_root() -> Result<PathBuf, String> {
-    let current =
-        env::current_dir().map_err(|error| format!("failed to read current directory: {error}"))?;
+fn discover_project_root() -> Result<PathBuf, Failure> {
+    let current = env::current_dir()
+        .map_err(|error| Failure::cannot("read", "current directory").cause(error))?;
     let canonical = fs::canonicalize(&current).map_err(|error| {
-        format!(
-            "failed to resolve current directory '{}': {error}",
-            current.display()
+        Failure::cannot(
+            "resolve",
+            format!("current directory {}", quote(current.display())),
         )
+        .cause(error)
     })?;
 
     for ancestor in canonical.ancestors() {
@@ -162,9 +169,12 @@ fn discover_project_root() -> Result<PathBuf, String> {
         }
     }
 
-    Err(format!(
-        "could not find a flake.nix in '{}' or any parent directory",
-        canonical.display()
+    Err(Failure::cannot(
+        "find",
+        format!(
+            "flake.nix in {} or any parent directory",
+            quote(canonical.display())
+        ),
     ))
 }
 
@@ -208,7 +218,7 @@ fn ensure_container(
     container: &str,
     fingerprints: &Fingerprints,
     launcher_config: &LauncherConfig,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let exists = podman(&[
         OsStr::new("container"),
         OsStr::new("exists"),
@@ -218,10 +228,11 @@ fn ensure_container(
         return ensure_existing_container(config, root, container, fingerprints, launcher_config);
     }
     if exists.status.code() != Some(1) {
-        return Err(format!(
-            "failed to check whether container '{container}' exists (podman {})",
-            describe_status(&exists)
-        ));
+        return Err(Failure::cannot(
+            "check",
+            format!("whether container {} exists", quote(container)),
+        )
+        .command_failure("podman", &exists));
     }
 
     create_container(config, root, container, fingerprints, launcher_config)
@@ -233,7 +244,7 @@ fn ensure_existing_container(
     container: &str,
     fingerprints: &Fingerprints,
     launcher_config: &LauncherConfig,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let running = inspect_running(container)?;
     let current = match &fingerprints.watch_files {
         None => false,
@@ -258,26 +269,26 @@ fn ensure_existing_container(
 
     let start = podman(&[OsStr::new("start"), OsStr::new(container)])?;
     if !start.status.success() {
-        return Err(command_failure(
-            &format!("failed to start existing container '{container}'"),
-            &start,
-        ));
+        return Err(
+            Failure::cannot("start", format!("existing container {}", quote(container)))
+                .command_failure("podman", &start),
+        );
     }
     Ok(())
 }
 
-fn inspect_running(container: &str) -> Result<bool, String> {
+fn inspect_running(container: &str) -> Result<bool, Failure> {
     let inspect = inspect(container, "{{.State.Running}}")?;
     Ok(String::from_utf8_lossy(&inspect.stdout).trim() == "true")
 }
 
-fn inspect_label(container: &str, label: &str) -> Result<String, String> {
+fn inspect_label(container: &str, label: &str) -> Result<String, Failure> {
     let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
     let inspect = inspect(container, &format)?;
     Ok(String::from_utf8_lossy(&inspect.stdout).trim().to_owned())
 }
 
-fn inspect(container: &str, format: &str) -> Result<Output, String> {
+fn inspect(container: &str, format: &str) -> Result<Output, Failure> {
     let inspect = podman(&[
         OsStr::new("inspect"),
         OsStr::new("--format"),
@@ -285,32 +296,32 @@ fn inspect(container: &str, format: &str) -> Result<Output, String> {
         OsStr::new(container),
     ])?;
     if !inspect.status.success() {
-        return Err(command_failure(
-            &format!("failed to inspect container '{container}'"),
-            &inspect,
-        ));
+        return Err(
+            Failure::cannot("inspect", format!("container {}", quote(container)))
+                .command_failure("podman", &inspect),
+        );
     }
     Ok(inspect)
 }
 
-fn stop_container(container: &str) -> Result<(), String> {
+fn stop_container(container: &str) -> Result<(), Failure> {
     let stop = podman(&[OsStr::new("stop"), OsStr::new(container)])?;
     if !stop.status.success() {
-        return Err(command_failure(
-            &format!("failed to stop outdated container '{container}'"),
-            &stop,
-        ));
+        return Err(
+            Failure::cannot("stop", format!("outdated container {}", quote(container)))
+                .command_failure("podman", &stop),
+        );
     }
     Ok(())
 }
 
-fn remove_container(container: &str) -> Result<(), String> {
+fn remove_container(container: &str) -> Result<(), Failure> {
     let remove = podman(&[OsStr::new("rm"), OsStr::new(container)])?;
     if !remove.status.success() {
-        return Err(command_failure(
-            &format!("failed to remove outdated container '{container}'"),
-            &remove,
-        ));
+        return Err(
+            Failure::cannot("remove", format!("outdated container {}", quote(container)))
+                .command_failure("podman", &remove),
+        );
     }
     Ok(())
 }
@@ -321,7 +332,7 @@ fn create_container(
     container: &str,
     fingerprints: &Fingerprints,
     launcher_config: &LauncherConfig,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     realize_image(config)?;
     load_image(config)?;
 
@@ -331,12 +342,7 @@ fn create_container(
         .as_ref()
         .map(|fingerprint| format!("{WATCH_FILES_LABEL}={fingerprint}"));
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
-    let launcher_environment = format!(
-        "{LAUNCHER_CONFIG_ENV}={}",
-        launcher_config
-            .to_json()
-            .map_err(|failure| failure.to_string())?
-    );
+    let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
     let mut arguments = vec![
         OsStr::new("create"),
         OsStr::new("--name"),
@@ -362,82 +368,70 @@ fn create_container(
     ]);
     let create = podman(&arguments)?;
     if !create.status.success() {
-        return Err(command_failure(
-            &format!(
-                "failed to create container '{container}' from image '{}'",
-                config.image_ref()
+        return Err(Failure::cannot(
+            "create",
+            format!(
+                "container {} from image {}",
+                quote(container),
+                quote(config.image_ref())
             ),
-            &create,
-        ));
+        )
+        .command_failure("podman", &create));
     }
 
     let start = podman(&[OsStr::new("start"), OsStr::new(container)])?;
     if !start.status.success() {
-        return Err(command_failure(
-            &format!("failed to start newly created container '{container}'"),
-            &start,
-        ));
+        return Err(Failure::cannot(
+            "start",
+            format!("newly created container {}", quote(container)),
+        )
+        .command_failure("podman", &start));
     }
     Ok(())
 }
 
-fn realize_image(config: &Config) -> Result<(), String> {
+fn realize_image(config: &Config) -> Result<(), Failure> {
     let output = run_tool(
         "nix-store",
         &[OsStr::new("--realise"), config.derivation.as_os_str()],
     )
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            format!(
-                "'nix-store' is required on PATH to realize the pinned image '{}'",
-                config.image_ref()
-            )
-        } else {
-            format!(
-                "failed to run nix-store to realize pinned image '{}': {error}",
-                config.image_ref()
-            )
-        }
-    })?;
+    .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            &format!(
-                "failed to realize pinned image '{}' from '{}'",
-                config.image_ref(),
-                config.derivation.to_string_lossy()
+        return Err(Failure::cannot(
+            "realize",
+            format!(
+                "pinned image {} from {}",
+                quote(config.image_ref()),
+                quote(config.derivation.to_string_lossy())
             ),
-            &output,
-        ));
+        )
+        .command_failure("nix-store", &output));
     }
     Ok(())
 }
 
-fn load_image(config: &Config) -> Result<(), String> {
+fn load_image(config: &Config) -> Result<(), Failure> {
     let output = podman(&[
         OsStr::new("load"),
         OsStr::new("-i"),
         config.store_path.as_os_str(),
     ])?;
     if !output.status.success() {
-        return Err(command_failure(
-            &format!(
-                "failed to load pinned image '{}' into Podman",
-                config.image_ref()
-            ),
-            &output,
-        ));
+        return Err(Failure::cannot(
+            "load",
+            format!("pinned image {} into Podman", quote(config.image_ref())),
+        )
+        .command_failure("podman", &output));
     }
     Ok(())
 }
 
-fn podman(arguments: &[&OsStr]) -> Result<Output, String> {
-    run_tool("podman", arguments).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            "system podman is required on PATH, but 'podman' was not found".to_owned()
-        } else {
-            format!("failed to run podman: {error}")
-        }
-    })
+fn podman(arguments: &[&OsStr]) -> Result<Output, Failure> {
+    run_tool("podman", arguments).map_err(|error| spawn_failure("podman", error))
+}
+
+fn spawn_failure(program: &str, error: io::Error) -> Failure {
+    Failure::cannot("run", quote(program)).cause(error)
 }
 
 fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
@@ -447,14 +441,7 @@ fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
         .output()
 }
 
-fn describe_status(output: &Output) -> String {
-    match output.status.code() {
-        Some(code) => format!("exited {code}"),
-        None => "terminated by signal".to_owned(),
-    }
-}
-
-fn print_assignments(root: &Path, container: &str) -> Result<(), String> {
+fn print_assignments(root: &Path, container: &str) -> Result<(), Failure> {
     let mut output = Vec::new();
     output.extend_from_slice(b"export NIX_MOAT_PROJECT_ROOT=");
     output.extend_from_slice(&shell_quote(root.as_os_str().as_bytes()));
@@ -467,7 +454,7 @@ fn print_assignments(root: &Path, container: &str) -> Result<(), String> {
     stdout
         .write_all(&output)
         .and_then(|()| stdout.flush())
-        .map_err(|error| format!("failed to write exported assignments: {error}"))
+        .map_err(|error| Failure::cannot("write", "exported assignments").cause(error))
 }
 
 fn shell_quote(bytes: &[u8]) -> Vec<u8> {
