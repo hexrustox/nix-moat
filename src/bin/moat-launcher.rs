@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
-    devshell_cache::{DevshellCache, DevshellStore, NixDevshellStore, StagedCache},
+    devshell_cache::{DevshellCache, NixDevshellStore, StagedCache},
     ensure_gitignore, ensure_moat_dir,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
@@ -65,13 +65,13 @@ fn run() -> Result<(), Failure> {
     )?;
     let profile_target =
         generate_cache(&root, snapshot.path(), &staged, &config.moat_dev_shell_name)?;
-    cache.publish(
+    let usable = cache.publish(
         staged,
         config.moat_dev_shell_fingerprint.as_deref(),
         &profile_target,
-        |gc_root, target| store.register_gc_root(gc_root, target),
+        &store,
     )?;
-    exec_server(&cache.env_script_path())
+    exec_server(usable.env_script_path())
 }
 
 fn parse_config() -> Result<Config, Failure> {

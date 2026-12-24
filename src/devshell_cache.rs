@@ -98,12 +98,6 @@ impl DevshellCache {
         })
     }
 
-    /// Returns the published environment script path.
-    #[must_use]
-    pub fn env_script_path(&self) -> PathBuf {
-        self.directory.join(ENV_SCRIPT_FILE)
-    }
-
     /// Creates a private staging directory for generating a new cache.
     ///
     /// # Errors
@@ -113,25 +107,25 @@ impl DevshellCache {
         StagedCache::create(&self.directory)
     }
 
-    /// Publishes a staged cache into this cache directory.
+    /// Publishes a staged cache into this cache directory and returns the
+    /// resulting usable environment.
     ///
     /// Writes staged metadata with artifact checksums, invalidates existing
-    /// metadata, publishes artifacts derived from the artifact table, invokes
-    /// `register_gc_root` with the profile GC root path and `profile_target`,
-    /// and publishes metadata last.
+    /// metadata, publishes artifacts derived from the artifact table, registers
+    /// the profile GC root through `store`, and publishes metadata last.
     ///
     /// # Errors
     ///
     /// Returns an error when hashing or writing staged metadata, invalidating
-    /// metadata, publishing an artifact or metadata, or the GC-root registration
-    /// callback fails.
+    /// metadata, publishing an artifact or metadata, or GC-root registration
+    /// through `store` fails.
     pub fn publish(
         &self,
         staged: StagedCache,
         moat_dev_shell_fingerprint: Option<&str>,
         profile_target: &Path,
-        register_gc_root: impl FnOnce(&Path, &Path) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
+        store: &impl DevshellStore,
+    ) -> Result<UsableEnvironment, Failure> {
         staged.write_metadata(moat_dev_shell_fingerprint, profile_target)?;
         let metadata = self.directory.join(METADATA_FILE);
         match fs::remove_file(&metadata) {
@@ -149,10 +143,13 @@ impl DevshellCache {
         for artifact in &CACHE_ARTIFACTS {
             publish_file(&staged.directory, &self.directory, artifact.file)?;
         }
-        register_gc_root(&self.directory.join(PROFILE_ROOT_FILE), profile_target)?;
+        store.register_gc_root(&self.directory.join(PROFILE_ROOT_FILE), profile_target)?;
         let result = publish_file(&staged.directory, &self.directory, METADATA_FILE);
         drop(staged);
-        result
+        result?;
+        Ok(UsableEnvironment {
+            env_script_path: self.directory.join(ENV_SCRIPT_FILE),
+        })
     }
 }
 
@@ -839,16 +836,26 @@ mod tests {
         staged
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct CacheFilesSnapshot {
+        metadata_present: bool,
+        env_script: Option<String>,
+        closure_paths: Option<String>,
+        profile_export: Option<String>,
+    }
+
     struct FakeDevshellStore {
         realize_requests: RefCell<Vec<Vec<PathBuf>>>,
         import_requests: RefCell<Vec<PathBuf>>,
         register_requests: RefCell<Vec<(PathBuf, PathBuf)>>,
+        register_snapshots: RefCell<Vec<CacheFilesSnapshot>>,
         realize_failure: Option<String>,
         import_failure: Option<String>,
         register_failure: Option<String>,
         create_realized_paths: bool,
         import_creates_path: Option<PathBuf>,
         register_creates_root: bool,
+        block_metadata_publication: bool,
     }
 
     impl FakeDevshellStore {
@@ -857,12 +864,14 @@ mod tests {
                 realize_requests: RefCell::new(Vec::new()),
                 import_requests: RefCell::new(Vec::new()),
                 register_requests: RefCell::new(Vec::new()),
+                register_snapshots: RefCell::new(Vec::new()),
                 realize_failure: None,
                 import_failure: None,
                 register_failure: None,
                 create_realized_paths: true,
                 import_creates_path: None,
                 register_creates_root: true,
+                block_metadata_publication: false,
             }
         }
 
@@ -896,6 +905,11 @@ mod tests {
             self
         }
 
+        fn blocking_metadata_publication(mut self) -> Self {
+            self.block_metadata_publication = true;
+            self
+        }
+
         fn realize_requests(&self) -> Vec<Vec<PathBuf>> {
             self.realize_requests.borrow().clone()
         }
@@ -906,6 +920,10 @@ mod tests {
 
         fn register_requests(&self) -> Vec<(PathBuf, PathBuf)> {
             self.register_requests.borrow().clone()
+        }
+
+        fn register_snapshots(&self) -> Vec<CacheFilesSnapshot> {
+            self.register_snapshots.borrow().clone()
         }
     }
 
@@ -948,6 +966,17 @@ mod tests {
             self.register_requests
                 .borrow_mut()
                 .push((gc_root.to_path_buf(), profile_target.to_path_buf()));
+            if let Some(cache_dir) = gc_root.parent() {
+                self.register_snapshots
+                    .borrow_mut()
+                    .push(CacheFilesSnapshot {
+                        metadata_present: cache_dir.join(METADATA_FILE).exists(),
+                        env_script: fs::read_to_string(cache_dir.join(ENV_SCRIPT_FILE)).ok(),
+                        closure_paths: fs::read_to_string(cache_dir.join(CLOSURE_PATHS_FILE)).ok(),
+                        profile_export: fs::read_to_string(cache_dir.join(PROFILE_EXPORT_FILE))
+                            .ok(),
+                    });
+            }
             if let Some(message) = &self.register_failure {
                 return Err(Failure::cannot(
                     "register",
@@ -974,6 +1003,15 @@ mod tests {
                 }
                 symlink(profile_target, gc_root)
                     .map_err(|error| Failure::cannot("prepare", "GC root fixture").cause(error))?;
+            }
+            if self.block_metadata_publication {
+                let metadata = gc_root.parent().map_or_else(
+                    || PathBuf::from(METADATA_FILE),
+                    |cache_dir| cache_dir.join(METADATA_FILE),
+                );
+                fs::create_dir(&metadata).map_err(|error| {
+                    Failure::cannot("prepare", "blocking metadata directory fixture").cause(error)
+                })?;
             }
             Ok(())
         }
@@ -1661,7 +1699,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_replaces_artifacts_and_invokes_gc_root_callback_before_metadata() {
+    fn publish_returns_usable_environment_and_registers_gc_root_before_metadata() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let cache = DevshellCache::new(&temp.path);
@@ -1677,85 +1715,71 @@ mod tests {
             b"new profile export",
         );
         let staging_dir = staged.scratch_dir().to_path_buf();
-        let metadata_path = temp.path.join(METADATA_FILE);
         let gc_root_path = temp.path.join(PROFILE_ROOT_FILE);
-        let mut callback_calls = 0;
-        let mut metadata_absent_during_callback = false;
-        let mut artifacts_published_during_callback = false;
+        let store = FakeDevshellStore::new();
 
-        cache
-            .publish(
-                staged,
-                Some("new-fingerprint"),
-                &new_profile,
-                |gc_root, profile_target| {
-                    callback_calls += 1;
-                    metadata_absent_during_callback = !metadata_path.exists();
-                    artifacts_published_during_callback =
-                        fs::read_to_string(temp.path.join(ENV_SCRIPT_FILE))
-                            .ok()
-                            .as_deref()
-                            == Some("new environment script")
-                            && fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE))
-                                .ok()
-                                .as_deref()
-                                == Some(format!("{}\n", new_closure.display()).as_str())
-                            && fs::read_to_string(temp.path.join(PROFILE_EXPORT_FILE))
-                                .ok()
-                                .as_deref()
-                                == Some("new profile export");
-                    if gc_root != gc_root_path || profile_target != new_profile {
-                        return Err(Failure::cannot(
-                            "register",
-                            format!("GC root {}", quote(gc_root.display())),
-                        )
-                        .cause(Detail::new(format!(
-                            "callback received unexpected GC root {} or profile target {}",
-                            quote(gc_root_path.display()),
-                            quote(new_profile.display())
-                        ))));
-                    }
-                    symlink(profile_target, gc_root)
-                        .map_err(|error| Failure::cannot("register", "test GC root").cause(error))
-                },
-            )
+        let usable = cache
+            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
             .expect("publication should succeed");
 
         assert_eq!(
-            callback_calls, 1,
-            "publication must invoke GC-root registration once"
+            usable.env_script_path(),
+            temp.path.join(ENV_SCRIPT_FILE),
+            "published usable environment must expose the published environment script"
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(gc_root_path, new_profile)],
+            "publication must register the profile GC root through the store adapter once"
         );
         assert!(
-            metadata_absent_during_callback,
-            "metadata must be invalidated before GC-root registration"
+            store.realize_requests().is_empty(),
+            "publication must not realize closure paths; actual: {:?}",
+            store.realize_requests()
         );
         assert!(
-            artifacts_published_during_callback,
-            "all artifacts must be published before GC-root registration"
+            store.import_requests().is_empty(),
+            "publication must not import the profile; actual: {:?}",
+            store.import_requests()
+        );
+        assert_eq!(
+            store.register_snapshots(),
+            vec![CacheFilesSnapshot {
+                metadata_present: false,
+                env_script: Some("new environment script".to_owned()),
+                closure_paths: Some(format!("{}\n", new_closure.display())),
+                profile_export: Some("new profile export".to_owned()),
+            }],
+            "GC-root registration must occur after artifacts are published and before metadata is published"
         );
         assert!(
             !staging_dir.exists(),
             "publication must remove the consumed staging directory"
         );
-        let store = FakeDevshellStore::new();
-        let usable = cache
-            .restore(Some("new-fingerprint"), &store)
+        let metadata = read_metadata(&temp.path);
+        assert!(
+            metadata.contains("moat-devshell-fingerprint=new-fingerprint"),
+            "published metadata must record the new fingerprint; actual: {metadata:?}"
+        );
+        let restore_store = FakeDevshellStore::new();
+        let restored = cache
+            .restore(Some("new-fingerprint"), &restore_store)
             .expect("published cache should restore under the new fingerprint");
         assert_eq!(
-            usable.env_script_path(),
+            restored.env_script_path(),
             temp.path.join(ENV_SCRIPT_FILE),
             "published cache must restore to its environment script"
         );
-        assert_no_store_operations(&store, "published cache restore");
+        assert_no_store_operations(&restore_store, "published cache restore");
         assert!(
-            cache.restore(Some(FINGERPRINT), &store).is_none(),
+            cache.restore(Some(FINGERPRINT), &restore_store).is_none(),
             "published cache must no longer restore under the previous fingerprint"
         );
-        assert_no_store_operations(&store, "old fingerprint restore");
+        assert_no_store_operations(&restore_store, "old fingerprint restore");
     }
 
     #[test]
-    fn failed_gc_root_callback_aborts_publication_without_valid_metadata() {
+    fn failed_gc_root_registration_aborts_publication_without_valid_metadata() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let cache = DevshellCache::new(&temp.path);
@@ -1766,23 +1790,30 @@ mod tests {
             b"new profile export",
         );
         let staging_dir = staged.scratch_dir().to_path_buf();
+        let store = FakeDevshellStore::new().failing_register("gc root registration failed");
+        let gc_root = temp.path.join(PROFILE_ROOT_FILE);
 
         let error = cache
             .publish(
                 staged,
                 Some("new-fingerprint"),
                 Path::new(PROFILE_TARGET),
-                |_, _| {
-                    Err(Failure::cannot("register", "moat devshell GC root")
-                        .cause(Detail::new("gc root registration failed")))
-                },
+                &store,
             )
-            .expect_err("a failing GC-root callback must abort publication");
+            .expect_err("a failing GC-root registration must abort publication");
 
         assert_eq!(
             error.to_string(),
-            "cannot register moat devshell GC root: gc root registration failed",
-            "publication must propagate the callback error"
+            format!(
+                "cannot register moat devshell GC root {}: gc root registration failed",
+                quote(gc_root.display())
+            ),
+            "publication must propagate the store adapter failure"
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(gc_root, PathBuf::from(PROFILE_TARGET))],
+            "publication must attempt GC-root registration through the store adapter"
         );
         assert!(
             !temp.path.join(METADATA_FILE).exists(),
@@ -1816,13 +1847,15 @@ mod tests {
             &[PathBuf::from(CLOSURE_A)],
             b"new profile export",
         );
+        let staging_dir = staged.scratch_dir().to_path_buf();
+        let store = FakeDevshellStore::new();
 
         let error = cache
             .publish(
                 staged,
                 Some("new-fingerprint"),
                 Path::new(PROFILE_TARGET),
-                |_, _| Ok(()),
+                &store,
             )
             .expect_err("publication must fail when an artifact cannot be replaced");
         let message = error.to_string();
@@ -1830,6 +1863,11 @@ mod tests {
         assert!(
             message.contains("publish") && message.contains(ENV_SCRIPT_FILE),
             "publication failure must identify the failed artifact; actual: {message:?}"
+        );
+        assert!(
+            store.register_requests().is_empty(),
+            "failed artifact publication must not register a GC root; actual: {:?}",
+            store.register_requests()
         );
         assert!(
             !temp.path.join(METADATA_FILE).exists(),
@@ -1841,6 +1879,64 @@ mod tests {
                 .as_deref(),
             Some(format!("{CLOSURE_A}\n{CLOSURE_B}\n").as_str()),
             "artifacts after the failing first artifact must remain untouched"
+        );
+        let restore_store = FakeDevshellStore::new();
+        assert!(
+            cache
+                .restore(Some("new-fingerprint"), &restore_store)
+                .is_none()
+                && cache.restore(Some(FINGERPRINT), &restore_store).is_none(),
+            "failed artifact publication must leave no valid cache metadata for old or new fingerprints"
+        );
+        assert_no_store_operations(&restore_store, "failed artifact publication restore");
+        assert!(
+            !staging_dir.exists(),
+            "failed artifact publication must discard the consumed staging directory"
+        );
+    }
+
+    #[test]
+    fn failed_metadata_publication_leaves_no_valid_metadata() {
+        let temp = TempDir::new();
+        write_valid_cache(&temp.path, FINGERPRINT);
+        let cache = DevshellCache::new(&temp.path);
+        let new_profile = temp.path.join("store").join("new-profile");
+        fs::create_dir_all(&new_profile).expect("new profile fixture should be creatable");
+        let staged = prepare_staged_cache(
+            &cache,
+            b"new environment script",
+            &[PathBuf::from(CLOSURE_A)],
+            b"new profile export",
+        );
+        let staging_dir = staged.scratch_dir().to_path_buf();
+        let store = FakeDevshellStore::new().blocking_metadata_publication();
+
+        let error = cache
+            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
+            .expect_err("blocked metadata publication must fail");
+        let message = error.to_string();
+
+        assert!(
+            message.contains("publish") && message.contains(METADATA_FILE),
+            "metadata publication failure must identify the failed metadata file; actual: {message:?}"
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(temp.path.join(PROFILE_ROOT_FILE), new_profile)],
+            "metadata publication must occur after GC-root registration"
+        );
+        let restore_store = FakeDevshellStore::new();
+        assert!(
+            cache
+                .restore(Some("new-fingerprint"), &restore_store)
+                .is_none()
+                && cache.restore(Some(FINGERPRINT), &restore_store).is_none(),
+            "failed metadata publication must leave no valid cache metadata for old or new fingerprints"
+        );
+        assert_no_store_operations(&restore_store, "failed metadata publication restore");
+        assert!(
+            !staging_dir.exists(),
+            "failed metadata publication must discard the consumed staging directory"
         );
     }
 
