@@ -13,7 +13,24 @@ let
     build-users-group =
   '';
 
+  layerKeyFormat = "nix-moat-layer-v1";
+
   normalizeStorePath = p: builtins.unsafeDiscardStringContext (toString p);
+
+  sortStorePaths = paths: builtins.sort builtins.lessThan (map normalizeStorePath paths);
+
+  mkLayerKey =
+    layerName: chainedKey: roots: layerPinnedSources:
+    let
+      lines = [
+        "${layerKeyFormat}:${layerName}"
+      ]
+      ++ (if chainedKey == null then [ ] else [ "chained:${chainedKey}" ])
+      ++ map (p: "root:${p}") (sortStorePaths (map (r: r.outPath) roots))
+      ++ map (p: "pinned:${p}") (sortStorePaths layerPinnedSources);
+    in
+    "${layerKeyFormat}:${layerName}:"
+    + builtins.hashString "sha256" (builtins.concatStringsSep "\n" lines);
 
   withPathContext =
     s:
@@ -154,17 +171,57 @@ let
           paths = roots ++ map withPathContext layerPinnedSources;
         } "mkdir -p $out";
 
-      makeLayer = layerName: roots: layerPinnedSources: {
+      makeLayer = layerName: roots: layerPinnedSources: chainedKey: {
+        key = mkLayerKey layerName chainedKey roots layerPinnedSources;
         inherit roots;
         pinnedSources = layerPinnedSources;
         target = makeLayerTarget layerName roots layerPinnedSources;
       };
 
+      depsLayer = makeLayer "deps" depsRoots pinnedSources null;
+      cratesLayer = makeLayer "crates" crateRoots [ ] depsLayer.key;
+      binariesLayer = makeLayer "binaries" binaryRoots [ ] cratesLayer.key;
+
       layers = {
-        deps = makeLayer "deps" depsRoots pinnedSources;
-        crates = makeLayer "crates" crateRoots [ ];
-        binaries = makeLayer "binaries" binaryRoots [ ];
+        deps = depsLayer;
+        crates = cratesLayer;
+        binaries = binariesLayer;
       };
+
+      allRoots = depsRoots ++ crateRoots ++ binaryRoots;
+      allRootsAreDerivations = builtins.all (
+        r: builtins.isAttrs r && r ? outPath && r ? drvPath
+      ) allRoots;
+      pinnedSourcesValid =
+        pinnedSources != [ ]
+        && builtins.all (
+          s: builtins.isString s && s != "" && !(builtins.hasContext s) && pkgs.lib.isStorePath s
+        ) pinnedSources;
+      excludedDepsPaths = [
+        (normalizeStorePath source.outPath)
+        (normalizeStorePath cargoDeps.outPath)
+      ]
+      ++ map (r: normalizeStorePath r.outPath) binaryRoots;
+      depsRootOutPaths = map (r: normalizeStorePath r.outPath) depsRoots;
+      depsRootsExcludeProjectPaths = builtins.all (
+        p: !(builtins.elem p depsRootOutPaths)
+      ) excludedDepsPaths;
+      layerKeys = map (l: l.key) [
+        depsLayer
+        cratesLayer
+        binariesLayer
+      ];
+      layerKeysValid = builtins.all (
+        k: builtins.isString k && k != "" && !(builtins.hasContext k)
+      ) layerKeys;
+      layerKeysDistinct =
+        depsLayer.key != cratesLayer.key
+        && depsLayer.key != binariesLayer.key
+        && cratesLayer.key != binariesLayer.key;
+
+      assertInvariant =
+        condition: message:
+        if condition then true else throw "nix-moat build plan invariant violated: ${message}";
 
       packages = {
         inherit
@@ -176,6 +233,13 @@ let
           ;
       };
     in
+    assert assertInvariant depsRootsExcludeProjectPaths
+      "deps roots must not contain the project source, cargo source, or project binaries";
+    assert assertInvariant allRootsAreDerivations
+      "layer roots must be derivations with outPath and drvPath";
+    assert assertInvariant pinnedSourcesValid "pinned sources must be plain non-empty store paths";
+    assert assertInvariant layerKeysValid "layer keys must be plain non-empty strings";
+    assert assertInvariant layerKeysDistinct "layer keys must be pairwise distinct";
     {
       inherit
         version
