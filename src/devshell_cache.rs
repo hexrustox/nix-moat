@@ -1,4 +1,4 @@
-//! Project-scoped moat devshell cache format, lookup, integrity validation, staging, and publication.
+//! Project-scoped moat devshell cache format, lookup, integrity validation, restoration, staging, and publication.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::failure::{Detail, Failure, quote};
 use crate::sha256_hex;
@@ -63,14 +64,25 @@ impl DevshellCache {
         }
     }
 
-    /// Looks up a usable cached environment for the expected moat devshell fingerprint.
+    /// Restores a usable cached environment for the expected moat devshell fingerprint.
     ///
-    /// Returns `None` immediately when `moat_dev_shell_fingerprint` is `None`, or
-    /// when cache metadata or artifacts are absent, malformed, incompatible,
-    /// unreadable, of the wrong file type, or fail checksum or closure-path
-    /// validation.
-    #[must_use]
-    pub fn lookup(&self, moat_dev_shell_fingerprint: Option<&str>) -> Option<CachedEnvironment> {
+    /// Performs cache lookup and integrity validation, realizes missing closure
+    /// paths, imports a missing profile target, and registers the profile GC root
+    /// through `store`. Returns `None` silently when the cache is absent, stale,
+    /// incompatible, corrupt, fingerprint-mismatched, or cannot be restored.
+    pub fn restore(
+        &self,
+        moat_dev_shell_fingerprint: Option<&str>,
+        store: &impl DevshellStore,
+    ) -> Option<UsableEnvironment> {
+        let cached = self.lookup(moat_dev_shell_fingerprint)?;
+        restore_cached_environment(&cached, store).ok()?;
+        Some(UsableEnvironment {
+            env_script_path: self.directory.join(ENV_SCRIPT_FILE),
+        })
+    }
+
+    fn lookup(&self, moat_dev_shell_fingerprint: Option<&str>) -> Option<CachedEnvironment> {
         let expected_fingerprint = moat_dev_shell_fingerprint?;
         let contents = fs::read_to_string(self.directory.join(METADATA_FILE)).ok()?;
         let metadata = parse_cache_metadata(&contents, expected_fingerprint)?;
@@ -342,37 +354,22 @@ struct CacheMetadata {
     checksums: [String; CACHE_ARTIFACTS.len()],
 }
 
-/// Cached moat devshell environment returned by a successful lookup.
-#[derive(Debug)]
-pub struct CachedEnvironment {
+struct CachedEnvironment {
     directory: PathBuf,
     profile_target: PathBuf,
     closure_paths: Vec<PathBuf>,
 }
 
 impl CachedEnvironment {
-    /// Returns the cached environment script path.
-    #[must_use]
-    pub fn env_script_path(&self) -> PathBuf {
-        self.directory.join(ENV_SCRIPT_FILE)
-    }
-
-    /// Returns the cached profile export path.
-    #[must_use]
-    pub fn profile_export_path(&self) -> PathBuf {
+    fn profile_export_path(&self) -> PathBuf {
         self.directory.join(PROFILE_EXPORT_FILE)
     }
 
-    /// Returns the cached profile GC root path.
-    #[must_use]
-    pub fn profile_root_path(&self) -> PathBuf {
+    fn profile_root_path(&self) -> PathBuf {
         self.directory.join(PROFILE_ROOT_FILE)
     }
 
-    /// Returns whether the cached profile GC root resolves to the cached profile
-    /// target.
-    #[must_use]
-    pub fn profile_root_matches(&self) -> bool {
+    fn profile_root_matches(&self) -> bool {
         let profile_root = self.profile_root_path();
         match fs::symlink_metadata(&profile_root) {
             Ok(metadata) if metadata.file_type().is_symlink() => {}
@@ -380,18 +377,204 @@ impl CachedEnvironment {
         }
         matches!(resolve_profile_target(&profile_root), Ok(resolved) if resolved == self.profile_target)
     }
+}
 
-    /// Returns the cached profile target path.
+/// Opaque restored moat devshell environment.
+#[derive(Debug)]
+pub struct UsableEnvironment {
+    env_script_path: PathBuf,
+}
+
+impl UsableEnvironment {
+    /// Returns the environment script path to source.
     #[must_use]
-    pub fn profile_target(&self) -> &Path {
-        &self.profile_target
+    pub fn env_script_path(&self) -> &Path {
+        &self.env_script_path
+    }
+}
+
+/// External Nix store operations needed to restore and publish the moat devshell cache.
+pub trait DevshellStore {
+    /// Realizes the missing closure `paths` in the Nix store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the realization command cannot be run or fails.
+    fn realize_closure_paths(&self, paths: &[&Path]) -> Result<(), Failure>;
+
+    /// Imports the Nix store export at `profile_export`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the profile export cannot be opened, or when the
+    /// import command cannot be run or fails.
+    fn import_profile(&self, profile_export: &Path) -> Result<(), Failure>;
+
+    /// Registers `gc_root` as a GC root pointing to `profile_target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an existing root cannot be cleared, or when the
+    /// GC-root registration command cannot be run or fails.
+    fn register_gc_root(&self, gc_root: &Path, profile_target: &Path) -> Result<(), Failure>;
+}
+
+/// Production [`DevshellStore`] backed by `nix-store`.
+#[derive(Debug, Clone)]
+pub struct NixDevshellStore {
+    project_root: PathBuf,
+}
+
+impl NixDevshellStore {
+    /// Creates a store adapter that runs commands in `project_root`.
+    #[must_use]
+    pub fn new(project_root: impl Into<PathBuf>) -> Self {
+        Self {
+            project_root: project_root.into(),
+        }
+    }
+}
+
+impl DevshellStore for NixDevshellStore {
+    fn realize_closure_paths(&self, paths: &[&Path]) -> Result<(), Failure> {
+        let output = Command::new("nix-store")
+            .arg("--realise")
+            .args(paths)
+            .current_dir(&self.project_root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| spawn_failure("nix-store", error))?;
+        if !output.status.success() {
+            return Err(Failure::cannot("restore", "moat devshell closure paths")
+                .command_failure("nix-store", &output));
+        }
+        Ok(())
     }
 
-    /// Returns the cached closure store paths in file order.
-    #[must_use]
-    pub fn closure_paths(&self) -> &[PathBuf] {
-        &self.closure_paths
+    fn import_profile(&self, profile_export: &Path) -> Result<(), Failure> {
+        let input = File::open(profile_export).map_err(|error| {
+            Failure::cannot(
+                "open cached profile export",
+                quote(profile_export.display()),
+            )
+            .cause(error)
+        })?;
+        let output = Command::new("nix-store")
+            .arg("--import")
+            .current_dir(&self.project_root)
+            .stdin(Stdio::from(input))
+            .output()
+            .map_err(|error| spawn_failure("nix-store", error))?;
+        if !output.status.success() {
+            return Err(Failure::cannot("import", "moat devshell profile")
+                .command_failure("nix-store", &output));
+        }
+        Ok(())
     }
+
+    fn register_gc_root(&self, gc_root: &Path, profile_target: &Path) -> Result<(), Failure> {
+        clear_existing_gc_root(gc_root)?;
+        let output = Command::new("nix-store")
+            .arg("--add-root")
+            .arg(gc_root)
+            .arg("--realise")
+            .arg(profile_target)
+            .current_dir(&self.project_root)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| spawn_failure("nix-store", error))?;
+        if !output.status.success() {
+            return Err(Failure::cannot(
+                "register moat devshell GC root",
+                quote(gc_root.display()),
+            )
+            .command_failure("nix-store", &output));
+        }
+        Ok(())
+    }
+}
+
+fn restore_cached_environment(
+    cached: &CachedEnvironment,
+    store: &impl DevshellStore,
+) -> Result<(), Failure> {
+    let missing_closure_paths: Vec<&Path> = cached
+        .closure_paths
+        .iter()
+        .filter(|path| fs::metadata(path).is_err())
+        .map(PathBuf::as_path)
+        .collect();
+    let closure_missing = !missing_closure_paths.is_empty();
+    if closure_missing {
+        store.realize_closure_paths(&missing_closure_paths)?;
+        let still_missing: Vec<String> = missing_closure_paths
+            .iter()
+            .filter(|path| fs::metadata(path).is_err())
+            .map(|path| quote(path.display()))
+            .collect();
+        if !still_missing.is_empty() {
+            return Err(
+                Failure::cannot("restore", "moat devshell closure paths").cause(Detail::new(
+                    format!(
+                        "nix-store --realise did not restore {}",
+                        still_missing.join(", ")
+                    ),
+                )),
+            );
+        }
+    }
+
+    let profile_target = &cached.profile_target;
+    let profile_missing = fs::metadata(profile_target).is_err();
+    if profile_missing {
+        store.import_profile(&cached.profile_export_path())?;
+        if fs::metadata(profile_target).is_err() {
+            return Err(Failure::cannot(
+                "restore moat devshell profile target",
+                quote(profile_target.display()),
+            )
+            .cause(Detail::new(
+                "nix-store --import did not create the profile target",
+            )));
+        }
+    }
+
+    let profile_root = cached.profile_root_path();
+    let profile_root_is_current = cached.profile_root_matches();
+    if closure_missing || profile_missing || !profile_root_is_current {
+        store.register_gc_root(&profile_root, profile_target)?;
+        if !cached.profile_root_matches() {
+            return Err(Failure::cannot(
+                "verify moat devshell GC root",
+                quote(profile_root.display()),
+            )
+            .cause(Detail::new(format!(
+                "registered root does not point to {}",
+                quote(profile_target.display())
+            ))));
+        }
+    }
+    Ok(())
+}
+
+fn clear_existing_gc_root(gc_root: &Path) -> Result<(), Failure> {
+    let result = match fs::symlink_metadata(gc_root) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(gc_root),
+        Ok(_) => fs::remove_file(gc_root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        Failure::cannot(
+            "clear existing moat devshell GC root",
+            quote(gc_root.display()),
+        )
+        .cause(error)
+    })
+}
+
+fn spawn_failure(program: &str, error: io::Error) -> Failure {
+    Failure::cannot("run", quote(program)).cause(error)
 }
 
 /// Writes moat devshell cache metadata in format version 3 layout.
@@ -541,15 +724,17 @@ fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::error::Error;
     use std::fs;
     use std::io::Write;
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, ENV_SCRIPT_FILE, METADATA_FILE,
-        PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, StagedCache, write_metadata,
+        CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, DevshellStore, ENV_SCRIPT_FILE,
+        METADATA_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, StagedCache, write_metadata,
     };
     use crate::failure::{Detail, Failure, quote};
     use crate::sha256_hex;
@@ -597,7 +782,12 @@ mod tests {
         sha256_hex(contents)
     }
 
-    fn write_cache_with_closure(cache_dir: &Path, fingerprint: &str, closure: &[u8]) {
+    fn write_cache_with_closure(
+        cache_dir: &Path,
+        fingerprint: &str,
+        profile_target: &Path,
+        closure: &[u8],
+    ) {
         let digests = vec![
             write_artifact(cache_dir, ENV_SCRIPT_FILE, b"environment script"),
             write_artifact(cache_dir, CLOSURE_PATHS_FILE, closure),
@@ -606,7 +796,7 @@ mod tests {
         write_metadata(
             &cache_dir.join(METADATA_FILE),
             Some(fingerprint),
-            Path::new(PROFILE_TARGET),
+            profile_target,
             &digests,
         )
         .expect("valid cache metadata should be writable");
@@ -616,6 +806,7 @@ mod tests {
         write_cache_with_closure(
             cache_dir,
             fingerprint,
+            Path::new(PROFILE_TARGET),
             format!("{CLOSURE_A}\n{CLOSURE_B}\n").as_bytes(),
         );
     }
@@ -646,6 +837,255 @@ mod tests {
             .write_all(profile_export)
             .expect("staged profile export should be writable");
         staged
+    }
+
+    struct FakeDevshellStore {
+        realize_requests: RefCell<Vec<Vec<PathBuf>>>,
+        import_requests: RefCell<Vec<PathBuf>>,
+        register_requests: RefCell<Vec<(PathBuf, PathBuf)>>,
+        realize_failure: Option<String>,
+        import_failure: Option<String>,
+        register_failure: Option<String>,
+        create_realized_paths: bool,
+        import_creates_path: Option<PathBuf>,
+        register_creates_root: bool,
+    }
+
+    impl FakeDevshellStore {
+        fn new() -> Self {
+            Self {
+                realize_requests: RefCell::new(Vec::new()),
+                import_requests: RefCell::new(Vec::new()),
+                register_requests: RefCell::new(Vec::new()),
+                realize_failure: None,
+                import_failure: None,
+                register_failure: None,
+                create_realized_paths: true,
+                import_creates_path: None,
+                register_creates_root: true,
+            }
+        }
+
+        fn failing_realize(mut self, message: &str) -> Self {
+            self.realize_failure = Some(message.to_owned());
+            self
+        }
+
+        fn failing_import(mut self, message: &str) -> Self {
+            self.import_failure = Some(message.to_owned());
+            self
+        }
+
+        fn failing_register(mut self, message: &str) -> Self {
+            self.register_failure = Some(message.to_owned());
+            self
+        }
+
+        fn importing(mut self, path: &Path) -> Self {
+            self.import_creates_path = Some(path.to_path_buf());
+            self
+        }
+
+        fn without_realize_effect(mut self) -> Self {
+            self.create_realized_paths = false;
+            self
+        }
+
+        fn without_register_effect(mut self) -> Self {
+            self.register_creates_root = false;
+            self
+        }
+
+        fn realize_requests(&self) -> Vec<Vec<PathBuf>> {
+            self.realize_requests.borrow().clone()
+        }
+
+        fn import_requests(&self) -> Vec<PathBuf> {
+            self.import_requests.borrow().clone()
+        }
+
+        fn register_requests(&self) -> Vec<(PathBuf, PathBuf)> {
+            self.register_requests.borrow().clone()
+        }
+    }
+
+    impl DevshellStore for FakeDevshellStore {
+        fn realize_closure_paths(&self, paths: &[&Path]) -> Result<(), Failure> {
+            self.realize_requests
+                .borrow_mut()
+                .push(paths.iter().map(|path| path.to_path_buf()).collect());
+            if let Some(message) = &self.realize_failure {
+                return Err(Failure::cannot("realize", "moat devshell closure paths")
+                    .cause(Detail::new(message.clone())));
+            }
+            if self.create_realized_paths {
+                for path in paths {
+                    fs::create_dir_all(path).map_err(|error| {
+                        Failure::cannot("prepare", "realized closure fixture").cause(error)
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
+        fn import_profile(&self, profile_export: &Path) -> Result<(), Failure> {
+            self.import_requests
+                .borrow_mut()
+                .push(profile_export.to_path_buf());
+            if let Some(message) = &self.import_failure {
+                return Err(Failure::cannot("import", "moat devshell profile")
+                    .cause(Detail::new(message.clone())));
+            }
+            if let Some(path) = &self.import_creates_path {
+                fs::create_dir_all(path).map_err(|error| {
+                    Failure::cannot("prepare", "profile target fixture").cause(error)
+                })?;
+            }
+            Ok(())
+        }
+
+        fn register_gc_root(&self, gc_root: &Path, profile_target: &Path) -> Result<(), Failure> {
+            self.register_requests
+                .borrow_mut()
+                .push((gc_root.to_path_buf(), profile_target.to_path_buf()));
+            if let Some(message) = &self.register_failure {
+                return Err(Failure::cannot(
+                    "register",
+                    format!("moat devshell GC root {}", quote(gc_root.display())),
+                )
+                .cause(Detail::new(message.clone())));
+            }
+            if self.register_creates_root {
+                match fs::symlink_metadata(gc_root) {
+                    Ok(metadata) if metadata.file_type().is_dir() => {
+                        fs::remove_dir_all(gc_root).map_err(|error| {
+                            Failure::cannot("clear", "GC root directory fixture").cause(error)
+                        })?;
+                    }
+                    Ok(_) => {
+                        fs::remove_file(gc_root).map_err(|error| {
+                            Failure::cannot("clear", "GC root fixture").cause(error)
+                        })?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Failure::cannot("inspect", "GC root fixture").cause(error));
+                    }
+                }
+                symlink(profile_target, gc_root)
+                    .map_err(|error| Failure::cannot("prepare", "GC root fixture").cause(error))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_no_store_operations(store: &FakeDevshellStore, context: &str) {
+        assert!(
+            store.realize_requests().is_empty(),
+            "{context}: store must not realize closure paths; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "{context}: store must not import the profile; actual: {:?}",
+            store.import_requests()
+        );
+        assert!(
+            store.register_requests().is_empty(),
+            "{context}: store must not register a GC root; actual: {:?}",
+            store.register_requests()
+        );
+    }
+
+    struct RestorableCache {
+        temp: TempDir,
+        profile_target: PathBuf,
+        closure_a: PathBuf,
+        closure_b: PathBuf,
+        cache: DevshellCache,
+    }
+
+    impl RestorableCache {
+        fn new() -> Self {
+            let temp = TempDir::new();
+            let store_dir = temp.path.join("store");
+            let profile_target = store_dir.join("profile-target");
+            let closure_a = store_dir.join("closure-a");
+            let closure_b = store_dir.join("closure-b");
+            let cache = DevshellCache::new(&temp.path);
+            Self {
+                temp,
+                profile_target,
+                closure_a,
+                closure_b,
+                cache,
+            }
+        }
+
+        fn cache_dir(&self) -> &Path {
+            &self.temp.path
+        }
+
+        fn profile_root_path(&self) -> PathBuf {
+            self.temp.path.join(PROFILE_ROOT_FILE)
+        }
+
+        fn write_cache_with_closure(&self, fingerprint: &str, closure: &[u8]) {
+            write_cache_with_closure(&self.temp.path, fingerprint, &self.profile_target, closure);
+        }
+
+        fn write_valid_cache(&self, fingerprint: &str) {
+            self.write_cache_with_closure(
+                fingerprint,
+                format!(
+                    "{}\n{}\n",
+                    self.closure_a.display(),
+                    self.closure_b.display()
+                )
+                .as_bytes(),
+            );
+        }
+
+        fn create_profile_target(&self) {
+            fs::create_dir_all(&self.profile_target)
+                .unwrap_or_else(|error| panic!("create profile target fixture: {error}"));
+        }
+
+        fn create_closure_paths(&self) {
+            fs::create_dir_all(&self.closure_a)
+                .unwrap_or_else(|error| panic!("create closure fixture: {error}"));
+            fs::create_dir_all(&self.closure_b)
+                .unwrap_or_else(|error| panic!("create closure fixture: {error}"));
+        }
+
+        fn link_gc_root_to(&self, target: &Path) {
+            let gc_root = self.profile_root_path();
+            match fs::symlink_metadata(&gc_root) {
+                Ok(metadata) if metadata.file_type().is_dir() => {
+                    fs::remove_dir_all(&gc_root)
+                        .unwrap_or_else(|error| panic!("clear GC root directory: {error}"));
+                }
+                Ok(_) => {
+                    fs::remove_file(&gc_root)
+                        .unwrap_or_else(|error| panic!("clear GC root: {error}"));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("inspect GC root fixture: {error}"),
+            }
+            symlink(target, &gc_root)
+                .unwrap_or_else(|error| panic!("create GC root fixture: {error}"));
+        }
+
+        fn create_matching_gc_root(&self) {
+            self.link_gc_root_to(&self.profile_target);
+        }
+
+        fn make_restorable(&self, fingerprint: &str) {
+            self.write_valid_cache(fingerprint);
+            self.create_profile_target();
+            self.create_closure_paths();
+            self.create_matching_gc_root();
+        }
     }
 
     #[test]
@@ -714,19 +1154,27 @@ mod tests {
     }
 
     #[test]
-    fn lookup_misses_without_comparing_metadata_when_fingerprint_is_none() {
-        let temp = TempDir::new();
-        let cache = DevshellCache::new(&temp.path);
-        write_valid_cache(&temp.path, FINGERPRINT);
+    fn restore_misses_without_consulting_store_when_fingerprint_is_none() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(None).is_none(),
-            "a None fingerprint must always miss even when valid cache metadata exists"
+            fixture.cache.restore(None, &store).is_none(),
+            "a None fingerprint must always miss even when a valid cache exists"
         );
-        assert!(
-            cache.lookup(Some(FINGERPRINT)).is_some(),
-            "the same cache must still be usable with the expected Some fingerprint"
+        assert_no_store_operations(&store, "None fingerprint restore");
+
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("the same cache must still restore with the expected Some fingerprint");
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restored usable environment must expose the cached environment script"
         );
+        assert_no_store_operations(&store, "valid cache restore");
     }
 
     #[test]
@@ -872,21 +1320,365 @@ mod tests {
     }
 
     #[test]
+    fn valid_cache_restores_usable_environment_without_store_operations() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        let store = FakeDevshellStore::new();
+
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("a complete valid cache must restore");
+
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restored environment must expose the cached environment script"
+        );
+        assert_no_store_operations(&store, "complete valid cache restore");
+    }
+
+    #[test]
+    fn missing_closure_paths_are_realized_in_cache_order_and_restored() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        fs::remove_dir_all(&fixture.closure_a).expect("closure a fixture should be removable");
+        fs::remove_dir_all(&fixture.closure_b).expect("closure b fixture should be removable");
+        let store = FakeDevshellStore::new();
+
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("missing closure paths should be realized and restored");
+
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restored environment must expose the cached environment script"
+        );
+        assert_eq!(
+            store.realize_requests(),
+            vec![vec![fixture.closure_a.clone(), fixture.closure_b.clone()]],
+            "restoration must realize only missing closure paths in cached order"
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "existing profile target must not be imported; actual: {:?}",
+            store.import_requests()
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(fixture.profile_root_path(), fixture.profile_target)],
+            "repairing closure paths must register the profile GC root"
+        );
+    }
+
+    #[test]
+    fn failed_closure_realization_returns_no_environment() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        fs::remove_dir_all(&fixture.closure_a).expect("closure a fixture should be removable");
+        let store = FakeDevshellStore::new().failing_realize("realization failed");
+
+        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+
+        assert!(
+            restored.is_none(),
+            "failed closure realization must yield no usable environment"
+        );
+        assert_eq!(
+            store.realize_requests(),
+            vec![vec![fixture.closure_a]],
+            "restoration must attempt to realize the missing closure path"
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "failed realization must not import the profile; actual: {:?}",
+            store.import_requests()
+        );
+        assert!(
+            store.register_requests().is_empty(),
+            "failed realization must not register a GC root; actual: {:?}",
+            store.register_requests()
+        );
+    }
+
+    #[test]
+    fn ineffective_closure_realization_returns_no_environment() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        fs::remove_dir_all(&fixture.closure_a).expect("closure a fixture should be removable");
+        let store = FakeDevshellStore::new().without_realize_effect();
+
+        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+
+        assert!(
+            restored.is_none(),
+            "realization that leaves a closure path missing must yield no usable environment"
+        );
+        assert_eq!(
+            store.realize_requests(),
+            vec![vec![fixture.closure_a]],
+            "restoration must attempt to realize the missing closure path"
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "ineffective realization must not import the profile; actual: {:?}",
+            store.import_requests()
+        );
+        assert!(
+            store.register_requests().is_empty(),
+            "ineffective realization must not register a GC root; actual: {:?}",
+            store.register_requests()
+        );
+    }
+
+    #[test]
+    fn missing_profile_target_is_imported_and_restored() {
+        let fixture = RestorableCache::new();
+        fixture.write_valid_cache(FINGERPRINT);
+        fixture.create_closure_paths();
+        fixture.create_matching_gc_root();
+        let store = FakeDevshellStore::new().importing(&fixture.profile_target);
+
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("missing profile target should be imported and restored");
+
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restored environment must expose the cached environment script"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "existing closure paths must not be realized; actual: {:?}",
+            store.realize_requests()
+        );
+        assert_eq!(
+            store.import_requests(),
+            vec![fixture.cache_dir().join(PROFILE_EXPORT_FILE)],
+            "restoration must import the cached profile export"
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(fixture.profile_root_path(), fixture.profile_target)],
+            "repairing the profile target must register the profile GC root"
+        );
+    }
+
+    #[test]
+    fn failed_profile_import_returns_no_environment() {
+        let fixture = RestorableCache::new();
+        fixture.write_valid_cache(FINGERPRINT);
+        fixture.create_closure_paths();
+        fixture.create_matching_gc_root();
+        let store = FakeDevshellStore::new().failing_import("import failed");
+
+        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+
+        assert!(
+            restored.is_none(),
+            "failed profile import must yield no usable environment"
+        );
+        assert_eq!(
+            store.import_requests(),
+            vec![fixture.cache_dir().join(PROFILE_EXPORT_FILE)],
+            "restoration must attempt to import the cached profile export"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "failed import must not realize closure paths; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.register_requests().is_empty(),
+            "failed import must not register a GC root; actual: {:?}",
+            store.register_requests()
+        );
+    }
+
+    #[test]
+    fn ineffective_profile_import_returns_no_environment() {
+        let fixture = RestorableCache::new();
+        fixture.write_valid_cache(FINGERPRINT);
+        fixture.create_closure_paths();
+        fixture.create_matching_gc_root();
+        let store = FakeDevshellStore::new();
+
+        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+
+        assert!(
+            restored.is_none(),
+            "import that leaves the profile target missing must yield no usable environment"
+        );
+        assert_eq!(
+            store.import_requests(),
+            vec![fixture.cache_dir().join(PROFILE_EXPORT_FILE)],
+            "restoration must attempt to import the cached profile export"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "ineffective import must not realize closure paths; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.register_requests().is_empty(),
+            "ineffective import must not register a GC root; actual: {:?}",
+            store.register_requests()
+        );
+    }
+
+    #[test]
+    fn missing_gc_root_is_registered_and_restored() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        fs::remove_file(fixture.profile_root_path()).expect("GC root fixture should be removable");
+        let store = FakeDevshellStore::new();
+
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("missing GC root should be registered and restored");
+
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restored environment must expose the cached environment script"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "existing closure paths must not be realized; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "existing profile target must not be imported; actual: {:?}",
+            store.import_requests()
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(fixture.profile_root_path(), fixture.profile_target)],
+            "restoration must register the missing profile GC root"
+        );
+    }
+
+    #[test]
+    fn mismatched_gc_root_is_registered_and_restored() {
+        let fixture = RestorableCache::new();
+        fixture.write_valid_cache(FINGERPRINT);
+        fixture.create_profile_target();
+        fixture.create_closure_paths();
+        fixture.link_gc_root_to(&fixture.closure_a);
+        let store = FakeDevshellStore::new();
+
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("mismatched GC root should be registered and restored");
+
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restored environment must expose the cached environment script"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "existing closure paths must not be realized; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "existing profile target must not be imported; actual: {:?}",
+            store.import_requests()
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(fixture.profile_root_path(), fixture.profile_target)],
+            "restoration must replace the mismatched profile GC root"
+        );
+    }
+
+    #[test]
+    fn failed_gc_root_registration_returns_no_environment() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        fs::remove_file(fixture.profile_root_path()).expect("GC root fixture should be removable");
+        let store = FakeDevshellStore::new().failing_register("registration failed");
+
+        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+
+        assert!(
+            restored.is_none(),
+            "failed GC-root registration must yield no usable environment"
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(fixture.profile_root_path(), fixture.profile_target)],
+            "restoration must attempt to register the profile GC root"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "failed registration must not realize closure paths; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "failed registration must not import the profile; actual: {:?}",
+            store.import_requests()
+        );
+    }
+
+    #[test]
+    fn ineffective_gc_root_registration_returns_no_environment() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        fs::remove_file(fixture.profile_root_path()).expect("GC root fixture should be removable");
+        let store = FakeDevshellStore::new().without_register_effect();
+
+        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+
+        assert!(
+            restored.is_none(),
+            "registration that leaves the GC root missing must yield no usable environment"
+        );
+        assert_eq!(
+            store.register_requests(),
+            vec![(fixture.profile_root_path(), fixture.profile_target)],
+            "restoration must attempt to register the profile GC root"
+        );
+        assert!(
+            store.realize_requests().is_empty(),
+            "ineffective registration must not realize closure paths; actual: {:?}",
+            store.realize_requests()
+        );
+        assert!(
+            store.import_requests().is_empty(),
+            "ineffective registration must not import the profile; actual: {:?}",
+            store.import_requests()
+        );
+    }
+
+    #[test]
     fn publish_replaces_artifacts_and_invokes_gc_root_callback_before_metadata() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let cache = DevshellCache::new(&temp.path);
-        let new_profile = "/nix/store/dddddddddddddddddddddddddddddddd-new-profile";
-        let new_closure = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-new";
+        let store_dir = temp.path.join("store");
+        let new_profile = store_dir.join("new-profile");
+        let new_closure = store_dir.join("new-closure");
+        fs::create_dir_all(&new_profile).expect("new profile fixture should be creatable");
+        fs::create_dir_all(&new_closure).expect("new closure fixture should be creatable");
         let staged = prepare_staged_cache(
             &cache,
             b"new environment script",
-            &[PathBuf::from(new_closure)],
+            std::slice::from_ref(&new_closure),
             b"new profile export",
         );
         let staging_dir = staged.scratch_dir().to_path_buf();
         let metadata_path = temp.path.join(METADATA_FILE);
-        let gc_root_path = temp.path.join("profile");
+        let gc_root_path = temp.path.join(PROFILE_ROOT_FILE);
         let mut callback_calls = 0;
         let mut metadata_absent_during_callback = false;
         let mut artifacts_published_during_callback = false;
@@ -895,7 +1687,7 @@ mod tests {
             .publish(
                 staged,
                 Some("new-fingerprint"),
-                Path::new(new_profile),
+                &new_profile,
                 |gc_root, profile_target| {
                     callback_calls += 1;
                     metadata_absent_during_callback = !metadata_path.exists();
@@ -907,12 +1699,12 @@ mod tests {
                             && fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE))
                                 .ok()
                                 .as_deref()
-                                == Some(format!("{new_closure}\n").as_str())
+                                == Some(format!("{}\n", new_closure.display()).as_str())
                             && fs::read_to_string(temp.path.join(PROFILE_EXPORT_FILE))
                                 .ok()
                                 .as_deref()
                                 == Some("new profile export");
-                    if gc_root != gc_root_path || profile_target != Path::new(new_profile) {
+                    if gc_root != gc_root_path || profile_target != new_profile {
                         return Err(Failure::cannot(
                             "register",
                             format!("GC root {}", quote(gc_root.display())),
@@ -920,10 +1712,11 @@ mod tests {
                         .cause(Detail::new(format!(
                             "callback received unexpected GC root {} or profile target {}",
                             quote(gc_root_path.display()),
-                            quote(new_profile)
+                            quote(new_profile.display())
                         ))));
                     }
-                    Ok(())
+                    symlink(profile_target, gc_root)
+                        .map_err(|error| Failure::cannot("register", "test GC root").cause(error))
                 },
             )
             .expect("publication should succeed");
@@ -944,23 +1737,21 @@ mod tests {
             !staging_dir.exists(),
             "publication must remove the consumed staging directory"
         );
-        let cached = cache
-            .lookup(Some("new-fingerprint"))
-            .expect("published cache should validate under the new fingerprint");
+        let store = FakeDevshellStore::new();
+        let usable = cache
+            .restore(Some("new-fingerprint"), &store)
+            .expect("published cache should restore under the new fingerprint");
         assert_eq!(
-            cached.profile_target(),
-            Path::new(new_profile),
-            "published metadata must point at the new profile target"
+            usable.env_script_path(),
+            temp.path.join(ENV_SCRIPT_FILE),
+            "published cache must restore to its environment script"
         );
-        assert_eq!(
-            cached.closure_paths(),
-            &[PathBuf::from(new_closure)],
-            "published cache must expose the new closure paths"
-        );
+        assert_no_store_operations(&store, "published cache restore");
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
-            "published cache must no longer validate under the previous fingerprint"
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
+            "published cache must no longer restore under the previous fingerprint"
         );
+        assert_no_store_operations(&store, "old fingerprint restore");
     }
 
     #[test]
@@ -997,11 +1788,13 @@ mod tests {
             !temp.path.join(METADATA_FILE).exists(),
             "failed publication must leave no cache metadata"
         );
+        let store = FakeDevshellStore::new();
         assert!(
-            cache.lookup(Some("new-fingerprint")).is_none()
-                && cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some("new-fingerprint"), &store).is_none()
+                && cache.restore(Some(FINGERPRINT), &store).is_none(),
             "failed publication must invalidate both old and new cache metadata"
         );
+        assert_no_store_operations(&store, "failed publication restore");
         assert!(
             !staging_dir.exists(),
             "failed publication must discard the consumed staging directory"
@@ -1052,71 +1845,74 @@ mod tests {
     }
 
     #[test]
-    fn metadata_round_trips_through_lookup_and_returns_cached_environment() {
-        let temp = TempDir::new();
-        write_valid_cache(&temp.path, FINGERPRINT);
-        let cache = DevshellCache::new(&temp.path);
+    fn metadata_round_trips_through_restore_and_returns_usable_environment() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        let store = FakeDevshellStore::new();
 
-        let cached = cache
-            .lookup(Some(FINGERPRINT))
-            .expect("valid cache should return the cached environment");
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("valid cache should return a usable environment");
 
         assert_eq!(
-            cached.profile_target(),
-            Path::new(PROFILE_TARGET),
-            "lookup must return the cached profile target"
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "restore must expose the cached environment script"
         );
-        assert_eq!(
-            cached.closure_paths(),
-            &[PathBuf::from(CLOSURE_A), PathBuf::from(CLOSURE_B)],
-            "lookup must return parsed closure paths in file order"
-        );
+        assert_no_store_operations(&store, "metadata round-trip restore");
     }
 
     #[test]
-    fn lookup_accepts_reordered_metadata_lines() {
-        let temp = TempDir::new();
-        write_valid_cache(&temp.path, FINGERPRINT);
-        let metadata = read_metadata(&temp.path);
+    fn restore_accepts_reordered_metadata_lines() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        let metadata = read_metadata(fixture.cache_dir());
         let mut reordered = String::new();
         for line in metadata.lines().rev() {
             reordered.push_str(line);
             reordered.push('\n');
         }
-        fs::write(temp.path.join(METADATA_FILE), reordered)
+        fs::write(fixture.cache_dir().join(METADATA_FILE), reordered)
             .expect("reordered metadata should be writable");
-        let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
-        let cached = cache
-            .lookup(Some(FINGERPRINT))
-            .expect("metadata lines in another order should still hit");
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("metadata lines in another order should still restore");
 
         assert_eq!(
-            cached.profile_target(),
-            Path::new(PROFILE_TARGET),
-            "reordered metadata must preserve the profile target"
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "reordered metadata must restore the cached environment script"
         );
+        assert_no_store_operations(&store, "reordered metadata restore");
     }
 
     #[test]
-    fn lookup_accepts_empty_closure_path_list() {
-        let temp = TempDir::new();
-        write_cache_with_closure(&temp.path, FINGERPRINT, b"");
-        let cache = DevshellCache::new(&temp.path);
+    fn restore_accepts_empty_closure_path_list() {
+        let fixture = RestorableCache::new();
+        fixture.write_cache_with_closure(FINGERPRINT, b"");
+        fixture.create_profile_target();
+        fixture.create_matching_gc_root();
+        let store = FakeDevshellStore::new();
 
-        let cached = cache
-            .lookup(Some(FINGERPRINT))
-            .expect("empty closure path list should be a valid cache hit");
+        let usable = fixture
+            .cache
+            .restore(Some(FINGERPRINT), &store)
+            .expect("empty closure path list should restore");
 
-        assert!(
-            cached.closure_paths().is_empty(),
-            "empty closure path list must parse to no closure paths; actual: {:?}",
-            cached.closure_paths()
+        assert_eq!(
+            usable.env_script_path(),
+            fixture.cache_dir().join(ENV_SCRIPT_FILE),
+            "empty closure cache must restore the cached environment script"
         );
+        assert_no_store_operations(&store, "empty closure restore");
     }
 
     #[test]
-    fn lookup_rejects_invalid_closure_path_lists() {
+    fn restore_rejects_invalid_closure_path_lists() {
         for (label, closure) in [
             (
                 "relative path",
@@ -1131,67 +1927,77 @@ mod tests {
             ),
         ] {
             let temp = TempDir::new();
-            write_cache_with_closure(&temp.path, FINGERPRINT, closure);
+            write_cache_with_closure(&temp.path, FINGERPRINT, Path::new(PROFILE_TARGET), closure);
             let cache = DevshellCache::new(&temp.path);
+            let store = FakeDevshellStore::new();
 
             assert!(
-                cache.lookup(Some(FINGERPRINT)).is_none(),
+                cache.restore(Some(FINGERPRINT), &store).is_none(),
                 "{label} in closure path list must be a cache miss; closure: {closure:?}"
             );
+            assert_no_store_operations(&store, label);
         }
     }
 
     #[test]
-    fn lookup_misses_when_metadata_is_absent() {
+    fn restore_misses_when_metadata_is_absent() {
         let temp = TempDir::new();
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "absent cache metadata must be a cache miss"
         );
+        assert_no_store_operations(&store, "absent metadata");
     }
 
     #[test]
-    fn lookup_misses_when_cache_directory_is_missing() {
+    fn restore_misses_when_cache_directory_is_missing() {
         let temp = TempDir::new();
         let cache = DevshellCache::new(temp.path.join("missing"));
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "missing cache directory must be a cache miss"
         );
+        assert_no_store_operations(&store, "missing cache directory");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_is_empty() {
+    fn restore_misses_when_metadata_is_empty() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(temp.path.join(METADATA_FILE), "").expect("empty metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "empty metadata must be a cache miss"
         );
+        assert_no_store_operations(&store, "empty metadata");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_line_has_no_separator() {
+    fn restore_misses_when_metadata_line_has_no_separator() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(temp.path.join(METADATA_FILE), "garbage\n")
             .expect("metadata without separator should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata line without separator must be a cache miss"
         );
+        assert_no_store_operations(&store, "metadata without separator");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_has_duplicate_key() {
+    fn restore_misses_when_metadata_has_duplicate_key() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(
@@ -1200,43 +2006,49 @@ mod tests {
         )
         .expect("duplicate-key metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata with a duplicate key must be a cache miss"
         );
+        assert_no_store_operations(&store, "duplicate metadata key");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_value_is_empty() {
+    fn restore_misses_when_metadata_value_is_empty() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(temp.path.join(METADATA_FILE), "format-version=\n")
             .expect("empty-value metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata with an empty value must be a cache miss"
         );
+        assert_no_store_operations(&store, "empty metadata value");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_has_unknown_key() {
+    fn restore_misses_when_metadata_has_unknown_key() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(temp.path.join(METADATA_FILE), "unknown=value\n")
             .expect("unknown-key metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata with an unknown key must be a cache miss"
         );
+        assert_no_store_operations(&store, "unknown metadata key");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_is_missing_a_checksum() {
+    fn restore_misses_when_metadata_is_missing_a_checksum() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let valid = read_metadata(&temp.path);
@@ -1251,15 +2063,17 @@ mod tests {
         fs::write(temp.path.join(METADATA_FILE), missing_checksum)
             .expect("metadata missing a checksum should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata missing a checksum must be a cache miss"
         );
+        assert_no_store_operations(&store, "metadata missing checksum");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_profile_target_is_relative() {
+    fn restore_misses_when_metadata_profile_target_is_relative() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let relative_target = read_metadata(&temp.path).replace(
@@ -1269,44 +2083,50 @@ mod tests {
         fs::write(temp.path.join(METADATA_FILE), relative_target)
             .expect("metadata with relative profile target should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata with a relative profile target must be a cache miss"
         );
+        assert_no_store_operations(&store, "relative profile target");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_is_not_utf8() {
+    fn restore_misses_when_metadata_is_not_utf8() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::write(temp.path.join(METADATA_FILE), [0xff])
             .expect("non-UTF-8 metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "non-UTF-8 metadata must be a cache miss"
         );
+        assert_no_store_operations(&store, "non-UTF-8 metadata");
     }
 
     #[test]
-    fn lookup_misses_when_metadata_is_unreadable() {
+    fn restore_misses_when_metadata_is_unreadable() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::remove_file(temp.path.join(METADATA_FILE)).expect("cache metadata should be removable");
         fs::create_dir(temp.path.join(METADATA_FILE))
             .expect("directory at metadata path should be creatable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "unreadable metadata must be a cache miss"
         );
+        assert_no_store_operations(&store, "unreadable metadata");
     }
 
     #[test]
-    fn lookup_misses_when_format_version_is_unsupported() {
+    fn restore_misses_when_format_version_is_unsupported() {
         for version in ["1", "2", "999"] {
             let temp = TempDir::new();
             write_valid_cache(&temp.path, FINGERPRINT);
@@ -1315,16 +2135,18 @@ mod tests {
             fs::write(temp.path.join(METADATA_FILE), metadata)
                 .expect("unsupported version metadata should be writable");
             let cache = DevshellCache::new(&temp.path);
+            let store = FakeDevshellStore::new();
 
             assert!(
-                cache.lookup(Some(FINGERPRINT)).is_none(),
+                cache.restore(Some(FINGERPRINT), &store).is_none(),
                 "unsupported cache format version {version} must be a cache miss"
             );
+            assert_no_store_operations(&store, &format!("unsupported format version {version}"));
         }
     }
 
     #[test]
-    fn lookup_misses_when_metadata_uses_old_fingerprint_key() {
+    fn restore_misses_when_metadata_uses_old_fingerprint_key() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let metadata = read_metadata(&temp.path)
@@ -1332,27 +2154,33 @@ mod tests {
         fs::write(temp.path.join(METADATA_FILE), metadata)
             .expect("old-key metadata should be writable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "metadata using the old watch-files-fingerprint key must be a cache miss"
         );
+        assert_no_store_operations(&store, "old fingerprint key");
     }
 
     #[test]
-    fn lookup_misses_when_moat_dev_shell_fingerprint_differs() {
+    fn restore_misses_when_moat_dev_shell_fingerprint_differs() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some("different-fingerprint")).is_none(),
+            cache
+                .restore(Some("different-fingerprint"), &store)
+                .is_none(),
             "moat devshell fingerprint mismatch must be a cache miss"
         );
+        assert_no_store_operations(&store, "fingerprint mismatch");
     }
 
     #[test]
-    fn lookup_misses_when_artifact_checksum_is_broken() {
+    fn restore_misses_when_artifact_checksum_is_broken() {
         for artifact in CACHE_ARTIFACTS {
             let temp = TempDir::new();
             write_valid_cache(&temp.path, FINGERPRINT);
@@ -1360,17 +2188,19 @@ mod tests {
                 panic!("{}: artifact should be writable: {error}", artifact.file)
             });
             let cache = DevshellCache::new(&temp.path);
+            let store = FakeDevshellStore::new();
 
             assert!(
-                cache.lookup(Some(FINGERPRINT)).is_none(),
+                cache.restore(Some(FINGERPRINT), &store).is_none(),
                 "tampered {} checksum must be a cache miss",
                 artifact.file
             );
+            assert_no_store_operations(&store, &format!("tampered {}", artifact.file));
         }
     }
 
     #[test]
-    fn lookup_misses_when_artifact_is_missing() {
+    fn restore_misses_when_artifact_is_missing() {
         for artifact in CACHE_ARTIFACTS {
             let temp = TempDir::new();
             write_valid_cache(&temp.path, FINGERPRINT);
@@ -1378,34 +2208,38 @@ mod tests {
                 panic!("{}: artifact should be removable: {error}", artifact.file)
             });
             let cache = DevshellCache::new(&temp.path);
+            let store = FakeDevshellStore::new();
 
             assert!(
-                cache.lookup(Some(FINGERPRINT)).is_none(),
+                cache.restore(Some(FINGERPRINT), &store).is_none(),
                 "missing {} must be a cache miss",
                 artifact.file
             );
+            assert_no_store_operations(&store, &format!("missing {}", artifact.file));
         }
     }
 
     #[test]
-    fn lookup_misses_when_artifact_is_a_symlink() {
+    fn restore_misses_when_artifact_is_a_symlink() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::remove_file(temp.path.join(ENV_SCRIPT_FILE)).expect("env script should be removable");
         let target = temp.path.join("target");
         fs::write(&target, b"environment script").expect("symlink target should be writable");
-        std::os::unix::fs::symlink(&target, temp.path.join(ENV_SCRIPT_FILE))
+        symlink(&target, temp.path.join(ENV_SCRIPT_FILE))
             .expect("artifact symlink should be creatable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "artifact symlink must be a cache miss"
         );
+        assert_no_store_operations(&store, "artifact symlink");
     }
 
     #[test]
-    fn lookup_misses_when_artifact_is_a_directory() {
+    fn restore_misses_when_artifact_is_a_directory() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
         fs::remove_file(temp.path.join(CLOSURE_PATHS_FILE))
@@ -1413,10 +2247,12 @@ mod tests {
         fs::create_dir(temp.path.join(CLOSURE_PATHS_FILE))
             .expect("directory at artifact path should be creatable");
         let cache = DevshellCache::new(&temp.path);
+        let store = FakeDevshellStore::new();
 
         assert!(
-            cache.lookup(Some(FINGERPRINT)).is_none(),
+            cache.restore(Some(FINGERPRINT), &store).is_none(),
             "directory at artifact path must be a cache miss"
         );
+        assert_no_store_operations(&store, "artifact directory");
     }
 }
