@@ -10,7 +10,7 @@ No CI or pre-commit hooks. Run before finishing:
 - `cargo clippy --all-targets --all-features --locked -- -D warnings` — workspace lints are only `warn`, so `-D warnings` enforces them.
 - `cargo test --locked`
 - `typos`
-- `nixfmt --check flake.nix` when Nix files change; the flake defines no `nix fmt` output.
+- `nixfmt --check flake.nix dev/flake.nix lib/default.nix` when Nix files change; the flakes define no `nix fmt` output.
 
 ## Rust
 
