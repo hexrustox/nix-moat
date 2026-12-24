@@ -16,6 +16,10 @@ No CI or pre-commit hooks. Run before finishing:
 
 When writing Rust code, load the `rust-best-practices` skill.
 
+## Error messages
+
+When adding or changing user-facing error messages, follow `docs/agents/error-message.md`.
+
 ## Nix
 
 When working with `nix` or flakes, check the Nix manual. See `docs/agents/nix.md`.
