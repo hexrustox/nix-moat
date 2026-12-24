@@ -193,13 +193,13 @@ fn prepare_evaluation_snapshot(
         Failure::cannot("inspect evaluation snapshot", quote(archived.display())).cause(error)
     })?;
     if !archived_metadata.permissions().readonly() {
-        copy_watch_files_into_snapshot(root, &archived, watch_files)?;
+        watch_files.materialize_into(root, &archived)?;
         return Ok(archived);
     }
 
     let staged = staging.join("snapshot");
     copy_snapshot_tree(&archived, &staged)?;
-    copy_watch_files_into_snapshot(root, &staged, watch_files)?;
+    watch_files.materialize_into(root, &staged)?;
     import_evaluation_snapshot(root, &staged)
 }
 
@@ -313,100 +313,6 @@ fn import_evaluation_snapshot(root: &Path, staged: &Path) -> Result<PathBuf, Fai
     let snapshot = PathBuf::from(path);
     validate_snapshot_directory(&snapshot)?;
     Ok(snapshot)
-}
-
-fn copy_watch_files_into_snapshot(
-    root: &Path,
-    snapshot: &Path,
-    watch_files: &WatchFiles,
-) -> Result<(), Failure> {
-    for watch_file in watch_files.paths() {
-        copy_watch_file_into_snapshot(root, snapshot, watch_file.as_os_str())?;
-    }
-    Ok(())
-}
-
-fn copy_watch_file_into_snapshot(
-    root: &Path,
-    snapshot: &Path,
-    watch_file: &OsStr,
-) -> Result<(), Failure> {
-    let display = watch_file.to_string_lossy();
-    let source = root.join(watch_file);
-    let destination = snapshot.join(watch_file);
-    let metadata = match fs::metadata(&source) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A watch file missing from the project root must also be absent from
-            // the snapshot so it fingerprints with the missing-file encoding.
-            remove_snapshot_watch_file(&destination, watch_file)?;
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(Failure::cannot("inspect watch file", quote(&display)).cause(error));
-        }
-    };
-    if metadata.is_dir() {
-        return Err(Failure::invalid(format!("watch file {}", quote(&display)))
-            .cause(Detail::new("is a directory")));
-    }
-    if !metadata.is_file() {
-        return Err(Failure::invalid(format!("watch file {}", quote(&display)))
-            .cause(Detail::new("is not a regular file")));
-    }
-
-    match fs::symlink_metadata(&destination) {
-        // Keep the snapshot's existing copy rather than overwriting it from the
-        // project root: the snapshot's own bytes are the fingerprint input.
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(
-                Failure::cannot("inspect evaluation snapshot watch file", quote(&display))
-                    .cause(error),
-            );
-        }
-    }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            Failure::cannot(
-                "create directory for evaluation snapshot watch file",
-                quote(&display),
-            )
-            .cause(error)
-        })?;
-    }
-    match fs::copy(&source, &destination) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            remove_snapshot_watch_file(&destination, watch_file)
-        }
-        Err(error) => Err(Failure::cannot(
-            "copy watch file",
-            format!(
-                "{} into evaluation snapshot {}",
-                quote(&display),
-                quote(snapshot.display())
-            ),
-        )
-        .cause(error)),
-    }
-}
-
-fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<(), Failure> {
-    let result = match fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir(destination),
-        Ok(_) => fs::remove_file(destination),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-    };
-    result.map_err(|error| {
-        Failure::cannot(
-            "remove stale snapshot watch file",
-            quote(watch_file.to_string_lossy()),
-        )
-        .cause(error)
-    })
 }
 
 fn verify_snapshot_fingerprint(

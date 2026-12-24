@@ -1,10 +1,10 @@
 //! Canonical watch-file validation, normalization, and fingerprinting.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::failure::{Detail, Failure, quote};
 use crate::fingerprint::Fingerprint;
@@ -77,6 +77,26 @@ impl WatchFiles {
 
         Ok(Some(fingerprint.finish()))
     }
+
+    /// Copies the normalized watch files from `root` into an evaluation
+    /// snapshot at `snapshot`.
+    ///
+    /// A watch file missing from `root` is removed from the snapshot so stale
+    /// snapshot content cannot survive as a fingerprinted file. An existing
+    /// snapshot copy is left untouched so the snapshot's own bytes remain the
+    /// fingerprint input. Missing parent directories are created for nested
+    /// watch files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a watch file cannot be inspected or copied, is
+    /// not a regular file, or a stale snapshot copy cannot be removed.
+    pub fn materialize_into(&self, root: &Path, snapshot: &Path) -> Result<(), Failure> {
+        for watch_file in &self.paths {
+            materialize_watch_file(root, snapshot, watch_file.as_os_str())?;
+        }
+        Ok(())
+    }
 }
 
 fn validate_watch_path(configured: &OsStr) -> Result<(), Failure> {
@@ -119,18 +139,33 @@ fn invalid_watch_file(configured: &OsStr, reason: &str) -> Failure {
     .cause(Detail::new(reason))
 }
 
-fn fingerprint_watch_file(
-    root: &Path,
-    configured: &OsStr,
-    fingerprint: &mut Fingerprint,
-) -> Result<(), Failure> {
+enum WatchFileInspection {
+    Missing,
+    Regular(RegularWatchFile),
+}
+
+struct RegularWatchFile {
+    path: PathBuf,
+    metadata: Metadata,
+}
+
+impl RegularWatchFile {
+    fn open(&self) -> io::Result<Option<File>> {
+        match File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn inspect_watch_file(root: &Path, configured: &OsStr) -> Result<WatchFileInspection, Failure> {
     let display = configured.to_string_lossy();
-    let full_path = root.join(configured);
-    let metadata = match fs::metadata(&full_path) {
+    let path = root.join(configured);
+    let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_missing_watch_file(fingerprint, configured)?;
-            return Ok(());
+            return Ok(WatchFileInspection::Missing);
         }
         Err(error) => {
             return Err(Failure::cannot("inspect watch file", quote(&display)).cause(error));
@@ -142,24 +177,40 @@ fn fingerprint_watch_file(
     if !metadata.is_file() {
         return Err(invalid_watch_file(configured, "is not a regular file"));
     }
-    let length = u32::try_from(metadata.len()).map_err(|_| {
+    Ok(WatchFileInspection::Regular(RegularWatchFile {
+        path,
+        metadata,
+    }))
+}
+
+fn fingerprint_watch_file(
+    root: &Path,
+    configured: &OsStr,
+    fingerprint: &mut Fingerprint,
+) -> Result<(), Failure> {
+    let display = configured.to_string_lossy();
+    let regular = match inspect_watch_file(root, configured)? {
+        WatchFileInspection::Missing => {
+            write_missing_watch_file(fingerprint, configured)?;
+            return Ok(());
+        }
+        WatchFileInspection::Regular(regular) => regular,
+    };
+    let length = u32::try_from(regular.metadata.len()).map_err(|_| {
         Failure::cannot("fingerprint watch file", quote(&display)).cause(Detail::new(format!(
             "length {} exceeds the 32-bit length prefix",
-            metadata.len()
+            regular.metadata.len()
         )))
     })?;
 
     // Open before writing the entry header so a file that disappears between
     // metadata inspection and opening is still fingerprinted as missing.
-    let file = match File::open(&full_path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_missing_watch_file(fingerprint, configured)?;
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(Failure::cannot("read watch file", quote(&display)).cause(error));
-        }
+    let Some(file) = regular
+        .open()
+        .map_err(|error| Failure::cannot("read watch file", quote(&display)).cause(error))?
+    else {
+        write_missing_watch_file(fingerprint, configured)?;
+        return Ok(());
     };
 
     fingerprint.write_length_prefixed(configured.as_bytes())?;
@@ -173,6 +224,90 @@ fn fingerprint_watch_file(
             .cause(Detail::new("changed while being read")));
     }
     Ok(())
+}
+
+fn materialize_watch_file(root: &Path, snapshot: &Path, watch_file: &OsStr) -> Result<(), Failure> {
+    let display = watch_file.to_string_lossy();
+    let destination = snapshot.join(watch_file);
+    let regular = match inspect_watch_file(root, watch_file)? {
+        WatchFileInspection::Missing => {
+            // A watch file missing from the project root must also be absent
+            // from the snapshot so it fingerprints with the missing-file
+            // encoding.
+            return remove_snapshot_watch_file(&destination, watch_file);
+        }
+        WatchFileInspection::Regular(regular) => regular,
+    };
+
+    match fs::symlink_metadata(&destination) {
+        // Keep the snapshot's existing copy rather than overwriting it from the
+        // project root: the snapshot's own bytes are the fingerprint input.
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(
+                Failure::cannot("inspect evaluation snapshot watch file", quote(&display))
+                    .cause(error),
+            );
+        }
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            Failure::cannot(
+                "create directory for evaluation snapshot watch file",
+                quote(&display),
+            )
+            .cause(error)
+        })?;
+    }
+
+    let Some(mut source) = regular
+        .open()
+        .map_err(|error| copy_watch_file_failure(&display, snapshot, error))?
+    else {
+        return remove_snapshot_watch_file(&destination, watch_file);
+    };
+    let mut snapshot_file = match File::create(&destination) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return remove_snapshot_watch_file(&destination, watch_file);
+        }
+        Err(error) => return Err(copy_watch_file_failure(&display, snapshot, error)),
+    };
+    io::copy(&mut source, &mut snapshot_file)
+        .map_err(|error| copy_watch_file_failure(&display, snapshot, error))?;
+    snapshot_file
+        .set_permissions(regular.metadata.permissions())
+        .map_err(|error| copy_watch_file_failure(&display, snapshot, error))?;
+    Ok(())
+}
+
+fn copy_watch_file_failure(display: &str, snapshot: &Path, error: io::Error) -> Failure {
+    Failure::cannot(
+        "copy watch file",
+        format!(
+            "{} into evaluation snapshot {}",
+            quote(display),
+            quote(snapshot.display())
+        ),
+    )
+    .cause(error)
+}
+
+fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<(), Failure> {
+    let result = match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir(destination),
+        Ok(_) => fs::remove_file(destination),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    result.map_err(|error| {
+        Failure::cannot(
+            "remove stale snapshot watch file",
+            quote(watch_file.to_string_lossy()),
+        )
+        .cause(error)
+    })
 }
 
 fn write_missing_watch_file(
@@ -459,6 +594,260 @@ mod tests {
         assert!(
             error.source().is_some(),
             "unreadable watch file must expose the read error as its source"
+        );
+    }
+
+    #[test]
+    fn materialize_copies_present_watch_file_into_snapshot() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        fs::write(project.path.join("flake.lock"), "locked")
+            .expect("project watch file should be writable");
+
+        watch_files(&["flake.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .unwrap_or_else(|error| panic!("present watch file should materialize: {error}"));
+
+        assert_eq!(
+            fs::read_to_string(snapshot.path.join("flake.lock")).ok(),
+            Some("locked".to_owned()),
+            "materialization must copy the live watch file contents into the snapshot"
+        );
+    }
+
+    #[test]
+    fn materialize_keeps_existing_snapshot_copy_untouched() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        fs::write(project.path.join("flake.lock"), "live-content")
+            .expect("project watch file should be writable");
+        fs::write(snapshot.path.join("flake.lock"), "snapshot-content")
+            .expect("snapshot watch file should be writable");
+
+        watch_files(&["flake.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .unwrap_or_else(|error| panic!("existing snapshot copy should be preserved: {error}"));
+
+        assert_eq!(
+            fs::read_to_string(snapshot.path.join("flake.lock")).ok(),
+            Some("snapshot-content".to_owned()),
+            "materialization must leave an existing snapshot copy untouched"
+        );
+    }
+
+    #[test]
+    fn materialize_removes_missing_watch_file_from_snapshot() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        fs::write(snapshot.path.join("missing.lock"), "stale-content")
+            .expect("stale snapshot watch file should be writable");
+
+        watch_files(&["missing.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .unwrap_or_else(|error| panic!("missing watch file should be removed: {error}"));
+
+        assert!(
+            fs::symlink_metadata(snapshot.path.join("missing.lock")).is_err(),
+            "materialization must remove a missing watch file's stale snapshot copy"
+        );
+    }
+
+    #[test]
+    fn materialize_creates_parent_directories_for_nested_ignored_watch_files() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        fs::write(project.path.join(".gitignore"), "nested/ignored.lock\n")
+            .expect(".gitignore should be writable");
+        fs::create_dir(project.path.join("nested"))
+            .expect("nested project directory should be creatable");
+        fs::write(project.path.join("nested/ignored.lock"), "nested-content")
+            .expect("nested ignored watch file should be writable");
+
+        watch_files(&["nested/ignored.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .unwrap_or_else(|error| {
+                panic!("nested ignored watch file should materialize: {error}")
+            });
+
+        assert_eq!(
+            fs::read_to_string(snapshot.path.join("nested/ignored.lock")).ok(),
+            Some("nested-content".to_owned()),
+            "materialization must create missing parent directories and include ignored watch files"
+        );
+    }
+
+    #[test]
+    fn live_and_materialized_snapshot_fingerprints_agree() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        fs::write(
+            project.path.join(".gitignore"),
+            "ignored.lock\nnested/ignored.lock\n",
+        )
+        .expect(".gitignore should be writable");
+        fs::write(project.path.join("present.lock"), "present-content")
+            .expect("present watch file should be writable");
+        fs::write(project.path.join("ignored.lock"), "ignored-content")
+            .expect("ignored watch file should be writable");
+        fs::create_dir(project.path.join("nested"))
+            .expect("nested project directory should be creatable");
+        fs::write(project.path.join("nested/ignored.lock"), "nested-content")
+            .expect("nested ignored watch file should be writable");
+        let watch_files = watch_files(&[
+            "present.lock",
+            "missing.lock",
+            "ignored.lock",
+            "nested/ignored.lock",
+        ]);
+
+        watch_files
+            .materialize_into(&project.path, &snapshot.path)
+            .unwrap_or_else(|error| panic!("watch files should materialize: {error}"));
+        let live = watch_files
+            .fingerprint(&project.path, "moat")
+            .expect("live project watch files should fingerprint");
+        let materialized = watch_files
+            .fingerprint(&snapshot.path, "moat")
+            .expect("materialized snapshot watch files should fingerprint");
+
+        assert!(
+            live.is_some(),
+            "non-empty watch files must produce a fingerprint"
+        );
+        assert_eq!(
+            live, materialized,
+            "live project and materialized snapshot fingerprints must agree for present, missing, nested, and ignored watch files"
+        );
+        assert!(
+            fs::symlink_metadata(snapshot.path.join("missing.lock")).is_err(),
+            "materialization must keep a missing watch file absent from the snapshot"
+        );
+    }
+
+    #[test]
+    fn materialize_directory_watch_path_returns_structured_failure() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        fs::create_dir(project.path.join("watched-dir"))
+            .expect("test watch directory should be creatable");
+
+        let error = watch_files(&["watched-dir"])
+            .materialize_into(&project.path, &snapshot.path)
+            .expect_err("directory watch path must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid watch file 'watched-dir': is a directory",
+            "directory watch path must keep its path and reason in standard format"
+        );
+        assert!(
+            fs::symlink_metadata(snapshot.path.join("watched-dir")).is_err(),
+            "rejected directory watch path must not be materialized"
+        );
+    }
+
+    #[test]
+    fn materialize_non_regular_watch_path_returns_structured_failure() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        let socket_path = project.path.join("watched-socket");
+        let _listener =
+            UnixListener::bind(&socket_path).expect("test watch socket should be bindable");
+
+        let error = watch_files(&["watched-socket"])
+            .materialize_into(&project.path, &snapshot.path)
+            .expect_err("non-regular watch path must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid watch file 'watched-socket': is not a regular file",
+            "non-regular watch path must keep its path and reason in standard format"
+        );
+    }
+
+    #[test]
+    fn materialize_uninspectable_watch_file_returns_structured_failure() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        std::os::unix::fs::symlink("loop.lock", project.path.join("loop.lock"))
+            .expect("test watch symlink loop should be creatable");
+
+        let error = watch_files(&["loop.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .expect_err("uninspectable watch file must be rejected");
+
+        let message = error.to_string();
+        assert!(
+            message.starts_with("cannot inspect watch file 'loop.lock': "),
+            "uninspectable watch file must render a standard summary with its path; actual: {message:?}"
+        );
+        assert!(
+            error.source().is_some(),
+            "uninspectable watch file must expose the inspect error as its source"
+        );
+    }
+
+    #[test]
+    fn materialize_unreadable_watch_file_returns_structured_copy_failure() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        let watch_file = project.path.join("secret.lock");
+        fs::write(&watch_file, "hidden").expect("test watch file should be writable");
+        fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o000))
+            .expect("test watch file permissions should be changeable");
+        let readable = fs::File::open(&watch_file).is_ok();
+        if readable {
+            fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o600))
+                .expect("test watch file permissions should be restorable");
+            return;
+        }
+
+        let error = watch_files(&["secret.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .expect_err("unreadable watch file must be rejected");
+        fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o600))
+            .expect("test watch file permissions should be restorable");
+
+        let expected_prefix = format!(
+            "cannot copy watch file 'secret.lock' into evaluation snapshot '{}': ",
+            snapshot.path.display()
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&expected_prefix),
+            "unreadable watch file must render the copy summary with its path and snapshot; actual: {message:?}"
+        );
+        assert!(
+            error.source().is_some(),
+            "unreadable watch file must expose the copy error as its source"
+        );
+        assert!(
+            fs::symlink_metadata(snapshot.path.join("secret.lock")).is_err(),
+            "failed watch file copy must not leave a snapshot copy"
+        );
+    }
+
+    #[test]
+    fn materialize_unremovable_stale_snapshot_copy_returns_structured_failure() {
+        let project = TempDir::new();
+        let snapshot = TempDir::new();
+        let stale = snapshot.path.join("stale.lock");
+        fs::create_dir(&stale).expect("stale snapshot directory should be creatable");
+        fs::write(stale.join("child"), "occupied")
+            .expect("stale snapshot directory child should be writable");
+
+        let error = watch_files(&["stale.lock"])
+            .materialize_into(&project.path, &snapshot.path)
+            .expect_err("non-empty stale snapshot directory must fail removal");
+
+        let message = error.to_string();
+        assert!(
+            message.starts_with("cannot remove stale snapshot watch file 'stale.lock': "),
+            "unremovable stale snapshot copy must render a standard removal summary; actual: {message:?}"
+        );
+        assert!(
+            error.source().is_some(),
+            "unremovable stale snapshot copy must expose the removal error as its source"
         );
     }
 }
