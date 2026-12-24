@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::failure::{Detail, Failure, quote};
 use crate::sha256_hex;
 
 const CACHE_FORMAT_VERSION: &str = "2";
@@ -102,7 +103,7 @@ impl DevshellCache {
     /// # Errors
     ///
     /// Returns an error when the staging directory cannot be created or secured.
-    pub fn stage(&self) -> Result<StagedCache, String> {
+    pub fn stage(&self) -> Result<StagedCache, Failure> {
         StagedCache::create(&self.directory)
     }
 
@@ -119,17 +120,18 @@ impl DevshellCache {
     pub fn publish(
         &self,
         staged: StagedCache,
-        register_gc_root: impl FnOnce(&Path) -> Result<(), String>,
-    ) -> Result<(), String> {
+        register_gc_root: impl FnOnce(&Path) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         let metadata = self.directory.join(METADATA_FILE);
         match fs::remove_file(&metadata) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(format!(
-                    "failed to publish cache: could not invalidate old metadata '{}': {error}",
-                    metadata.display()
-                ));
+                return Err(Failure::cannot(
+                    "invalidate cache metadata",
+                    quote(metadata.display()),
+                )
+                .cause(error));
             }
         }
 
@@ -143,14 +145,14 @@ impl DevshellCache {
     }
 }
 
-fn publish_file(staging: &Path, cache_dir: &Path, file: &str) -> Result<(), String> {
+fn publish_file(staging: &Path, cache_dir: &Path, file: &str) -> Result<(), Failure> {
     let destination = cache_dir.join(file);
     fs::rename(staging.join(file), &destination).map_err(|error| {
-        format!(
-            "failed to publish cache file '{}' to '{}': {error}",
-            file,
-            destination.display()
+        Failure::cannot(
+            "publish cache file",
+            format!("{} to {}", quote(file), quote(destination.display())),
         )
+        .cause(error)
     })
 }
 
@@ -161,7 +163,7 @@ pub struct StagedCache {
 }
 
 impl StagedCache {
-    fn create(cache_dir: &Path) -> Result<Self, String> {
+    fn create(cache_dir: &Path) -> Result<Self, Failure> {
         let process_id = std::process::id();
         for attempt in 0..1_000 {
             let path = cache_dir.join(format!(".cache-staging-{process_id}-{attempt}"));
@@ -170,27 +172,27 @@ impl StagedCache {
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(
                         |error| {
                             let _ = fs::remove_dir(&path);
-                            format!(
-                                "failed to secure staging directory '{}': {error}",
-                                path.display()
-                            )
+                            Failure::cannot("secure staging directory", quote(path.display()))
+                                .cause(error)
                         },
                     )?;
                     return Ok(Self { directory: path });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
-                    return Err(format!(
-                        "failed to create cache staging directory in '{}': {error}",
-                        cache_dir.display()
-                    ));
+                    return Err(Failure::cannot(
+                        "create cache staging directory",
+                        quote(cache_dir.display()),
+                    )
+                    .cause(error));
                 }
             }
         }
-        Err(format!(
-            "failed to create a unique cache staging directory in '{}'",
-            cache_dir.display()
-        ))
+        Err(Failure::cannot(
+            "create unique cache staging directory",
+            quote(cache_dir.display()),
+        )
+        .cause(Detail::new("all candidate directories already exist")))
     }
 
     /// Returns the staging directory path.
@@ -248,7 +250,7 @@ impl StagedCache {
         &self,
         watch_files_fingerprint: Option<&str>,
         profile_target: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         let digests = CACHE_ARTIFACTS
             .iter()
             .map(|artifact| hash_staged_file(&self.artifact_path(artifact), artifact.description))
@@ -262,12 +264,9 @@ impl StagedCache {
     }
 }
 
-fn hash_staged_file(path: &Path, description: &str) -> Result<String, String> {
+fn hash_staged_file(path: &Path, description: &str) -> Result<String, Failure> {
     let bytes = fs::read(path).map_err(|error| {
-        format!(
-            "failed to hash staged {description} '{}': {error}",
-            path.display()
-        )
+        Failure::cannot(format!("hash staged {description}"), quote(path.display())).cause(error)
     })?;
     Ok(sha256_hex(&bytes))
 }
@@ -318,19 +317,22 @@ pub fn write_metadata(
     watch_files_fingerprint: Option<&str>,
     profile_target: &Path,
     digests: &[String],
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let profile_target = profile_target.to_str().ok_or_else(|| {
-        format!(
-            "generated profile target '{}' is not valid UTF-8",
-            profile_target.display()
-        )
+        Failure::invalid(format!(
+            "generated profile target {}",
+            quote(profile_target.display())
+        ))
+        .cause(Detail::new("path is not valid UTF-8"))
     })?;
     if digests.len() != CACHE_ARTIFACTS.len() {
-        return Err(format!(
-            "expected {} cache artifact checksums, found {}",
-            CACHE_ARTIFACTS.len(),
-            digests.len()
-        ));
+        return Err(
+            Failure::invalid("cache artifact checksums").cause(Detail::new(format!(
+                "expected {} checksums, found {}",
+                CACHE_ARTIFACTS.len(),
+                digests.len()
+            ))),
+        );
     }
     let mut contents = format!("{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n");
     if let Some(watch_files_fingerprint) = watch_files_fingerprint {
@@ -350,10 +352,7 @@ pub fn write_metadata(
         contents.push('\n');
     }
     fs::write(path, contents).map_err(|error| {
-        format!(
-            "failed to write staged cache metadata '{}': {error}",
-            path.display()
-        )
+        Failure::cannot("write staged cache metadata", quote(path.display())).cause(error)
     })
 }
 
@@ -449,6 +448,7 @@ fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -457,6 +457,7 @@ mod tests {
         CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, ENV_SCRIPT_FILE, METADATA_FILE,
         PROFILE_EXPORT_FILE, StagedCache, write_metadata,
     };
+    use crate::failure::{Detail, Failure, quote};
     use crate::sha256_hex;
 
     const FINGERPRINT: &str = "watch-files-fingerprint";
@@ -640,9 +641,9 @@ mod tests {
         let result = fail_generation(&cache);
 
         assert_eq!(
-            result.expect_err("generation should fail"),
-            "generation failed",
-            "generation failure must propagate its error"
+            result.expect_err("generation should fail").to_string(),
+            "cannot generate cache: generation failed",
+            "generation failure must propagate its structured error"
         );
         let entries: Vec<_> = fs::read_dir(&temp.path)
             .expect("cache directory should be readable")
@@ -653,11 +654,11 @@ mod tests {
         );
     }
 
-    fn fail_generation(cache: &DevshellCache) -> Result<(), String> {
+    fn fail_generation(cache: &DevshellCache) -> Result<(), Failure> {
         let staged = cache.stage()?;
         fs::write(staged.env_script_path(), b"partial")
-            .map_err(|error| format!("failed to write partial artifact: {error}"))?;
-        Err("generation failed".to_owned())
+            .expect("partial artifact should be writable");
+        Err(Failure::cannot("generate", "cache").cause(Detail::new("generation failed")))
     }
 
     #[test]
@@ -742,10 +743,15 @@ mod tests {
             &digests,
         )
         .expect_err("metadata with the wrong digest count must fail");
+        let message = error.to_string();
 
         assert!(
-            error.contains("checksums"),
-            "digest count error must mention checksums; actual: {error:?}"
+            message.contains("checksums"),
+            "digest count error must mention checksums; actual: {message:?}"
+        );
+        assert!(
+            error.source().is_some(),
+            "digest count error must expose its expected and actual counts as the source"
         );
         assert!(
             !metadata_path.exists(),
@@ -793,10 +799,14 @@ mod tests {
                             .as_deref()
                             == Some("new profile export");
                 if gc_root != gc_root_path {
-                    return Err(format!(
-                        "callback received unexpected GC root '{}'",
-                        gc_root.display()
-                    ));
+                    return Err(Failure::cannot(
+                        "register",
+                        format!("GC root {}", quote(gc_root.display())),
+                    )
+                    .cause(Detail::new(format!(
+                        "callback received unexpected GC root {}",
+                        quote(gc_root_path.display())
+                    ))));
                 }
                 Ok(())
             })
@@ -853,11 +863,15 @@ mod tests {
         let staging_dir = staged.path().to_path_buf();
 
         let error = cache
-            .publish(staged, |_| Err("gc root registration failed".to_owned()))
+            .publish(staged, |_| {
+                Err(Failure::cannot("register", "moat devshell GC root")
+                    .cause(Detail::new("gc root registration failed")))
+            })
             .expect_err("a failing GC-root callback must abort publication");
 
         assert_eq!(
-            error, "gc root registration failed",
+            error.to_string(),
+            "cannot register moat devshell GC root: gc root registration failed",
             "publication must propagate the callback error"
         );
         assert!(
@@ -896,10 +910,11 @@ mod tests {
         let error = cache
             .publish(staged, |_| Ok(()))
             .expect_err("publication must fail when an artifact cannot be replaced");
+        let message = error.to_string();
 
         assert!(
-            error.contains("publish") && error.contains(ENV_SCRIPT_FILE),
-            "publication failure must identify the failed artifact; actual: {error:?}"
+            message.contains("publish") && message.contains(ENV_SCRIPT_FILE),
+            "publication failure must identify the failed artifact; actual: {message:?}"
         );
         assert!(
             !temp.path.join(METADATA_FILE).exists(),

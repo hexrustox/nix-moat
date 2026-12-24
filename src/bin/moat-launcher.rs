@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
-    MOAT_DIR, command_failure,
+    Detail, Failure, MOAT_DIR,
     devshell_cache::{
         CachedEnvironment, DevshellCache, ENV_SCRIPT_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE,
         StagedCache,
     },
     ensure_gitignore, ensure_moat_dir,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    quote,
     watch_files::{normalize_watch_files, watch_files_fingerprint},
 };
 use serde::Deserialize;
@@ -30,26 +31,28 @@ struct Config {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            let _ = writeln!(io::stderr().lock(), "nix-moat: {message}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            let rendered = failure.render_cli(env!("CARGO_BIN_NAME"));
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(rendered.as_bytes());
+            if !rendered.ends_with('\n') {
+                let _ = writeln!(stderr);
+            }
+            ExitCode::from(failure.exit_code())
         }
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Failure> {
     let config = parse_config()?;
     let root =
-        env::current_dir().map_err(|error| format!("failed to read project root: {error}"))?;
+        env::current_dir().map_err(|error| Failure::cannot("read", "project root").cause(error))?;
     let moat_dir = root.join(MOAT_DIR);
     ensure_moat_dir(&moat_dir)
-        .map_err(|error| format!("failed to prepare '{}': {error}", moat_dir.display()))?;
-    ensure_gitignore(&moat_dir.join(".gitignore")).map_err(|error| {
-        format!(
-            "failed to prepare '{}/.gitignore': {error}",
-            moat_dir.display()
-        )
-    })?;
+        .map_err(|error| Failure::cannot("prepare", quote(moat_dir.display())).cause(error))?;
+    let gitignore = moat_dir.join(".gitignore");
+    ensure_gitignore(&gitignore)
+        .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
 
     let cache = DevshellCache::new(&moat_dir);
     if let Some(cached) = cache.lookup(config.watch_files_fingerprint.as_deref())
@@ -79,7 +82,7 @@ fn restore_cached_environment(
     root: &Path,
     moat_dir: &Path,
     cached: &CachedEnvironment,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let missing_closure_paths: Vec<&Path> = cached
         .closure_paths()
         .iter()
@@ -89,14 +92,19 @@ fn restore_cached_environment(
     let closure_missing = !missing_closure_paths.is_empty();
     if closure_missing {
         realize_closure_paths(root, &missing_closure_paths)?;
-        if missing_closure_paths
+        let still_missing: Vec<String> = missing_closure_paths
             .iter()
-            .any(|path| fs::metadata(path).is_err())
-        {
-            return Err(
-                "nix-store --realise did not restore every missing moat devshell closure path"
-                    .to_owned(),
-            );
+            .filter(|path| fs::metadata(path).is_err())
+            .map(|path| quote(path.display()))
+            .collect();
+        if !still_missing.is_empty() {
+            return Err(Failure::cannot(
+                "restore moat devshell closure paths",
+                still_missing.join(", "),
+            )
+            .cause(Detail::new(
+                "nix-store --realise did not restore every missing path",
+            )));
         }
     }
 
@@ -105,10 +113,13 @@ fn restore_cached_environment(
     if profile_missing {
         import_profile_target(root, &moat_dir.join(PROFILE_EXPORT_FILE))?;
         if fs::metadata(profile_target).is_err() {
-            return Err(format!(
-                "nix-store --import did not restore the moat devshell profile target '{}'",
-                profile_target.display()
-            ));
+            return Err(Failure::cannot(
+                "restore moat devshell profile target",
+                quote(profile_target.display()),
+            )
+            .cause(Detail::new(
+                "nix-store --import did not create the profile target",
+            )));
         }
     }
 
@@ -117,11 +128,14 @@ fn restore_cached_environment(
     if closure_missing || profile_missing || !profile_root_is_current {
         register_gc_root(root, &profile_root, profile_target)?;
         if !profile_root_matches(&profile_root, profile_target) {
-            return Err(format!(
-                "registered moat devshell GC root '{}' does not point to '{}'",
-                profile_root.display(),
-                profile_target.display()
-            ));
+            return Err(Failure::cannot(
+                "verify moat devshell GC root",
+                quote(profile_root.display()),
+            )
+            .cause(Detail::new(format!(
+                "registered root does not point to {}",
+                quote(profile_target.display())
+            ))));
         }
     }
     Ok(())
@@ -135,10 +149,14 @@ fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
     matches!(resolve_profile_target(profile_root), Ok(resolved) if resolved == profile_target)
 }
 
-fn parse_config() -> Result<Config, String> {
-    let value = env::var_os(LAUNCHER_CONFIG_ENV)
-        .ok_or_else(|| format!("missing required {LAUNCHER_CONFIG_ENV} environment variable"))?;
-    let config = LauncherConfig::parse(value.as_bytes()).map_err(|failure| failure.to_string())?;
+fn parse_config() -> Result<Config, Failure> {
+    let value = env::var_os(LAUNCHER_CONFIG_ENV).ok_or_else(|| {
+        Failure::invalid(format!("environment variable {LAUNCHER_CONFIG_ENV}"))
+            .cause(Detail::new("value is not set"))
+            .hint("enter the host devshell")
+    })?;
+    let config = LauncherConfig::parse(value.as_bytes())
+        .map_err(|failure| failure.hint("enter the host devshell"))?;
 
     // SAFETY: The launcher is single-threaded during startup, so no other code
     // accesses the process environment concurrently.
@@ -152,7 +170,7 @@ fn parse_config() -> Result<Config, String> {
     })
 }
 
-fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
+fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, Failure> {
     let output = Command::new("nix")
         .arg("flake")
         .arg("archive")
@@ -162,17 +180,16 @@ fn create_evaluation_snapshot(root: &Path) -> Result<PathBuf, String> {
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| {
-            tool_spawn_error("nix", "create the immutable evaluation snapshot", &error)
-        })?;
+        .map_err(|error| spawn_failure("nix", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix flake archive failed while creating the evaluation snapshot (flake.lock must be present and up to date)",
-            &output,
-        ));
+        return Err(Failure::cannot("create", "evaluation snapshot")
+            .command_failure("nix", &output)
+            .hint("ensure flake.lock is present and up to date"));
     }
-    let stdout = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "nix flake archive returned non-UTF-8 output".to_owned())?;
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| {
+        Failure::invalid("evaluation snapshot path")
+            .cause(Detail::new("nix flake archive returned non-UTF-8 output"))
+    })?;
     let snapshot = parse_flake_archive_path(stdout)?;
     validate_snapshot_directory(&snapshot)?;
     Ok(snapshot)
@@ -182,13 +199,10 @@ fn prepare_evaluation_snapshot(
     root: &Path,
     watch_files: &[OsString],
     staging: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Failure> {
     let archived = create_evaluation_snapshot(root)?;
     let archived_metadata = fs::metadata(&archived).map_err(|error| {
-        format!(
-            "failed to inspect evaluation snapshot '{}': {error}",
-            archived.display()
-        )
+        Failure::cannot("inspect evaluation snapshot", quote(archived.display())).cause(error)
     })?;
     if !archived_metadata.permissions().readonly() {
         copy_watch_files_into_snapshot(root, &archived, watch_files)?;
@@ -201,108 +215,120 @@ fn prepare_evaluation_snapshot(
     import_evaluation_snapshot(root, &staged)
 }
 
-fn validate_snapshot_directory(snapshot: &Path) -> Result<(), String> {
+fn validate_snapshot_directory(snapshot: &Path) -> Result<(), Failure> {
     let metadata = fs::metadata(snapshot).map_err(|error| {
-        format!(
-            "evaluation snapshot '{}' is unavailable: {error}",
-            snapshot.display()
-        )
+        Failure::cannot("inspect evaluation snapshot", quote(snapshot.display())).cause(error)
     })?;
     if !metadata.is_dir() {
-        return Err(format!(
-            "evaluation snapshot '{}' is not a directory",
-            snapshot.display()
-        ));
+        return Err(
+            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display())))
+                .cause(Detail::new("is not a directory")),
+        );
     }
     Ok(())
 }
 
-fn copy_snapshot_tree(source: &Path, destination: &Path) -> Result<(), String> {
+fn copy_snapshot_tree(source: &Path, destination: &Path) -> Result<(), Failure> {
     let metadata = fs::symlink_metadata(source).map_err(|error| {
-        format!(
-            "failed to inspect evaluation snapshot entry '{}': {error}",
-            source.display()
-        )
+        Failure::cannot("inspect evaluation snapshot entry", quote(source.display())).cause(error)
     })?;
     let file_type = metadata.file_type();
     if file_type.is_dir() {
         fs::create_dir(destination).map_err(|error| {
-            format!(
-                "failed to create staged evaluation snapshot directory '{}': {error}",
-                destination.display()
+            Failure::cannot(
+                "create staged evaluation snapshot directory",
+                quote(destination.display()),
             )
+            .cause(error)
         })?;
         let entries = fs::read_dir(source).map_err(|error| {
-            format!(
-                "failed to read evaluation snapshot directory '{}': {error}",
-                source.display()
+            Failure::cannot(
+                "read evaluation snapshot directory",
+                quote(source.display()),
             )
+            .cause(error)
         })?;
         for entry in entries {
             let entry = entry.map_err(|error| {
-                format!(
-                    "failed to read evaluation snapshot directory '{}': {error}",
-                    source.display()
+                Failure::cannot(
+                    "read evaluation snapshot directory",
+                    quote(source.display()),
                 )
+                .cause(error)
             })?;
             copy_snapshot_tree(&entry.path(), &destination.join(entry.file_name()))?;
         }
         let mut permissions = metadata.permissions();
         permissions.set_mode(permissions.mode() | 0o700);
         fs::set_permissions(destination, permissions).map_err(|error| {
-            format!(
-                "failed to make staged evaluation snapshot directory '{}' writable: {error}",
-                destination.display()
+            Failure::cannot(
+                "make staged evaluation snapshot directory writable",
+                quote(destination.display()),
             )
+            .cause(error)
         })?;
     } else if file_type.is_symlink() {
         let target = fs::read_link(source).map_err(|error| {
-            format!(
-                "failed to read evaluation snapshot symlink '{}': {error}",
-                source.display()
-            )
+            Failure::cannot("read evaluation snapshot symlink", quote(source.display()))
+                .cause(error)
         })?;
         std::os::unix::fs::symlink(&target, destination).map_err(|error| {
-            format!(
-                "failed to copy evaluation snapshot symlink '{}': {error}",
-                source.display()
+            Failure::cannot(
+                "copy evaluation snapshot symlink",
+                format!(
+                    "{} to {}",
+                    quote(source.display()),
+                    quote(destination.display())
+                ),
             )
+            .cause(error)
         })?;
     } else if file_type.is_file() {
         fs::copy(source, destination).map_err(|error| {
-            format!(
-                "failed to copy evaluation snapshot file '{}': {error}",
-                source.display()
+            Failure::cannot(
+                "copy evaluation snapshot file",
+                format!(
+                    "{} to {}",
+                    quote(source.display()),
+                    quote(destination.display())
+                ),
             )
+            .cause(error)
         })?;
     } else {
-        return Err(format!(
-            "evaluation snapshot entry '{}' has an unsupported file type",
-            source.display()
-        ));
+        return Err(Failure::invalid(format!(
+            "evaluation snapshot entry {}",
+            quote(source.display())
+        ))
+        .cause(Detail::new("has an unsupported file type")));
     }
     Ok(())
 }
 
-fn import_evaluation_snapshot(root: &Path, staged: &Path) -> Result<PathBuf, String> {
+fn import_evaluation_snapshot(root: &Path, staged: &Path) -> Result<PathBuf, Failure> {
     let output = Command::new("nix-store")
         .arg("--add")
         .arg(staged)
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| tool_spawn_error("nix-store", "import the evaluation snapshot", &error))?;
+        .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix-store --add failed while importing the evaluation snapshot",
-            &output,
-        ));
+        return Err(
+            Failure::cannot("import", "evaluation snapshot").command_failure("nix-store", &output)
+        );
     }
-    let stdout = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "nix-store --add returned non-UTF-8 output".to_owned())?;
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|_| {
+        Failure::invalid("evaluation snapshot path")
+            .cause(Detail::new("nix-store --add returned non-UTF-8 output"))
+    })?;
     let path = stdout.trim();
     if path.is_empty() || path.contains(['\n', '\r']) {
-        return Err("nix-store --add returned an invalid evaluation snapshot path".to_owned());
+        return Err(
+            Failure::invalid("evaluation snapshot path").cause(Detail::new(
+                "nix-store --add returned an empty or multiline path",
+            )),
+        );
     }
     let snapshot = PathBuf::from(path);
     validate_snapshot_directory(&snapshot)?;
@@ -313,8 +339,8 @@ fn copy_watch_files_into_snapshot(
     root: &Path,
     snapshot: &Path,
     configured: &[OsString],
-) -> Result<(), String> {
-    for watch_file in normalize_watch_files(configured).map_err(|failure| failure.to_string())? {
+) -> Result<(), Failure> {
+    for watch_file in normalize_watch_files(configured)? {
         copy_watch_file_into_snapshot(root, snapshot, watch_file)?;
     }
     Ok(())
@@ -324,7 +350,7 @@ fn copy_watch_file_into_snapshot(
     root: &Path,
     snapshot: &Path,
     watch_file: &OsStr,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let display = watch_file.to_string_lossy();
     let source = root.join(watch_file);
     let destination = snapshot.join(watch_file);
@@ -337,14 +363,16 @@ fn copy_watch_file_into_snapshot(
             return Ok(());
         }
         Err(error) => {
-            return Err(format!("failed to inspect watch file '{display}': {error}"));
+            return Err(Failure::cannot("inspect watch file", quote(&display)).cause(error));
         }
     };
     if metadata.is_dir() {
-        return Err(format!("watch file '{display}' is a directory"));
+        return Err(Failure::invalid(format!("watch file {}", quote(&display)))
+            .cause(Detail::new("is a directory")));
     }
     if !metadata.is_file() {
-        return Err(format!("watch file '{display}' is not a regular file"));
+        return Err(Failure::invalid(format!("watch file {}", quote(&display)))
+            .cause(Detail::new("is not a regular file")));
     }
 
     match fs::symlink_metadata(&destination) {
@@ -353,16 +381,19 @@ fn copy_watch_file_into_snapshot(
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!(
-                "failed to inspect evaluation snapshot watch file '{display}': {error}"
-            ));
+            return Err(
+                Failure::cannot("inspect evaluation snapshot watch file", quote(&display))
+                    .cause(error),
+            );
         }
     }
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "failed to create directory for evaluation snapshot watch file '{display}': {error}"
+            Failure::cannot(
+                "create directory for evaluation snapshot watch file",
+                quote(&display),
             )
+            .cause(error)
         })?;
     }
     match fs::copy(&source, &destination) {
@@ -370,14 +401,19 @@ fn copy_watch_file_into_snapshot(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             remove_snapshot_watch_file(&destination, watch_file)
         }
-        Err(error) => Err(format!(
-            "failed to copy watch file '{display}' into evaluation snapshot '{}': {error}",
-            snapshot.display()
-        )),
+        Err(error) => Err(Failure::cannot(
+            "copy watch file",
+            format!(
+                "{} into evaluation snapshot {}",
+                quote(&display),
+                quote(snapshot.display())
+            ),
+        )
+        .cause(error)),
     }
 }
 
-fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<(), String> {
+fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<(), Failure> {
     let result = match fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir(destination),
         Ok(_) => fs::remove_file(destination),
@@ -385,10 +421,11 @@ fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<
         Err(error) => Err(error),
     };
     result.map_err(|error| {
-        format!(
-            "failed to remove stale snapshot watch file '{}': {error}",
-            watch_file.to_string_lossy()
+        Failure::cannot(
+            "remove stale snapshot watch file",
+            quote(watch_file.to_string_lossy()),
         )
+        .cause(error)
     })
 }
 
@@ -396,39 +433,44 @@ fn verify_snapshot_fingerprint(
     snapshot: &Path,
     expected_fingerprint: &str,
     watch_files: &[OsString],
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let fingerprint = watch_files_fingerprint(snapshot, watch_files)
-        .map_err(|error| {
-            format!(
-                "failed to fingerprint evaluation snapshot '{}': {error}; moat-server was not started",
-                snapshot.display()
-            )
+        .map_err(|failure| {
+            Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
+                .cause(failure)
         })?
         .ok_or_else(|| {
-            format!(
-                "evaluation snapshot watch-files fingerprint mismatch: expected {expected_fingerprint}, found none; moat-server was not started"
+            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
+                Detail::new(format!(
+                    "watch-files fingerprint mismatch: expected {expected_fingerprint}, found none; moat-server was not started"
+                )),
             )
         })?;
     if fingerprint != expected_fingerprint {
-        return Err(format!(
-            "evaluation snapshot watch-files fingerprint mismatch: expected {expected_fingerprint}, found {fingerprint}; moat-server was not started"
-        ));
+        return Err(
+            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
+                Detail::new(format!(
+                    "watch-files fingerprint mismatch: expected {expected_fingerprint}, found {fingerprint}; moat-server was not started"
+                )),
+            ),
+        );
     }
     Ok(())
 }
-
-const MALFORMED_ARCHIVE_JSON: &str = "nix flake archive returned malformed JSON";
 
 #[derive(Deserialize)]
 struct FlakeArchive {
     path: String,
 }
 
-fn parse_flake_archive_path(json: &str) -> Result<PathBuf, String> {
-    let archive: FlakeArchive =
-        serde_json::from_str(json).map_err(|_| MALFORMED_ARCHIVE_JSON.to_owned())?;
+fn parse_flake_archive_path(json: &str) -> Result<PathBuf, Failure> {
+    let archive: FlakeArchive = serde_json::from_str(json).map_err(|_| {
+        Failure::invalid("evaluation snapshot path")
+            .cause(Detail::new("nix flake archive returned malformed JSON"))
+    })?;
     if archive.path.is_empty() {
-        return Err("nix flake archive returned an empty snapshot path".to_owned());
+        return Err(Failure::invalid("evaluation snapshot path")
+            .cause(Detail::new("nix flake archive returned an empty path")));
     }
     Ok(PathBuf::from(archive.path))
 }
@@ -438,7 +480,7 @@ fn generate_cache(
     snapshot: &Path,
     staged: &StagedCache,
     watch_files_fingerprint: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Failure> {
     let staging_profile = staged.profile_root_path();
     let env_script = staged.env_script_path();
     let closure_paths = staged.closure_paths_path();
@@ -456,12 +498,13 @@ fn run_nix_print_dev_env(
     snapshot: &Path,
     staging_profile: &Path,
     env_script: &Path,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let output_file = File::create(env_script).map_err(|error| {
-        format!(
-            "failed to create staged environment script '{}': {error}",
-            env_script.display()
+        Failure::cannot(
+            "create staged environment script",
+            quote(env_script.display()),
         )
+        .cause(error)
     })?;
     let mut installable = snapshot.as_os_str().to_owned();
     installable.push("#moat");
@@ -475,17 +518,16 @@ fn run_nix_print_dev_env(
         .stdout(Stdio::from(output_file))
         .stderr(Stdio::piped())
         .output()
-        .map_err(|error| tool_spawn_error("nix", "regenerate the moat devshell cache", &error))?;
+        .map_err(|error| spawn_failure("nix", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix print-dev-env failed while regenerating the moat devshell cache",
-            &output,
-        ));
+        return Err(
+            Failure::cannot("regenerate", "moat devshell cache").command_failure("nix", &output)
+        );
     }
     Ok(())
 }
 
-fn resolve_profile_target(profile_path: &Path) -> Result<PathBuf, String> {
+fn resolve_profile_target(profile_path: &Path) -> Result<PathBuf, Failure> {
     let mut current = profile_path.to_path_buf();
     for _ in 0..16 {
         match fs::read_link(&current) {
@@ -508,24 +550,26 @@ fn resolve_profile_target(profile_path: &Path) -> Result<PathBuf, String> {
                 return Ok(current);
             }
             Err(error) => {
-                return Err(format!(
-                    "failed to resolve devshell profile target from '{}': {error}",
-                    profile_path.display()
-                ));
+                return Err(Failure::cannot(
+                    "resolve devshell profile target",
+                    quote(profile_path.display()),
+                )
+                .cause(error));
             }
         }
     }
-    Err(format!(
-        "devshell profile symlink chain from '{}' is too deep",
-        profile_path.display()
-    ))
+    Err(Failure::cannot(
+        "resolve devshell profile target",
+        quote(profile_path.display()),
+    )
+    .cause(Detail::new("symlink chain is too deep")))
 }
 
 fn write_closure_paths(
     root: &Path,
     profile_target: &Path,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let output = Command::new("nix-store")
         .arg("--query")
         .arg("--requisites")
@@ -533,14 +577,13 @@ fn write_closure_paths(
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| {
-            tool_spawn_error("nix-store", "query the moat devshell closure", &error)
-        })?;
+        .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix-store --query --requisites failed while generating the moat devshell cache",
-            &output,
-        ));
+        return Err(Failure::cannot(
+            "query moat devshell closure",
+            quote(profile_target.display()),
+        )
+        .command_failure("nix-store", &output));
     }
 
     let target_bytes = profile_target.as_os_str().as_bytes();
@@ -554,56 +597,46 @@ fn write_closure_paths(
         closure.push(b'\n');
     }
     fs::write(output_path, closure).map_err(|error| {
-        format!(
-            "failed to write staged closure path list '{}': {error}",
-            output_path.display()
+        Failure::cannot(
+            "write staged closure path list",
+            quote(output_path.display()),
         )
+        .cause(error)
     })
 }
 
-fn realize_closure_paths(root: &Path, paths: &[&Path]) -> Result<(), String> {
+fn realize_closure_paths(root: &Path, paths: &[&Path]) -> Result<(), Failure> {
     let output = Command::new("nix-store")
         .arg("--realise")
         .args(paths)
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| {
-            tool_spawn_error(
-                "nix-store",
-                "realize missing moat devshell closure paths",
-                &error,
-            )
-        })?;
+        .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix-store --realise failed while restoring the moat devshell cache",
-            &output,
-        ));
+        return Err(Failure::cannot("restore", "moat devshell closure paths")
+            .command_failure("nix-store", &output));
     }
     Ok(())
 }
 
-fn import_profile_target(root: &Path, profile_export: &Path) -> Result<(), String> {
+fn import_profile_target(root: &Path, profile_export: &Path) -> Result<(), Failure> {
     let input = File::open(profile_export).map_err(|error| {
-        format!(
-            "failed to open cached profile export '{}': {error}",
-            profile_export.display()
+        Failure::cannot(
+            "open cached profile export",
+            quote(profile_export.display()),
         )
+        .cause(error)
     })?;
     let output = Command::new("nix-store")
         .arg("--import")
         .current_dir(root)
         .stdin(Stdio::from(input))
         .output()
-        .map_err(|error| {
-            tool_spawn_error("nix-store", "import the moat devshell profile", &error)
-        })?;
+        .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix-store --import failed while restoring the moat devshell cache",
-            &output,
-        ));
+        return Err(Failure::cannot("import", "moat devshell profile")
+            .command_failure("nix-store", &output));
     }
     Ok(())
 }
@@ -612,12 +645,9 @@ fn export_profile_target(
     root: &Path,
     profile_target: &Path,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let output_file = File::create(output_path).map_err(|error| {
-        format!(
-            "failed to create staged profile export '{}': {error}",
-            output_path.display()
-        )
+        Failure::cannot("create staged profile export", quote(output_path.display())).cause(error)
     })?;
     let output = Command::new("nix-store")
         .arg("--export")
@@ -627,33 +657,34 @@ fn export_profile_target(
         .stdout(Stdio::from(output_file))
         .stderr(Stdio::piped())
         .output()
-        .map_err(|error| {
-            tool_spawn_error("nix-store", "export the moat devshell profile", &error)
-        })?;
+        .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            "nix-store --export failed while generating the moat devshell cache",
-            &output,
-        ));
+        return Err(Failure::cannot(
+            "export moat devshell profile",
+            quote(profile_target.display()),
+        )
+        .command_failure("nix-store", &output));
     }
     let export_length = fs::metadata(output_path)
         .map_err(|error| {
-            format!(
-                "failed to inspect staged profile export '{}': {error}",
-                output_path.display()
+            Failure::cannot(
+                "inspect staged profile export",
+                quote(output_path.display()),
             )
+            .cause(error)
         })?
         .len();
     if export_length == 0 {
-        return Err(format!(
-            "nix-store --export produced an empty profile export for '{}'",
-            profile_target.display()
-        ));
+        return Err(Failure::cannot(
+            "export moat devshell profile",
+            quote(profile_target.display()),
+        )
+        .cause(Detail::new("nix-store --export produced an empty export")));
     }
     Ok(())
 }
 
-fn register_gc_root(root: &Path, gc_root: &Path, profile_target: &Path) -> Result<(), String> {
+fn register_gc_root(root: &Path, gc_root: &Path, profile_target: &Path) -> Result<(), Failure> {
     clear_existing_gc_root(gc_root)?;
     let output = Command::new("nix-store")
         .arg("--add-root")
@@ -663,22 +694,17 @@ fn register_gc_root(root: &Path, gc_root: &Path, profile_target: &Path) -> Resul
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| {
-            tool_spawn_error("nix-store", "register the moat devshell GC root", &error)
-        })?;
+        .map_err(|error| spawn_failure("nix-store", error))?;
     if !output.status.success() {
-        return Err(command_failure(
-            &format!(
-                "nix-store --add-root failed to register the moat devshell GC root '{}'",
-                gc_root.display()
-            ),
-            &output,
-        ));
+        return Err(
+            Failure::cannot("register moat devshell GC root", quote(gc_root.display()))
+                .command_failure("nix-store", &output),
+        );
     }
     Ok(())
 }
 
-fn clear_existing_gc_root(gc_root: &Path) -> Result<(), String> {
+fn clear_existing_gc_root(gc_root: &Path) -> Result<(), Failure> {
     let result = match fs::symlink_metadata(gc_root) {
         Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(gc_root),
         Ok(_) => fs::remove_file(gc_root),
@@ -686,21 +712,26 @@ fn clear_existing_gc_root(gc_root: &Path) -> Result<(), String> {
         Err(error) => Err(error),
     };
     result.map_err(|error| {
-        format!(
-            "failed to clear existing moat devshell GC root '{}': {error}",
-            gc_root.display()
+        Failure::cannot(
+            "clear existing moat devshell GC root",
+            quote(gc_root.display()),
         )
+        .cause(error)
     })
 }
 
-fn exec_server(env_script: &Path) -> Result<(), String> {
+fn exec_server(env_script: &Path) -> Result<(), Failure> {
     let script = r#"
 set -a
 if source "$1"; then
   :
 else
   status=$?
-  printf 'nix-moat: failed to source moat devshell environment %s\n' "$1" >&2
+  case "$1" in
+    *"'"*) source_path="\"$1\"" ;;
+    *) source_path="'$1'" ;;
+  esac
+  printf 'moat-launcher: cannot source moat devshell environment %s: exited with status %s\n' "$source_path" "$status" >&2
   exit "$status"
 fi
 set +a
@@ -708,7 +739,8 @@ while IFS= read -r line; do
   export -f "${line##* }" || exit $?
 done < <(declare -F)
 if ! command -v moat-server >/dev/null 2>&1; then
-  printf 'nix-moat: moat-server was not found after sourcing the moat devshell environment\n' >&2
+  printf "moat-launcher: invalid moat devshell environment: 'moat-server' was not found after sourcing the moat devshell environment\n" >&2
+  printf "moat-launcher: hint: delete '.nix-moat' to regenerate the moat devshell cache\n" >&2
   exit 127
 fi
 exec moat-server
@@ -719,17 +751,9 @@ exec moat-server
         .arg("moat-launcher")
         .arg(env_script)
         .exec();
-    Err(tool_spawn_error(
-        "bash",
-        "source the moat devshell cache and start moat-server",
-        &error,
-    ))
+    Err(spawn_failure("bash", error))
 }
 
-fn tool_spawn_error(program: &str, action: &str, error: &io::Error) -> String {
-    if error.kind() == io::ErrorKind::NotFound {
-        format!("'{program}' is required on PATH to {action}, but was not found")
-    } else {
-        format!("failed to run '{program}' to {action}: {error}")
-    }
+fn spawn_failure(program: &str, error: io::Error) -> Failure {
+    Failure::cannot("run", quote(program)).cause(error)
 }

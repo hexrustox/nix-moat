@@ -11,7 +11,6 @@ use std::process::{Command, ExitCode, Output, Stdio};
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    command_failure,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
     fingerprint::Fingerprint,
     hex_encode,
@@ -451,6 +450,17 @@ fn describe_status(output: &Output) -> String {
     match output.status.code() {
         Some(code) => format!("exited {code}"),
         None => "terminated by signal".to_owned(),
+    }
+}
+
+// Temporary local formatting until `moat-ctl` migrates to structured failures.
+fn command_failure(context: &str, output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        format!("{context} ({})", output.status)
+    } else {
+        format!("{context}: {detail}")
     }
 }
 

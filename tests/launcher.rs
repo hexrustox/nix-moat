@@ -43,6 +43,10 @@ struct Workspace {
 
 impl Workspace {
     fn new() -> Self {
+        Self::with_project_name("project")
+    }
+
+    fn with_project_name(project_name: &str) -> Self {
         static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 
         let base = env::temp_dir();
@@ -56,7 +60,7 @@ impl Workspace {
                 Ok(()) => {
                     fs::set_permissions(&root, Permissions::from_mode(0o700))
                         .expect("test workspace should be chmod-able");
-                    let project = root.join("project");
+                    let project = root.join(project_name);
                     fs::create_dir(&project).expect("project directory should be creatable");
                     fs::write(project.join("flake.nix"), "{}\n")
                         .expect("flake.nix should be writable");
@@ -382,8 +386,12 @@ for arg in "$@"; do
 done
 
 if [ "${FAKE_NIX_FAIL:-0}" = "1" ]; then
-  printf 'fake nix failure\n' >&2
-  exit 1
+  if [ "${FAKE_NIX_FAIL_STDERR+x}" = x ]; then
+    printf '%s' "$FAKE_NIX_FAIL_STDERR" >&2
+  else
+    printf 'fake nix failure\n' >&2
+  fi
+  exit "${FAKE_NIX_FAIL_STATUS:-1}"
 fi
 
 if [ "$1" = "flake" ]; then
@@ -482,7 +490,7 @@ ln -s "$FAKE_PROFILE_TARGET" "${profile}-1-link"
 ln -s "${profile##*/}-1-link" "$profile"
 
 if [ "${FAKE_NIX_FAIL_ENV:-0}" = "1" ]; then
-  printf 'return 1\n'
+  printf 'return %s\n' "${FAKE_NIX_FAIL_ENV_STATUS:-1}"
   exit 0
 fi
 
@@ -491,7 +499,9 @@ unset shellHook
 if [ -n "${FAKE_BASH_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_BASH_ENV_LOG"
 fi
-PATH="$FAKE_SERVER_BIN:$PATH"
+if [ "${FAKE_NIX_OMIT_MOAT_SERVER:-0}" != "1" ]; then
+  PATH="$FAKE_SERVER_BIN:$PATH"
+fi
 export PATH
 FAKE_DEVSHELL_VARIABLE=from-devshell
 export FAKE_DEVSHELL_VARIABLE
@@ -790,16 +800,17 @@ fn assert_success(output: &Output, context: &str) {
 }
 
 fn assert_failure(output: &Output, context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context}; expected nonzero exit status; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{context}; expected exit status 1; actual: status {:?}, stdout: {:?}, stderr: {:?}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).starts_with("nix-moat: "),
-        "{context}; expected stderr prefixed with 'nix-moat: '; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr).starts_with("moat-launcher: "),
+        "{context}; expected stderr prefixed with 'moat-launcher: '; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -823,6 +834,11 @@ fn first_start_sources_devshell_environment_and_starts_moat_server() {
         .expect("moat-launcher should run");
 
     assert_success(&output, "first start with no cache should succeed");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "successful launcher run must exit with status 0"
+    );
     assert!(
         output.stderr.is_empty(),
         "first start must not log errors; actual: {:?}",
@@ -1015,10 +1031,13 @@ fn missing_launcher_config_fails_without_running_tools() {
         .expect("moat-launcher should run");
 
     assert_failure(&output, "missing launcher configuration must fail");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG"),
-        "missing configuration error must name the environment variable; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: invalid environment variable NIX_MOAT_LAUNCHER_CONFIG: value is not set\n",
+            "moat-launcher: hint: enter the host devshell\n",
+        ),
+        "missing configuration error must name the environment variable and include the host-devshell hint"
     );
     assert!(
         workspace.nix_calls().is_empty()
@@ -1048,6 +1067,10 @@ fn invalid_launcher_config_fails_without_touching_cache_or_running_tools() {
         assert!(
             stderr.contains("NIX_MOAT_LAUNCHER_CONFIG") && stderr.contains(expected_detail),
             "{label} error must name NIX_MOAT_LAUNCHER_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("moat-launcher: hint: enter the host devshell"),
+            "{label} error must include the host-devshell hint; actual: {stderr:?}"
         );
         assert!(
             workspace.nix_calls().is_empty()
@@ -1088,8 +1111,9 @@ fn invalid_launcher_config_leaves_existing_cache_untouched() {
     assert_failure(&output, "invalid launcher configuration must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG"),
-        "invalid configuration error must name the environment variable; actual: {stderr:?}"
+        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG")
+            && stderr.contains("moat-launcher: hint: enter the host devshell"),
+        "invalid configuration error must name the environment variable and include the host-devshell hint; actual: {stderr:?}"
     );
     assert!(
         workspace.nix_calls().is_empty()
@@ -1256,10 +1280,14 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
         .expect("moat-launcher should run");
 
     assert_failure(&output, "failed nix flake archive must fail startup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("nix flake archive") && stderr.contains("fake nix failure"),
-        "generation failure must report the command and tool stderr; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n",
+            "fake nix failure\n",
+            "moat-launcher: hint: ensure flake.lock is present and up to date\n",
+        ),
+        "generation failure must render the operation summary, tool status, raw stderr, and hint"
     );
     assert!(
         workspace.server_log().is_empty(),
@@ -1315,10 +1343,13 @@ fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() 
         .expect("moat-launcher should run");
 
     assert_failure(&output, "failed nix print-dev-env must fail startup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("nix print-dev-env") && stderr.contains("fake nix print-dev-env failure"),
-        "print-dev-env failure must report the command and tool stderr; actual: {stderr:?}"
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: cannot regenerate moat devshell cache: 'nix' exited with status 1\n",
+            "fake nix print-dev-env failure\n",
+        ),
+        "print-dev-env failure must render the operation summary, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.archive_calls().len(),
@@ -1371,10 +1402,13 @@ fn failed_nix_store_export_leaves_no_usable_cache_or_server() {
         .expect("moat-launcher should run");
 
     assert_failure(&output, "failed profile export must fail startup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("export") && stderr.contains("fake nix-store export failure"),
-        "profile export failure must identify the failed step and tool stderr; actual: {stderr:?}"
+    let expected = format!(
+        "moat-launcher: cannot export moat devshell profile '{PROFILE_TARGET}': 'nix-store' exited with status 1\nfake nix-store export failure\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected,
+        "profile export failure must identify the profile and tool status and preserve raw stderr"
     );
     assert!(
         workspace.server_log().is_empty(),
@@ -1396,12 +1430,15 @@ fn failed_gc_root_registration_leaves_no_usable_cache_or_server() {
         .expect("moat-launcher should run");
 
     assert_failure(&output, "failed GC-root registration must fail startup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("GC root")
-            && stderr.contains("add-root")
-            && stderr.contains("fake nix-store add-root failure"),
-        "GC-root failure must identify the step and tool stderr; actual: {stderr:?}"
+    let profile_root = workspace.project.join(".nix-moat/profile");
+    let expected = format!(
+        "moat-launcher: cannot register moat devshell GC root '{}': 'nix-store' exited with status 1\nfake nix-store add-root failure\n",
+        profile_root.display()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected,
+        "GC-root failure must identify the GC root and tool status and preserve raw stderr"
     );
     assert!(
         workspace.server_log().is_empty(),
@@ -1429,9 +1466,13 @@ fn failed_publication_leaves_no_usable_cache_and_does_not_start_moat_server() {
 
     assert_failure(&output, "failed cache publication must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-launcher: cannot publish cache file 'closure-paths' to '{}': ",
+        moat_dir.join("closure-paths").display()
+    );
     assert!(
-        stderr.contains("publish") && stderr.contains("closure-paths"),
-        "publication failure must identify the failed cache file; actual: {stderr:?}"
+        stderr.starts_with(&expected_prefix),
+        "publication failure must identify the failed cache artifact and path; expected prefix: {expected_prefix:?}; actual: {stderr:?}"
     );
     assert!(
         workspace.server_log().is_empty(),
@@ -1457,14 +1498,152 @@ fn failed_environment_sourcing_reports_error_and_does_not_start_moat_server() {
         .expect("moat-launcher should run");
 
     assert_failure(&output, "failed environment sourcing must fail startup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("failed to source") && stderr.contains("moat devshell environment"),
-        "sourcing failure must report a clear error; actual: {stderr:?}"
+    let env_script = workspace.project.join(".nix-moat/env.sh");
+    let expected = format!(
+        "moat-launcher: cannot source moat devshell environment '{}': exited with status 1\n",
+        env_script.display()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected,
+        "sourcing failure must name the sourced path and status in the standard format"
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
         "sourcing failure must not run moatShellHook or start moat-server"
+    );
+}
+
+#[test]
+fn failed_environment_sourcing_propagates_status_and_quotes_path_with_single_quote() {
+    let workspace = Workspace::with_project_name("project's");
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_FAIL_ENV", "1")
+        .env("FAKE_NIX_FAIL_ENV_STATUS", "7")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "sourcing failure must propagate the sourced script's exit status; stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let env_script = workspace.project.join(".nix-moat/env.sh");
+    let expected = format!(
+        "moat-launcher: cannot source moat devshell environment \"{}\": exited with status 7\n",
+        env_script.display()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected,
+        "sourcing failure must double-quote a path containing a single quote and report its status"
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
+        "sourcing failure must not run moatShellHook or start moat-server"
+    );
+}
+
+#[test]
+fn missing_moat_server_reports_invalid_environment_with_regeneration_hint() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_OMIT_MOAT_SERVER", "1")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(127),
+        "missing moat-server after sourcing must exit with status 127; stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: invalid moat devshell environment: 'moat-server' was not found after sourcing the moat devshell environment\n",
+            "moat-launcher: hint: delete '.nix-moat' to regenerate the moat devshell cache\n",
+        ),
+        "missing moat-server must report the invalid environment and cache-regeneration hint"
+    );
+    assert!(
+        workspace.server_log().is_empty(),
+        "missing moat-server must not start moat-server"
+    );
+    assert_eq!(
+        workspace.hook_log(),
+        "hook\n",
+        "missing moat-server is checked after sourcing runs moatShellHook exactly once"
+    );
+}
+
+#[test]
+fn external_command_failure_preserves_raw_stderr_between_diagnostic_and_hint() {
+    let workspace = Workspace::new();
+    let raw_stderr = "\n  indented line\n\tTabbed\n\n";
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_FAIL", "1")
+        .env("FAKE_NIX_FAIL_STATUS", "23")
+        .env("FAKE_NIX_FAIL_STDERR", raw_stderr)
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(
+        &output,
+        "external command failure must still exit with the launcher runtime status",
+    );
+    let expected = format!(
+        "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 23\n{raw_stderr}moat-launcher: hint: ensure flake.lock is present and up to date\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected,
+        "raw stderr must appear verbatim after the main diagnostic and before the hint"
+    );
+}
+
+#[test]
+fn external_command_failure_omits_empty_stderr_block() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_FAIL", "1")
+        .env("FAKE_NIX_FAIL_STDERR", "")
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(&output, "failed nix flake archive must fail startup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n",
+            "moat-launcher: hint: ensure flake.lock is present and up to date\n",
+        ),
+        "empty captured stderr must not render a blank stderr block"
+    );
+}
+
+#[test]
+fn missing_external_tool_reports_run_failure_with_os_cause() {
+    let workspace = Workspace::new();
+    let empty_bin = workspace.root.join("empty-bin");
+    fs::create_dir(&empty_bin).expect("empty PATH directory should be creatable");
+    let output = workspace
+        .launcher()
+        .env("PATH", &empty_bin)
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_failure(&output, "missing nix tool must fail startup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("moat-launcher: cannot run 'nix': ")
+            && stderr.contains("No such file or directory"),
+        "missing tool must report a run failure with the operating-system cause; actual: {stderr:?}"
     );
 }
 
@@ -2393,17 +2572,25 @@ fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server()
         let stderr = String::from_utf8_lossy(&second.stderr);
         match failure {
             Failure::Realization | Failure::Import => {
-                assert!(
-                    stderr.contains("nix flake archive") && stderr.contains("fake nix failure"),
-                    "failed {label} restoration and regeneration must report the failed regeneration and tool stderr; actual: {stderr:?}"
+                assert_eq!(
+                    stderr,
+                    concat!(
+                        "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n",
+                        "fake nix failure\n",
+                        "moat-launcher: hint: ensure flake.lock is present and up to date\n",
+                    ),
+                    "failed {label} restoration and regeneration must report the failed regeneration, tool status, raw stderr, and hint"
                 );
             }
             Failure::GcRoot => {
-                assert!(
-                    stderr.contains("GC root")
-                        && stderr.contains("add-root")
-                        && stderr.contains("fake nix-store add-root failure"),
-                    "failed {label} restoration and regeneration must report the failed GC-root registration and tool stderr; actual: {stderr:?}"
+                let profile_root = workspace.project.join(".nix-moat/profile");
+                let expected = format!(
+                    "moat-launcher: cannot register moat devshell GC root '{}': 'nix-store' exited with status 1\nfake nix-store add-root failure\n",
+                    profile_root.display()
+                );
+                assert_eq!(
+                    stderr, expected,
+                    "failed {label} restoration and regeneration must report the failed GC-root registration, tool status, and raw stderr"
                 );
             }
         }
@@ -2805,8 +2992,10 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("nix flake archive") && stderr.contains("lock file"),
-            "{label} lock failure must report the snapshot command and lock problem; actual: {stderr:?}"
+            stderr.starts_with(
+                "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n"
+            ) && stderr.contains("lock file"),
+            "{label} lock failure must report the create-snapshot summary, tool status, and lock problem; actual: {stderr:?}"
         );
         assert!(
             workspace.print_dev_env_calls().is_empty(),
