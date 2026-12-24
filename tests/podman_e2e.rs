@@ -21,16 +21,22 @@ use serde_json::Value;
 
 const DEPS_VOLUME: &str = "nix-moat-e2e-test-store-deps";
 const CRATES_VOLUME: &str = "nix-moat-e2e-test-store-crates";
+const BINARIES_VOLUME: &str = "nix-moat-e2e-test-store-binaries";
 const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
 const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
 const DEPS_COPY_SENTINEL: &str = "e2e-crates-copy-deps-sentinel";
 const DEPS_COPY_SENTINEL_CONTENT: &str = "deps untouched\n";
+const CRATES_COPY_SENTINEL: &str = "e2e-binaries-copy-crates-sentinel";
+const CRATES_COPY_SENTINEL_CONTENT: &str = "crates untouched\n";
 const DEPS_KEY_ATTR: &str = ".#layerKeys.x86_64-linux.deps";
 const DEPS_PATHS_ATTR: &str = ".#layerPaths.x86_64-linux.deps";
 const DEPS_TARGET_ATTR: &str = ".#packages.x86_64-linux.layer-deps";
 const CRATES_KEY_ATTR: &str = ".#layerKeys.x86_64-linux.crates";
 const CRATES_PATHS_ATTR: &str = ".#layerPaths.x86_64-linux.crates";
 const CRATES_TARGET_ATTR: &str = ".#packages.x86_64-linux.layer-crates";
+const BINARIES_KEY_ATTR: &str = ".#layerKeys.x86_64-linux.binaries";
+const BINARIES_PATHS_ATTR: &str = ".#layerPaths.x86_64-linux.binaries";
+const BINARIES_TARGET_ATTR: &str = ".#packages.x86_64-linux.layer-binaries";
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 
@@ -296,6 +302,12 @@ fn find_executable_on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
+struct EvaluatedLayer {
+    key: String,
+    paths: Vec<String>,
+    target: String,
+}
+
 struct Fixture {
     deps_key: String,
     deps_paths: Vec<String>,
@@ -303,70 +315,39 @@ struct Fixture {
     crates_key: String,
     crates_paths: Vec<String>,
     crates_target: String,
+    binaries_key: String,
+    binaries_paths: Vec<String>,
+    binaries_target: String,
     image_ref: String,
 }
 
 impl Fixture {
     fn evaluate(project: &Path) -> Self {
-        let deps_key = nix_eval_raw(
+        let deps = evaluate_layer(
             project,
+            "deps",
             DEPS_KEY_ATTR,
-            "fixture deps layer key should be evaluable; the warm-only check requires Nix with flakes enabled",
-        );
-        let deps_target = nix_eval_raw(
-            project,
-            DEPS_TARGET_ATTR,
-            "fixture canonical deps layer target should be evaluable",
-        );
-        let deps_paths = nix_eval_json_paths(
-            project,
             DEPS_PATHS_ATTR,
-            "fixture deps layer store paths should be evaluable",
+            DEPS_TARGET_ATTR,
         );
-        let crates_key = nix_eval_raw(
+        let crates = evaluate_layer(
             project,
+            "crates",
             CRATES_KEY_ATTR,
-            "fixture crates layer key should be evaluable; the warm-only check requires Nix with flakes enabled",
-        );
-        let crates_target = nix_eval_raw(
-            project,
-            CRATES_TARGET_ATTR,
-            "fixture canonical crates layer target should be evaluable",
-        );
-        let crates_paths = nix_eval_json_paths(
-            project,
             CRATES_PATHS_ATTR,
-            "fixture crates layer store paths should be evaluable",
+            CRATES_TARGET_ATTR,
+        );
+        let binaries = evaluate_layer(
+            project,
+            "binaries",
+            BINARIES_KEY_ATTR,
+            BINARIES_PATHS_ATTR,
+            BINARIES_TARGET_ATTR,
         );
         let image_tag = nix_eval_raw(
             project,
             IMAGE_TAG_ATTR,
             "fixture pinned moat image tag should be evaluable",
-        );
-
-        assert!(
-            !deps_key.is_empty(),
-            "fixture deps layer key must be non-empty; actual: {deps_key:?}"
-        );
-        assert!(
-            deps_target.starts_with("/nix/store/"),
-            "fixture deps layer target must be a Nix store path; actual: {deps_target:?}"
-        );
-        assert!(
-            !deps_paths.is_empty(),
-            "fixture deps layer store paths must be non-empty"
-        );
-        assert!(
-            !crates_key.is_empty(),
-            "fixture crates layer key must be non-empty; actual: {crates_key:?}"
-        );
-        assert!(
-            crates_target.starts_with("/nix/store/"),
-            "fixture crates layer target must be a Nix store path; actual: {crates_target:?}"
-        );
-        assert!(
-            !crates_paths.is_empty(),
-            "fixture crates layer store paths must be non-empty"
         );
         assert!(
             !image_tag.is_empty(),
@@ -374,15 +355,57 @@ impl Fixture {
         );
 
         Self {
-            deps_key,
-            deps_paths,
-            deps_target,
-            crates_key,
-            crates_paths,
-            crates_target,
+            deps_key: deps.key,
+            deps_paths: deps.paths,
+            deps_target: deps.target,
+            crates_key: crates.key,
+            crates_paths: crates.paths,
+            crates_target: crates.target,
+            binaries_key: binaries.key,
+            binaries_paths: binaries.paths,
+            binaries_target: binaries.target,
             image_ref: format!("nix-moat:{image_tag}"),
         }
     }
+}
+
+fn evaluate_layer(
+    project: &Path,
+    layer_name: &str,
+    key_attr: &str,
+    paths_attr: &str,
+    target_attr: &str,
+) -> EvaluatedLayer {
+    let key = nix_eval_raw(
+        project,
+        key_attr,
+        &format!(
+            "fixture {layer_name} layer key should be evaluable; the warm-only check requires Nix with flakes enabled"
+        ),
+    );
+    let target = nix_eval_raw(
+        project,
+        target_attr,
+        &format!("fixture canonical {layer_name} layer target should be evaluable"),
+    );
+    let paths = nix_eval_json_paths(
+        project,
+        paths_attr,
+        &format!("fixture {layer_name} layer store paths should be evaluable"),
+    );
+    assert!(
+        !key.is_empty(),
+        "fixture {layer_name} layer key must be non-empty; actual: {key:?}"
+    );
+    assert!(
+        target.starts_with("/nix/store/"),
+        "fixture {layer_name} layer target must be a Nix store path; actual: {target:?}"
+    );
+    assert!(
+        !paths.is_empty(),
+        "fixture {layer_name} layer store paths must be non-empty"
+    );
+    EvaluatedLayer { key, paths, target }
 }
 
 fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
@@ -604,12 +627,18 @@ enum BootstrapOutcome {
 struct StoreLayersBootstrap {
     deps: BootstrapOutcome,
     crates: BootstrapOutcome,
+    binaries: BootstrapOutcome,
 }
 
 fn bootstrap_store_layers(workspace: &TestWorkspace, fixture: &Fixture) -> StoreLayersBootstrap {
     let deps = bootstrap_deps_layer(workspace, fixture);
     let crates = bootstrap_crates_layer(workspace, fixture, deps);
-    StoreLayersBootstrap { deps, crates }
+    let binaries = bootstrap_binaries_layer(workspace, fixture, crates);
+    StoreLayersBootstrap {
+        deps,
+        crates,
+        binaries,
+    }
 }
 
 fn bootstrap_deps_layer(workspace: &TestWorkspace, fixture: &Fixture) -> BootstrapOutcome {
@@ -702,6 +731,63 @@ fn bootstrap_crates_layer(
     workspace.podman_ok(
         &["volume", "rename", &staging, CRATES_VOLUME],
         "warmed crates layer volume should replace the base volume name",
+    );
+    BootstrapOutcome::Rebuilt
+}
+
+fn bootstrap_binaries_layer(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    crates_outcome: BootstrapOutcome,
+) -> BootstrapOutcome {
+    let state = inspect_volume(workspace, BINARIES_VOLUME);
+    let matches = state.as_ref().and_then(|volume| volume.label.as_deref())
+        == Some(fixture.binaries_key.as_str());
+    if crates_outcome == BootstrapOutcome::Reused && matches {
+        return BootstrapOutcome::Reused;
+    }
+
+    let image_ref = ensure_pinned_image(workspace, fixture);
+    let sequence = NEXT_STAGING_VOLUME.fetch_add(1, Ordering::Relaxed);
+    let staging = format!(
+        "{BINARIES_VOLUME}-staging-{}-{sequence}",
+        std::process::id()
+    );
+    workspace.track_temp_volume(&staging);
+
+    let label = format!("{LAYER_KEY_LABEL}={}", fixture.binaries_key);
+    workspace.podman_ok(
+        &["volume", "create", "--label", &label, &staging],
+        "staging binaries layer volume should be creatable",
+    );
+    copy_volume(workspace, CRATES_VOLUME, &staging);
+    warm_layer(
+        workspace,
+        &image_ref,
+        &staging,
+        &workspace.project,
+        "binaries",
+        "project binaries layer",
+        BINARIES_TARGET_ATTR,
+    );
+    verify_volume_store_paths(
+        workspace,
+        &image_ref,
+        &staging,
+        &fixture.binaries_paths,
+        &fixture.binaries_target,
+        "warmed binaries layer volume should contain project binary store paths consistent with its Nix validity database",
+    );
+
+    if state.is_some() {
+        workspace.podman_ok(
+            &["volume", "rm", BINARIES_VOLUME],
+            "stale binaries layer volume should be removed",
+        );
+    }
+    workspace.podman_ok(
+        &["volume", "rename", &staging, BINARIES_VOLUME],
+        "warmed binaries layer volume should replace the base volume name",
     );
     BootstrapOutcome::Rebuilt
 }
@@ -1027,6 +1113,32 @@ fn assert_crates_volume_contents(workspace: &TestWorkspace, fixture: &Fixture) -
     volume
 }
 
+fn assert_binaries_volume_contents(workspace: &TestWorkspace, fixture: &Fixture) -> VolumeInfo {
+    let volume = assert_layer_volume_contents(
+        workspace,
+        BINARIES_VOLUME,
+        "binaries",
+        &fixture.binaries_key,
+        &fixture.binaries_paths,
+        &fixture.binaries_target,
+    );
+    assert_volume_store_paths(
+        &volume,
+        BINARIES_VOLUME,
+        "copied crates layer",
+        &fixture.crates_paths,
+        &fixture.crates_target,
+    );
+    assert_volume_store_paths(
+        &volume,
+        BINARIES_VOLUME,
+        "copied deps layer",
+        &fixture.deps_paths,
+        &fixture.deps_target,
+    );
+    volume
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct FileState {
     path: PathBuf,
@@ -1158,7 +1270,7 @@ fn bootstrap_and_check_crates_layer(
     deps_outcome: BootstrapOutcome,
     initial: Option<&VolumeInfo>,
     expect_rebuild: bool,
-) -> VolumeInfo {
+) -> (BootstrapOutcome, VolumeInfo) {
     workspace.reset_podman_log();
     let outcome = bootstrap_crates_layer(workspace, fixture, deps_outcome);
     if expect_rebuild {
@@ -1188,6 +1300,48 @@ fn bootstrap_and_check_crates_layer(
         assert_eq!(
             volume.created_at, old.created_at,
             "reusing the crates volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
+            old.created_at, volume.created_at
+        );
+    }
+    (outcome, volume)
+}
+
+fn bootstrap_and_check_binaries_layer(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    crates_outcome: BootstrapOutcome,
+    initial: Option<&VolumeInfo>,
+    expect_rebuild: bool,
+) -> VolumeInfo {
+    workspace.reset_podman_log();
+    let outcome = bootstrap_binaries_layer(workspace, fixture, crates_outcome);
+    if expect_rebuild {
+        assert_eq!(
+            outcome,
+            BootstrapOutcome::Rebuilt,
+            "missing, stale, or cascaded binaries volume should be created from a copy of the crates volume and warmed from the pinned moat image"
+        );
+    } else {
+        assert_eq!(
+            outcome,
+            BootstrapOutcome::Reused,
+            "re-running with matching deps, crates, and binaries keys should reuse the binaries volume"
+        );
+        assert_reuse_without_layer_work(
+            workspace,
+            "re-running with matching deps, crates, and binaries keys must reuse the binaries volume without copying or warming it again",
+        );
+    }
+
+    let volume = assert_binaries_volume_contents(workspace, fixture);
+    if expect_rebuild {
+        if let Some(old) = initial {
+            assert_stale_volume_replaced(old, &volume, "binaries");
+        }
+    } else if let Some(old) = initial {
+        assert_eq!(
+            volume.created_at, old.created_at,
+            "reusing the binaries volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
             old.created_at, volume.created_at
         );
     }
@@ -1259,6 +1413,132 @@ fn assert_crates_rebuild_preserved_deps(
     }
 }
 
+fn mark_crates_for_binaries_copy(crates_volume: &VolumeInfo) -> PathBuf {
+    let marker = crates_volume.mountpoint.join(CRATES_COPY_SENTINEL);
+    fs::write(&marker, CRATES_COPY_SENTINEL_CONTENT).unwrap_or_else(|error| {
+        panic!("failed to mark crates volume before binaries rebuild at {marker:?}: {error}")
+    });
+    marker
+}
+
+struct VolumeBaseline<'a> {
+    volume: &'a VolumeInfo,
+    snapshot: VolumeMutationSnapshot,
+}
+
+fn assert_binaries_rebuild_preserved_earlier_layers(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    deps_before: &VolumeBaseline<'_>,
+    crates_before: &VolumeBaseline<'_>,
+    binaries_after: &VolumeInfo,
+    crates_marker: Option<&Path>,
+) {
+    let deps_after = assert_deps_volume_contents(workspace, fixture);
+    assert_eq!(
+        deps_after.created_at, deps_before.volume.created_at,
+        "rebuilding binaries must not recreate or replace the deps volume; deps CreatedAt before: {}, after: {}",
+        deps_before.volume.created_at, deps_after.created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&deps_after),
+        deps_before.snapshot,
+        "rebuilding binaries must not mutate the deps volume store or validity database"
+    );
+    let crates_after = assert_crates_volume_contents(workspace, fixture);
+    assert_eq!(
+        crates_after.created_at, crates_before.volume.created_at,
+        "rebuilding binaries must not recreate or replace the crates volume; crates CreatedAt before: {}, after: {}",
+        crates_before.volume.created_at, crates_after.created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&crates_after),
+        crates_before.snapshot,
+        "rebuilding binaries must not mutate the crates volume store or validity database"
+    );
+    if let Some(marker) = crates_marker {
+        let contents = fs::read_to_string(marker).unwrap_or_else(|error| {
+            panic!(
+                "failed to read crates marker '{}': {error}",
+                marker.display()
+            )
+        });
+        assert_eq!(
+            contents,
+            CRATES_COPY_SENTINEL_CONTENT,
+            "rebuilding binaries must not remove or change files in the crates volume; marker '{}'",
+            marker.display()
+        );
+        let copied_marker = binaries_after.mountpoint.join(CRATES_COPY_SENTINEL);
+        let copied_contents = fs::read_to_string(&copied_marker).unwrap_or_else(|error| {
+            panic!(
+                "binaries volume should be copied from the crates volume and contain marker '{}': {error}",
+                copied_marker.display()
+            )
+        });
+        assert_eq!(
+            copied_contents,
+            CRATES_COPY_SENTINEL_CONTENT,
+            "binaries volume should copy the crates volume contents; marker '{}'",
+            copied_marker.display()
+        );
+        fs::remove_file(marker).unwrap_or_else(|error| {
+            panic!(
+                "failed to remove crates marker '{}': {error}",
+                marker.display()
+            )
+        });
+        fs::remove_file(&copied_marker).unwrap_or_else(|error| {
+            panic!(
+                "failed to remove copied marker '{}': {error}",
+                copied_marker.display()
+            )
+        });
+    }
+}
+
+fn assert_store_layers_reused_after_warm(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    first_deps_volume: &VolumeInfo,
+    first_crates_volume: &VolumeInfo,
+    first_binaries_volume: &VolumeInfo,
+) {
+    workspace.reset_podman_log();
+    let second = bootstrap_store_layers(workspace, fixture);
+    assert_eq!(
+        second,
+        StoreLayersBootstrap {
+            deps: BootstrapOutcome::Reused,
+            crates: BootstrapOutcome::Reused,
+            binaries: BootstrapOutcome::Reused,
+        },
+        "subsequent bootstrap with matching deps, crates, and binaries keys should reuse all three base volumes"
+    );
+    assert_reuse_without_layer_work(
+        workspace,
+        "subsequent run with matching deps, crates, and binaries keys must reuse all three volumes without recreating, copying, or rewarming them",
+    );
+    let second_deps_volume = assert_deps_volume_contents(workspace, fixture);
+    let second_crates_volume = assert_crates_volume_contents(workspace, fixture);
+    let second_binaries_volume = assert_binaries_volume_contents(workspace, fixture);
+    assert_eq!(
+        second_deps_volume.created_at, first_deps_volume.created_at,
+        "reusing the deps volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
+        first_deps_volume.created_at, second_deps_volume.created_at
+    );
+    assert_eq!(
+        second_crates_volume.created_at, first_crates_volume.created_at,
+        "reusing the crates volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
+        first_crates_volume.created_at, second_crates_volume.created_at
+    );
+    assert_eq!(
+        second_binaries_volume.created_at, first_binaries_volume.created_at,
+        "reusing the binaries volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
+        first_binaries_volume.created_at, second_binaries_volume.created_at
+    );
+}
+
 #[test]
 #[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
 fn warm_only_bootstraps_shared_dependency_store_layer() {
@@ -1281,7 +1561,13 @@ fn warm_only_bootstraps_shared_dependency_store_layer() {
         .as_ref()
         .and_then(|volume| volume.label.as_deref())
         == Some(fixture.crates_key.as_str());
+    let initial_binaries = inspect_volume(&workspace, BINARIES_VOLUME);
+    let initial_binaries_matches = initial_binaries
+        .as_ref()
+        .and_then(|volume| volume.label.as_deref())
+        == Some(fixture.binaries_key.as_str());
     let expect_crates_rebuild = !initial_deps_matches || !initial_crates_matches;
+    let expect_binaries_rebuild = expect_crates_rebuild || !initial_binaries_matches;
 
     if let Some(volume) = initial_deps.as_ref()
         && !initial_deps_matches
@@ -1293,6 +1579,11 @@ fn warm_only_bootstraps_shared_dependency_store_layer() {
     {
         mark_stale_volume(volume, "crates");
     }
+    if let Some(volume) = initial_binaries.as_ref()
+        && expect_binaries_rebuild
+    {
+        mark_stale_volume(volume, "binaries");
+    }
 
     let (first_deps, first_deps_volume) = bootstrap_and_check_deps_layer(
         &workspace,
@@ -1302,7 +1593,7 @@ fn warm_only_bootstraps_shared_dependency_store_layer() {
     );
     let deps_before_crates = snapshot_volume_for_mutation(&first_deps_volume);
     let deps_marker = expect_crates_rebuild.then(|| mark_deps_for_crates_copy(&first_deps_volume));
-    let first_crates_volume = bootstrap_and_check_crates_layer(
+    let (first_crates, first_crates_volume) = bootstrap_and_check_crates_layer(
         &workspace,
         &fixture,
         first_deps,
@@ -1318,30 +1609,37 @@ fn warm_only_bootstraps_shared_dependency_store_layer() {
         deps_marker.as_deref(),
     );
 
-    workspace.reset_podman_log();
-    let second = bootstrap_store_layers(&workspace, &fixture);
-    assert_eq!(
-        second,
-        StoreLayersBootstrap {
-            deps: BootstrapOutcome::Reused,
-            crates: BootstrapOutcome::Reused,
-        },
-        "subsequent bootstrap with matching deps and crates keys should reuse both base volumes"
-    );
-    assert_reuse_without_layer_work(
+    let deps_before_binaries = VolumeBaseline {
+        volume: &first_deps_volume,
+        snapshot: snapshot_volume_for_mutation(&first_deps_volume),
+    };
+    let crates_before_binaries = VolumeBaseline {
+        volume: &first_crates_volume,
+        snapshot: snapshot_volume_for_mutation(&first_crates_volume),
+    };
+    let crates_marker =
+        expect_binaries_rebuild.then(|| mark_crates_for_binaries_copy(&first_crates_volume));
+    let first_binaries_volume = bootstrap_and_check_binaries_layer(
         &workspace,
-        "subsequent run with matching deps and crates keys must reuse both volumes without recreating, copying, or rewarming them",
+        &fixture,
+        first_crates,
+        initial_binaries.as_ref(),
+        expect_binaries_rebuild,
     );
-    let second_deps_volume = assert_deps_volume_contents(&workspace, &fixture);
-    let second_crates_volume = assert_crates_volume_contents(&workspace, &fixture);
-    assert_eq!(
-        second_deps_volume.created_at, first_deps_volume.created_at,
-        "reusing the deps volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
-        first_deps_volume.created_at, second_deps_volume.created_at
+    assert_binaries_rebuild_preserved_earlier_layers(
+        &workspace,
+        &fixture,
+        &deps_before_binaries,
+        &crates_before_binaries,
+        &first_binaries_volume,
+        crates_marker.as_deref(),
     );
-    assert_eq!(
-        second_crates_volume.created_at, first_crates_volume.created_at,
-        "reusing the crates volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
-        first_crates_volume.created_at, second_crates_volume.created_at
+
+    assert_store_layers_reused_after_warm(
+        &workspace,
+        &fixture,
+        &first_deps_volume,
+        &first_crates_volume,
+        &first_binaries_volume,
     );
 }
