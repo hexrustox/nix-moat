@@ -37,7 +37,7 @@ The project-scoped cached **moat devshell** environment under `.nix-moat/`, incl
 _Avoid_: Devshell snapshot, environment blob, Nix store cache
 
 **Evaluation snapshot**:
-An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss, containing Nix's normal flake source copy plus every configured **watch file** from the **project root**. When **watch files** are configured, the **moat launcher** computes the **moat devshell fingerprint** from this snapshot before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint. When **watch files** is empty, there is no **moat devshell fingerprint** to verify and the cache is always regenerated.
+An immutable Nix store copy of the project's evaluation source created on a **moat devshell cache** miss, containing Nix's normal flake source copy plus every configured **watch file** from the **project root**. When **watch files** are configured, the **moat launcher** computes the **moat devshell fingerprint** from this snapshot and the configured **moat devshell name** before running `nix print-dev-env` and evaluates the **moat devshell** from the same snapshot, so the environment always corresponds to the verified fingerprint. When **watch files** is empty, there is no **moat devshell fingerprint** to verify and the cache is always regenerated.
 _Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:
@@ -97,7 +97,7 @@ Extra Podman options passed as individual argv tokens when creating a **moat con
 _Avoid_: Podman flags, extra args, container options
 
 **Moat devshell fingerprint**:
-A fixed-length value derived from the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current and in **moat devshell cache** metadata to determine whether the cached environment applies. It ignores ordering and exact duplicate paths. It is absent when **watch files** is empty; absence never matches, always making the **moat container** and **moat devshell cache** stale.
+A fixed-length value derived from the configured **moat devshell name** and the **watch files** and their existence and content, stored on a **moat container** to determine whether it is current and in **moat devshell cache** metadata to determine whether the cached environment applies. It ignores **watch-file** ordering and exact duplicate paths. It is absent when **watch files** is empty, regardless of the configured **moat devshell name**; absence never matches, always making the **moat container** and **moat devshell cache** stale.
 _Avoid_: Watch hash, file checksum
 
 **options fingerprint**:

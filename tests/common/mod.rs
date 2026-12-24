@@ -55,8 +55,18 @@ pub(crate) fn launcher_config_json_with_devshell_name(
     )
 }
 
-pub(crate) fn expected_moat_dev_shell_fingerprint(entries: &[(&str, Option<&str>)]) -> String {
+pub(crate) fn expected_moat_dev_shell_fingerprint(
+    moat_dev_shell_name: &str,
+    entries: &[(&str, Option<&str>)],
+) -> String {
     let mut data = Vec::new();
+    let name_bytes = moat_dev_shell_name.as_bytes();
+    data.extend_from_slice(
+        &u32::try_from(name_bytes.len())
+            .expect("test moat devshell name should fit in u32")
+            .to_le_bytes(),
+    );
+    data.extend_from_slice(name_bytes);
     for (path, content) in entries {
         let path_bytes = path.as_bytes();
         data.extend_from_slice(

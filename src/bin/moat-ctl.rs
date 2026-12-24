@@ -60,7 +60,11 @@ fn run() -> Result<(), Failure> {
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let fingerprints = Fingerprints {
-        moat_dev_shell_fingerprint: moat_dev_shell_fingerprint(&root, &config.watch_files)?,
+        moat_dev_shell_fingerprint: moat_dev_shell_fingerprint(
+            &root,
+            &config.moat_dev_shell_name,
+            &config.watch_files,
+        )?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
     let launcher_config = build_launcher_config(

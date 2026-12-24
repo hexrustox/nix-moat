@@ -58,7 +58,12 @@ fn run() -> Result<(), Failure> {
     let staged = cache.stage()?;
     let snapshot = prepare_evaluation_snapshot(&root, &config.watch_files, staged.scratch_dir())?;
     if let Some(moat_dev_shell_fingerprint) = config.moat_dev_shell_fingerprint.as_deref() {
-        verify_snapshot_fingerprint(&snapshot, moat_dev_shell_fingerprint, &config.watch_files)?;
+        verify_snapshot_fingerprint(
+            &snapshot,
+            &config.moat_dev_shell_name,
+            moat_dev_shell_fingerprint,
+            &config.watch_files,
+        )?;
     }
     let profile_target = generate_cache(&root, &snapshot, &staged, &config.moat_dev_shell_name)?;
     cache.publish(
@@ -405,10 +410,11 @@ fn remove_snapshot_watch_file(destination: &Path, watch_file: &OsStr) -> Result<
 
 fn verify_snapshot_fingerprint(
     snapshot: &Path,
+    moat_dev_shell_name: &str,
     expected_fingerprint: &str,
     watch_files: &[OsString],
 ) -> Result<(), Failure> {
-    let fingerprint = moat_dev_shell_fingerprint(snapshot, watch_files)
+    let fingerprint = moat_dev_shell_fingerprint(snapshot, moat_dev_shell_name, watch_files)
         .map_err(|failure| {
             Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
                 .cause(failure)
