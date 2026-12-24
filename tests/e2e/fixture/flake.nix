@@ -11,19 +11,24 @@
       pkgs = import nixpkgs { inherit system; };
       layers = nix-moat.lib.nixMoat.layers pkgs;
       moat = nix-moat.lib.nixMoat.mkMoat { inherit pkgs; };
+      layerStorePaths =
+        layer:
+        map (root: builtins.unsafeDiscardStringContext root.outPath) layer.roots
+        ++ map (source: builtins.unsafeDiscardStringContext source) layer.pinnedSources;
     in
     {
       packages.${system} = {
         image = moat.image;
         layer-deps = layers.deps.target;
+        layer-crates = layers.crates.target;
       };
       layerKeys.${system} = {
         deps = layers.deps.key;
+        crates = layers.crates.key;
       };
       layerPaths.${system} = {
-        deps =
-          map (root: builtins.unsafeDiscardStringContext root.outPath) layers.deps.roots
-          ++ map (source: builtins.unsafeDiscardStringContext source) layers.deps.pinnedSources;
+        deps = layerStorePaths layers.deps;
+        crates = layerStorePaths layers.crates;
       };
     };
 }

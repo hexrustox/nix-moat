@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::env;
 use std::fs::{self, OpenOptions, Permissions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -20,10 +20,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 
 const DEPS_VOLUME: &str = "nix-moat-e2e-test-store-deps";
+const CRATES_VOLUME: &str = "nix-moat-e2e-test-store-crates";
 const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
+const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
+const DEPS_COPY_SENTINEL: &str = "e2e-crates-copy-deps-sentinel";
+const DEPS_COPY_SENTINEL_CONTENT: &str = "deps untouched\n";
 const DEPS_KEY_ATTR: &str = ".#layerKeys.x86_64-linux.deps";
 const DEPS_PATHS_ATTR: &str = ".#layerPaths.x86_64-linux.deps";
 const DEPS_TARGET_ATTR: &str = ".#packages.x86_64-linux.layer-deps";
+const CRATES_KEY_ATTR: &str = ".#layerKeys.x86_64-linux.crates";
+const CRATES_PATHS_ATTR: &str = ".#layerPaths.x86_64-linux.crates";
+const CRATES_TARGET_ATTR: &str = ".#packages.x86_64-linux.layer-crates";
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 
@@ -293,6 +300,9 @@ struct Fixture {
     deps_key: String,
     deps_paths: Vec<String>,
     deps_target: String,
+    crates_key: String,
+    crates_paths: Vec<String>,
+    crates_target: String,
     image_ref: String,
 }
 
@@ -313,6 +323,21 @@ impl Fixture {
             DEPS_PATHS_ATTR,
             "fixture deps layer store paths should be evaluable",
         );
+        let crates_key = nix_eval_raw(
+            project,
+            CRATES_KEY_ATTR,
+            "fixture crates layer key should be evaluable; the warm-only check requires Nix with flakes enabled",
+        );
+        let crates_target = nix_eval_raw(
+            project,
+            CRATES_TARGET_ATTR,
+            "fixture canonical crates layer target should be evaluable",
+        );
+        let crates_paths = nix_eval_json_paths(
+            project,
+            CRATES_PATHS_ATTR,
+            "fixture crates layer store paths should be evaluable",
+        );
         let image_tag = nix_eval_raw(
             project,
             IMAGE_TAG_ATTR,
@@ -332,6 +357,18 @@ impl Fixture {
             "fixture deps layer store paths must be non-empty"
         );
         assert!(
+            !crates_key.is_empty(),
+            "fixture crates layer key must be non-empty; actual: {crates_key:?}"
+        );
+        assert!(
+            crates_target.starts_with("/nix/store/"),
+            "fixture crates layer target must be a Nix store path; actual: {crates_target:?}"
+        );
+        assert!(
+            !crates_paths.is_empty(),
+            "fixture crates layer store paths must be non-empty"
+        );
+        assert!(
             !image_tag.is_empty(),
             "fixture pinned moat image tag must be non-empty; actual: {image_tag:?}"
         );
@@ -340,6 +377,9 @@ impl Fixture {
             deps_key,
             deps_paths,
             deps_target,
+            crates_key,
+            crates_paths,
+            crates_target,
             image_ref: format!("nix-moat:{image_tag}"),
         }
     }
@@ -560,6 +600,18 @@ enum BootstrapOutcome {
     Rebuilt,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct StoreLayersBootstrap {
+    deps: BootstrapOutcome,
+    crates: BootstrapOutcome,
+}
+
+fn bootstrap_store_layers(workspace: &TestWorkspace, fixture: &Fixture) -> StoreLayersBootstrap {
+    let deps = bootstrap_deps_layer(workspace, fixture);
+    let crates = bootstrap_crates_layer(workspace, fixture, deps);
+    StoreLayersBootstrap { deps, crates }
+}
+
 fn bootstrap_deps_layer(workspace: &TestWorkspace, fixture: &Fixture) -> BootstrapOutcome {
     let state = inspect_volume(workspace, DEPS_VOLUME);
     if state.as_ref().and_then(|volume| volume.label.as_deref()) == Some(fixture.deps_key.as_str())
@@ -577,7 +629,15 @@ fn bootstrap_deps_layer(workspace: &TestWorkspace, fixture: &Fixture) -> Bootstr
         &["volume", "create", "--label", &label, &staging],
         "staging deps layer volume should be creatable",
     );
-    warm_deps_layer(workspace, &image_ref, &staging, &workspace.project);
+    warm_layer(
+        workspace,
+        &image_ref,
+        &staging,
+        &workspace.project,
+        "deps",
+        "shared deps layer",
+        DEPS_TARGET_ATTR,
+    );
 
     if state.is_some() {
         workspace.podman_ok(
@@ -588,6 +648,60 @@ fn bootstrap_deps_layer(workspace: &TestWorkspace, fixture: &Fixture) -> Bootstr
     workspace.podman_ok(
         &["volume", "rename", &staging, DEPS_VOLUME],
         "warmed deps layer volume should replace the base volume name",
+    );
+    BootstrapOutcome::Rebuilt
+}
+
+fn bootstrap_crates_layer(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    deps_outcome: BootstrapOutcome,
+) -> BootstrapOutcome {
+    let state = inspect_volume(workspace, CRATES_VOLUME);
+    let matches = state.as_ref().and_then(|volume| volume.label.as_deref())
+        == Some(fixture.crates_key.as_str());
+    if deps_outcome == BootstrapOutcome::Reused && matches {
+        return BootstrapOutcome::Reused;
+    }
+
+    let image_ref = ensure_pinned_image(workspace, fixture);
+    let sequence = NEXT_STAGING_VOLUME.fetch_add(1, Ordering::Relaxed);
+    let staging = format!("{CRATES_VOLUME}-staging-{}-{sequence}", std::process::id());
+    workspace.track_temp_volume(&staging);
+
+    let label = format!("{LAYER_KEY_LABEL}={}", fixture.crates_key);
+    workspace.podman_ok(
+        &["volume", "create", "--label", &label, &staging],
+        "staging crates layer volume should be creatable",
+    );
+    copy_volume(workspace, DEPS_VOLUME, &staging);
+    warm_layer(
+        workspace,
+        &image_ref,
+        &staging,
+        &workspace.project,
+        "crates",
+        "cargo crate layer",
+        CRATES_TARGET_ATTR,
+    );
+    verify_volume_store_paths(
+        workspace,
+        &image_ref,
+        &staging,
+        &fixture.crates_paths,
+        &fixture.crates_target,
+        "warmed crates layer volume should contain crate store paths consistent with its Nix validity database",
+    );
+
+    if state.is_some() {
+        workspace.podman_ok(
+            &["volume", "rm", CRATES_VOLUME],
+            "stale crates layer volume should be removed",
+        );
+    }
+    workspace.podman_ok(
+        &["volume", "rename", &staging, CRATES_VOLUME],
+        "warmed crates layer volume should replace the base volume name",
     );
     BootstrapOutcome::Rebuilt
 }
@@ -653,16 +767,27 @@ fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> Str
     }
 }
 
-fn warm_deps_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, project: &Path) {
+fn warm_layer(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    volume: &str,
+    project: &Path,
+    layer_name: &str,
+    layer_description: &str,
+    target_attr: &str,
+) {
     let sequence = NEXT_WARM_CONTAINER.fetch_add(1, Ordering::Relaxed);
-    let container = format!("nix-moat-e2e-warm-deps-{}-{sequence}", std::process::id());
+    let container = format!(
+        "nix-moat-e2e-warm-{layer_name}-{}-{sequence}",
+        std::process::id()
+    );
     workspace.track_temp_container(&container);
 
     let project_text = path_text(project);
     let volume_mount = format!("{volume}:/nix");
     let project_mount = format!("{project_text}:{project_text}:rw");
     let script = format!(
-        "set -eu\nnix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {DEPS_TARGET_ATTR}"
+        "set -eu\nnix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {target_attr}"
     );
     let mut command = workspace.podman_command(&[
         "run",
@@ -694,7 +819,7 @@ fn warm_deps_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, pro
 
     assert!(
         output.status.success(),
-        "cannot warm shared deps layer in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {DEPS_TARGET_ATTR}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
+        "cannot warm {layer_description} in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {target_attr}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
         output.status,
         output_text(&output.stdout),
         output_text(&output.stderr),
@@ -702,47 +827,263 @@ fn warm_deps_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, pro
     );
     assert!(
         remove_succeeded,
-        "temporary warming container '{container}' should be removable after warming deps layer; status: {:?}, stderr: {:?}",
+        "temporary warming container '{container}' should be removable after warming {layer_description}; status: {:?}, stderr: {:?}",
         remove_output.status,
         output_text(&remove_output.stderr)
     );
 }
 
-fn assert_deps_volume_contents(workspace: &TestWorkspace, fixture: &Fixture) -> VolumeInfo {
-    let volume = inspect_volume(workspace, DEPS_VOLUME).unwrap_or_else(|| {
-        panic!("deps layer volume '{DEPS_VOLUME}' should exist after bootstrap")
-    });
-    assert_eq!(
-        volume.label.as_deref(),
-        Some(fixture.deps_key.as_str()),
-        "deps layer volume '{DEPS_VOLUME}' should carry the evaluated deps key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
-        volume.label
-    );
+fn read_pipe(mut pipe: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    bytes
+}
 
-    for store_path in fixture
-        .deps_paths
+fn copy_volume(workspace: &TestWorkspace, source: &str, destination: &str) {
+    let mut export = workspace
+        .podman_command(&["volume", "export", source])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to start `podman volume export {source}` for copying to '{destination}': {error}"
+            )
+        });
+    let mut import = workspace
+        .podman_command(&["volume", "import", destination, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            let _ = export.kill();
+            let _ = export.wait();
+            panic!(
+                "failed to start `podman volume import {destination} -` from '{source}': {error}"
+            )
+        });
+
+    let export_stderr = export
+        .stderr
+        .take()
+        .expect("volume export stderr should be piped");
+    let import_stderr = import
+        .stderr
+        .take()
+        .expect("volume import stderr should be piped");
+    let export_stderr_reader = std::thread::spawn(move || read_pipe(export_stderr));
+    let import_stderr_reader = std::thread::spawn(move || read_pipe(import_stderr));
+
+    let mut export_stdout = export
+        .stdout
+        .take()
+        .expect("volume export stdout should be piped");
+    let mut import_stdin = import
+        .stdin
+        .take()
+        .expect("volume import stdin should be piped");
+    let copy_result = std::io::copy(&mut export_stdout, &mut import_stdin);
+    drop(import_stdin);
+    drop(export_stdout);
+
+    let export_status = export.wait().unwrap_or_else(|error| {
+        panic!("failed to wait for `podman volume export {source}`: {error}")
+    });
+    let import_status = import.wait().unwrap_or_else(|error| {
+        panic!("failed to wait for `podman volume import {destination} -`: {error}")
+    });
+    let export_stderr = export_stderr_reader
+        .join()
+        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
+    let import_stderr = import_stderr_reader
+        .join()
+        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
+
+    assert!(
+        copy_result.is_ok() && export_status.success() && import_status.success(),
+        "cannot copy Podman volume '{source}' to '{destination}' using volume export/import; copy error: {:?}, export status: {:?}, export stderr: {:?}, import status: {:?}, import stderr: {:?}",
+        copy_result.err(),
+        export_status,
+        output_text(&export_stderr),
+        import_status,
+        output_text(&import_stderr)
+    );
+}
+
+fn verify_volume_store_paths(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    volume: &str,
+    paths: &[String],
+    target: &str,
+    context: &str,
+) {
+    let volume_mount = format!("{volume}:/nix");
+    let mut args = vec![
+        "run".to_owned(),
+        "--rm".to_owned(),
+        "--volume".to_owned(),
+        volume_mount,
+        image_ref.to_owned(),
+        "nix".to_owned(),
+        "store".to_owned(),
+        "verify".to_owned(),
+        "--no-trust".to_owned(),
+    ];
+    args.extend(paths.iter().cloned());
+    args.push(target.to_owned());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = workspace.podman(&arg_refs);
+    assert_success(&output, &format!("{context}; `podman {}`", args.join(" ")));
+}
+
+fn assert_volume_store_paths(
+    volume: &VolumeInfo,
+    volume_name: &str,
+    description: &str,
+    paths: &[String],
+    target: &str,
+) {
+    for store_path in paths
         .iter()
-        .chain(std::iter::once(&fixture.deps_target))
+        .map(String::as_str)
+        .chain(std::iter::once(target))
     {
         let relative = store_path.strip_prefix("/nix/").unwrap_or_else(|| {
-            panic!("expected warmed deps store path under /nix; actual: {store_path:?}")
+            panic!("expected warmed {description} store path under /nix; actual: {store_path:?}")
         });
         let host_path = volume.mountpoint.join(relative);
         assert!(
             host_path.exists(),
-            "deps layer volume should contain warmed store path '{store_path}' at '{}'; actual: missing; expected deps paths: {:?}",
-            host_path.display(),
-            fixture.deps_paths
+            "{description} in layer volume '{volume_name}' should contain store path '{store_path}' at '{}'; actual: missing; expected paths: {paths:?}, target: {target:?}",
+            host_path.display()
         );
     }
+}
+
+fn assert_layer_volume_contents(
+    workspace: &TestWorkspace,
+    volume_name: &str,
+    layer_name: &str,
+    expected_key: &str,
+    expected_paths: &[String],
+    target: &str,
+) -> VolumeInfo {
+    let volume = inspect_volume(workspace, volume_name).unwrap_or_else(|| {
+        panic!("{layer_name} layer volume '{volume_name}' should exist after bootstrap")
+    });
+    assert_eq!(
+        volume.label.as_deref(),
+        Some(expected_key),
+        "{layer_name} layer volume '{volume_name}' should carry the evaluated {layer_name} key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
+        volume.label
+    );
+    assert_volume_store_paths(
+        &volume,
+        volume_name,
+        &format!("{layer_name} layer"),
+        expected_paths,
+        target,
+    );
 
     let validity_db = volume.mountpoint.join("var/nix/db/db.sqlite");
     assert!(
         validity_db.is_file(),
-        "deps layer volume should include the Nix store validity database at '{}'; actual: missing",
+        "{layer_name} layer volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
         validity_db.display()
     );
     volume
+}
+
+fn assert_deps_volume_contents(workspace: &TestWorkspace, fixture: &Fixture) -> VolumeInfo {
+    assert_layer_volume_contents(
+        workspace,
+        DEPS_VOLUME,
+        "deps",
+        &fixture.deps_key,
+        &fixture.deps_paths,
+        &fixture.deps_target,
+    )
+}
+
+fn assert_crates_volume_contents(workspace: &TestWorkspace, fixture: &Fixture) -> VolumeInfo {
+    let volume = assert_layer_volume_contents(
+        workspace,
+        CRATES_VOLUME,
+        "crates",
+        &fixture.crates_key,
+        &fixture.crates_paths,
+        &fixture.crates_target,
+    );
+    assert_volume_store_paths(
+        &volume,
+        CRATES_VOLUME,
+        "copied deps layer",
+        &fixture.deps_paths,
+        &fixture.deps_target,
+    );
+    volume
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileState {
+    path: PathBuf,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct VolumeMutationSnapshot {
+    store_modified: std::time::SystemTime,
+    db_files: Vec<FileState>,
+}
+
+fn snapshot_volume_for_mutation(volume: &VolumeInfo) -> VolumeMutationSnapshot {
+    let store_modified = fs::metadata(volume.mountpoint.join("store"))
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to inspect store in volume '{:?}': {error}",
+                volume.mountpoint
+            )
+        })
+        .modified()
+        .unwrap_or_else(|error| panic!("failed to read store modification time: {error}"));
+    let db_dir = volume.mountpoint.join("var/nix/db");
+    let mut db_files: Vec<FileState> = fs::read_dir(&db_dir)
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to read Nix database directory '{}': {error}",
+                db_dir.display()
+            )
+        })
+        .map(|entry| {
+            entry.unwrap_or_else(|error| panic!("failed to read Nix database entry: {error}"))
+        })
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let metadata = fs::metadata(&path)
+                .unwrap_or_else(|error| panic!("failed to inspect '{}': {error}", path.display()));
+            let modified = metadata.modified().unwrap_or_else(|error| {
+                panic!(
+                    "failed to read modification time of '{}': {error}",
+                    path.display()
+                )
+            });
+            FileState {
+                len: metadata.len(),
+                path,
+                modified,
+            }
+        })
+        .collect();
+    db_files.sort_by(|left, right| left.path.cmp(&right.path));
+    VolumeMutationSnapshot {
+        store_modified,
+        db_files,
+    }
 }
 
 fn assert_reuse_without_layer_work(workspace: &TestWorkspace, context: &str) {
@@ -754,6 +1095,167 @@ fn assert_reuse_without_layer_work(workspace: &TestWorkspace, context: &str) {
             read_only_query,
             "{context}; expected only read-only volume queries, unexpected podman invocation: {line:?}; podman log: {log:?}"
         );
+    }
+}
+
+fn mark_stale_volume(volume: &VolumeInfo, layer_name: &str) {
+    let sentinel = volume.mountpoint.join(STALE_SENTINEL);
+    fs::write(&sentinel, "stale\n").unwrap_or_else(|error| {
+        panic!("failed to mark stale {layer_name} volume at {sentinel:?}: {error}")
+    });
+}
+
+fn assert_stale_volume_replaced(old: &VolumeInfo, new: &VolumeInfo, layer_name: &str) {
+    assert_ne!(
+        new.created_at, old.created_at,
+        "missing, stale, or cascaded {layer_name} volume should be removed and recreated in place; old CreatedAt: {}, new CreatedAt: {}",
+        old.created_at, new.created_at
+    );
+    let sentinel = new.mountpoint.join(STALE_SENTINEL);
+    assert!(
+        !sentinel.exists(),
+        "recreated {layer_name} volume should not retain contents of the stale or cascaded volume; unexpected sentinel: {}",
+        sentinel.display()
+    );
+}
+
+fn bootstrap_and_check_deps_layer(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    initial: Option<&VolumeInfo>,
+    initial_matches: bool,
+) -> (BootstrapOutcome, VolumeInfo) {
+    workspace.reset_podman_log();
+    let outcome = bootstrap_deps_layer(workspace, fixture);
+    if initial_matches {
+        assert_eq!(
+            outcome,
+            BootstrapOutcome::Reused,
+            "pre-existing deps volume with matching key '{LAYER_KEY_LABEL}' should be reused"
+        );
+        assert_reuse_without_layer_work(
+            workspace,
+            "bootstrapping with a matching deps key must not recreate or rewarm the deps volume",
+        );
+    } else {
+        assert_eq!(
+            outcome,
+            BootstrapOutcome::Rebuilt,
+            "missing or stale deps volume should be created and warmed from the pinned moat image"
+        );
+    }
+
+    let volume = assert_deps_volume_contents(workspace, fixture);
+    if !initial_matches && let Some(old) = initial {
+        assert_stale_volume_replaced(old, &volume, "deps");
+    }
+    (outcome, volume)
+}
+
+fn bootstrap_and_check_crates_layer(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    deps_outcome: BootstrapOutcome,
+    initial: Option<&VolumeInfo>,
+    expect_rebuild: bool,
+) -> VolumeInfo {
+    workspace.reset_podman_log();
+    let outcome = bootstrap_crates_layer(workspace, fixture, deps_outcome);
+    if expect_rebuild {
+        assert_eq!(
+            outcome,
+            BootstrapOutcome::Rebuilt,
+            "missing, stale, or cascaded crates volume should be created from a copy of the deps volume and warmed from the pinned moat image"
+        );
+    } else {
+        assert_eq!(
+            outcome,
+            BootstrapOutcome::Reused,
+            "re-running with matching deps and crates keys should reuse the crates volume"
+        );
+        assert_reuse_without_layer_work(
+            workspace,
+            "re-running with matching deps and crates keys must reuse the crates volume without copying or warming it again",
+        );
+    }
+
+    let volume = assert_crates_volume_contents(workspace, fixture);
+    if expect_rebuild {
+        if let Some(old) = initial {
+            assert_stale_volume_replaced(old, &volume, "crates");
+        }
+    } else if let Some(old) = initial {
+        assert_eq!(
+            volume.created_at, old.created_at,
+            "reusing the crates volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
+            old.created_at, volume.created_at
+        );
+    }
+    volume
+}
+
+fn mark_deps_for_crates_copy(deps_volume: &VolumeInfo) -> PathBuf {
+    let marker = deps_volume.mountpoint.join(DEPS_COPY_SENTINEL);
+    fs::write(&marker, DEPS_COPY_SENTINEL_CONTENT).unwrap_or_else(|error| {
+        panic!("failed to mark deps volume before crates rebuild at {marker:?}: {error}")
+    });
+    marker
+}
+
+fn assert_crates_rebuild_preserved_deps(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    deps_before: &VolumeInfo,
+    deps_snapshot_before: &VolumeMutationSnapshot,
+    crates_after: &VolumeInfo,
+    deps_marker: Option<&Path>,
+) {
+    let deps_after = assert_deps_volume_contents(workspace, fixture);
+    assert_eq!(
+        deps_after.created_at, deps_before.created_at,
+        "rebuilding crates must not recreate or replace the deps volume; deps CreatedAt before: {}, after: {}",
+        deps_before.created_at, deps_after.created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&deps_after),
+        *deps_snapshot_before,
+        "rebuilding crates must not mutate the deps volume store or validity database"
+    );
+    if let Some(marker) = deps_marker {
+        let contents = fs::read_to_string(marker).unwrap_or_else(|error| {
+            panic!("failed to read deps marker '{}': {error}", marker.display())
+        });
+        assert_eq!(
+            contents,
+            DEPS_COPY_SENTINEL_CONTENT,
+            "rebuilding crates must not remove or change files in the deps volume; marker '{}'",
+            marker.display()
+        );
+        let copied_marker = crates_after.mountpoint.join(DEPS_COPY_SENTINEL);
+        let copied_contents = fs::read_to_string(&copied_marker).unwrap_or_else(|error| {
+            panic!(
+                "crates volume should be copied from the deps volume and contain marker '{}': {error}",
+                copied_marker.display()
+            )
+        });
+        assert_eq!(
+            copied_contents,
+            DEPS_COPY_SENTINEL_CONTENT,
+            "crates volume should copy the deps volume contents; marker '{}'",
+            copied_marker.display()
+        );
+        fs::remove_file(marker).unwrap_or_else(|error| {
+            panic!(
+                "failed to remove deps marker '{}': {error}",
+                marker.display()
+            )
+        });
+        fs::remove_file(&copied_marker).unwrap_or_else(|error| {
+            panic!(
+                "failed to remove copied marker '{}': {error}",
+                copied_marker.display()
+            )
+        });
     }
 }
 
@@ -769,69 +1271,77 @@ fn warm_only_bootstraps_shared_dependency_store_layer() {
     materialize_fixture(&workspace.project);
     let fixture = Fixture::evaluate(&workspace.project);
 
-    let initial = inspect_volume(&workspace, DEPS_VOLUME);
-    let initial_matches = initial.as_ref().and_then(|volume| volume.label.as_deref())
+    let initial_deps = inspect_volume(&workspace, DEPS_VOLUME);
+    let initial_deps_matches = initial_deps
+        .as_ref()
+        .and_then(|volume| volume.label.as_deref())
         == Some(fixture.deps_key.as_str());
-    if let Some(volume) = initial.as_ref()
-        && !initial_matches
+    let initial_crates = inspect_volume(&workspace, CRATES_VOLUME);
+    let initial_crates_matches = initial_crates
+        .as_ref()
+        .and_then(|volume| volume.label.as_deref())
+        == Some(fixture.crates_key.as_str());
+    let expect_crates_rebuild = !initial_deps_matches || !initial_crates_matches;
+
+    if let Some(volume) = initial_deps.as_ref()
+        && !initial_deps_matches
     {
-        // Mark a stale volume so a successful rebuild can prove the old
-        // volume contents were discarded instead of reused.
-        let sentinel = volume.mountpoint.join("e2e-stale-volume-sentinel");
-        fs::write(&sentinel, "stale\n")
-            .unwrap_or_else(|error| panic!("failed to mark stale volume at {sentinel:?}: {error}"));
+        mark_stale_volume(volume, "deps");
     }
+    if let Some(volume) = initial_crates.as_ref()
+        && expect_crates_rebuild
+    {
+        mark_stale_volume(volume, "crates");
+    }
+
+    let (first_deps, first_deps_volume) = bootstrap_and_check_deps_layer(
+        &workspace,
+        &fixture,
+        initial_deps.as_ref(),
+        initial_deps_matches,
+    );
+    let deps_before_crates = snapshot_volume_for_mutation(&first_deps_volume);
+    let deps_marker = expect_crates_rebuild.then(|| mark_deps_for_crates_copy(&first_deps_volume));
+    let first_crates_volume = bootstrap_and_check_crates_layer(
+        &workspace,
+        &fixture,
+        first_deps,
+        initial_crates.as_ref(),
+        expect_crates_rebuild,
+    );
+    assert_crates_rebuild_preserved_deps(
+        &workspace,
+        &fixture,
+        &first_deps_volume,
+        &deps_before_crates,
+        &first_crates_volume,
+        deps_marker.as_deref(),
+    );
 
     workspace.reset_podman_log();
-    let first = bootstrap_deps_layer(&workspace, &fixture);
-    if initial_matches {
-        assert_eq!(
-            first,
-            BootstrapOutcome::Reused,
-            "pre-existing deps volume with matching key '{LAYER_KEY_LABEL}' should be reused"
-        );
-        assert_reuse_without_layer_work(
-            &workspace,
-            "bootstrapping with a matching deps key must not recreate or rewarm the deps volume",
-        );
-    } else {
-        assert_eq!(
-            first,
-            BootstrapOutcome::Rebuilt,
-            "missing or stale deps volume should be created and warmed from the pinned moat image"
-        );
-    }
-
-    let first_volume = assert_deps_volume_contents(&workspace, &fixture);
-    if !initial_matches && let Some(old) = initial.as_ref() {
-        assert_ne!(
-            first_volume.created_at, old.created_at,
-            "stale deps volume should be removed and recreated in place; old CreatedAt: {}, new CreatedAt: {}",
-            old.created_at, first_volume.created_at
-        );
-        let sentinel = first_volume.mountpoint.join("e2e-stale-volume-sentinel");
-        assert!(
-            !sentinel.exists(),
-            "recreated deps volume should not retain contents of the stale volume; unexpected sentinel: {}",
-            sentinel.display()
-        );
-    }
-
-    workspace.reset_podman_log();
-    let second = bootstrap_deps_layer(&workspace, &fixture);
+    let second = bootstrap_store_layers(&workspace, &fixture);
     assert_eq!(
         second,
-        BootstrapOutcome::Reused,
-        "subsequent bootstrap with matching deps key should reuse the deps volume"
+        StoreLayersBootstrap {
+            deps: BootstrapOutcome::Reused,
+            crates: BootstrapOutcome::Reused,
+        },
+        "subsequent bootstrap with matching deps and crates keys should reuse both base volumes"
     );
     assert_reuse_without_layer_work(
         &workspace,
-        "subsequent run with matching deps key must reuse the volume without recreating or rewarming it",
+        "subsequent run with matching deps and crates keys must reuse both volumes without recreating, copying, or rewarming them",
     );
-    let second_volume = assert_deps_volume_contents(&workspace, &fixture);
+    let second_deps_volume = assert_deps_volume_contents(&workspace, &fixture);
+    let second_crates_volume = assert_crates_volume_contents(&workspace, &fixture);
     assert_eq!(
-        second_volume.created_at, first_volume.created_at,
+        second_deps_volume.created_at, first_deps_volume.created_at,
         "reusing the deps volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
-        first_volume.created_at, second_volume.created_at
+        first_deps_volume.created_at, second_deps_volume.created_at
+    );
+    assert_eq!(
+        second_crates_volume.created_at, first_crates_volume.created_at,
+        "reusing the crates volume must not recreate it; first CreatedAt: {}, second CreatedAt: {}",
+        first_crates_volume.created_at, second_crates_volume.created_at
     );
 }
