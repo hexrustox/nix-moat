@@ -3,24 +3,11 @@ let
   version = (builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"))).package.version;
   rustVersion = "1.100.1";
   imageName = "nix-moat";
-  moatDevShellNamePattern = "[A-Za-z_][A-Za-z0-9_'-]*";
   nixConfig = ''
     experimental-features = nix-command flakes
     sandbox = false
     build-users-group =
   '';
-
-  quoteMessageValue =
-    value: if builtins.length (builtins.split "'" value) > 1 then "\"${value}\"" else "'${value}'";
-
-  validateMoatDevShellName =
-    name:
-    if builtins.isString name && builtins.match moatDevShellNamePattern name != null then
-      name
-    else if builtins.isString name then
-      throw "mkMoat: invalid moatDevShellName ${quoteMessageValue name}: must match ${quoteMessageValue moatDevShellNamePattern}"
-    else
-      throw "mkMoat: invalid moatDevShellName: must be a string matching ${quoteMessageValue moatDevShellNamePattern}";
 
   mkPackages =
     pkgs:
@@ -136,7 +123,6 @@ in
     }:
     let
       builtPackages = mkPackages pkgs;
-      validatedMoatDevShellName = validateMoatDevShellName moatDevShellName;
       imageRef = "${imageName}:${builtPackages.image.imageTag}";
       imagePath = builtins.unsafeDiscardStringContext "${builtPackages.image}";
       imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
@@ -146,8 +132,8 @@ in
           imagePath
           imageDrv
           watchFiles
+          moatDevShellName
           ;
-        moatDevShellName = validatedMoatDevShellName;
         podmanCreateOptions = podmanOptions;
       };
 
@@ -162,7 +148,7 @@ in
 
       hostShell = managedHostShellHook + pkgs.lib.optionalString (shellHook != "") ("\n" + shellHook);
     in
-    builtins.seq validatedMoatDevShellName {
+    {
       inherit (builtPackages) image;
       hostDevShell = pkgs.mkShellNoCC {
         packages = [
