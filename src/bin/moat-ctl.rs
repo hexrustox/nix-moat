@@ -16,7 +16,7 @@ use nix_moat::{
     fingerprint::Fingerprint,
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
-    quote,
+    quote, spawn_failure,
     watch_files::WatchFiles,
 };
 
@@ -440,10 +440,6 @@ fn load_image(config: &Config) -> Result<(), Failure> {
 
 fn podman(arguments: &[&OsStr]) -> Result<Output, Failure> {
     run_tool("podman", arguments).map_err(|error| spawn_failure("podman", error))
-}
-
-fn spawn_failure(program: &str, error: io::Error) -> Failure {
-    Failure::cannot("run", quote(program)).cause(error)
 }
 
 fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {

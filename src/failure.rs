@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Output};
 
@@ -82,6 +83,12 @@ impl Display for Summary {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// Creates a failure for a program that cannot be spawned.
+#[must_use]
+pub fn spawn_failure(program: &str, error: io::Error) -> Failure {
+    Failure::cannot("run", quote(program)).cause(error)
 }
 
 /// Owned remedy text attached to a failure.
@@ -345,7 +352,7 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{ExitStatus, Output};
 
-    use super::{CommandFailure, Detail, ExitKind, Failure, Hint, Summary, quote};
+    use super::{CommandFailure, Detail, ExitKind, Failure, Hint, Summary, quote, spawn_failure};
 
     fn output(status: ExitStatus, stderr: &[u8]) -> Output {
         Output {
@@ -772,10 +779,10 @@ mod tests {
 
     #[test]
     fn spawn_failure_uses_operation_summary_and_io_error_cause() {
-        let failure = Failure::cannot("run", quote("nix")).cause(io::Error::new(
-            io::ErrorKind::NotFound,
-            "No such file or directory",
-        ));
+        let failure = spawn_failure(
+            "nix",
+            io::Error::new(io::ErrorKind::NotFound, "No such file or directory"),
+        );
 
         assert_eq!(
             failure.to_string(),

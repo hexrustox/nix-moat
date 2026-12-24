@@ -1,14 +1,13 @@
 //! Immutable evaluation snapshots with watch-file overlay and fingerprint verification.
 
 use std::fs;
-use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-use crate::failure::{Detail, Failure, quote};
+use crate::failure::{Detail, Failure, quote, spawn_failure};
 use crate::watch_files::WatchFiles;
 
 /// Verified immutable evaluation snapshot in the Nix store.
@@ -142,10 +141,6 @@ fn validate_snapshot_directory(snapshot: &Path) -> Result<(), Failure> {
         );
     }
     Ok(())
-}
-
-fn spawn_failure(program: &str, error: io::Error) -> Failure {
-    Failure::cannot("run", quote(program)).cause(error)
 }
 
 impl EvaluationSnapshot {

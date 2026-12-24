@@ -15,7 +15,7 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
-    quote,
+    quote, spawn_failure,
     watch_files::WatchFiles,
 };
 
@@ -246,8 +246,4 @@ exec moat-server
         .arg(env_script)
         .exec();
     Err(spawn_failure("bash", error))
-}
-
-fn spawn_failure(program: &str, error: io::Error) -> Failure {
-    Failure::cannot("run", quote(program)).cause(error)
 }
