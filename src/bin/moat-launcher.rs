@@ -64,7 +64,7 @@ fn run() -> Result<(), Failure> {
         staged,
         config.watch_files_fingerprint.as_deref(),
         &profile_target,
-        |gc_root, profile_target| register_gc_root(&root, gc_root, profile_target),
+        |gc_root, target| register_gc_root(&root, gc_root, target),
     )?;
     exec_server(&cache.env_script_path())
 }
@@ -558,9 +558,9 @@ fn export_profile_target(
     profile_target: &Path,
     output_file: &File,
 ) -> Result<(), Failure> {
-    let export_output = output_file
-        .try_clone()
-        .map_err(|error| Failure::cannot("inspect", "staged profile export").cause(error))?;
+    let export_output = output_file.try_clone().map_err(|error| {
+        Failure::cannot("duplicate", "staged profile export handle").cause(error)
+    })?;
     let output = Command::new("nix-store")
         .arg("--export")
         .arg(profile_target)

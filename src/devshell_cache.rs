@@ -101,7 +101,7 @@ impl DevshellCache {
         StagedCache::create(&self.directory)
     }
 
-    /// Atomically publishes a staged cache into this cache directory.
+    /// Publishes a staged cache into this cache directory.
     ///
     /// Writes staged metadata with artifact checksums, invalidates existing
     /// metadata, publishes artifacts derived from the artifact table, invokes
@@ -206,16 +206,24 @@ impl StagedCache {
         self.directory.join(artifact.file)
     }
 
+    fn create_artifact(&self, artifact: &CacheArtifact) -> Result<File, Failure> {
+        let path = self.artifact_path(artifact);
+        File::create(&path).map_err(|error| {
+            Failure::cannot(
+                format!("create staged {}", artifact.description),
+                quote(path.display()),
+            )
+            .cause(error)
+        })
+    }
+
     /// Creates the staged environment script.
     ///
     /// # Errors
     ///
     /// Returns an error when the environment script cannot be created.
     pub fn create_env_script(&self) -> Result<File, Failure> {
-        let path = self.artifact_path(&ENV_SCRIPT);
-        File::create(&path).map_err(|error| {
-            Failure::cannot("create staged environment script", quote(path.display())).cause(error)
-        })
+        self.create_artifact(&ENV_SCRIPT)
     }
 
     /// Returns the staged profile link path passed to `nix print-dev-env`.
@@ -229,10 +237,10 @@ impl StagedCache {
     /// # Errors
     ///
     /// Returns an error when the closure path list cannot be written.
-    pub fn write_closure_paths(&self, paths: &[PathBuf]) -> Result<(), Failure> {
+    pub fn write_closure_paths(&self, paths: &[impl AsRef<Path>]) -> Result<(), Failure> {
         let mut contents = Vec::new();
         for path in paths {
-            contents.extend_from_slice(path.as_os_str().as_bytes());
+            contents.extend_from_slice(path.as_ref().as_os_str().as_bytes());
             contents.push(b'\n');
         }
         let path = self.artifact_path(&CLOSURE_PATHS);
@@ -247,10 +255,7 @@ impl StagedCache {
     ///
     /// Returns an error when the profile export cannot be created.
     pub fn create_profile_export(&self) -> Result<File, Failure> {
-        let path = self.artifact_path(&PROFILE_EXPORT);
-        File::create(&path).map_err(|error| {
-            Failure::cannot("create staged profile export", quote(path.display())).cause(error)
-        })
+        self.create_artifact(&PROFILE_EXPORT)
     }
 
     /// Resolves the staged profile link to its Nix store target.
