@@ -15,7 +15,7 @@ The developer's machine and environment outside a **moat container**. The host s
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **moat devshell fingerprint**, stored in the `nix-moat.moat-devshell-fingerprint` label, and its **options fingerprint** match; a missing **moat devshell fingerprint** (when **watch files** is empty) always makes it stale. Changing the **moat devshell name**, **watch files**, or **Podman creation options** therefore replaces it automatically, discarding its previous container state while preserving the **moat devshell cache**, or **manual teardown** removes it.
+The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **moat devshell fingerprint**, stored in the `nix-moat.moat-devshell-fingerprint` label, and its **options fingerprint** match; a missing **moat devshell fingerprint** (when **watch files** is empty) always makes it stale. Otherwise nix-moat replaces it automatically when the **moat devshell name**, **watch files**, or **Podman creation options** change, discarding its previous container state while preserving the **moat devshell cache**; **manual teardown** removes it explicitly.
 _Avoid_: Pod, VM, sandbox
 
 ### Devshells and processes
