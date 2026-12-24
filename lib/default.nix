@@ -106,26 +106,26 @@ in
   mkMoat =
     {
       pkgs,
-      hostPackages ? [ ],
+      packages ? [ ],
       moatPackages ? [ ],
-      hostShellHook ? "",
+      shellHook ? "",
       moatShellHook ? "",
       watchFiles ? [ ],
-      podmanCreateOptions ? [ ],
+      podmanOptions ? [ ],
     }:
     let
-      packages = mkPackages pkgs;
-      imageRef = "${imageName}:${packages.image.imageTag}";
-      imagePath = builtins.unsafeDiscardStringContext "${packages.image}";
-      imageDrv = builtins.unsafeDiscardStringContext packages.image.drvPath;
+      builtPackages = mkPackages pkgs;
+      imageRef = "${imageName}:${builtPackages.image.imageTag}";
+      imagePath = builtins.unsafeDiscardStringContext "${builtPackages.image}";
+      imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
       lifecycleConfig = builtins.toJSON {
         inherit
           imageRef
           imagePath
           imageDrv
           watchFiles
-          podmanCreateOptions
           ;
+        podmanCreateOptions = podmanOptions;
       };
 
       managedHostShellHook = ''
@@ -137,21 +137,20 @@ in
         unset __nix_moat_ctl_assignments
       '';
 
-      hostShell =
-        managedHostShellHook + pkgs.lib.optionalString (hostShellHook != "") ("\n" + hostShellHook);
+      hostShell = managedHostShellHook + pkgs.lib.optionalString (shellHook != "") ("\n" + shellHook);
     in
     {
-      inherit (packages) image;
+      inherit (builtPackages) image;
       hostDevShell = pkgs.mkShellNoCC {
         packages = [
-          packages.moat
-          packages.moat-ctl
+          builtPackages.moat
+          builtPackages.moat-ctl
         ]
-        ++ hostPackages;
+        ++ packages;
         shellHook = hostShell;
       };
       moatDevShell = pkgs.mkShellNoCC {
-        packages = [ packages.moat-server ] ++ moatPackages;
+        packages = [ builtPackages.moat-server ] ++ moatPackages;
         shellHook = moatShellHook;
       };
     };

@@ -69,14 +69,14 @@ _Avoid_: Base image, Docker image, container image
 ### Configuration and lifecycle
 
 **Host packages**:
-The packages passed to `mkMoat` as `hostPackages` and made available only in the **host devshell**.
+The packages passed to `mkMoat` as `packages` and made available only in the **host devshell**.
 _Avoid_: System packages, local tools
 
 **Moat packages**:
 The packages passed to `mkMoat` as `moatPackages` and made available only in the **moat devshell** inside the **moat container**.
 _Avoid_: Container packages, runtime tools
 
-**Host shellHook** (`hostShellHook`):
+**Host shellHook** (`shellHook`):
 Optional project-provided setup commands that run in the **host devshell** after nix-moat's managed host setup.
 _Avoid_: Host hook, post-start script
 
@@ -88,7 +88,7 @@ _Avoid_: Moat hook, startup hook
 **Project-root**-relative paths whose content and existence determine whether a **moat container** is current and whether the **moat devshell cache** applies. When none are configured, there is no freshness signal: the **moat container** is always recreated and the **moat devshell cache** is always stale.
 _Avoid_: Watched files, watch list, tracked files
 
-**Podman creation options** (`podmanCreateOptions`):
+**Podman creation options** (`podmanOptions`):
 Extra Podman options passed as individual argv tokens when creating a **moat container**, beyond nix-moat's managed creation flags.
 _Avoid_: Podman flags, extra args, container options
 
