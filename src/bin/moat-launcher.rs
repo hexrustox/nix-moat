@@ -2,7 +2,7 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -11,11 +11,11 @@ use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
-    devshell_cache::{CachedEnvironment, DevshellCache, StagedCache},
+    devshell_cache::{DevshellCache, NixDevshellStore, StagedCache},
     ensure_gitignore, ensure_moat_dir,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
-    quote,
+    quote, spawn_failure,
     watch_files::WatchFiles,
 };
 
@@ -49,10 +49,9 @@ fn run() -> Result<(), Failure> {
         .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
 
     let cache = DevshellCache::new(&moat_dir);
-    if let Some(cached) = cache.lookup(config.moat_dev_shell_fingerprint.as_deref())
-        && restore_cached_environment(&root, &cached).is_ok()
-    {
-        return exec_server(&cached.env_script_path());
+    let store = NixDevshellStore::new(&root);
+    if let Some(usable) = cache.restore(config.moat_dev_shell_fingerprint.as_deref(), &store) {
+        return exec_server(usable.env_script_path());
     }
 
     let staged = cache.stage()?;
@@ -66,73 +65,13 @@ fn run() -> Result<(), Failure> {
     )?;
     let profile_target =
         generate_cache(&root, snapshot.path(), &staged, &config.moat_dev_shell_name)?;
-    cache.publish(
+    let usable = cache.publish(
         staged,
         config.moat_dev_shell_fingerprint.as_deref(),
         &profile_target,
-        |gc_root, target| register_gc_root(&root, gc_root, target),
+        &store,
     )?;
-    exec_server(&cache.env_script_path())
-}
-
-fn restore_cached_environment(root: &Path, cached: &CachedEnvironment) -> Result<(), Failure> {
-    let missing_closure_paths: Vec<&Path> = cached
-        .closure_paths()
-        .iter()
-        .filter(|path| fs::metadata(path).is_err())
-        .map(PathBuf::as_path)
-        .collect();
-    let closure_missing = !missing_closure_paths.is_empty();
-    if closure_missing {
-        realize_closure_paths(root, &missing_closure_paths)?;
-        let still_missing: Vec<String> = missing_closure_paths
-            .iter()
-            .filter(|path| fs::metadata(path).is_err())
-            .map(|path| quote(path.display()))
-            .collect();
-        if !still_missing.is_empty() {
-            return Err(
-                Failure::cannot("restore", "moat devshell closure paths").cause(Detail::new(
-                    format!(
-                        "nix-store --realise did not restore {}",
-                        still_missing.join(", ")
-                    ),
-                )),
-            );
-        }
-    }
-
-    let profile_target = cached.profile_target();
-    let profile_missing = fs::metadata(profile_target).is_err();
-    if profile_missing {
-        import_profile_target(root, &cached.profile_export_path())?;
-        if fs::metadata(profile_target).is_err() {
-            return Err(Failure::cannot(
-                "restore moat devshell profile target",
-                quote(profile_target.display()),
-            )
-            .cause(Detail::new(
-                "nix-store --import did not create the profile target",
-            )));
-        }
-    }
-
-    let profile_root = cached.profile_root_path();
-    let profile_root_is_current = cached.profile_root_matches();
-    if closure_missing || profile_missing || !profile_root_is_current {
-        register_gc_root(root, &profile_root, profile_target)?;
-        if !cached.profile_root_matches() {
-            return Err(Failure::cannot(
-                "verify moat devshell GC root",
-                quote(profile_root.display()),
-            )
-            .cause(Detail::new(format!(
-                "registered root does not point to {}",
-                quote(profile_target.display())
-            ))));
-        }
-    }
-    Ok(())
+    exec_server(usable.env_script_path())
 }
 
 fn parse_config() -> Result<Config, Failure> {
@@ -237,42 +176,6 @@ fn query_closure_paths(root: &Path, profile_target: &Path) -> Result<Vec<PathBuf
     Ok(closure)
 }
 
-fn realize_closure_paths(root: &Path, paths: &[&Path]) -> Result<(), Failure> {
-    let output = Command::new("nix-store")
-        .arg("--realise")
-        .args(paths)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| spawn_failure("nix-store", error))?;
-    if !output.status.success() {
-        return Err(Failure::cannot("restore", "moat devshell closure paths")
-            .command_failure("nix-store", &output));
-    }
-    Ok(())
-}
-
-fn import_profile_target(root: &Path, profile_export: &Path) -> Result<(), Failure> {
-    let input = File::open(profile_export).map_err(|error| {
-        Failure::cannot(
-            "open cached profile export",
-            quote(profile_export.display()),
-        )
-        .cause(error)
-    })?;
-    let output = Command::new("nix-store")
-        .arg("--import")
-        .current_dir(root)
-        .stdin(Stdio::from(input))
-        .output()
-        .map_err(|error| spawn_failure("nix-store", error))?;
-    if !output.status.success() {
-        return Err(Failure::cannot("import", "moat devshell profile")
-            .command_failure("nix-store", &output));
-    }
-    Ok(())
-}
-
 fn export_profile_target(
     root: &Path,
     profile_target: &Path,
@@ -311,42 +214,6 @@ fn export_profile_target(
     Ok(())
 }
 
-fn register_gc_root(root: &Path, gc_root: &Path, profile_target: &Path) -> Result<(), Failure> {
-    clear_existing_gc_root(gc_root)?;
-    let output = Command::new("nix-store")
-        .arg("--add-root")
-        .arg(gc_root)
-        .arg("--realise")
-        .arg(profile_target)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| spawn_failure("nix-store", error))?;
-    if !output.status.success() {
-        return Err(
-            Failure::cannot("register moat devshell GC root", quote(gc_root.display()))
-                .command_failure("nix-store", &output),
-        );
-    }
-    Ok(())
-}
-
-fn clear_existing_gc_root(gc_root: &Path) -> Result<(), Failure> {
-    let result = match fs::symlink_metadata(gc_root) {
-        Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(gc_root),
-        Ok(_) => fs::remove_file(gc_root),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-    };
-    result.map_err(|error| {
-        Failure::cannot(
-            "clear existing moat devshell GC root",
-            quote(gc_root.display()),
-        )
-        .cause(error)
-    })
-}
-
 fn exec_server(env_script: &Path) -> Result<(), Failure> {
     let script = r#"
 set -a
@@ -379,8 +246,4 @@ exec moat-server
         .arg(env_script)
         .exec();
     Err(spawn_failure("bash", error))
-}
-
-fn spawn_failure(program: &str, error: io::Error) -> Failure {
-    Failure::cannot("run", quote(program)).cause(error)
 }
