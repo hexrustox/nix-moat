@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::failure::{Detail, Failure};
+
 /// Environment variable carrying the host lifecycle-manager configuration.
 pub const CTL_CONFIG_ENV: &str = "NIX_MOAT_CTL_CONFIG";
 
@@ -28,7 +30,24 @@ impl CtlConfig {
         image_drv: String,
         watch_files: Vec<String>,
         podman_create_options: Vec<String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Failure> {
+        Self::from_fields(
+            image_ref,
+            image_path,
+            image_drv,
+            watch_files,
+            podman_create_options,
+        )
+        .map_err(|detail| Failure::invalid("control configuration").cause(detail))
+    }
+
+    fn from_fields(
+        image_ref: String,
+        image_path: String,
+        image_drv: String,
+        watch_files: Vec<String>,
+        podman_create_options: Vec<String>,
+    ) -> Result<Self, Detail> {
         ensure_non_empty("imageRef", &image_ref)?;
         ensure_non_empty("imagePath", &image_path)?;
         ensure_non_empty("imageDrv", &image_drv)?;
@@ -80,24 +99,31 @@ impl CtlConfig {
     /// Returns an error naming [`CTL_CONFIG_ENV`] when the input is not valid
     /// UTF-8, is malformed JSON, has unknown, missing, duplicate, or wrongly
     /// typed fields, has trailing data, or violates a string constraint.
-    pub fn parse(value: &[u8]) -> Result<Self, String> {
+    pub fn parse(value: &[u8]) -> Result<Self, Failure> {
         let text = std::str::from_utf8(value)
-            .map_err(|_| format!("{CTL_CONFIG_ENV} must be valid UTF-8"))?;
-        serde_json::from_str(text).map_err(|error| format!("invalid {CTL_CONFIG_ENV}: {error}"))
+            .map_err(|_| invalid_environment_variable(Detail::new("value is not valid UTF-8")))?;
+        serde_json::from_str(text)
+            .map_err(|error| invalid_environment_variable(Detail::new(error.to_string())))
     }
 }
 
-fn ensure_non_empty(field: &str, value: &str) -> Result<(), String> {
+fn invalid_environment_variable(cause: Detail) -> Failure {
+    Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}")).cause(cause)
+}
+
+fn ensure_non_empty(field: &str, value: &str) -> Result<(), Detail> {
     if value.is_empty() {
-        Err(format!("{field} must be a non-empty string"))
+        Err(Detail::new(format!("{field} must be a non-empty string")))
     } else {
         Ok(())
     }
 }
 
-fn ensure_non_empty_entries(field: &str, values: &[String]) -> Result<(), String> {
+fn ensure_non_empty_entries(field: &str, values: &[String]) -> Result<(), Detail> {
     if values.iter().any(String::is_empty) {
-        Err(format!("{field} entries must be non-empty strings"))
+        Err(Detail::new(format!(
+            "{field} entries must be non-empty strings"
+        )))
     } else {
         Ok(())
     }
@@ -114,15 +140,74 @@ struct RawCtlConfig {
 }
 
 impl TryFrom<RawCtlConfig> for CtlConfig {
-    type Error = String;
+    type Error = Detail;
 
     fn try_from(raw: RawCtlConfig) -> Result<Self, Self::Error> {
-        Self::new(
+        Self::from_fields(
             raw.image_ref,
             raw.image_path,
             raw.image_drv,
             raw.watch_files,
             raw.podman_create_options,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::{CTL_CONFIG_ENV, CtlConfig};
+
+    #[test]
+    fn parse_reports_one_environment_summary_and_validation_cause() {
+        let error = CtlConfig::parse(
+            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"podmanCreateOptions":[]}"#,
+        )
+        .expect_err("empty imageRef must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid environment variable NIX_MOAT_CTL_CONFIG: imageRef must be a non-empty string",
+            "invalid control configuration must render one environment summary and one validation cause"
+        );
+        assert_eq!(
+            error
+                .source()
+                .expect("validation failure must expose its cause")
+                .to_string(),
+            "imageRef must be a non-empty string",
+            "validation cause must be exposed as the failure source"
+        );
+    }
+
+    #[test]
+    fn parse_reports_non_utf8_value_as_environment_variable_cause() {
+        let error = CtlConfig::parse(b"{\"imageRef\":\"\xff\"}")
+            .expect_err("non-UTF-8 configuration must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            format!("invalid environment variable {CTL_CONFIG_ENV}: value is not valid UTF-8"),
+            "non-UTF-8 value must render one environment summary and one parse cause"
+        );
+    }
+
+    #[test]
+    fn new_returns_structured_validation_failure() {
+        let error = CtlConfig::new(
+            "image".to_owned(),
+            "/nix/store/image".to_owned(),
+            "/nix/store/image.drv".to_owned(),
+            vec![String::new()],
+            Vec::new(),
+        )
+        .expect_err("empty watch file entry must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid control configuration: watchFiles entries must be non-empty strings",
+            "direct validation must render a structured configuration failure"
+        );
     }
 }

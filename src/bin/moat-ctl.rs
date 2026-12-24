@@ -57,7 +57,8 @@ fn run() -> Result<(), String> {
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let fingerprints = Fingerprints {
-        watch_files: watch_files_fingerprint(&root, &config.watch_files)?,
+        watch_files: watch_files_fingerprint(&root, &config.watch_files)
+            .map_err(|failure| failure.to_string())?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
     let launcher_config =
@@ -83,12 +84,13 @@ fn build_launcher_config(
         })
         .collect::<Result<Vec<_>, _>>()?;
     LauncherConfig::new(watch_files_fingerprint.map(str::to_owned), watch_files)
+        .map_err(|failure| failure.to_string())
 }
 
 fn parse_config() -> Result<Config, String> {
     let value = env::var_os(CTL_CONFIG_ENV)
         .ok_or_else(|| format!("missing required {CTL_CONFIG_ENV} environment variable"))?;
-    let config = CtlConfig::parse(value.as_bytes())?;
+    let config = CtlConfig::parse(value.as_bytes()).map_err(|failure| failure.to_string())?;
 
     // SAFETY: `moat-ctl` is single-threaded while reading its startup
     // configuration, so no other code accesses the process environment.
@@ -133,9 +135,13 @@ fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, Str
     let mut fingerprint = Fingerprint::new();
     let count = u32::try_from(options.len())
         .map_err(|_| "too many podman create options to fingerprint".to_owned())?;
-    fingerprint.write_bytes(&count.to_le_bytes())?;
+    fingerprint
+        .write_bytes(&count.to_le_bytes())
+        .map_err(|failure| failure.to_string())?;
     for option in options {
-        fingerprint.write_length_prefixed(option.as_bytes())?;
+        fingerprint
+            .write_length_prefixed(option.as_bytes())
+            .map_err(|failure| failure.to_string())?;
     }
     Ok(fingerprint.finish())
 }
@@ -325,7 +331,12 @@ fn create_container(
         .as_ref()
         .map(|fingerprint| format!("{WATCH_FILES_LABEL}={fingerprint}"));
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
-    let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
+    let launcher_environment = format!(
+        "{LAUNCHER_CONFIG_ENV}={}",
+        launcher_config
+            .to_json()
+            .map_err(|failure| failure.to_string())?
+    );
     let mut arguments = vec![
         OsStr::new("create"),
         OsStr::new("--name"),

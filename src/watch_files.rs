@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
+use crate::failure::{Detail, Failure, quote};
 use crate::fingerprint::Fingerprint;
 
 /// Validates and normalizes configured watch-file paths.
@@ -18,7 +19,7 @@ use crate::fingerprint::Fingerprint;
 ///
 /// Returns an error when a configured watch path is absolute or escapes the
 /// project root.
-pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, String> {
+pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, Failure> {
     for watch_file in configured {
         validate_watch_path(watch_file.as_os_str())?;
     }
@@ -46,7 +47,7 @@ pub fn normalize_watch_files(configured: &[OsString]) -> Result<Vec<&OsStr>, Str
 pub fn watch_files_fingerprint(
     root: &Path,
     configured: &[OsString],
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Failure> {
     let watch_files = normalize_watch_files(configured)?;
     if watch_files.is_empty() {
         return Ok(None);
@@ -60,7 +61,7 @@ pub fn watch_files_fingerprint(
     Ok(Some(fingerprint.finish()))
 }
 
-fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
+fn validate_watch_path(configured: &OsStr) -> Result<(), Failure> {
     let path = Path::new(configured);
     let mut depth = 0_usize;
     for component in path.components() {
@@ -68,17 +69,15 @@ fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
             Component::CurDir => {}
             Component::Normal(_) => depth += 1,
             Component::ParentDir => {
-                depth = depth.checked_sub(1).ok_or_else(|| {
-                    format!(
-                        "watch file path '{}' escapes the project root",
-                        configured.to_string_lossy()
-                    )
-                })?;
+                if depth == 0 {
+                    return Err(invalid_watch_path(configured, "escapes the project root"));
+                }
+                depth -= 1;
             }
             Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "watch file path '{}' must be relative to the project root",
-                    configured.to_string_lossy()
+                return Err(invalid_watch_path(
+                    configured,
+                    "must be relative to the project root",
                 ));
             }
         }
@@ -86,11 +85,27 @@ fn validate_watch_path(configured: &OsStr) -> Result<(), String> {
     Ok(())
 }
 
+fn invalid_watch_path(configured: &OsStr, reason: &str) -> Failure {
+    Failure::invalid(format!(
+        "watch file path {}",
+        quote(configured.to_string_lossy())
+    ))
+    .cause(Detail::new(reason))
+}
+
+fn invalid_watch_file(configured: &OsStr, reason: &str) -> Failure {
+    Failure::invalid(format!(
+        "watch file {}",
+        quote(configured.to_string_lossy())
+    ))
+    .cause(Detail::new(reason))
+}
+
 fn fingerprint_watch_file(
     root: &Path,
     configured: &OsStr,
     fingerprint: &mut Fingerprint,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let display = configured.to_string_lossy();
     let full_path = root.join(configured);
     let metadata = match fs::metadata(&full_path) {
@@ -100,17 +115,19 @@ fn fingerprint_watch_file(
             return Ok(());
         }
         Err(error) => {
-            return Err(format!("failed to inspect watch file '{display}': {error}"));
+            return Err(Failure::cannot("inspect watch file", quote(&display)).cause(error));
         }
     };
     if metadata.is_dir() {
-        return Err(format!("watch file '{display}' is a directory"));
+        return Err(invalid_watch_file(configured, "is a directory"));
     }
     if !metadata.is_file() {
-        return Err(format!("watch file '{display}' is not a regular file"));
+        return Err(invalid_watch_file(configured, "is not a regular file"));
     }
-    let length =
-        u32::try_from(metadata.len()).map_err(|_| "fingerprint entry is too large".to_owned())?;
+    let length = u32::try_from(metadata.len()).map_err(|_| {
+        Failure::cannot("fingerprint watch file", quote(&display))
+            .cause(Detail::new("file is too large"))
+    })?;
 
     // Open before writing the entry header so a file that disappears between
     // metadata inspection and opening is still fingerprinted as missing.
@@ -120,7 +137,9 @@ fn fingerprint_watch_file(
             write_missing_watch_file(fingerprint, configured)?;
             return Ok(());
         }
-        Err(error) => return Err(format!("failed to read watch file '{display}': {error}")),
+        Err(error) => {
+            return Err(Failure::cannot("read watch file", quote(&display)).cause(error));
+        }
     };
 
     fingerprint.write_length_prefixed(configured.as_bytes())?;
@@ -128,9 +147,10 @@ fn fingerprint_watch_file(
     fingerprint.write_bytes(&length.to_le_bytes())?;
     let mut limited = file.take(u64::from(length) + 1);
     let copied = io::copy(&mut limited, fingerprint)
-        .map_err(|error| format!("failed to read watch file '{display}': {error}"))?;
+        .map_err(|error| Failure::cannot("read watch file", quote(&display)).cause(error))?;
     if copied != u64::from(length) {
-        return Err(format!("watch file '{display}' changed while being read"));
+        return Err(Failure::cannot("read watch file", quote(&display))
+            .cause(Detail::new("changed while being read")));
     }
     Ok(())
 }
@@ -138,7 +158,153 @@ fn fingerprint_watch_file(
 fn write_missing_watch_file(
     fingerprint: &mut Fingerprint,
     configured: &OsStr,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     fingerprint.write_length_prefixed(configured.as_bytes())?;
     fingerprint.write_bytes(&[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{normalize_watch_files, watch_files_fingerprint};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            for _ in 0..1_000 {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!(
+                    "nix-moat-watch-files-test-{}-{id}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        panic!(
+                            "failed to create temp watch-files directory under {base:?}: {error}"
+                        );
+                    }
+                }
+            }
+            panic!("failed to create unique temp watch-files directory under {base:?}");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn watch_path(path: &str) -> OsString {
+        OsString::from(path)
+    }
+
+    #[test]
+    fn absolute_watch_path_returns_structured_path_failure() {
+        let error = normalize_watch_files(&[watch_path("/etc/passwd")])
+            .expect_err("absolute watch path must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid watch file path '/etc/passwd': must be relative to the project root",
+            "absolute watch path must render a standard summary with its path and reason"
+        );
+        assert_eq!(
+            error
+                .source()
+                .expect("invalid watch path must expose its reason as source")
+                .to_string(),
+            "must be relative to the project root",
+            "watch path reason must be exposed as the failure source"
+        );
+    }
+
+    #[test]
+    fn escaping_watch_path_returns_structured_path_failure() {
+        let error = normalize_watch_files(&[watch_path("../outside")])
+            .expect_err("escaping watch path must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid watch file path '../outside': escapes the project root",
+            "escaping watch path must preserve its path and reason in standard format"
+        );
+    }
+
+    #[test]
+    fn directory_watch_path_returns_structured_failure() {
+        let temp = TempDir::new();
+        fs::create_dir(temp.path.join("watched-dir"))
+            .expect("test watch directory should be creatable");
+
+        let error = watch_files_fingerprint(&temp.path, &[watch_path("watched-dir")])
+            .expect_err("directory watch path must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid watch file 'watched-dir': is a directory",
+            "directory watch path must keep its path and reason in standard format"
+        );
+    }
+
+    #[test]
+    fn non_regular_watch_path_returns_structured_failure() {
+        let temp = TempDir::new();
+        let socket_path = temp.path.join("watched-socket");
+        let _listener =
+            UnixListener::bind(&socket_path).expect("test watch socket should be bindable");
+
+        let error = watch_files_fingerprint(&temp.path, &[watch_path("watched-socket")])
+            .expect_err("non-regular watch path must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid watch file 'watched-socket': is not a regular file",
+            "non-regular watch path must keep its path and reason in standard format"
+        );
+    }
+
+    #[test]
+    fn unreadable_watch_file_returns_structured_read_failure() {
+        let temp = TempDir::new();
+        let watch_file = temp.path.join("secret.lock");
+        fs::write(&watch_file, "hidden").expect("test watch file should be writable");
+        fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o000))
+            .expect("test watch file permissions should be changeable");
+        let readable = fs::File::open(&watch_file).is_ok();
+        if readable {
+            fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o600))
+                .expect("test watch file permissions should be restorable");
+            return;
+        }
+
+        let error = watch_files_fingerprint(&temp.path, &[watch_path("secret.lock")])
+            .expect_err("unreadable watch file must be rejected");
+        fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o600))
+            .expect("test watch file permissions should be restorable");
+
+        let message = error.to_string();
+        assert!(
+            message.starts_with("cannot read watch file 'secret.lock': "),
+            "unreadable watch file must render a standard read summary with its path; actual: {message:?}"
+        );
+        assert!(
+            error.source().is_some(),
+            "unreadable watch file must expose the read error as its source"
+        );
+    }
 }

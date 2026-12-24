@@ -138,7 +138,7 @@ fn profile_root_matches(profile_root: &Path, profile_target: &Path) -> bool {
 fn parse_config() -> Result<Config, String> {
     let value = env::var_os(LAUNCHER_CONFIG_ENV)
         .ok_or_else(|| format!("missing required {LAUNCHER_CONFIG_ENV} environment variable"))?;
-    let config = LauncherConfig::parse(value.as_bytes())?;
+    let config = LauncherConfig::parse(value.as_bytes()).map_err(|failure| failure.to_string())?;
 
     // SAFETY: The launcher is single-threaded during startup, so no other code
     // accesses the process environment concurrently.
@@ -314,7 +314,7 @@ fn copy_watch_files_into_snapshot(
     snapshot: &Path,
     configured: &[OsString],
 ) -> Result<(), String> {
-    for watch_file in normalize_watch_files(configured)? {
+    for watch_file in normalize_watch_files(configured).map_err(|failure| failure.to_string())? {
         copy_watch_file_into_snapshot(root, snapshot, watch_file)?;
     }
     Ok(())
