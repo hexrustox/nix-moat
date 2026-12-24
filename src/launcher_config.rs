@@ -1,10 +1,10 @@
 //! Shared strict JSON configuration for `moat-launcher`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config_json;
 use crate::devshell_name::validate_devshell_name;
-use crate::failure::{Detail, Failure};
+use crate::failure::{Detail, Failure, quote};
 use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 
 /// Environment variable carrying the moat launcher configuration.
@@ -118,20 +118,51 @@ impl LauncherConfig {
     expecting = "launcher configuration JSON object"
 )]
 struct RawLauncherConfig {
-    moat_dev_shell_fingerprint: MoatDevShellFingerprint,
-    watch_files: Vec<String>,
-    moat_dev_shell_name: String,
+    #[serde(default)]
+    moat_dev_shell_fingerprint: RequiredValue<MoatDevShellFingerprint>,
+    #[serde(default)]
+    watch_files: RequiredValue<Vec<String>>,
+    #[serde(default)]
+    moat_dev_shell_name: RequiredValue<String>,
 }
 
 impl TryFrom<RawLauncherConfig> for LauncherConfig {
     type Error = Detail;
 
     fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
-        Self::from_fields(
-            raw.moat_dev_shell_name,
-            raw.moat_dev_shell_fingerprint,
-            raw.watch_files,
-        )
+        let moat_dev_shell_fingerprint = raw
+            .moat_dev_shell_fingerprint
+            .require("moatDevShellFingerprint")?;
+        let watch_files = raw.watch_files.require("watchFiles")?;
+        let moat_dev_shell_name = raw.moat_dev_shell_name.require("moatDevShellName")?;
+        Self::from_fields(moat_dev_shell_name, moat_dev_shell_fingerprint, watch_files)
+    }
+}
+
+struct RequiredValue<T>(Option<T>);
+
+impl<T> Default for RequiredValue<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T> Deserialize<'de> for RequiredValue<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        T::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+impl<T> RequiredValue<T> {
+    fn require(self, field: &str) -> Result<T, Detail> {
+        self.0
+            .ok_or_else(|| Detail::new(format!("missing field {}", quote(field))))
     }
 }
 
@@ -267,20 +298,19 @@ mod tests {
 
         for (label, value, field) in cases {
             let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
-            let detail = format!("missing field `{field}`");
-            let summary = format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {detail}");
-            let message = error.to_string();
+            let detail = format!("missing field '{field}'");
 
-            assert!(
-                message.starts_with(&summary),
-                "{label} must report the first absent field in schema order; actual: {message:?}"
+            assert_eq!(
+                error.to_string(),
+                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {detail}"),
+                "{label} must report the first absent field in schema order"
             );
-            assert!(
+            assert_eq!(
                 error
                     .source()
                     .expect("parse failure must expose its cause")
-                    .to_string()
-                    .starts_with(&detail),
+                    .to_string(),
+                detail,
                 "{label} must expose the missing-field cause"
             );
         }

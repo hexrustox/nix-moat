@@ -5,7 +5,7 @@ use std::fmt::{Formatter, Result as FmtResult};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::failure::{Detail, Failure};
+use crate::failure::{Detail, Failure, quote};
 
 /// Fingerprint of a project's configured moat devshell inputs.
 ///
@@ -55,7 +55,7 @@ impl<'de> Deserialize<'de> for MoatDevShellFingerprint {
 
             fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
                 formatter.write_str(
-                    "a moat devshell fingerprint object with a `state` field and optional `fingerprint` field",
+                    "a moat devshell fingerprint object with a 'state' field and optional 'fingerprint' field",
                 )
             }
 
@@ -67,29 +67,57 @@ impl<'de> Deserialize<'de> for MoatDevShellFingerprint {
 
                 let mut state: Option<String> = None;
                 let mut fingerprint: Option<String> = None;
-                while let Some(key) = map.next_key::<String>()? {
+                while let Some(key) = map
+                    .next_key::<String>()
+                    .map_err(|_| de::Error::custom("object field name must be a string"))?
+                {
                     match key.as_str() {
                         "state" => {
                             if state.is_some() {
-                                return Err(de::Error::duplicate_field("state"));
+                                return Err(de::Error::custom(format!(
+                                    "duplicate field {}",
+                                    quote("state")
+                                )));
                             }
-                            state = Some(map.next_value()?);
+                            state = Some(map.next_value::<String>().map_err(|_| {
+                                de::Error::custom(format!(
+                                    "field {} must be a string",
+                                    quote("state")
+                                ))
+                            })?);
                         }
                         "fingerprint" => {
                             if fingerprint.is_some() {
-                                return Err(de::Error::duplicate_field("fingerprint"));
+                                return Err(de::Error::custom(format!(
+                                    "duplicate field {}",
+                                    quote("fingerprint")
+                                )));
                             }
-                            fingerprint = Some(map.next_value()?);
+                            fingerprint = Some(map.next_value::<String>().map_err(|_| {
+                                de::Error::custom(format!(
+                                    "field {} must be a string",
+                                    quote("fingerprint")
+                                ))
+                            })?);
                         }
-                        _ => return Err(de::Error::unknown_field(&key, FIELDS)),
+                        _ => {
+                            let expected = FIELDS.iter().map(quote).collect::<Vec<_>>().join(", ");
+                            return Err(de::Error::custom(format!(
+                                "unknown field {}, expected one of {expected}",
+                                quote(&key)
+                            )));
+                        }
                     }
                 }
 
-                let state = state.ok_or_else(|| de::Error::missing_field("state"))?;
+                let state = state.ok_or_else(|| {
+                    de::Error::custom(format!("missing field {}", quote("state")))
+                })?;
                 match state.as_str() {
                     "active" => {
-                        let value =
-                            fingerprint.ok_or_else(|| de::Error::missing_field("fingerprint"))?;
+                        let value = fingerprint.ok_or_else(|| {
+                            de::Error::custom(format!("missing field {}", quote("fingerprint")))
+                        })?;
                         validate_active_value(&value).map_err(|detail| {
                             de::Error::custom(format!("moat devshell fingerprint {detail}"))
                         })?;
@@ -97,13 +125,18 @@ impl<'de> Deserialize<'de> for MoatDevShellFingerprint {
                     }
                     "empty" => {
                         if fingerprint.is_some() {
-                            return Err(de::Error::custom(
-                                "field `fingerprint` is not allowed when state is `empty`",
-                            ));
+                            return Err(de::Error::custom(format!(
+                                "field {} is not allowed when state is {}",
+                                quote("fingerprint"),
+                                quote("empty")
+                            )));
                         }
                         Ok(MoatDevShellFingerprint::Empty)
                     }
-                    other => Err(de::Error::unknown_variant(other, &["active", "empty"])),
+                    other => Err(de::Error::custom(format!(
+                        "unknown variant {}, expected 'active' or 'empty'",
+                        quote(other)
+                    ))),
                 }
             }
         }
@@ -202,6 +235,7 @@ mod tests {
     fn fingerprint_deserialization_rejects_legacy_and_malformed_shapes() {
         let invalid = [
             ("null", "null"),
+            ("array", "[]"),
             ("legacy active string", r#""fingerprint""#),
             ("old empty state", r#"{"state":"empty","fingerprint":null}"#),
             (
@@ -209,6 +243,11 @@ mod tests {
                 r#"{"state":"empty","fingerprint":"unexpected"}"#,
             ),
             ("active missing value", r#"{"state":"active"}"#),
+            ("wrong state type", r#"{"state":1}"#),
+            (
+                "wrong active value type",
+                r#"{"state":"active","fingerprint":1}"#,
+            ),
             (
                 "active empty value",
                 r#"{"state":"active","fingerprint":""}"#,
@@ -239,8 +278,14 @@ mod tests {
         ];
 
         for (label, json) in invalid {
-            serde_json::from_str::<MoatDevShellFingerprint>(json)
+            let error = serde_json::from_str::<MoatDevShellFingerprint>(json)
                 .expect_err(&format!("{label} must be rejected: {json}"));
+            let message = error.to_string();
+
+            assert!(
+                !message.contains('`'),
+                "{label} error must use repo quoting rather than backticks; actual: {message:?}"
+            );
         }
     }
 }
