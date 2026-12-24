@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::failure::{Detail, Failure, quote};
 use crate::fingerprint::Fingerprint;
+use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 
 /// Validated and normalized configured watch-file paths.
 ///
@@ -49,9 +50,10 @@ impl WatchFiles {
 
     /// Computes the moat devshell fingerprint for the given project root.
     ///
-    /// Returns `None` when the normalized watch-file list is empty, which
-    /// signals that freshness cannot be determined and callers must treat
-    /// state as stale. Otherwise the fingerprint begins with the
+    /// Returns [`MoatDevShellFingerprint::Empty`] when the normalized
+    /// watch-file list is empty, which signals that freshness cannot be
+    /// determined and callers must treat state as stale. Otherwise the
+    /// fingerprint is [`MoatDevShellFingerprint::Active`] and begins with the
     /// length-prefixed UTF-8 bytes of `moat_dev_shell_name` and continues with
     /// each normalized watch file's configured path bytes and either its
     /// content or a missing-file marker.
@@ -64,9 +66,9 @@ impl WatchFiles {
         &self,
         root: &Path,
         moat_dev_shell_name: &str,
-    ) -> Result<Option<String>, Failure> {
+    ) -> Result<MoatDevShellFingerprint, Failure> {
         if self.paths.is_empty() {
-            return Ok(None);
+            return Ok(MoatDevShellFingerprint::Empty);
         }
 
         let mut fingerprint = Fingerprint::new();
@@ -75,7 +77,7 @@ impl WatchFiles {
             fingerprint_watch_file(root, watch_file.as_os_str(), &mut fingerprint)?;
         }
 
-        Ok(Some(fingerprint.finish()))
+        MoatDevShellFingerprint::active(fingerprint.finish())
     }
 
     /// Copies the normalized watch files from `root` into an evaluation
@@ -328,6 +330,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use super::WatchFiles;
+    use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
     use crate::test_support::{TempDir, watch_files};
 
     fn watch_path(path: &str) -> OsString {
@@ -419,17 +422,19 @@ mod tests {
 
         let fingerprint = watch_files(&["b.lock", "a.lock"])
             .fingerprint(&temp.path, "moat")
-            .expect("valid watch files should fingerprint")
-            .expect("non-empty watch files must produce a fingerprint");
+            .expect("valid watch files should fingerprint");
 
         assert_eq!(
-            fingerprint, "41511934b4ba87982a41609dee6a461c9b55ba2f8ebefaf0d7bc17230634fbdc",
+            fingerprint,
+            MoatDevShellFingerprint::Active(
+                "41511934b4ba87982a41609dee6a461c9b55ba2f8ebefaf0d7bc17230634fbdc".to_owned()
+            ),
             "fingerprint must encode the length-prefixed name first, then sorted watch-file entries with content and missing markers unchanged"
         );
     }
 
     #[test]
-    fn empty_watch_files_yield_no_fingerprint_regardless_of_moat_devshell_name() {
+    fn empty_watch_files_yield_empty_fingerprint_regardless_of_moat_devshell_name() {
         let temp = TempDir::new();
         let watch_files = watch_files(&[]);
 
@@ -439,8 +444,9 @@ mod tests {
                 .unwrap_or_else(|error| panic!("name {name:?} must not fail: {error}"));
 
             assert_eq!(
-                fingerprint, None,
-                "empty normalized watch files must yield no fingerprint for name {name:?}"
+                fingerprint,
+                MoatDevShellFingerprint::Empty,
+                "empty normalized watch files must yield an empty fingerprint for name {name:?}"
             );
         }
     }
@@ -453,15 +459,16 @@ mod tests {
 
         let first = watch_files
             .fingerprint(&temp.path, "moat")
-            .expect("fingerprint should succeed")
-            .expect("watch file should produce a fingerprint");
+            .expect("fingerprint should succeed");
         let second = watch_files
             .fingerprint(&temp.path, "my-moat")
-            .expect("fingerprint should succeed")
-            .expect("watch file should produce a fingerprint");
+            .expect("fingerprint should succeed");
 
         assert_eq!(
-            first, "e172c48e72df5e0c6a63eda971d50450d0300200b06add1972b16aa0fcac8af1",
+            first,
+            MoatDevShellFingerprint::Active(
+                "e172c48e72df5e0c6a63eda971d50450d0300200b06add1972b16aa0fcac8af1".to_owned()
+            ),
             "known name and watch-file input must match the documented length-prefixed encoding"
         );
         assert_ne!(
@@ -671,8 +678,8 @@ mod tests {
             .expect("materialized snapshot watch files should fingerprint");
 
         assert!(
-            live.is_some(),
-            "non-empty watch files must produce a fingerprint"
+            matches!(live, MoatDevShellFingerprint::Active(_)),
+            "non-empty watch files must produce an active fingerprint"
         );
         assert_eq!(
             live, materialized,

@@ -1,11 +1,8 @@
 //! Strict environment configuration JSON parsing shared by configuration modules.
 
-use std::marker::PhantomData;
-
-use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, Visitor};
 
-use crate::failure::{Detail, Failure, quote};
+use crate::failure::{Detail, Failure};
 
 pub(crate) fn parse<T>(environment_variable: &str, value: &[u8]) -> Result<T, Failure>
 where
@@ -155,44 +152,6 @@ where
     }
 }
 
-/// Provides the JSON field name used in required-field diagnostics.
-pub(crate) trait FieldName {
-    const NAME: &'static str;
-}
-
-/// Wrapper distinguishing an absent field from a present value, including `null`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RequiredField<F, T>(Option<T>, PhantomData<F>);
-
-impl<F, T> Default for RequiredField<F, T> {
-    fn default() -> Self {
-        Self(None, PhantomData)
-    }
-}
-
-impl<'de, F, T> Deserialize<'de> for RequiredField<F, T>
-where
-    T: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        T::deserialize(deserializer).map(|value| Self(Some(value), PhantomData))
-    }
-}
-
-impl<F, T> RequiredField<F, T>
-where
-    F: FieldName,
-{
-    /// Returns the present value, or a missing-field detail naming `F`.
-    pub(crate) fn require(self) -> Result<T, Detail> {
-        self.0
-            .ok_or_else(|| Detail::new(format!("missing field {}", quote(F::NAME))))
-    }
-}
-
 fn invalid_environment_variable(environment_variable: &str, cause: Detail) -> Failure {
     Failure::invalid(format!("environment variable {environment_variable}")).cause(cause)
 }
@@ -203,7 +162,7 @@ mod tests {
 
     use serde::Deserialize;
 
-    use super::{FieldName, RequiredField, parse};
+    use super::parse;
 
     const TEST_ENVIRONMENT_VARIABLE: &str = "NIX_MOAT_TEST_CONFIG";
 
@@ -211,55 +170,6 @@ mod tests {
     #[serde(deny_unknown_fields)]
     struct TestConfig {
         name: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    struct FingerprintField;
-
-    impl FieldName for FingerprintField {
-        const NAME: &'static str = "fingerprint";
-    }
-
-    #[derive(Debug, PartialEq, Eq, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct RequiredFieldConfig {
-        #[serde(default)]
-        fingerprint: RequiredField<FingerprintField, Option<String>>,
-    }
-
-    type RequiredFieldCase = (&'static str, &'static [u8], Result<Option<String>, String>);
-
-    #[test]
-    fn parse_distinguishes_missing_required_field_from_explicit_null() {
-        let cases: [RequiredFieldCase; 3] = [
-            (
-                "absent required field",
-                b"{}",
-                Err("missing field 'fingerprint'".to_owned()),
-            ),
-            ("explicit null", br#"{"fingerprint":null}"#, Ok(None)),
-            (
-                "present value",
-                br#"{"fingerprint":"value"}"#,
-                Ok(Some("value".to_owned())),
-            ),
-        ];
-
-        for (label, input, expected) in cases {
-            let config: RequiredFieldConfig = parse(TEST_ENVIRONMENT_VARIABLE, input)
-                .unwrap_or_else(|error| panic!("{label} must deserialize: {error}"));
-            let actual = config
-                .fingerprint
-                .require()
-                .map_err(|detail| detail.to_string());
-
-            assert_eq!(
-                actual,
-                expected,
-                "{label} must preserve missing-versus-null behavior; input: {:?}; expected: {expected:?}; actual: {actual:?}",
-                String::from_utf8_lossy(input)
-            );
-        }
     }
 
     #[test]

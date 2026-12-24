@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::failure::{Detail, Failure, quote, spawn_failure};
+use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 use crate::sha256_hex;
 
 const CACHE_FORMAT_VERSION: &str = "3";
@@ -68,11 +69,12 @@ impl DevshellCache {
     ///
     /// Performs cache lookup and integrity validation, realizes missing closure
     /// paths, imports a missing profile target, and registers the profile GC root
-    /// through `store`. Returns `None` silently when the cache is absent, stale,
-    /// incompatible, corrupt, fingerprint-mismatched, or cannot be restored.
+    /// through `store`. Returns `None` silently when the fingerprint is `Empty`,
+    /// or when the cache is absent, stale, incompatible, corrupt,
+    /// fingerprint-mismatched, or cannot be restored.
     pub fn restore(
         &self,
-        moat_dev_shell_fingerprint: Option<&str>,
+        moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
         store: &impl DevshellStore,
     ) -> Option<UsableEnvironment> {
         let cached = self.lookup(moat_dev_shell_fingerprint)?;
@@ -80,8 +82,14 @@ impl DevshellCache {
         Some(UsableEnvironment::for_cache_dir(&self.directory))
     }
 
-    fn lookup(&self, moat_dev_shell_fingerprint: Option<&str>) -> Option<CachedEnvironment> {
-        let expected_fingerprint = moat_dev_shell_fingerprint?;
+    fn lookup(
+        &self,
+        moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
+    ) -> Option<CachedEnvironment> {
+        let MoatDevShellFingerprint::Active(expected_fingerprint) = moat_dev_shell_fingerprint
+        else {
+            return None;
+        };
         let contents = fs::read_to_string(self.directory.join(METADATA_FILE)).ok()?;
         let metadata = parse_cache_metadata(&contents, expected_fingerprint)?;
         if !cache_files_intact(&self.directory, &metadata) {
@@ -108,9 +116,10 @@ impl DevshellCache {
     /// Publishes a staged cache into this cache directory and returns the
     /// resulting usable environment.
     ///
-    /// Writes staged metadata with artifact checksums, invalidates existing
-    /// metadata, publishes artifacts derived from the artifact table, registers
-    /// the profile GC root through `store`, and publishes metadata last.
+    /// Writes staged metadata with artifact checksums, omitting the fingerprint
+    /// line for `Empty`, invalidates existing metadata, publishes artifacts
+    /// derived from the artifact table, registers the profile GC root through
+    /// `store`, and publishes metadata last.
     ///
     /// # Errors
     ///
@@ -120,7 +129,7 @@ impl DevshellCache {
     pub fn publish(
         &self,
         staged: StagedCache,
-        moat_dev_shell_fingerprint: Option<&str>,
+        moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
         profile_target: &Path,
         store: &impl DevshellStore,
     ) -> Result<UsableEnvironment, Failure> {
@@ -275,7 +284,7 @@ impl StagedCache {
 
     fn write_metadata(
         &self,
-        moat_dev_shell_fingerprint: Option<&str>,
+        moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
         profile_target: &Path,
     ) -> Result<(), Failure> {
         let digests = CACHE_ARTIFACTS
@@ -577,7 +586,7 @@ fn remove_gc_root_entry(gc_root: &Path) -> io::Result<()> {
 
 /// Writes moat devshell cache metadata in format version 3 layout.
 ///
-/// Omits the moat devshell fingerprint line when `moat_dev_shell_fingerprint` is `None`.
+/// Omits the moat devshell fingerprint line when `moat_dev_shell_fingerprint` is empty.
 ///
 /// # Errors
 ///
@@ -586,7 +595,7 @@ fn remove_gc_root_entry(gc_root: &Path) -> io::Result<()> {
 /// fails.
 fn write_metadata(
     path: &Path,
-    moat_dev_shell_fingerprint: Option<&str>,
+    moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
     profile_target: &Path,
     digests: &[String],
 ) -> Result<(), Failure> {
@@ -607,7 +616,8 @@ fn write_metadata(
         );
     }
     let mut contents = format!("{FORMAT_VERSION_KEY}={CACHE_FORMAT_VERSION}\n");
-    if let Some(moat_dev_shell_fingerprint) = moat_dev_shell_fingerprint {
+    if let MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) = moat_dev_shell_fingerprint
+    {
         contents.push_str(MOAT_DEV_SHELL_FINGERPRINT_KEY);
         contents.push('=');
         contents.push_str(moat_dev_shell_fingerprint);
@@ -737,12 +747,21 @@ mod tests {
         write_metadata,
     };
     use crate::failure::{Detail, Failure, quote};
+    use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
     use crate::sha256_hex;
 
     const FINGERPRINT: &str = "known-moat-devshell-fingerprint";
     const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-profile";
     const CLOSURE_A: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-a";
     const CLOSURE_B: &str = "/nix/store/cccccccccccccccccccccccccccccccc-b";
+
+    fn active(value: &str) -> MoatDevShellFingerprint {
+        MoatDevShellFingerprint::active(value.to_owned()).expect("test fingerprint should be valid")
+    }
+
+    fn empty() -> MoatDevShellFingerprint {
+        MoatDevShellFingerprint::Empty
+    }
 
     struct TempDir {
         path: PathBuf,
@@ -795,7 +814,7 @@ mod tests {
         ];
         write_metadata(
             &cache_dir.join(METADATA_FILE),
-            Some(fingerprint),
+            &active(fingerprint),
             profile_target,
             &digests,
         )
@@ -1148,7 +1167,7 @@ mod tests {
 
         write_metadata(
             &metadata_path,
-            Some("known-fingerprint"),
+            &active("known-fingerprint"),
             Path::new("/nix/store/known-profile"),
             &digests,
         )
@@ -1170,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn write_metadata_omits_fingerprint_line_when_none() {
+    fn write_metadata_omits_fingerprint_line_when_empty() {
         let temp = TempDir::new();
         let metadata_path = temp.path.join(METADATA_FILE);
         let digests = vec![
@@ -1181,7 +1200,7 @@ mod tests {
 
         write_metadata(
             &metadata_path,
-            None,
+            &empty(),
             Path::new("/nix/store/known-profile"),
             &digests,
         )
@@ -1202,48 +1221,48 @@ mod tests {
     }
 
     #[test]
-    fn restore_misses_without_consulting_store_when_fingerprint_is_none() {
+    fn restore_misses_without_consulting_store_when_fingerprint_is_empty() {
         let fixture = RestorableCache::new();
         fixture.make_restorable(FINGERPRINT);
         let store = FakeDevshellStore::new();
 
-        let restored = fixture.cache.restore(None, &store);
+        let restored = fixture.cache.restore(&empty(), &store);
 
         assert!(
             restored.is_none(),
-            "input: None fingerprint with valid cache present; expected: None; actual: {restored:?}"
+            "input: Empty fingerprint with valid cache present; expected: None; actual: {restored:?}"
         );
-        assert_no_store_operations(&store, "None fingerprint restore");
+        assert_no_store_operations(&store, "Empty fingerprint restore");
     }
 
     #[test]
-    fn restore_with_matching_fingerprint_succeeds_after_none_fingerprint_miss() {
+    fn restore_with_matching_fingerprint_succeeds_after_empty_fingerprint_miss() {
         let fixture = RestorableCache::new();
         fixture.make_restorable(FINGERPRINT);
         let store = FakeDevshellStore::new();
 
-        // Workflow: a None-fingerprint miss must leave the cache usable for a later matching hit.
-        let miss = fixture.cache.restore(None, &store);
+        // Workflow: an Empty-fingerprint miss must leave the cache usable for a later matching hit.
+        let miss = fixture.cache.restore(&empty(), &store);
         assert!(
             miss.is_none(),
-            "input: None fingerprint before matching restore; expected: None; actual: {miss:?}"
+            "input: Empty fingerprint before matching restore; expected: None; actual: {miss:?}"
         );
-        assert_no_store_operations(&store, "None fingerprint restore before matching hit");
+        assert_no_store_operations(&store, "Empty fingerprint restore before matching hit");
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
-            .expect("the same cache must still restore with the expected Some fingerprint");
+            .restore(&active(FINGERPRINT), &store)
+            .expect("the same cache must still restore with the expected active fingerprint");
         let actual = usable.env_script_path().to_path_buf();
         let expected = fixture.cache_dir().join(ENV_SCRIPT_FILE);
         assert_eq!(
             actual,
             expected,
-            "input: matching fingerprint {FINGERPRINT} after None-fingerprint miss; expected: environment script {}; actual: {}",
+            "input: matching fingerprint {FINGERPRINT} after Empty-fingerprint miss; expected: environment script {}; actual: {}",
             expected.display(),
             actual.display()
         );
-        assert_no_store_operations(&store, "matching restore after None-fingerprint miss");
+        assert_no_store_operations(&store, "matching restore after Empty-fingerprint miss");
     }
 
     #[test]
@@ -1367,7 +1386,7 @@ mod tests {
 
         let error = write_metadata(
             &metadata_path,
-            Some(FINGERPRINT),
+            &active(FINGERPRINT),
             Path::new(PROFILE_TARGET),
             &digests,
         )
@@ -1396,7 +1415,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("a complete valid cache must restore");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -1421,7 +1440,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("missing closure paths should be realized and restored");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -1464,7 +1483,7 @@ mod tests {
         fs::remove_dir_all(&fixture.closure_a).expect("closure a fixture should be removable");
         let store = FakeDevshellStore::new().failing_realize("realization failed");
 
-        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+        let restored = fixture.cache.restore(&active(FINGERPRINT), &store);
 
         assert!(
             restored.is_none(),
@@ -1498,7 +1517,7 @@ mod tests {
         fs::remove_dir_all(&fixture.closure_a).expect("closure a fixture should be removable");
         let store = FakeDevshellStore::new().without_realize_effect();
 
-        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+        let restored = fixture.cache.restore(&active(FINGERPRINT), &store);
 
         assert!(
             restored.is_none(),
@@ -1535,7 +1554,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("missing profile target should be imported and restored");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -1577,7 +1596,7 @@ mod tests {
         fixture.create_matching_gc_root();
         let store = FakeDevshellStore::new().failing_import("import failed");
 
-        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+        let restored = fixture.cache.restore(&active(FINGERPRINT), &store);
 
         assert!(
             restored.is_none(),
@@ -1612,7 +1631,7 @@ mod tests {
         fixture.create_matching_gc_root();
         let store = FakeDevshellStore::new();
 
-        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+        let restored = fixture.cache.restore(&active(FINGERPRINT), &store);
 
         assert!(
             restored.is_none(),
@@ -1648,7 +1667,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("missing GC root should be registered and restored");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -1690,7 +1709,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("mismatched GC root should be registered and restored");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -1729,7 +1748,7 @@ mod tests {
         fs::remove_file(fixture.profile_root_path()).expect("GC root fixture should be removable");
         let store = FakeDevshellStore::new().failing_register("registration failed");
 
-        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+        let restored = fixture.cache.restore(&active(FINGERPRINT), &store);
 
         assert!(
             restored.is_none(),
@@ -1763,7 +1782,7 @@ mod tests {
         fs::remove_file(fixture.profile_root_path()).expect("GC root fixture should be removable");
         let store = FakeDevshellStore::new().without_register_effect();
 
-        let restored = fixture.cache.restore(Some(FINGERPRINT), &store);
+        let restored = fixture.cache.restore(&active(FINGERPRINT), &store);
 
         assert!(
             restored.is_none(),
@@ -1810,7 +1829,7 @@ mod tests {
         let store = FakeDevshellStore::new();
 
         let usable = cache
-            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
+            .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect("publication should succeed");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -1865,7 +1884,7 @@ mod tests {
         let store = FakeDevshellStore::new();
 
         cache
-            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
+            .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect("publication should succeed");
 
         let actual = store.register_snapshots();
@@ -1911,7 +1930,7 @@ mod tests {
         let store = FakeDevshellStore::new();
 
         cache
-            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
+            .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect("publication should succeed");
 
         let still_exists = staging_dir.exists();
@@ -1940,12 +1959,12 @@ mod tests {
         );
         let store = FakeDevshellStore::new();
         cache
-            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
+            .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect("publication should succeed");
         let restore_store = FakeDevshellStore::new();
 
         let restored = cache
-            .restore(Some("new-fingerprint"), &restore_store)
+            .restore(&active("new-fingerprint"), &restore_store)
             .expect("published cache should restore under the new fingerprint");
         let actual = restored.env_script_path().to_path_buf();
         let expected = temp.path.join(ENV_SCRIPT_FILE);
@@ -1961,7 +1980,7 @@ mod tests {
             "published cache restore under new fingerprint",
         );
 
-        let previous = cache.restore(Some(FINGERPRINT), &restore_store);
+        let previous = cache.restore(&active(FINGERPRINT), &restore_store);
         assert!(
             previous.is_none(),
             "input: previous fingerprint {FINGERPRINT} against cache published under new-fingerprint; expected: None; actual: {previous:?}"
@@ -1990,7 +2009,7 @@ mod tests {
         let error = cache
             .publish(
                 staged,
-                Some("new-fingerprint"),
+                &active("new-fingerprint"),
                 Path::new(PROFILE_TARGET),
                 &store,
             )
@@ -2017,8 +2036,8 @@ mod tests {
             "input: failed GC-root registration during publication; expected: metadata absent; actual: present = {metadata_exists}"
         );
         let store = FakeDevshellStore::new();
-        let new_restore = cache.restore(Some("new-fingerprint"), &store);
-        let old_restore = cache.restore(Some(FINGERPRINT), &store);
+        let new_restore = cache.restore(&active("new-fingerprint"), &store);
+        let old_restore = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             new_restore.is_none() && old_restore.is_none(),
             "input: restore after failed publication under new-fingerprint or {FINGERPRINT}; expected: None for both; actual: new = {new_restore:?}, old = {old_restore:?}"
@@ -2053,7 +2072,7 @@ mod tests {
         let error = cache
             .publish(
                 staged,
-                Some("new-fingerprint"),
+                &active("new-fingerprint"),
                 Path::new(PROFILE_TARGET),
                 &store,
             )
@@ -2083,8 +2102,8 @@ mod tests {
             "input: publication failed replacing {ENV_SCRIPT_FILE}; expected: later artifacts remain {expected:?}; actual: {actual:?}"
         );
         let restore_store = FakeDevshellStore::new();
-        let new_restore = cache.restore(Some("new-fingerprint"), &restore_store);
-        let old_restore = cache.restore(Some(FINGERPRINT), &restore_store);
+        let new_restore = cache.restore(&active("new-fingerprint"), &restore_store);
+        let old_restore = cache.restore(&active(FINGERPRINT), &restore_store);
         assert!(
             new_restore.is_none() && old_restore.is_none(),
             "input: restore after failed artifact publication under new-fingerprint or {FINGERPRINT}; expected: None for both; actual: new = {new_restore:?}, old = {old_restore:?}"
@@ -2116,7 +2135,7 @@ mod tests {
         let store = FakeDevshellStore::new().blocking_metadata_publication(&metadata_path);
 
         let error = cache
-            .publish(staged, Some("new-fingerprint"), &new_profile, &store)
+            .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect_err("blocked metadata publication must fail");
         let message = error.to_string();
 
@@ -2133,8 +2152,8 @@ mod tests {
             "input: blocked metadata publication; expected: GC-root registration requests {expected:?}; actual: {actual:?}"
         );
         let restore_store = FakeDevshellStore::new();
-        let new_restore = cache.restore(Some("new-fingerprint"), &restore_store);
-        let old_restore = cache.restore(Some(FINGERPRINT), &restore_store);
+        let new_restore = cache.restore(&active("new-fingerprint"), &restore_store);
+        let old_restore = cache.restore(&active(FINGERPRINT), &restore_store);
         assert!(
             new_restore.is_none() && old_restore.is_none(),
             "input: restore after failed metadata publication under new-fingerprint or {FINGERPRINT}; expected: None for both; actual: new = {new_restore:?}, old = {old_restore:?}"
@@ -2156,7 +2175,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("valid cache should return a usable environment");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -2187,7 +2206,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("metadata lines in another order should still restore");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -2212,7 +2231,7 @@ mod tests {
 
         let usable = fixture
             .cache
-            .restore(Some(FINGERPRINT), &store)
+            .restore(&active(FINGERPRINT), &store)
             .expect("empty closure path list should restore");
 
         let actual = usable.env_script_path().to_path_buf();
@@ -2247,7 +2266,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
             let store = FakeDevshellStore::new();
 
-            let restored = cache.restore(Some(FINGERPRINT), &store);
+            let restored = cache.restore(&active(FINGERPRINT), &store);
             assert!(
                 restored.is_none(),
                 "input: {label} in closure path list {closure:?}; expected: None; actual: {restored:?}"
@@ -2262,7 +2281,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: cache directory {} without metadata; expected: None; actual: {restored:?}",
@@ -2277,7 +2296,7 @@ mod tests {
         let cache = DevshellCache::new(temp.path.join("missing"));
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: missing cache directory {}; expected: None; actual: {restored:?}",
@@ -2294,7 +2313,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: empty metadata for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2311,7 +2330,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: metadata line without separator for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2331,7 +2350,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: duplicate format-version key in metadata for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2348,7 +2367,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: empty metadata value for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2365,7 +2384,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: unknown metadata key for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2391,7 +2410,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: metadata missing profile-export-sha256 checksum for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2412,7 +2431,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: relative profile target for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2429,7 +2448,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: non-UTF-8 metadata for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2447,7 +2466,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: directory at metadata path for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2467,7 +2486,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
             let store = FakeDevshellStore::new();
 
-            let restored = cache.restore(Some(FINGERPRINT), &store);
+            let restored = cache.restore(&active(FINGERPRINT), &store);
             assert!(
                 restored.is_none(),
                 "input: format version {version} for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2487,7 +2506,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: old watch-files-fingerprint metadata key for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2502,7 +2521,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some("different-fingerprint"), &store);
+        let restored = cache.restore(&active("different-fingerprint"), &store);
         assert!(
             restored.is_none(),
             "input: expected fingerprint different-fingerprint, cached {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2521,7 +2540,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
             let store = FakeDevshellStore::new();
 
-            let restored = cache.restore(Some(FINGERPRINT), &store);
+            let restored = cache.restore(&active(FINGERPRINT), &store);
             assert!(
                 restored.is_none(),
                 "input: tampered artifact {} checksum for {FINGERPRINT}; expected: None; actual: {restored:?}",
@@ -2542,7 +2561,7 @@ mod tests {
             let cache = DevshellCache::new(&temp.path);
             let store = FakeDevshellStore::new();
 
-            let restored = cache.restore(Some(FINGERPRINT), &store);
+            let restored = cache.restore(&active(FINGERPRINT), &store);
             assert!(
                 restored.is_none(),
                 "input: missing artifact {} for {FINGERPRINT}; expected: None; actual: {restored:?}",
@@ -2564,7 +2583,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: symlink at artifact {ENV_SCRIPT_FILE} for {FINGERPRINT}; expected: None; actual: {restored:?}"
@@ -2583,7 +2602,7 @@ mod tests {
         let cache = DevshellCache::new(&temp.path);
         let store = FakeDevshellStore::new();
 
-        let restored = cache.restore(Some(FINGERPRINT), &store);
+        let restored = cache.restore(&active(FINGERPRINT), &store);
         assert!(
             restored.is_none(),
             "input: directory at artifact {CLOSURE_PATHS_FILE} for {FINGERPRINT}; expected: None; actual: {restored:?}"

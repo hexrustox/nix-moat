@@ -36,9 +36,12 @@ pub(crate) fn launcher_config_json_with_devshell_name(
     watch_files: &[&str],
 ) -> String {
     let fingerprint = match fingerprint {
-        Some(fingerprint) => serde_json::to_string(fingerprint)
-            .expect("test fingerprint should serialize to a JSON string"),
-        None => "null".to_owned(),
+        Some(fingerprint) => format!(
+            r#"{{"state":"active","fingerprint":{}}}"#,
+            serde_json::to_string(fingerprint)
+                .expect("test fingerprint should serialize to a JSON string")
+        ),
+        None => r#"{"state":"empty"}"#.to_owned(),
     };
     let watch_files = watch_files
         .iter()

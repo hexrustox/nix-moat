@@ -751,7 +751,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json(None, &[])),
-        "fresh entry with empty watchFiles must pass a null moat devshell fingerprint"
+        "fresh entry with empty watchFiles must pass an explicit empty moat devshell fingerprint state"
     );
     assert!(
         !project.join(".nix-moat").exists(),
@@ -1084,7 +1084,7 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
             None,
             &[]
         )),
-        "empty watch files must pass a null fingerprint and the configured name to the launcher"
+        "empty watch files must pass an explicit empty fingerprint state and the configured name to the launcher"
     );
 }
 

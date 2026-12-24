@@ -16,6 +16,7 @@ use nix_moat::{
     fingerprint::Fingerprint,
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
     watch_files::WatchFiles,
 };
@@ -34,7 +35,7 @@ struct Config {
 }
 
 struct Fingerprints {
-    moat_dev_shell_fingerprint: Option<String>,
+    moat_dev_shell_fingerprint: MoatDevShellFingerprint,
     options: String,
 }
 
@@ -67,7 +68,7 @@ fn run() -> Result<(), Failure> {
     let launcher_config = build_launcher_config(
         &config.moat_dev_shell_name,
         &config.watch_files,
-        fingerprints.moat_dev_shell_fingerprint.as_deref(),
+        &fingerprints.moat_dev_shell_fingerprint,
     )?;
     let container = container_name(&root);
     ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
@@ -77,7 +78,7 @@ fn run() -> Result<(), Failure> {
 fn build_launcher_config(
     moat_dev_shell_name: &str,
     watch_files: &[OsString],
-    moat_dev_shell_fingerprint: Option<&str>,
+    moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
 ) -> Result<LauncherConfig, Failure> {
     let watch_files = watch_files
         .iter()
@@ -93,7 +94,7 @@ fn build_launcher_config(
         .collect::<Result<Vec<_>, _>>()?;
     LauncherConfig::new(
         moat_dev_shell_name.to_owned(),
-        moat_dev_shell_fingerprint.map(str::to_owned),
+        moat_dev_shell_fingerprint.clone(),
         watch_files,
     )
 }
@@ -258,8 +259,8 @@ fn ensure_existing_container(
 ) -> Result<(), Failure> {
     let running = inspect_running(container)?;
     let current = match &fingerprints.moat_dev_shell_fingerprint {
-        None => false,
-        Some(moat_dev_shell_fingerprint) => {
+        MoatDevShellFingerprint::Empty => false,
+        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
             let current_moat_dev_shell_fingerprint =
                 inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
             let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
@@ -349,10 +350,12 @@ fn create_container(
     load_image(config)?;
 
     let volume = format!("{}:{}:rw", root.display(), root.display());
-    let moat_dev_shell_fingerprint_label = fingerprints
-        .moat_dev_shell_fingerprint
-        .as_ref()
-        .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
+    let moat_dev_shell_fingerprint_label = match &fingerprints.moat_dev_shell_fingerprint {
+        MoatDevShellFingerprint::Active(fingerprint) => {
+            Some(format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"))
+        }
+        MoatDevShellFingerprint::Empty => None,
+    };
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
     let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
     let mut arguments = vec![

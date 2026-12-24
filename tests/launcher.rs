@@ -728,8 +728,17 @@ fn string_args(args: &[&str]) -> Vec<String> {
 
 type InvalidLauncherConfigCase = (&'static str, OsString, &'static str);
 
+fn active_fingerprint_json(fingerprint: &str) -> String {
+    format!(r#"{{"state":"active","fingerprint":"{fingerprint}"}}"#)
+}
+
+fn empty_fingerprint_json() -> &'static str {
+    r#"{"state":"empty"}"#
+}
+
 fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
     let fp = MOAT_DEV_SHELL_FINGERPRINT;
+    let active = active_fingerprint_json(fp);
     vec![
         (
             "malformed JSON",
@@ -749,49 +758,49 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
         (
             "duplicate fingerprint field",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":{active},"moatDevShellFingerprint":{active},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
             "moatDevShellFingerprint",
         ),
         (
             "duplicate watch files field",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":["flake.nix"],"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
             "watchFiles",
         ),
         (
             "duplicate moatDevShellName field",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":["flake.nix"],"moatDevShellName":"moat","moatDevShellName":"moat"}}"#
             )),
             "moatDevShellName",
         ),
         (
             "unknown field",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat","extra":true}}"#
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":["flake.nix"],"moatDevShellName":"moat","extra":true}}"#
             )),
             "extra",
         ),
         (
             "old fingerprint field name",
             OsString::from(format!(
-                r#"{{"watchFilesFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
+                r#"{{"watchFilesFingerprint":{active},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
             "watchFilesFingerprint",
         ),
         (
             "trailing data",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}} {{}}"#
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}} {{}}"#
             )),
             "trailing",
         ),
         (
             "malformed UTF-8",
             OsString::from_vec(
-                b"{\"moatDevShellFingerprint\":\"\xff\",\"watchFiles\":[\"flake.nix\"],\"moatDevShellName\":\"moat\"}".to_vec(),
+                b"{\"moatDevShellFingerprint\":{\"state\":\"active\",\"fingerprint\":\"\xff\"},\"watchFiles\":[\"flake.nix\"],\"moatDevShellName\":\"moat\"}".to_vec(),
             ),
             "UTF-8",
         ),
@@ -799,7 +808,7 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
             "malformed UTF-8 moatDevShellName",
             OsString::from_vec(
                 format!(
-                    r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":""#
+                    r#"{{"moatDevShellFingerprint":{active},"watchFiles":["flake.nix"],"moatDevShellName":""#
                 )
                 .into_bytes()
                 .into_iter()
@@ -819,7 +828,15 @@ fn invalid_launcher_config_schema_cases() -> Vec<InvalidLauncherConfigCase> {
 }
 
 fn invalid_launcher_watch_schema_cases() -> Vec<InvalidLauncherConfigCase> {
+    let mut cases = invalid_launcher_fingerprint_schema_cases();
+    cases.extend(invalid_launcher_watch_files_schema_cases());
+    cases
+}
+
+fn invalid_launcher_fingerprint_schema_cases() -> Vec<InvalidLauncherConfigCase> {
     let fp = MOAT_DEV_SHELL_FINGERPRINT;
+    let active = active_fingerprint_json(fp);
+    let empty = empty_fingerprint_json();
     vec![
         (
             "missing fingerprint field",
@@ -827,139 +844,184 @@ fn invalid_launcher_watch_schema_cases() -> Vec<InvalidLauncherConfigCase> {
             "moatDevShellFingerprint",
         ),
         (
-            "missing watch files field",
+            "legacy string fingerprint",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
-            "watchFiles",
+            "moat devshell fingerprint",
+        ),
+        (
+            "legacy null fingerprint",
+            OsString::from(
+                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
+            ),
+            "moat devshell fingerprint",
         ),
         (
             "wrong fingerprint type",
             OsString::from(
                 r#"{"moatDevShellFingerprint":1,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "expected a string",
+            "moat devshell fingerprint",
         ),
         (
-            "non-array watch files",
+            "fingerprint missing state",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":"a.lock","moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":{{"fingerprint":"{fp}"}},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
-            "expected a sequence",
+            "state",
         ),
         (
-            "wrong watch file entry type",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":[1],"moatDevShellName":"moat"}}"#
-            )),
-            "expected a string",
+            "active fingerprint missing value",
+            OsString::from(
+                r#"{"moatDevShellFingerprint":{"state":"active"},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+            ),
+            "fingerprint",
+        ),
+        (
+            "empty fingerprint with content",
+            OsString::from(
+                r#"{"moatDevShellFingerprint":{"state":"empty","fingerprint":"unexpected"},"watchFiles":[],"moatDevShellName":"moat"}"#,
+            ),
+            "fingerprint",
         ),
         (
             "empty fingerprint",
             OsString::from(
-                r#"{"moatDevShellFingerprint":"","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":""},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "moatDevShellFingerprint",
+            "moat devshell fingerprint",
         ),
         (
             "fingerprint containing CR",
             OsString::from(
-                r#"{"moatDevShellFingerprint":"line\rbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"line\rbreak"},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "moatDevShellFingerprint",
+            "moat devshell fingerprint",
         ),
         (
             "fingerprint containing LF",
             OsString::from(
-                r#"{"moatDevShellFingerprint":"line\nbreak","watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"line\nbreak"},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
             ),
-            "moatDevShellFingerprint",
+            "moat devshell fingerprint",
         ),
         (
-            "empty watch file entry",
+            "empty fingerprint with non-empty watch files",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":[""],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":["flake.nix"],"moatDevShellName":"moat"}}"#
             )),
-            "watchFiles",
-        ),
-        (
-            "null fingerprint with non-empty watch files",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":["flake.nix"],"moatDevShellName":"moat"}"#,
-            ),
             "moatDevShellFingerprint",
         ),
         (
             "digest fingerprint with empty watch files",
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":"{fp}","watchFiles":[],"moatDevShellName":"moat"}}"#
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":[],"moatDevShellName":"moat"}}"#
             )),
             "moatDevShellFingerprint",
         ),
     ]
 }
 
+fn invalid_launcher_watch_files_schema_cases() -> Vec<InvalidLauncherConfigCase> {
+    let fp = MOAT_DEV_SHELL_FINGERPRINT;
+    let active = active_fingerprint_json(fp);
+    vec![
+        (
+            "missing watch files field",
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{active},"moatDevShellName":"moat"}}"#
+            )),
+            "watchFiles",
+        ),
+        (
+            "non-array watch files",
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":"a.lock","moatDevShellName":"moat"}}"#
+            )),
+            "expected a sequence",
+        ),
+        (
+            "wrong watch file entry type",
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":[1],"moatDevShellName":"moat"}}"#
+            )),
+            "expected a string",
+        ),
+        (
+            "empty watch file entry",
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{active},"watchFiles":[""],"moatDevShellName":"moat"}}"#
+            )),
+            "watchFiles",
+        ),
+    ]
+}
+
 fn invalid_launcher_moat_devshell_name_schema_cases() -> Vec<InvalidLauncherConfigCase> {
+    let empty = empty_fingerprint_json();
     vec![
         (
             "missing moatDevShellName field",
-            OsString::from(r#"{"moatDevShellFingerprint":null,"watchFiles":[]}"#),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[]}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "wrong moatDevShellName type",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":1}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":1}}"#
+            )),
             "expected a string",
         ),
         (
             "empty moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":""}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "dotted moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"my.moat"}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "whitespace moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"my moat"}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "hash moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"moat#shell"}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "quoted moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"moat\"shell"}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "control-character moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"moat\nshell"}}"#
+            )),
             "moatDevShellName",
         ),
         (
             "leading-digit moatDevShellName",
-            OsString::from(
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#,
-            ),
+            OsString::from(format!(
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"1moat"}}"#
+            )),
             "moatDevShellName",
         ),
     ]

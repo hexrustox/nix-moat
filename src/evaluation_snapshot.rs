@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::failure::{Detail, Failure, quote, spawn_failure};
+use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 use crate::watch_files::WatchFiles;
 
 /// Verified immutable evaluation snapshot in the Nix store.
@@ -155,7 +156,7 @@ impl EvaluationSnapshot {
         project_root: &Path,
         watch_files: &WatchFiles,
         moat_dev_shell_name: &str,
-        expected_fingerprint: Option<&str>,
+        expected_fingerprint: &MoatDevShellFingerprint,
         scratch_dir: &Path,
         store: &impl SnapshotStore,
     ) -> Result<Self, Failure> {
@@ -172,7 +173,7 @@ impl EvaluationSnapshot {
             watch_files.materialize_into(project_root, &archived)?;
             archived
         };
-        if let Some(expected_fingerprint) = expected_fingerprint {
+        if let MoatDevShellFingerprint::Active(expected_fingerprint) = expected_fingerprint {
             verify_snapshot_fingerprint(
                 &snapshot_path,
                 moat_dev_shell_name,
@@ -192,20 +193,24 @@ fn verify_snapshot_fingerprint(
     expected_fingerprint: &str,
     watch_files: &WatchFiles,
 ) -> Result<(), Failure> {
-    let fingerprint = watch_files
+    let fingerprint = match watch_files
         .fingerprint(snapshot, moat_dev_shell_name)
         .map_err(|failure| {
             Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
                 .cause(failure)
-        })?
-        .ok_or_else(|| {
-            Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
-                Detail::new(format!(
-                    "moat devshell fingerprint mismatch: expected {}, found none; 'moat-server' was not started",
-                    quote(expected_fingerprint)
-                )),
-            )
-        })?;
+        })? {
+        MoatDevShellFingerprint::Active(fingerprint) => fingerprint,
+        MoatDevShellFingerprint::Empty => {
+            return Err(Failure::invalid(format!(
+                "evaluation snapshot {}",
+                quote(snapshot.display())
+            ))
+            .cause(Detail::new(format!(
+                "moat devshell fingerprint mismatch: expected {}, found none; 'moat-server' was not started",
+                quote(expected_fingerprint)
+            ))));
+        }
+    };
     if fingerprint != expected_fingerprint {
         return Err(
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
@@ -305,6 +310,7 @@ mod tests {
 
     use super::{EvaluationSnapshot, SnapshotStore};
     use crate::failure::{Detail, Failure};
+    use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
     use crate::test_support::{TempDir, watch_files};
 
     struct FakeSnapshotStore {
@@ -425,7 +431,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock", "stale.lock"]),
             "moat",
-            None,
+            &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
         );
@@ -491,6 +497,10 @@ mod tests {
     const DIFFERENT_LOCKED_FINGERPRINT: &str =
         "4ce6bb3781af8d7bef6a1f4967e030edafb936ecf437c3170209c03ee12d6ea8";
 
+    fn active(value: &str) -> MoatDevShellFingerprint {
+        MoatDevShellFingerprint::active(value.to_owned()).expect("test fingerprint should be valid")
+    }
+
     #[test]
     fn matching_expected_fingerprint_yields_verified_imported_snapshot() {
         use std::os::unix::fs::PermissionsExt;
@@ -512,7 +522,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock"]),
             "moat",
-            Some(KNOWN_LOCKED_FINGERPRINT),
+            &active(KNOWN_LOCKED_FINGERPRINT),
             &scratch.path,
             &store,
         );
@@ -548,7 +558,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock"]),
             "moat",
-            Some(KNOWN_LOCKED_FINGERPRINT),
+            &active(KNOWN_LOCKED_FINGERPRINT),
             &scratch.path,
             &store,
         );
@@ -579,7 +589,7 @@ mod tests {
             &project.path,
             &watch_files(&[]),
             "moat",
-            Some("expected-fingerprint"),
+            &active("expected-fingerprint"),
             &scratch.path,
             &store,
         )
@@ -614,7 +624,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock"]),
             "moat",
-            None,
+            &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
         );
@@ -643,7 +653,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock"]),
             "moat",
-            Some("expected"),
+            &active("expected"),
             &scratch.path,
             &store,
         )
@@ -681,7 +691,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock"]),
             "moat",
-            None,
+            &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
         );
@@ -726,7 +736,7 @@ mod tests {
             &project.path,
             &watch_files(&["watched-dir"]),
             "moat",
-            Some("expected"),
+            &active("expected"),
             &scratch.path,
             &store,
         );
@@ -757,7 +767,7 @@ mod tests {
             &project.path,
             &watch_files(&["flake.lock"]),
             "moat",
-            None,
+            &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
         )

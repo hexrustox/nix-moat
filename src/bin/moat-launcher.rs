@@ -15,12 +15,13 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
     watch_files::WatchFiles,
 };
 
 struct Config {
-    moat_dev_shell_fingerprint: Option<String>,
+    moat_dev_shell_fingerprint: MoatDevShellFingerprint,
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
 }
@@ -50,7 +51,7 @@ fn run() -> Result<(), Failure> {
 
     let cache = DevshellCache::new(&moat_dir);
     let store = NixDevshellStore::new(&root);
-    if let Some(usable) = cache.restore(config.moat_dev_shell_fingerprint.as_deref(), &store) {
+    if let Some(usable) = cache.restore(&config.moat_dev_shell_fingerprint, &store) {
         return exec_server(usable.env_script_path());
     }
 
@@ -59,7 +60,7 @@ fn run() -> Result<(), Failure> {
         &root,
         &watch_files,
         &config.moat_dev_shell_name,
-        config.moat_dev_shell_fingerprint.as_deref(),
+        &config.moat_dev_shell_fingerprint,
         staged.scratch_dir(),
         &NixSnapshotStore,
     )?;
@@ -67,7 +68,7 @@ fn run() -> Result<(), Failure> {
         generate_cache(&root, snapshot.path(), &staged, &config.moat_dev_shell_name)?;
     let usable = cache.publish(
         staged,
-        config.moat_dev_shell_fingerprint.as_deref(),
+        &config.moat_dev_shell_fingerprint,
         &profile_target,
         &store,
     )?;
@@ -90,7 +91,7 @@ fn parse_config() -> Result<Config, Failure> {
     }
 
     Ok(Config {
-        moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().map(str::to_owned),
+        moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().clone(),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
     })

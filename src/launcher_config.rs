@@ -2,9 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config_json::{self, FieldName, RequiredField};
+use crate::config_json;
 use crate::devshell_name::validate_devshell_name;
 use crate::failure::{Detail, Failure};
+use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 
 /// Environment variable carrying the moat launcher configuration.
 pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
@@ -13,7 +14,7 @@ pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", try_from = "RawLauncherConfig")]
 pub struct LauncherConfig {
-    moat_dev_shell_fingerprint: Option<String>,
+    moat_dev_shell_fingerprint: MoatDevShellFingerprint,
     watch_files: Vec<String>,
     moat_dev_shell_name: String,
 }
@@ -23,13 +24,13 @@ impl LauncherConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error when `moat_dev_shell_fingerprint` is `None` with non-empty
-    /// watch files, when it is `Some` with empty watch files or is empty or
-    /// contains a CR or LF, when any watch-file entry is empty, or when the
-    /// moat devshell name is invalid.
+    /// Returns an error when `moat_dev_shell_fingerprint` is `Empty` with
+    /// non-empty watch files, when it is `Active` with empty watch files or
+    /// holds an empty or multiline value, when any watch-file entry is empty,
+    /// or when the moat devshell name is invalid.
     pub fn new(
         moat_dev_shell_name: String,
-        moat_dev_shell_fingerprint: Option<String>,
+        moat_dev_shell_fingerprint: MoatDevShellFingerprint,
         watch_files: Vec<String>,
     ) -> Result<Self, Failure> {
         Self::from_fields(moat_dev_shell_name, moat_dev_shell_fingerprint, watch_files)
@@ -38,29 +39,27 @@ impl LauncherConfig {
 
     fn from_fields(
         moat_dev_shell_name: String,
-        moat_dev_shell_fingerprint: Option<String>,
+        moat_dev_shell_fingerprint: MoatDevShellFingerprint,
         watch_files: Vec<String>,
     ) -> Result<Self, Detail> {
         if watch_files.iter().any(String::is_empty) {
             return Err(Detail::new("watchFiles entries must be non-empty strings"));
         }
         match (&moat_dev_shell_fingerprint, watch_files.is_empty()) {
-            (None, true) => {}
-            (None, false) => {
+            (MoatDevShellFingerprint::Empty, true) => {}
+            (MoatDevShellFingerprint::Empty, false) => {
                 return Err(Detail::new(
-                    "moatDevShellFingerprint must be null only when watchFiles is empty",
+                    "moatDevShellFingerprint must be active when watchFiles is non-empty",
                 ));
             }
-            (Some(fingerprint), false) => {
-                if fingerprint.is_empty() || fingerprint.contains(['\r', '\n']) {
-                    return Err(Detail::new(
-                        "moatDevShellFingerprint must be a non-empty single-line string without CR or LF",
-                    ));
-                }
+            (MoatDevShellFingerprint::Active(_), false) => {
+                moat_dev_shell_fingerprint
+                    .validate()
+                    .map_err(|detail| Detail::new(format!("moat devshell fingerprint {detail}")))?;
             }
-            (Some(_), true) => {
+            (MoatDevShellFingerprint::Active(_), true) => {
                 return Err(Detail::new(
-                    "moatDevShellFingerprint must be null when watchFiles is empty",
+                    "moatDevShellFingerprint must be empty when watchFiles is empty",
                 ));
             }
         }
@@ -72,11 +71,10 @@ impl LauncherConfig {
         })
     }
 
-    /// Returns the authoritative moat devshell fingerprint, or `None` when no
-    /// watch files are configured.
+    /// Returns the authoritative moat devshell fingerprint state.
     #[must_use]
-    pub fn moat_dev_shell_fingerprint(&self) -> Option<&str> {
-        self.moat_dev_shell_fingerprint.as_deref()
+    pub fn moat_dev_shell_fingerprint(&self) -> &MoatDevShellFingerprint {
+        &self.moat_dev_shell_fingerprint
     }
 
     /// Returns the configured watch files in their original order.
@@ -113,27 +111,6 @@ impl LauncherConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MoatDevShellFingerprintField;
-
-impl FieldName for MoatDevShellFingerprintField {
-    const NAME: &'static str = "moatDevShellFingerprint";
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WatchFilesField;
-
-impl FieldName for WatchFilesField {
-    const NAME: &'static str = "watchFiles";
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MoatDevShellNameField;
-
-impl FieldName for MoatDevShellNameField {
-    const NAME: &'static str = "moatDevShellName";
-}
-
 #[derive(Deserialize)]
 #[serde(
     deny_unknown_fields,
@@ -141,22 +118,20 @@ impl FieldName for MoatDevShellNameField {
     expecting = "launcher configuration JSON object"
 )]
 struct RawLauncherConfig {
-    #[serde(default)]
-    moat_dev_shell_fingerprint: RequiredField<MoatDevShellFingerprintField, Option<String>>,
-    #[serde(default)]
-    watch_files: RequiredField<WatchFilesField, Vec<String>>,
-    #[serde(default)]
-    moat_dev_shell_name: RequiredField<MoatDevShellNameField, String>,
+    moat_dev_shell_fingerprint: MoatDevShellFingerprint,
+    watch_files: Vec<String>,
+    moat_dev_shell_name: String,
 }
 
 impl TryFrom<RawLauncherConfig> for LauncherConfig {
     type Error = Detail;
 
     fn try_from(raw: RawLauncherConfig) -> Result<Self, Self::Error> {
-        let moat_dev_shell_fingerprint = raw.moat_dev_shell_fingerprint.require()?;
-        let watch_files = raw.watch_files.require()?;
-        let moat_dev_shell_name = raw.moat_dev_shell_name.require()?;
-        Self::from_fields(moat_dev_shell_name, moat_dev_shell_fingerprint, watch_files)
+        Self::from_fields(
+            raw.moat_dev_shell_name,
+            raw.moat_dev_shell_fingerprint,
+            raw.watch_files,
+        )
     }
 }
 
@@ -165,12 +140,17 @@ mod tests {
     use std::error::Error;
 
     use super::{LAUNCHER_CONFIG_ENV, LauncherConfig};
+    use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
+
+    fn active(value: &str) -> MoatDevShellFingerprint {
+        MoatDevShellFingerprint::Active(value.to_owned())
+    }
 
     #[test]
-    fn launcher_config_round_trips_through_json() {
+    fn launcher_config_round_trips_active_fingerprint_through_json() {
         let config = LauncherConfig::new(
             "my-moat".to_owned(),
-            Some("fingerprint".to_owned()),
+            active("fingerprint"),
             vec!["flake.lock".to_owned()],
         )
         .expect("test configuration should be valid");
@@ -179,6 +159,11 @@ mod tests {
             .to_json()
             .expect("test configuration should serialize");
 
+        assert_eq!(
+            json,
+            r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"fingerprint"},"watchFiles":["flake.lock"],"moatDevShellName":"my-moat"}"#,
+            "active fingerprint must serialize as an explicit tagged object"
+        );
         assert_eq!(
             LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
             config
@@ -191,22 +176,46 @@ mod tests {
     }
 
     #[test]
-    fn launcher_config_round_trips_null_fingerprint_without_watch_files() {
-        let config = LauncherConfig::new("moat".to_owned(), None, Vec::new())
-            .expect("configuration without watch files should be valid");
+    fn launcher_config_round_trips_empty_fingerprint_without_watch_files() {
+        let config = LauncherConfig::new(
+            "moat".to_owned(),
+            MoatDevShellFingerprint::Empty,
+            Vec::new(),
+        )
+        .expect("configuration without watch files should be valid");
 
         let json = config
             .to_json()
-            .expect("configuration should serialize with a null fingerprint");
+            .expect("configuration should serialize with an empty tagged fingerprint");
 
         assert_eq!(
-            json, r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
-            "None must serialize as an explicit null fingerprint with the moat devshell name"
+            json,
+            r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat"}"#,
+            "Empty must serialize as an explicit tagged state without null or fingerprint content"
         );
         assert_eq!(
             LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
             config
         );
+    }
+
+    #[test]
+    fn launcher_config_rejects_legacy_null_and_string_fingerprints() {
+        let legacy = [
+            r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
+            r#"{"moatDevShellFingerprint":"fingerprint","watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
+        ];
+
+        for json in legacy {
+            let error = LauncherConfig::parse(json.as_bytes())
+                .expect_err("legacy fingerprint shapes must be rejected");
+            assert!(
+                error.to_string().starts_with(&format!(
+                    "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+                )),
+                "legacy shape must render one environment-variable summary; actual: {error}"
+            );
+        }
     }
 
     #[test]
@@ -245,32 +254,33 @@ mod tests {
                 "moatDevShellFingerprint",
             ),
             (
-                "fingerprint present as null and name present",
-                r#"{"moatDevShellFingerprint":null,"moatDevShellName":"moat"}"#,
+                "fingerprint present as empty and name present",
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"moatDevShellName":"moat"}"#,
                 "watchFiles",
             ),
             (
-                "fingerprint present as null and watch files present",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[]}"#,
+                "fingerprint present as empty and watch files present",
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[]}"#,
                 "moatDevShellName",
             ),
         ];
 
         for (label, value, field) in cases {
             let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
-            let detail = format!("missing field '{field}'");
+            let detail = format!("missing field `{field}`");
+            let summary = format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {detail}");
+            let message = error.to_string();
 
-            assert_eq!(
-                error.to_string(),
-                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {detail}"),
-                "{label} must report the first absent field in schema order"
+            assert!(
+                message.starts_with(&summary),
+                "{label} must report the first absent field in schema order; actual: {message:?}"
             );
-            assert_eq!(
+            assert!(
                 error
                     .source()
                     .expect("parse failure must expose its cause")
-                    .to_string(),
-                detail,
+                    .to_string()
+                    .starts_with(&detail),
                 "{label} must expose the missing-field cause"
             );
         }
@@ -320,14 +330,14 @@ mod tests {
     #[test]
     fn launcher_config_parse_reports_validation_as_single_cause() {
         let error = LauncherConfig::parse(
-            br#"{"moatDevShellFingerprint":null,"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
+            br#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
         )
-        .expect_err("null fingerprint with watch files must be rejected");
+        .expect_err("empty fingerprint with watch files must be rejected");
 
         assert_eq!(
             error.to_string(),
             format!(
-                "invalid environment variable {LAUNCHER_CONFIG_ENV}: moatDevShellFingerprint must be null only when watchFiles is empty"
+                "invalid environment variable {LAUNCHER_CONFIG_ENV}: moatDevShellFingerprint must be active when watchFiles is non-empty"
             ),
             "validation error must render one environment summary and one validation cause"
         );
@@ -336,7 +346,7 @@ mod tests {
                 .source()
                 .expect("validation failure must expose its cause")
                 .to_string(),
-            "moatDevShellFingerprint must be null only when watchFiles is empty",
+            "moatDevShellFingerprint must be active when watchFiles is non-empty",
             "validation cause must be exposed as the failure source"
         );
     }
@@ -345,59 +355,85 @@ mod tests {
     fn launcher_config_parse_rejects_invalid_fingerprint_and_watch_files() {
         let invalid_cases = [
             (
-                "fingerprint with empty watch files",
-                r#"{"moatDevShellFingerprint":"fingerprint","watchFiles":[],"moatDevShellName":"moat"}"#,
-                "moatDevShellFingerprint must be null when watchFiles is empty",
+                "active fingerprint with empty watch files",
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"fingerprint"},"watchFiles":[],"moatDevShellName":"moat"}"#,
+                "moatDevShellFingerprint must be empty when watchFiles is empty",
             ),
             (
-                "empty fingerprint",
-                r#"{"moatDevShellFingerprint":"","watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
-                "moatDevShellFingerprint must be a non-empty single-line string without CR or LF",
+                "empty fingerprint value",
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":""},"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
+                "moat devshell fingerprint must be a non-empty single-line string without CR or LF",
             ),
             (
                 "fingerprint with CR",
-                r#"{"moatDevShellFingerprint":"line\rbreak","watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
-                "moatDevShellFingerprint must be a non-empty single-line string without CR or LF",
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"line\rbreak"},"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
+                "moat devshell fingerprint must be a non-empty single-line string without CR or LF",
             ),
             (
                 "fingerprint with LF",
-                r#"{"moatDevShellFingerprint":"line\nbreak","watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
-                "moatDevShellFingerprint must be a non-empty single-line string without CR or LF",
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"line\nbreak"},"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
+                "moat devshell fingerprint must be a non-empty single-line string without CR or LF",
             ),
             (
                 "empty watch file entry",
-                r#"{"moatDevShellFingerprint":"fingerprint","watchFiles":[""],"moatDevShellName":"moat"}"#,
+                r#"{"moatDevShellFingerprint":{"state":"active","fingerprint":"fingerprint"},"watchFiles":[""],"moatDevShellName":"moat"}"#,
                 "watchFiles entries must be non-empty strings",
             ),
         ];
 
         for (label, value, expected_cause) in invalid_cases {
             let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
-            assert_eq!(
-                error.to_string(),
-                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {expected_cause}"),
-                "{label} must render one environment summary and one validation cause"
+            let summary =
+                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {expected_cause}");
+            let message = error.to_string();
+
+            assert!(
+                message.starts_with(&summary),
+                "{label} must render one environment summary and one validation cause; actual: {message:?}"
+            );
+            assert!(
+                error
+                    .source()
+                    .expect("parse failure must expose its cause")
+                    .to_string()
+                    .starts_with(expected_cause),
+                "{label} must expose the validation cause as the failure source"
             );
         }
     }
 
     #[test]
     fn launcher_config_rejects_mismatched_fingerprint_and_watch_files() {
-        let error = LauncherConfig::new("moat".to_owned(), None, vec!["flake.lock".to_owned()])
-            .expect_err("None must be rejected when watch files are configured");
+        let error = LauncherConfig::new(
+            "moat".to_owned(),
+            MoatDevShellFingerprint::Empty,
+            vec!["flake.lock".to_owned()],
+        )
+        .expect_err("Empty must be rejected when watch files are configured");
         assert_eq!(
             error.to_string(),
-            "invalid launcher configuration: moatDevShellFingerprint must be null only when watchFiles is empty",
+            "invalid launcher configuration: moatDevShellFingerprint must be active when watchFiles is non-empty",
             "direct validation must render a structured launcher configuration failure"
         );
         assert!(
-            LauncherConfig::new(
-                "moat".to_owned(),
-                Some("fingerprint".to_owned()),
-                Vec::new()
-            )
-            .is_err(),
-            "a digest must be rejected when no watch files are configured"
+            LauncherConfig::new("moat".to_owned(), active("fingerprint"), Vec::new()).is_err(),
+            "an active fingerprint must be rejected when no watch files are configured"
+        );
+    }
+
+    #[test]
+    fn launcher_config_new_validates_directly_constructed_active_fingerprint() {
+        let error = LauncherConfig::new(
+            "moat".to_owned(),
+            active("line\nbreak"),
+            vec!["flake.lock".to_owned()],
+        )
+        .expect_err("invalid directly constructed active fingerprint must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid launcher configuration: moat devshell fingerprint must be a non-empty single-line string without CR or LF",
+            "direct validation must enforce the active fingerprint rule even through public enum construction"
         );
     }
 
@@ -406,37 +442,44 @@ mod tests {
         let invalid_cases = [
             (
                 "empty name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":""}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":""}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
             (
                 "dotted name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my.moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"my.moat"}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
             (
                 "whitespace name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"my moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"my moat"}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
             (
                 "hash name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat#shell"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat#shell"}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
             (
                 "quoted name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\"shell"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat\"shell"}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
             (
                 "control-character name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"moat\nshell"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat\nshell"}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
             (
                 "leading digit name",
-                r#"{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"1moat"}"#.to_owned(),
+                r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"1moat"}"#
+                    .to_owned(),
                 "moatDevShellName",
             ),
         ];
@@ -467,7 +510,7 @@ mod tests {
     fn launcher_config_accepts_valid_moat_devshell_name_variants() {
         for name in ["moat", "my-moat", "dev_shell", "moat's"] {
             let value = format!(
-                r#"{{"moatDevShellFingerprint":null,"watchFiles":[],"moatDevShellName":"{name}"}}"#
+                r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{name}"}}"#
             );
             let config = LauncherConfig::parse(value.as_bytes())
                 .unwrap_or_else(|error| panic!("name {name:?} must be accepted: {error}"));
@@ -481,8 +524,12 @@ mod tests {
 
     #[test]
     fn launcher_config_new_validates_moat_devshell_name() {
-        let error = LauncherConfig::new("my.moat".to_owned(), None, Vec::new())
-            .expect_err("invalid moat devshell name must be rejected");
+        let error = LauncherConfig::new(
+            "my.moat".to_owned(),
+            MoatDevShellFingerprint::Empty,
+            Vec::new(),
+        )
+        .expect_err("invalid moat devshell name must be rejected");
 
         assert_eq!(
             error.to_string(),

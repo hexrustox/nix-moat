@@ -97,6 +97,7 @@ pub mod evaluation_snapshot;
 pub mod failure;
 pub mod fingerprint;
 pub mod launcher_config;
+pub mod moat_dev_shell_fingerprint;
 pub mod protocol;
 pub mod watch_files;
 
