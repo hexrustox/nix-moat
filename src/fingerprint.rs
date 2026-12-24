@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use digest_io::HashWriter;
 use sha2::Sha256;
 
-use crate::failure::{Detail, Failure, quote};
+use crate::failure::{Detail, Failure};
 use crate::hex_encode;
 
 /// Incrementally encodes a length-prefixed SHA-256 fingerprint.
@@ -37,7 +37,7 @@ impl Fingerprint {
     /// updating the fingerprint digest fails.
     pub fn write_length_prefixed(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         let length = u32::try_from(bytes.len()).map_err(|_| {
-            Failure::invalid(format!("fingerprint entry length {}", quote(bytes.len())))
+            Failure::invalid(format!("fingerprint entry length {}", bytes.len()))
                 .cause(Detail::new("exceeds the 32-bit length prefix"))
         })?;
         self.write_bytes(&length.to_le_bytes())?;

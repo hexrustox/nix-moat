@@ -125,8 +125,10 @@ fn fingerprint_watch_file(
         return Err(invalid_watch_file(configured, "is not a regular file"));
     }
     let length = u32::try_from(metadata.len()).map_err(|_| {
-        Failure::cannot("fingerprint watch file", quote(&display))
-            .cause(Detail::new("file is too large"))
+        Failure::cannot("fingerprint watch file", quote(&display)).cause(Detail::new(format!(
+            "length {} exceeds the 32-bit length prefix",
+            metadata.len()
+        )))
     })?;
 
     // Open before writing the entry header so a file that disappears between
@@ -275,6 +277,26 @@ mod tests {
             error.to_string(),
             "invalid watch file 'watched-socket': is not a regular file",
             "non-regular watch path must keep its path and reason in standard format"
+        );
+    }
+
+    #[test]
+    fn uninspectable_watch_file_returns_structured_failure() {
+        let temp = TempDir::new();
+        std::os::unix::fs::symlink("loop.lock", temp.path.join("loop.lock"))
+            .expect("test watch symlink loop should be creatable");
+
+        let error = watch_files_fingerprint(&temp.path, &[watch_path("loop.lock")])
+            .expect_err("uninspectable watch file must be rejected");
+
+        let message = error.to_string();
+        assert!(
+            message.starts_with("cannot inspect watch file 'loop.lock': "),
+            "uninspectable watch file must render a standard summary with its path; actual: {message:?}"
+        );
+        assert!(
+            error.source().is_some(),
+            "uninspectable watch file must expose the inspect error as its source"
         );
     }
 

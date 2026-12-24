@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::failure::{Detail, Failure, quote};
+use crate::failure::{Detail, Failure};
 
 /// Environment variable carrying the moat launcher configuration.
 pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
@@ -97,13 +97,8 @@ impl LauncherConfig {
     ///
     /// Returns an error when JSON serialization fails.
     pub fn to_json(&self) -> Result<String, Failure> {
-        serde_json::to_string(self).map_err(|error| {
-            Failure::cannot(
-                "serialize",
-                format!("{} configuration", quote(LAUNCHER_CONFIG_ENV)),
-            )
-            .cause(error)
-        })
+        serde_json::to_string(self)
+            .map_err(|error| Failure::cannot("serialize", "launcher configuration").cause(error))
     }
 }
 
