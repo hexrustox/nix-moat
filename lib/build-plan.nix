@@ -15,6 +15,14 @@ let
 
   normalizeStorePath = p: builtins.unsafeDiscardStringContext (toString p);
 
+  withPathContext =
+    s:
+    builtins.appendContext s {
+      ${s} = {
+        path = true;
+      };
+    };
+
   mkBuildPlan =
     pkgs:
     let
@@ -129,6 +137,35 @@ let
         (normalizeStorePath rustOverlaySrc)
       ];
 
+      # Layer membership is explicit data owned by the build plan, so layer
+      # consumers use the same derivations as the package builds.
+      depsRoots = sharedBuildInputs ++ imageSupportPackages;
+      crateRoots = [ cargoDeps ];
+      binaryRoots = [
+        moat
+        moat-ctl
+        moat-launcher
+        moat-server
+      ];
+
+      makeLayerTarget =
+        layerName: roots: layerPinnedSources:
+        pkgs.runCommand "nix-moat-layer-${layerName}" {
+          paths = roots ++ map withPathContext layerPinnedSources;
+        } "mkdir -p $out";
+
+      makeLayer = layerName: roots: layerPinnedSources: {
+        inherit roots;
+        pinnedSources = layerPinnedSources;
+        target = makeLayerTarget layerName roots layerPinnedSources;
+      };
+
+      layers = {
+        deps = makeLayer "deps" depsRoots pinnedSources;
+        crates = makeLayer "crates" crateRoots [ ];
+        binaries = makeLayer "binaries" binaryRoots [ ];
+      };
+
       packages = {
         inherit
           image
@@ -158,6 +195,10 @@ let
         imageSupportPackages
         sharedBuildInputs
         pinnedSources
+        depsRoots
+        crateRoots
+        binaryRoots
+        layers
         packages
         ;
     };

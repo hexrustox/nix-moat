@@ -14,7 +14,7 @@
     in
     {
       lib.nixMoat = {
-        inherit (nixMoat) mkMoat rustVersion;
+        inherit (nixMoat) layers mkMoat rustVersion;
       };
     };
 }

@@ -32,9 +32,11 @@ let
         moat-server
         ;
     };
+
+  layers = pkgs: (buildPlan.mkBuildPlan pkgs).layers;
 in
 {
-  inherit mkPackages rustVersion;
+  inherit mkPackages rustVersion layers;
 
   mkMoat =
     {
