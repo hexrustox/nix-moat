@@ -1,5 +1,6 @@
 //! Explicit rootless Podman checks for the layered end-to-end store, fresh
-//! host devshell entry, container reuse, and restart.
+//! host devshell entry, container reuse, restart, and cache restoration after
+//! manual teardown.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nix_moat::hex_encode;
 use serde_json::Value;
@@ -2021,6 +2022,121 @@ fn assert_cache_published(moat_dir: &Path) {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PreservedCacheFile {
+    path: PathBuf,
+    len: u64,
+    mode: u32,
+    device: u64,
+    inode: u64,
+    modified: SystemTime,
+    sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreservedCacheLink {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    modified: SystemTime,
+    target: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MoatDevshellCacheSnapshot {
+    files: Vec<PreservedCacheFile>,
+    profile: PreservedCacheLink,
+}
+
+fn snapshot_moat_devshell_cache(project: &Path, context: &str) -> MoatDevshellCacheSnapshot {
+    let moat_dir = project.join(".nix-moat");
+    let mut files = Vec::new();
+    for artifact in ["metadata", "env.sh", "closure-paths", "profile.export"] {
+        let path = moat_dir.join(artifact);
+        let metadata = fs::symlink_metadata(&path).unwrap_or_else(|error| {
+            panic!(
+                "{context}; expected moat devshell cache artifact '{}' to exist: {error}",
+                path.display()
+            )
+        });
+        assert!(
+            metadata.file_type().is_file(),
+            "{context}; expected moat devshell cache artifact '{}' to be a regular file; actual file type: {:?}",
+            path.display(),
+            metadata.file_type()
+        );
+        let contents = fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "{context}; failed to read moat devshell cache artifact '{}': {error}",
+                path.display()
+            )
+        });
+        let modified = metadata.modified().unwrap_or_else(|error| {
+            panic!(
+                "{context}; failed to read modification time of cache artifact '{}': {error}",
+                path.display()
+            )
+        });
+        files.push(PreservedCacheFile {
+            path,
+            len: metadata.len(),
+            mode: metadata.permissions().mode() & 0o777,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified,
+            sha256: hex_encode(&Sha256::digest(&contents)),
+        });
+    }
+
+    let profile_path = moat_dir.join("profile");
+    let profile_metadata = fs::symlink_metadata(&profile_path).unwrap_or_else(|error| {
+        panic!(
+            "{context}; expected moat devshell cache profile link '{}' to exist: {error}",
+            profile_path.display()
+        )
+    });
+    assert!(
+        profile_metadata.file_type().is_symlink(),
+        "{context}; expected moat devshell cache profile '{}' to be a symlink; actual file type: {:?}",
+        profile_path.display(),
+        profile_metadata.file_type()
+    );
+    let profile_modified = profile_metadata.modified().unwrap_or_else(|error| {
+        panic!(
+            "{context}; failed to read modification time of cache profile link '{}': {error}",
+            profile_path.display()
+        )
+    });
+    let profile_target = fs::read_link(&profile_path).unwrap_or_else(|error| {
+        panic!(
+            "{context}; failed to read moat devshell cache profile link '{}': {error}",
+            profile_path.display()
+        )
+    });
+    MoatDevshellCacheSnapshot {
+        files,
+        profile: PreservedCacheLink {
+            path: profile_path,
+            device: profile_metadata.dev(),
+            inode: profile_metadata.ino(),
+            modified: profile_modified,
+            target: profile_target,
+        },
+    }
+}
+
+fn assert_moat_devshell_cache_restored(
+    project: &Path,
+    preserved: &MoatDevshellCacheSnapshot,
+    context: &str,
+) {
+    let restored = snapshot_moat_devshell_cache(project, context);
+    assert_eq!(
+        restored, *preserved,
+        "{context}; expected the preserved moat devshell cache files and profile link to remain untouched rather than be regenerated"
+    );
+}
+
 fn log_line_count(text: &str, expected: &str) -> usize {
     text.lines().filter(|line| *line == expected).count()
 }
@@ -2296,17 +2412,109 @@ fn verify_stopped_container_restart(
     );
 }
 
+fn verify_manual_teardown_recreates_container(
+    workspace: &TestWorkspace,
+    fixture: &Fixture,
+    container: &str,
+    old_container_id: &str,
+    run_volume: &str,
+) -> MoatDevshellCacheSnapshot {
+    let moat_dir = workspace.project.join(".nix-moat");
+    assert_cache_published(&moat_dir);
+    let preserved_cache =
+        snapshot_moat_devshell_cache(&workspace.project, "before manual teardown");
+
+    workspace.podman_ok(
+        &["rm", "--force", container],
+        "manual teardown should remove the moat container",
+    );
+    assert!(
+        !workspace.container_exists(container),
+        "manual teardown must remove the moat container; expected missing: '{container}'; actual: container still exists"
+    );
+    let after_teardown = snapshot_moat_devshell_cache(&workspace.project, "after manual teardown");
+    assert_eq!(
+        after_teardown, preserved_cache,
+        "manual teardown must leave the moat devshell cache intact; expected preserved cache: {preserved_cache:?}; actual cache: {after_teardown:?}"
+    );
+
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        HOST_SHELL,
+        &["sh", "-c", "printf 'reentered-teardown\\n'"],
+    );
+    let output = run_ok(
+        &mut command,
+        "re-entering the fixture host devshell after manual teardown should succeed",
+    );
+    assert_has_line(
+        &output_text(&output.stdout),
+        "reentered-teardown",
+        "fixture host devshell command should run after recreating the moat container from manual teardown",
+    );
+    assert_nix_store_invocation_count(
+        workspace,
+        1,
+        "re-entering host devshell after manual teardown should realize the pinned moat image once",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "load",
+        1,
+        "re-entering host devshell after manual teardown should load the pinned moat image once",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "create",
+        1,
+        "re-entering host devshell after manual teardown should create a fresh moat container once",
+    );
+    assert_podman_subcommand_count(
+        workspace,
+        "start",
+        1,
+        "re-entering host devshell after manual teardown should start the fresh moat container once",
+    );
+    assert!(
+        workspace.container_exists(container),
+        "re-entering host devshell after manual teardown must create a new moat container '{container}'"
+    );
+    let new_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_ne!(
+        new_container_id, old_container_id,
+        "manual teardown and host devshell re-entry must create a moat container with a different container ID; old container id: {old_container_id}; new container id: {new_container_id}"
+    );
+    let actual_running = workspace.inspect_container(container, "{{.State.Running}}");
+    assert_eq!(
+        actual_running, "true",
+        "new moat container '{container}' must be running after manual teardown and host devshell re-entry; expected running: true; actual running: {actual_running}"
+    );
+    assert_container_spec(workspace, fixture, container, run_volume);
+
+    preserved_cache
+}
+
 fn verify_fixture_moat_package_and_server(
     workspace: &TestWorkspace,
     container: &str,
     capture_name: &str,
     expected_invocations: usize,
+    preserved_cache: Option<&MoatDevshellCacheSnapshot>,
 ) {
     let moat_dir = workspace.project.join(".nix-moat");
     let socket = moat_dir.join("server.sock");
     wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
     assert_server_created_files(&moat_dir, &socket);
     assert_cache_published(&moat_dir);
+    if let Some(preserved_cache) = preserved_cache {
+        assert_moat_devshell_cache_restored(
+            &workspace.project,
+            preserved_cache,
+            "manual teardown and host devshell re-entry must restore the preserved moat devshell cache rather than regenerate it",
+        );
+    }
 
     let invocation = run_moat_in_host_shell(
         workspace,
@@ -2351,7 +2559,7 @@ fn verify_fixture_moat_package_and_server(
 
 #[test]
 #[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
-fn end_to_end_host_devshell_reuses_and_restarts_moat_container() {
+fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     check_prerequisites("rootless Podman end-to-end check");
     // Hold the shared lock while bootstrapping base layers and copying the
     // binaries layer for this run so concurrent ignored runs serialize.
@@ -2381,7 +2589,13 @@ fn end_to_end_host_devshell_reuses_and_restarts_moat_container() {
     workspace.reset_tool_logs();
     verify_fresh_host_entry(&workspace, &fixture, &run_volume, &container);
     let container_id = workspace.inspect_container(&container, "{{.Id}}");
-    verify_fixture_moat_package_and_server(&workspace, &container, "fresh-fixture-moat-package", 1);
+    verify_fixture_moat_package_and_server(
+        &workspace,
+        &container,
+        "fresh-fixture-moat-package",
+        1,
+        None,
+    );
 
     verify_running_container_reuse(&workspace, &container, &container_id);
     verify_fixture_moat_package_and_server(
@@ -2389,6 +2603,7 @@ fn end_to_end_host_devshell_reuses_and_restarts_moat_container() {
         &container,
         "running-reuse-fixture-moat-package",
         2,
+        None,
     );
 
     verify_stopped_container_restart(&workspace, &container, &container_id);
@@ -2397,6 +2612,24 @@ fn end_to_end_host_devshell_reuses_and_restarts_moat_container() {
         &container,
         "restart-fixture-moat-package",
         3,
+        None,
+    );
+
+    let preserved_cache = verify_manual_teardown_recreates_container(
+        &workspace,
+        &fixture,
+        &container,
+        &container_id,
+        &run_volume,
+    );
+    // The fresh container has fresh logs, so this is its first forwarded
+    // command even though it is the fourth moat package invocation overall.
+    verify_fixture_moat_package_and_server(
+        &workspace,
+        &container,
+        "teardown-restore-fixture-moat-package",
+        1,
+        Some(&preserved_cache),
     );
 
     let base_binaries_after = assert_binaries_volume_contents(&workspace, &fixture);
