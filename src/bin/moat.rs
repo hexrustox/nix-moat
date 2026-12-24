@@ -48,24 +48,21 @@ fn forward(command: &[OsString]) -> Result<(), Failure> {
     protocol::write_request(&mut stream, command)
         .map_err(|error| Failure::cannot("send", "request").cause(error))?;
     wait_for_server_close(&mut stream)
-        .map_err(|error| Failure::cannot("wait for server to", "close").cause(error))?;
+        .map_err(|error| Failure::cannot("wait for", "server to close").cause(error))?;
     Ok(())
 }
 
 fn project_root() -> Result<PathBuf, Failure> {
-    let root = env::var_os("NIX_MOAT_PROJECT_ROOT").ok_or_else(|| {
+    let cause = match env::var_os("NIX_MOAT_PROJECT_ROOT") {
+        Some(root) if !root.is_empty() => return Ok(PathBuf::from(root)),
+        Some(_) => "value is empty",
+        None => "value is not set",
+    };
+    Err(
         Failure::invalid("environment variable NIX_MOAT_PROJECT_ROOT")
-            .cause(Detail::new("value is not set"))
-            .hint("enter the host devshell")
-    })?;
-    if root.is_empty() {
-        return Err(
-            Failure::invalid("environment variable NIX_MOAT_PROJECT_ROOT")
-                .cause(Detail::new("value is empty"))
-                .hint("enter the host devshell"),
-        );
-    }
-    Ok(PathBuf::from(root))
+            .cause(Detail::new(cause))
+            .hint("enter the host devshell"),
+    )
 }
 
 fn wait_for_server_close(stream: &mut UnixStream) -> io::Result<()> {

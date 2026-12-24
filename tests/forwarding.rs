@@ -230,6 +230,25 @@ fn assert_success(output: &Output, context: &str) {
     );
 }
 
+fn assert_exit_code(output: &Output, expected: i32, context: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(expected),
+        "{context}; expected: exit status {expected}; actual: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_empty_stdout(output: &Output, context: &str) {
+    assert!(
+        output.stdout.is_empty(),
+        "{context}; expected: empty stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 fn assert_contains(haystack: &[u8], needle: &str, context: &str) {
     let needle = needle.as_bytes();
     assert!(
@@ -297,6 +316,27 @@ fn raw_exchange(root: &Path, request: &[u8]) -> Vec<u8> {
         .read_to_end(&mut response)
         .unwrap_or_else(|error| panic!("failed to read raw response: {error}"));
     response
+}
+
+fn accept_with_deadline(listener: &UnixListener, context: &str) -> UnixStream {
+    listener
+        .set_nonblocking(true)
+        .expect("dummy listener should become nonblocking");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _address)) => return stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let timed_out = Instant::now() >= deadline;
+                assert!(
+                    !timed_out,
+                    "{context}; expected client connection within 10s; actual: timed out"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("{context}; dummy listener failed to accept client: {error}"),
+        }
+    }
 }
 
 fn wait_for_path(path: &Path, context: &str) {
@@ -380,20 +420,8 @@ fn client_without_command_reports_invalid_invocation_and_exits_two() {
 
     let output = client(&root).output().expect("moat client should run");
 
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "input: no command; expected: exit status 2; actual: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        output.stdout,
-        b"",
-        "input: no command; expected: empty stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_exit_code(&output, 2, "input: no command");
+    assert_empty_stdout(&output, "input: no command");
     assert_eq!(
         output.stderr,
         b"moat: invalid invocation\nmoat: hint: usage: moat COMMAND [ARGS...]\n",
@@ -413,20 +441,9 @@ fn client_without_project_root_reports_invalid_environment_variable_and_exits_on
         .output()
         .expect("moat client should run");
 
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "input: missing NIX_MOAT_PROJECT_ROOT; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        output.stdout,
-        b"",
-        "input: missing NIX_MOAT_PROJECT_ROOT; expected: empty stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let context = "input: missing NIX_MOAT_PROJECT_ROOT";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
         concat!(
@@ -434,7 +451,7 @@ fn client_without_project_root_reports_invalid_environment_variable_and_exits_on
             "moat: hint: enter the host devshell\n",
         )
         .as_bytes(),
-        "input: missing NIX_MOAT_PROJECT_ROOT; expected: structured diagnostic with host devshell hint; actual: {:?}",
+        "{context}; expected: structured diagnostic with host devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -450,20 +467,9 @@ fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits
         .output()
         .expect("moat client should run");
 
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "input: empty NIX_MOAT_PROJECT_ROOT; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        output.stdout,
-        b"",
-        "input: empty NIX_MOAT_PROJECT_ROOT; expected: empty stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let context = "input: empty NIX_MOAT_PROJECT_ROOT";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
         concat!(
@@ -471,7 +477,7 @@ fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits
             "moat: hint: enter the host devshell\n",
         )
         .as_bytes(),
-        "input: empty NIX_MOAT_PROJECT_ROOT; expected: structured diagnostic with host devshell hint; actual: {:?}",
+        "{context}; expected: structured diagnostic with host devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -486,20 +492,9 @@ fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
         .output()
         .expect("moat client should run");
 
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "input: nonexistent project root {missing_root:?}; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        output.stdout,
-        b"",
-        "input: nonexistent project root {missing_root:?}; expected: empty stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let context = format!("input: nonexistent project root {missing_root:?}");
+    assert_exit_code(&output, 1, &context);
+    assert_empty_stdout(&output, &context);
     let expected = format!(
         "moat: cannot change working directory to '{}': No such file or directory (os error 2)\n",
         missing_root.display()
@@ -507,7 +502,7 @@ fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
     assert_eq!(
         output.stderr,
         expected.as_bytes(),
-        "input: nonexistent project root {missing_root:?}; expected: {expected:?}; actual: {:?}",
+        "{context}; expected: {expected:?}; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -522,20 +517,9 @@ fn client_without_server_reports_socket_failure_with_moat_devshell_hint_and_exit
         .output()
         .expect("moat client should run");
 
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "input: no listening server; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        output.stdout,
-        b"",
-        "input: no listening server; expected: empty stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let context = "input: no listening server";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
         concat!(
@@ -543,7 +527,7 @@ fn client_without_server_reports_socket_failure_with_moat_devshell_hint_and_exit
             "moat: hint: start the moat devshell to launch the server\n",
         )
         .as_bytes(),
-        "input: no listening server; expected: structured socket diagnostic with moat devshell hint; actual: {:?}",
+        "{context}; expected: structured socket diagnostic with moat devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -1421,16 +1405,13 @@ fn project_roots_are_isolated_from_each_other() {
 }
 
 #[test]
-fn client_send_failure_exits_nonzero() {
+fn client_send_failure_reports_structured_error_and_exits_one() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
     let moat_dir = root.join(".nix-moat");
     fs::create_dir(&moat_dir).expect("test should create .nix-moat");
     let listener = UnixListener::bind(moat_dir.join("server.sock"))
         .expect("dummy listener should bind socket");
-    listener
-        .set_nonblocking(true)
-        .expect("dummy listener should become nonblocking");
 
     let mut command = client(&root);
     command.arg("send-failure-command");
@@ -1444,48 +1425,62 @@ fn client_send_failure_exits_nonzero() {
         .expect("moat client should spawn");
 
     // Workflow: accept client then immediately close peer, forcing the large send to fail.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let peer = loop {
-        match listener.accept() {
-            Ok((stream, _address)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                let timed_out = Instant::now() >= deadline;
-                assert!(
-                    !timed_out,
-                    "precondition: expected client connection to dummy listener within 10s; actual: timed out"
-                );
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("dummy listener failed to accept client: {error}"),
-        }
-    };
+    let context = "input: peer closed during request send";
+    let peer = accept_with_deadline(&listener, context);
     drop(peer);
     let output = child
         .wait_with_output()
         .expect("moat client should finish after send failure");
 
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "input: peer closed during request send; expected: exit status 1; actual: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        output.stdout,
-        b"",
-        "input: peer closed during request send; expected: empty stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
     assert_contains(
         &output.stderr,
         "moat: cannot send request: ",
-        "input: peer closed during request send; expected: structured send diagnostic; actual: {:?}",
+        "input: peer closed during request send; expected: structured send diagnostic",
     );
     assert_not_contains(
         &output.stderr,
         "moat: hint:",
-        "input: peer closed during request send; expected: no hint; actual: {:?}",
+        "input: peer closed during request send; expected: no hint",
+    );
+}
+
+#[test]
+fn client_wait_failure_reports_structured_error_and_exits_one() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let moat_dir = root.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect("test should create .nix-moat");
+    let listener = UnixListener::bind(moat_dir.join("server.sock"))
+        .expect("dummy listener should bind socket");
+    let request = encode_request(["wait-failure-command"]);
+
+    let child = client(&root)
+        .arg("wait-failure-command")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+
+    // Workflow: read all but one request byte, then close with data still unread so the
+    // client's wait-for-close read is reset instead of seeing a clean EOF.
+    let context = "input: peer closed with an unread request byte";
+    let mut peer = accept_with_deadline(&listener, context);
+    let mut received = vec![0_u8; request.len() - 1];
+    peer.read_exact(&mut received)
+        .expect("dummy listener should receive the request prefix");
+    drop(peer);
+    let output = child
+        .wait_with_output()
+        .expect("moat client should finish after wait failure");
+
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_eq!(
+        output.stderr,
+        b"moat: cannot wait for server to close: Connection reset by peer (os error 104)\n",
+        "input: peer closed with unread request data; expected: structured wait diagnostic; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
