@@ -88,6 +88,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&digest)
 }
 
+mod config_json;
+
 pub mod ctl_config;
 pub mod devshell_cache;
 pub mod devshell_name;

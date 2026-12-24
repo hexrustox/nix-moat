@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 
+use crate::config_json;
 use crate::devshell_name::validate_devshell_name;
 use crate::failure::{Detail, Failure};
 
@@ -114,15 +115,8 @@ impl CtlConfig {
     /// UTF-8, is malformed JSON, has unknown, missing, duplicate, or wrongly
     /// typed fields, has trailing data, or violates a string constraint.
     pub fn parse(value: &[u8]) -> Result<Self, Failure> {
-        let text = std::str::from_utf8(value)
-            .map_err(|_| invalid_environment_variable(Detail::new("value is not valid UTF-8")))?;
-        serde_json::from_str(text)
-            .map_err(|error| invalid_environment_variable(Detail::new(error.to_string())))
+        config_json::parse(CTL_CONFIG_ENV, value)
     }
-}
-
-fn invalid_environment_variable(cause: Detail) -> Failure {
-    Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}")).cause(cause)
 }
 
 fn ensure_non_empty(field: &str, value: &str) -> Result<(), Detail> {
@@ -173,7 +167,7 @@ impl TryFrom<RawCtlConfig> for CtlConfig {
 mod tests {
     use std::error::Error;
 
-    use super::{CTL_CONFIG_ENV, CtlConfig};
+    use super::CtlConfig;
 
     const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}"#;
 
@@ -200,40 +194,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_reports_non_utf8_value_as_environment_variable_cause() {
-        let error = CtlConfig::parse(b"{\"imageRef\":\"\xff\"}")
-            .expect_err("non-UTF-8 configuration must be rejected");
-
-        assert_eq!(
-            error.to_string(),
-            format!("invalid environment variable {CTL_CONFIG_ENV}: value is not valid UTF-8"),
-            "non-UTF-8 value must render one environment summary and one parse cause"
-        );
-    }
-
-    #[test]
-    fn parse_rejects_strict_moat_devshell_name_field_contracts() {
+    fn parse_rejects_invalid_moat_devshell_name_values() {
         let invalid_cases = [
-            (
-                "missing field",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"podmanCreateOptions":[]}"#.to_owned(),
-                "moatDevShellName",
-            ),
-            (
-                "duplicate field",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","podmanCreateOptions":[]}"#.to_owned(),
-                "moatDevShellName",
-            ),
-            (
-                "unknown field",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"extra":true}"#.to_owned(),
-                "extra",
-            ),
-            (
-                "wrong type",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":1,"podmanCreateOptions":[]}"#.to_owned(),
-                "expected a string",
-            ),
             (
                 "empty name",
                 r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","podmanCreateOptions":[]}"#.to_owned(),
@@ -303,20 +265,6 @@ mod tests {
                 "parsed configuration must preserve the moat devshell name {name:?}"
             );
         }
-    }
-
-    #[test]
-    fn parse_rejects_non_utf8_moat_devshell_name_value() {
-        let error = CtlConfig::parse(
-            b"{\"imageRef\":\"image\",\"imagePath\":\"/nix/store/image\",\"imageDrv\":\"/nix/store/image.drv\",\"watchFiles\":[],\"moatDevShellName\":\"\xff\",\"podmanCreateOptions\":[]}",
-        )
-        .expect_err("non-UTF-8 moatDevShellName must be rejected");
-
-        assert_eq!(
-            error.to_string(),
-            format!("invalid environment variable {CTL_CONFIG_ENV}: value is not valid UTF-8"),
-            "non-UTF-8 value must render one environment summary and one parse cause"
-        );
     }
 
     #[test]
