@@ -21,6 +21,7 @@ const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
 const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
 const WATCH_FILES: &[&str] = &["flake.nix"];
+const FLAKE_NIX_CONTENT: &str = "{}\n";
 const MOAT_DEV_SHELL_FINGERPRINT: &str =
     "6b99ad9d68ad54c65fc70ac6e2c85fd29160be79dd6842c3735a7b8632d8fcf4";
 
@@ -62,7 +63,7 @@ impl Workspace {
                         .expect("test workspace should be chmod-able");
                     let project = root.join(project_name);
                     fs::create_dir(&project).expect("project directory should be creatable");
-                    fs::write(project.join("flake.nix"), "{}\n")
+                    fs::write(project.join("flake.nix"), FLAKE_NIX_CONTENT)
                         .expect("flake.nix should be writable");
                     let fake_bin = root.join("fake-bin");
                     fs::create_dir(&fake_bin).expect("fake bin directory should be creatable");
@@ -165,10 +166,6 @@ impl Workspace {
         self.base_command()
     }
 
-    fn launcher_with_fingerprint(&self, fingerprint: &str) -> Command {
-        self.launcher_with_watch_files(fingerprint, WATCH_FILES)
-    }
-
     fn launcher_with_watch_files(&self, fingerprint: &str, watch_files: &[&str]) -> Command {
         self.launcher_with_optional_fingerprint(Some(fingerprint), watch_files)
     }
@@ -184,7 +181,7 @@ impl Workspace {
     fn launcher_with_moat_devshell_name(&self, moat_dev_shell_name: &str) -> Command {
         let fingerprint = expected_moat_dev_shell_fingerprint(
             moat_dev_shell_name,
-            &[("flake.nix", Some("{}\n"))],
+            &[("flake.nix", Some(FLAKE_NIX_CONTENT))],
         );
         self.launcher_with_optional_fingerprint_and_name(
             moat_dev_shell_name,
@@ -201,29 +198,13 @@ impl Workspace {
         profile_target: &Path,
         closure_path: &Path,
     ) -> Command {
-        let mut command = self.launcher_with_optional_fingerprint_and_name(
+        self.launcher_with_optional_fingerprint_and_name_and_store_paths(
             moat_dev_shell_name,
             Some(fingerprint),
             watch_files,
-        );
-        command
-            .env("FAKE_PROFILE_TARGET", profile_target)
-            .env("FAKE_CLOSURE_PATH", closure_path);
-        command
-    }
-
-    fn launcher_with_custom_name_and_no_fingerprint(
-        &self,
-        moat_dev_shell_name: &str,
-        profile_target: &Path,
-        closure_path: &Path,
-    ) -> Command {
-        let mut command =
-            self.launcher_with_optional_fingerprint_and_name(moat_dev_shell_name, None, &[]);
-        command
-            .env("FAKE_PROFILE_TARGET", profile_target)
-            .env("FAKE_CLOSURE_PATH", closure_path);
-        command
+            profile_target,
+            closure_path,
+        )
     }
 
     fn launcher_with_optional_fingerprint_and_name(
@@ -246,11 +227,13 @@ impl Workspace {
         profile_target: &Path,
         closure_path: &Path,
     ) -> Command {
-        let mut command = self.launcher_with_fingerprint(fingerprint);
-        command
-            .env("FAKE_PROFILE_TARGET", profile_target)
-            .env("FAKE_CLOSURE_PATH", closure_path);
-        command
+        self.launcher_with_optional_fingerprint_and_name_and_store_paths(
+            "moat",
+            Some(fingerprint),
+            WATCH_FILES,
+            profile_target,
+            closure_path,
+        )
     }
 
     fn launcher_with_watch_files_and_store_paths(
@@ -275,7 +258,28 @@ impl Workspace {
         profile_target: &Path,
         closure_path: &Path,
     ) -> Command {
-        let mut command = self.launcher_with_optional_fingerprint(fingerprint, watch_files);
+        self.launcher_with_optional_fingerprint_and_name_and_store_paths(
+            "moat",
+            fingerprint,
+            watch_files,
+            profile_target,
+            closure_path,
+        )
+    }
+
+    fn launcher_with_optional_fingerprint_and_name_and_store_paths(
+        &self,
+        moat_dev_shell_name: &str,
+        fingerprint: Option<&str>,
+        watch_files: &[&str],
+        profile_target: &Path,
+        closure_path: &Path,
+    ) -> Command {
+        let mut command = self.launcher_with_optional_fingerprint_and_name(
+            moat_dev_shell_name,
+            fingerprint,
+            watch_files,
+        );
         command
             .env("FAKE_PROFILE_TARGET", profile_target)
             .env("FAKE_CLOSURE_PATH", closure_path);
@@ -2083,18 +2087,26 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
 }
 
 #[test]
-fn empty_watch_files_with_custom_name_always_regenerate_without_fingerprint() {
+fn empty_watch_files_with_configured_name_always_regenerate_without_fingerprint() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
 
     for attempt in ["first", "second"] {
         let output = workspace
-            .launcher_with_custom_name_and_no_fingerprint("my-moat", &profile_target, &closure_path)
+            .launcher_with_optional_fingerprint_and_name_and_store_paths(
+                "my-moat",
+                None,
+                &[],
+                &profile_target,
+                &closure_path,
+            )
             .output()
             .expect("moat-launcher should run");
         assert_success(
             &output,
-            &format!("{attempt} empty-watchFiles start with a custom name must regenerate"),
+            &format!(
+                "{attempt} empty-watchFiles start with a configured moat devshell name must regenerate"
+            ),
         );
         let print_calls = workspace.print_dev_env_calls();
         assert_eq!(
@@ -2365,7 +2377,10 @@ fn unchanged_moat_devshell_name_and_watch_files_reuse_cache_entry() {
         )
         .output()
         .expect("moat-launcher should run");
-    assert_success(&first, "first custom-name start should generate the cache");
+    assert_success(
+        &first,
+        "first configured moat devshell name start should generate the cache",
+    );
     workspace.clear_logs();
 
     let second = workspace
@@ -3377,18 +3392,18 @@ fn snapshot_fingerprint_verification_includes_moat_devshell_name_and_preserves_c
 
     fs::write(workspace.project.join("flake.lock"), "version-2")
         .expect("updated watch file should be writable");
-    let other_name_fingerprint =
+    let mismatched_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
-    let configured_name_fingerprint =
+    let snapshot_fingerprint =
         expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("version-2"))]);
     assert_ne!(
-        other_name_fingerprint, configured_name_fingerprint,
+        mismatched_fingerprint, snapshot_fingerprint,
         "snapshot verification must distinguish fingerprints computed with different names"
     );
     let second = workspace
         .launcher_with_name_watch_files_and_store_paths(
             "my-moat",
-            &other_name_fingerprint,
+            &mismatched_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,

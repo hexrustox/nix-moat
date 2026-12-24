@@ -105,5 +105,5 @@ A fixed-length value derived from the configured **Podman creation options** in 
 _Avoid_: Option hash, config hash
 
 **Manual teardown**:
-The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It removes only the **moat container** and preserves the **moat devshell cache** under `.nix-moat/`, so it no longer refreshes the **moat devshell** environment. It remains the escape hatch for changes not captured by **watch files** or **Podman creation options**, such as changes to the **moat image** or nix-moat itself; deleting the cache under `.nix-moat/` is the escape hatch for **moat devshell** changes not covered by **watch files**.
+The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It removes only the **moat container** and preserves the **moat devshell cache** under `.nix-moat/`, so it no longer refreshes the **moat devshell** environment. It remains the escape hatch for changes not captured by the **moat devshell name**, **watch files**, or **Podman creation options**, such as changes to the **moat image** or nix-moat itself; deleting the cache under `.nix-moat/` is the escape hatch for **moat devshell** changes not covered by the **moat devshell name** or **watch files**.
 _Avoid_: Reset, rebuild, cleanup

@@ -967,12 +967,12 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
     );
     assert_ne!(
         original_fingerprint, renamed_fingerprint,
-        "the default-name and custom-name fingerprints must differ"
+        "the default-name and renamed-name fingerprints must differ"
     );
 }
 
 #[test]
-fn unchanged_custom_moat_devshell_name_and_watch_files_reuse_running_container() {
+fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -985,12 +985,12 @@ fn unchanged_custom_moat_devshell_name_and_watch_files_reuse_running_container()
         .expect("moat-ctl should run");
     assert_success(
         &first,
-        "initial custom-name container creation should succeed",
+        "initial container creation with a configured moat devshell name should succeed",
     );
     assert_eq!(
         workspace.container_label(&container),
         Some(fingerprint),
-        "initial container must record the custom-name fingerprint"
+        "initial container must record the configured moat devshell name fingerprint"
     );
     workspace.clear_logs();
 
@@ -1005,7 +1005,7 @@ fn unchanged_custom_moat_devshell_name_and_watch_files_reuse_running_container()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
-        "matching custom-name container reuse must not realize the image; actual: {:?}",
+        "matching configured-name container reuse must not realize the image; actual: {:?}",
         workspace.nix_store_calls()
     );
     assert_eq!(
@@ -1031,7 +1031,7 @@ fn unchanged_custom_moat_devshell_name_and_watch_files_reuse_running_container()
 }
 
 #[test]
-fn empty_watch_files_with_custom_name_omit_fingerprint_and_always_recreate() {
+fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -1044,12 +1044,12 @@ fn empty_watch_files_with_custom_name_omit_fingerprint_and_always_recreate() {
 
     assert_success(
         &output,
-        "empty watch files with a custom moat devshell name must always recreate the container",
+        "empty watch files with a configured moat devshell name must always recreate the container",
     );
     assert_eq!(
         workspace.nix_store_calls(),
         vec![string_args(&["--realise", IMAGE_DRV])],
-        "unconditional recreation with a custom name must realize the pinned image once"
+        "unconditional recreation with a configured moat devshell name must realize the pinned image once"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -1070,7 +1070,7 @@ fn empty_watch_files_with_custom_name_omit_fingerprint_and_always_recreate() {
             ),
             string_args(&["start", &container]),
         ],
-        "empty watch files with a custom name must stop, remove, recreate without a fingerprint label, and start"
+        "empty watch files with a configured moat devshell name must stop, remove, recreate without a fingerprint label, and start"
     );
     assert_eq!(
         workspace.container_label(&container),
