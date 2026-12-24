@@ -416,7 +416,7 @@ fn verify_snapshot_fingerprint(
         .ok_or_else(|| {
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
                 Detail::new(format!(
-                    "moat devshell fingerprint mismatch: expected {}, found none; moat-server was not started",
+                    "moat devshell fingerprint mismatch: expected {}, found none; 'moat-server' was not started",
                     quote(expected_fingerprint)
                 )),
             )
@@ -425,7 +425,7 @@ fn verify_snapshot_fingerprint(
         return Err(
             Failure::invalid(format!("evaluation snapshot {}", quote(snapshot.display()))).cause(
                 Detail::new(format!(
-                    "moat devshell fingerprint mismatch: expected {}, found {}; moat-server was not started",
+                    "moat devshell fingerprint mismatch: expected {}, found {}; 'moat-server' was not started",
                     quote(expected_fingerprint),
                     quote(&fingerprint)
                 )),

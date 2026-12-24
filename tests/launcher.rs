@@ -2990,7 +2990,7 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("moat devshell fingerprint mismatch")
-            && stderr.contains("moat-server was not started"),
+            && stderr.contains("'moat-server' was not started"),
         "mismatch diagnostic must identify the fingerprint mismatch and lack of a started server; actual: {stderr:?}"
     );
     assert_eq!(
@@ -3081,7 +3081,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(
         stderr.contains("moat devshell fingerprint mismatch")
-            && stderr.contains("moat-server was not started"),
+            && stderr.contains("'moat-server' was not started"),
         "mismatch diagnostic must identify the fingerprint mismatch and lack of a started server; actual: {stderr:?}"
     );
     assert!(
@@ -3384,7 +3384,7 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_conten
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("moat devshell fingerprint mismatch")
-            && stderr.contains("moat-server was not started"),
+            && stderr.contains("'moat-server' was not started"),
         "mismatch diagnostic must identify the snapshot fingerprint mismatch; actual: {stderr:?}"
     );
     assert_eq!(
@@ -3430,7 +3430,7 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("moat devshell fingerprint mismatch")
-            && stderr.contains("moat-server was not started"),
+            && stderr.contains("'moat-server' was not started"),
         "mismatch diagnostic must identify the snapshot fingerprint mismatch; actual: {stderr:?}"
     );
     assert_eq!(
