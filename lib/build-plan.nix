@@ -17,20 +17,28 @@ let
 
   normalizeStorePath = p: builtins.unsafeDiscardStringContext (toString p);
 
+  rootOutPaths = roots: map (r: normalizeStorePath r.outPath) roots;
+
   sortStorePaths = paths: builtins.sort builtins.lessThan (map normalizeStorePath paths);
 
+  isPlainNonEmptyString = s: builtins.isString s && s != "" && !(builtins.hasContext s);
+
   mkLayerKey =
-    layerName: chainedKey: roots: layerPinnedSources:
+    {
+      name,
+      roots,
+      pinnedSources,
+      chainedKey,
+    }:
     let
       lines = [
-        "${layerKeyFormat}:${layerName}"
+        "${layerKeyFormat}:${name}"
       ]
       ++ (if chainedKey == null then [ ] else [ "chained:${chainedKey}" ])
-      ++ map (p: "root:${p}") (sortStorePaths (map (r: r.outPath) roots))
-      ++ map (p: "pinned:${p}") (sortStorePaths layerPinnedSources);
+      ++ map (p: "root:${p}") (builtins.sort builtins.lessThan (rootOutPaths roots))
+      ++ map (p: "pinned:${p}") (sortStorePaths pinnedSources);
     in
-    "${layerKeyFormat}:${layerName}:"
-    + builtins.hashString "sha256" (builtins.concatStringsSep "\n" lines);
+    "${layerKeyFormat}:${name}:" + builtins.hashString "sha256" (builtins.concatStringsSep "\n" lines);
 
   withPathContext =
     s:
@@ -43,7 +51,7 @@ let
   mkBuildPlan =
     pkgs:
     let
-      source = pkgs.lib.fileset.toSource {
+      projectSource = pkgs.lib.fileset.toSource {
         root = src;
         fileset = pkgs.lib.fileset.unions [
           (src + "/Cargo.lock")
@@ -71,7 +79,7 @@ let
           inherit version;
           # Exclude the host devshell's clang/mold linker configuration from the
           # Nix build, which uses the standard Nix toolchain instead.
-          src = source;
+          src = projectSource;
           inherit cargoDeps;
           cargoBuildFlags = [
             "--bin"
@@ -166,21 +174,40 @@ let
       ];
 
       makeLayerTarget =
-        layerName: roots: layerPinnedSources:
-        pkgs.runCommand "nix-moat-layer-${layerName}" {
-          paths = roots ++ map withPathContext layerPinnedSources;
+        {
+          name,
+          roots,
+          pinnedSources,
+          ...
+        }:
+        pkgs.runCommand "nix-moat-layer-${name}" {
+          paths = roots ++ map withPathContext pinnedSources;
         } "mkdir -p $out";
 
-      makeLayer = layerName: roots: layerPinnedSources: chainedKey: {
-        key = mkLayerKey layerName chainedKey roots layerPinnedSources;
-        inherit roots;
-        pinnedSources = layerPinnedSources;
-        target = makeLayerTarget layerName roots layerPinnedSources;
+      makeLayer = spec: {
+        key = mkLayerKey spec;
+        inherit (spec) roots pinnedSources;
+        target = makeLayerTarget spec;
       };
 
-      depsLayer = makeLayer "deps" depsRoots pinnedSources null;
-      cratesLayer = makeLayer "crates" crateRoots [ ] depsLayer.key;
-      binariesLayer = makeLayer "binaries" binaryRoots [ ] cratesLayer.key;
+      depsLayer = makeLayer {
+        name = "deps";
+        roots = depsRoots;
+        inherit pinnedSources;
+        chainedKey = null;
+      };
+      cratesLayer = makeLayer {
+        name = "crates";
+        roots = crateRoots;
+        pinnedSources = [ ];
+        chainedKey = depsLayer.key;
+      };
+      binariesLayer = makeLayer {
+        name = "binaries";
+        roots = binaryRoots;
+        pinnedSources = [ ];
+        chainedKey = cratesLayer.key;
+      };
 
       layers = {
         deps = depsLayer;
@@ -194,15 +221,13 @@ let
       ) allRoots;
       pinnedSourcesValid =
         pinnedSources != [ ]
-        && builtins.all (
-          s: builtins.isString s && s != "" && !(builtins.hasContext s) && pkgs.lib.isStorePath s
-        ) pinnedSources;
+        && builtins.all (s: isPlainNonEmptyString s && pkgs.lib.isStorePath s) pinnedSources;
       excludedDepsPaths = [
-        (normalizeStorePath source.outPath)
+        (normalizeStorePath projectSource.outPath)
         (normalizeStorePath cargoDeps.outPath)
       ]
-      ++ map (r: normalizeStorePath r.outPath) binaryRoots;
-      depsRootOutPaths = map (r: normalizeStorePath r.outPath) depsRoots;
+      ++ rootOutPaths binaryRoots;
+      depsRootOutPaths = rootOutPaths depsRoots;
       depsRootsExcludeProjectPaths = builtins.all (
         p: !(builtins.elem p depsRootOutPaths)
       ) excludedDepsPaths;
@@ -211,9 +236,7 @@ let
         cratesLayer
         binariesLayer
       ];
-      layerKeysValid = builtins.all (
-        k: builtins.isString k && k != "" && !(builtins.hasContext k)
-      ) layerKeys;
+      layerKeysValid = builtins.all isPlainNonEmptyString layerKeys;
       layerKeysDistinct =
         depsLayer.key != cratesLayer.key
         && depsLayer.key != binariesLayer.key
@@ -241,38 +264,13 @@ let
     assert assertInvariant layerKeysValid "layer keys must be plain non-empty strings";
     assert assertInvariant layerKeysDistinct "layer keys must be pairwise distinct";
     {
-      inherit
-        version
-        rustVersion
-        imageName
-        nixConfig
-        source
-        rustPkgs
-        rust
-        rustPlatform
-        cargoDeps
-        moat
-        moat-launcher
-        moat-server
-        moat-ctl
-        image
-        imageSupportPackages
-        sharedBuildInputs
-        pinnedSources
-        depsRoots
-        crateRoots
-        binaryRoots
-        layers
-        packages
-        ;
+      inherit layers packages;
     };
 in
 {
   inherit
     mkBuildPlan
-    version
     rustVersion
     imageName
-    nixConfig
     ;
 }
