@@ -101,4 +101,4 @@ pub mod watch_files;
 #[cfg(test)]
 mod test_support;
 
-pub use failure::{CommandFailure, Detail, ExitKind, Failure, Hint, Summary, quote};
+pub use failure::{CommandFailure, Detail, ExitKind, Failure, Hint, Summary, quote, spawn_failure};
