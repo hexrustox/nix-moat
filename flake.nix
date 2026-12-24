@@ -9,6 +9,7 @@
       nixMoat = import ./lib {
         src = ./.;
         rustOverlay = rust-overlay.overlays.default;
+        rustOverlaySrc = rust-overlay.outPath;
       };
     in
     {

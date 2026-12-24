@@ -14,6 +14,7 @@
       nixMoat = import ../lib {
         src = ../.;
         rustOverlay = inputs.rust-overlay.overlays.default;
+        rustOverlaySrc = inputs.rust-overlay.outPath;
       };
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
