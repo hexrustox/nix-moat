@@ -662,6 +662,68 @@ pub(crate) fn assert_layer_volume_contents(
     assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
 }
 
+pub(crate) fn warm_base_volume_baselines(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Option<(VolumeBaseline, VolumeBaseline)> {
+    let _phase = Phase::new("warm_base_preflight");
+    let mut volumes = Vec::with_capacity(LAYERS.len());
+    for (index, spec) in LAYERS.iter().enumerate() {
+        let Some(volume) = inspect_volume(workspace, spec.volume) else {
+            report_warm_preflight_fallback(&format!(
+                "{context}; {} base volume '{}' is missing",
+                spec.name, spec.volume
+            ));
+            return None;
+        };
+        if spec.kind == LayerKind::Binaries {
+            let expected_key = fixture.required_layer_key(index);
+            if volume.label.as_deref() != Some(expected_key) {
+                report_warm_preflight_fallback(&format!(
+                    "{context}; {} base volume '{}' does not carry the expected layer key label '{LAYER_KEY_LABEL}'; expected label: {expected_key:?}; actual label: {:?}",
+                    spec.name, spec.volume, volume.label
+                ));
+                return None;
+            }
+        }
+        let required = required_layer_store_paths(fixture, index);
+        let missing = missing_store_paths(&volume, &required);
+        if !missing.is_empty() {
+            report_warm_preflight_fallback(&format!(
+                "{context}; {} base volume '{}' is missing required store paths; expected all required paths present; actual missing paths: {missing:?}",
+                spec.name, spec.volume
+            ));
+            return None;
+        }
+        let validity_db = volume.mountpoint.join("var/nix/db/db.sqlite");
+        if !validity_db.is_file() {
+            report_warm_preflight_fallback(&format!(
+                "{context}; {} base volume '{}' is missing its Nix validity database at '{}'",
+                spec.name,
+                spec.volume,
+                validity_db.display()
+            ));
+            return None;
+        }
+        volumes.push(volume);
+    }
+    let mut volumes = volumes.into_iter();
+    let dependency = VolumeBaseline::capture(volumes.next().unwrap_or_else(|| {
+        panic!("{context}; warm preflight should have inspected the dependency base volume")
+    }));
+    let binaries = VolumeBaseline::capture(volumes.next().unwrap_or_else(|| {
+        panic!("{context}; warm preflight should have inspected the binaries base volume")
+    }));
+    Some((dependency, binaries))
+}
+
+fn report_warm_preflight_fallback(reason: &str) {
+    eprintln!(
+        "nix-moat e2e warm preflight unavailable; falling back to full bootstrap validation: {reason}"
+    );
+}
+
 pub(crate) fn bootstrap_layers_with_validation(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
