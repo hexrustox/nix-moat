@@ -16,13 +16,101 @@ use sha2::{Digest, Sha256};
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
     LAYER_KEY_LABEL, Phase, TestWorkspace, VolumeInfo, assert_reuse_without_layer_work,
-    assert_success, inspect_volume, output_text, path_text, run_ok, run_quiet_podman, sha256_hex,
-    unique_name,
+    assert_success, find_executable_on_path, inspect_volume, output_text, path_text, run_ok,
+    run_quiet_podman, sha256_hex, shell_quote, unique_name,
 };
 
 pub(crate) const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
 
 const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
+
+const HOST_STORE_ROOT: &str = "/nix";
+const HOST_STORE_CONTAINER_MOUNT: &str = "/host-nix/nix";
+const HOST_STORE_READ_ONLY_STORE_URL: &str = "local?root=/host-nix&read-only=true";
+const HOST_STORE_NIX_CONFIG: &str = "extra-experimental-features = read-only-local-store\nextra-substituters = local?root=/host-nix&read-only=true&trusted=true";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostStoreSubstitution {
+    Unprobed,
+    Unavailable,
+    Available,
+}
+
+thread_local! {
+    static HOST_STORE_SUBSTITUTION: RefCell<HostStoreSubstitution> =
+        const { RefCell::new(HostStoreSubstitution::Unprobed) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HostStoreEntryState {
+    file_type: &'static str,
+    len: u64,
+    mode: u32,
+    inode: u64,
+    modified: Option<SystemTime>,
+    changed_seconds: i64,
+    changed_nanos: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HostStoreStateSnapshot {
+    entries: BTreeMap<PathBuf, Option<HostStoreEntryState>>,
+}
+
+impl HostStoreStateSnapshot {
+    fn capture() -> Self {
+        let fixed_paths = [
+            "/nix",
+            "/nix/store",
+            "/nix/store/.links",
+            "/nix/var/nix",
+            "/nix/var/nix/db",
+            "/nix/var/nix/db/db.sqlite",
+            "/nix/var/nix/db/schema",
+            "/nix/var/nix/db/db.sqlite-wal",
+            "/nix/var/nix/db/db.sqlite-shm",
+            "/nix/var/nix/profiles",
+            "/nix/var/nix/profiles/per-user",
+            "/nix/var/nix/temproots",
+            "/nix/var/nix/gcroots",
+            "/nix/var/nix/gcroots/per-user",
+        ];
+        let mut entries = BTreeMap::new();
+        for path in fixed_paths {
+            capture_host_entry(&mut entries, Path::new(path));
+        }
+        if let Ok(entries_in_db) = fs::read_dir("/nix/var/nix/db") {
+            for entry in entries_in_db.flatten() {
+                capture_host_entry(&mut entries, &entry.path());
+            }
+        }
+        Self { entries }
+    }
+}
+
+fn capture_host_entry(entries: &mut BTreeMap<PathBuf, Option<HostStoreEntryState>>, path: &Path) {
+    let state = fs::symlink_metadata(path).ok().map(|metadata| {
+        let file_type = if metadata.file_type().is_dir() {
+            "directory"
+        } else if metadata.file_type().is_file() {
+            "file"
+        } else if metadata.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "other"
+        };
+        HostStoreEntryState {
+            file_type,
+            len: metadata.len(),
+            mode: metadata.permissions().mode() & 0o7777,
+            inode: metadata.ino(),
+            modified: metadata.modified().ok(),
+            changed_seconds: metadata.ctime(),
+            changed_nanos: metadata.ctime_nsec(),
+        }
+    });
+    entries.insert(path.to_path_buf(), state);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayerKind {
@@ -1013,6 +1101,206 @@ fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> Str
     }
 }
 
+fn host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
+    HOST_STORE_SUBSTITUTION.with(|cache| {
+        let mut state = cache.borrow_mut();
+        if *state == HostStoreSubstitution::Unprobed {
+            *state = if probe_host_store_substitution(workspace, image_ref) {
+                HostStoreSubstitution::Available
+            } else {
+                HostStoreSubstitution::Unavailable
+            };
+        }
+        *state == HostStoreSubstitution::Available
+    })
+}
+
+fn probe_host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
+    let _phase = Phase::new("probe_host_store_substitution");
+    let probe_path = match validate_host_store_layout() {
+        Ok(probe_path) => probe_path,
+        Err(reason) => {
+            report_host_store_fallback(&reason);
+            return false;
+        }
+    };
+    if let Err(reason) = probe_image_read_only_host_store(workspace, image_ref, &probe_path) {
+        report_host_store_fallback(&reason);
+        return false;
+    }
+    true
+}
+
+fn report_host_store_fallback(reason: &str) {
+    eprintln!(
+        "nix-moat e2e host-store substitution unavailable; falling back to configured substituters: {reason}"
+    );
+}
+
+fn validate_host_store_directory(root: &Path, relative: &str) -> Result<(), String> {
+    let path = root.join(relative);
+    let metadata = fs::metadata(&path).map_err(|error| {
+        format!(
+            "host Nix store layout is missing directory '{}': {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "host Nix store layout path '{}' is not a directory",
+            path.display()
+        ));
+    }
+    fs::read_dir(&path).map_err(|error| {
+        format!(
+            "host Nix store layout directory '{}' is not readable: {error}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_host_store_layout() -> Result<String, String> {
+    let root = Path::new(HOST_STORE_ROOT);
+    validate_host_store_directory(root, "store/.links")?;
+    for relative in ["var/nix/db/db.sqlite", "var/nix/db/schema"] {
+        let path = root.join(relative);
+        let metadata = fs::metadata(&path).map_err(|error| {
+            format!(
+                "host Nix store layout is missing file '{}': {error}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "host Nix store layout path '{}' is not a file",
+                path.display()
+            ));
+        }
+        fs::File::open(&path).map_err(|error| {
+            format!(
+                "host Nix store layout file '{}' is not readable: {error}",
+                path.display()
+            )
+        })?;
+    }
+    for relative in [
+        "var/nix/profiles/per-user",
+        "var/nix/temproots",
+        "var/nix/gcroots/per-user",
+    ] {
+        validate_host_store_directory(root, relative)?;
+    }
+    find_host_store_probe_path()
+}
+
+fn find_host_store_probe_path() -> Result<String, String> {
+    let nix = find_executable_on_path("nix").ok_or_else(|| {
+        "cannot find 'nix' on PATH to select a valid host store path for the capability probe"
+            .to_owned()
+    })?;
+    let canonical = fs::canonicalize(&nix).map_err(|error| {
+        format!(
+            "cannot resolve host 'nix' executable '{}' to select a valid host store path for the capability probe: {error}",
+            nix.display()
+        )
+    })?;
+    let store_root = Path::new("/nix/store");
+    let entry = canonical
+        .ancestors()
+        .find(|path| path.parent() == Some(store_root))
+        .ok_or_else(|| {
+            format!(
+                "host 'nix' executable '{}' is not inside '/nix/store'; cannot select a valid host store path for the capability probe",
+                canonical.display()
+            )
+        })?;
+    entry.to_str().map(str::to_owned).ok_or_else(|| {
+        format!(
+            "host Nix store probe path '{}' is not valid UTF-8",
+            entry.display()
+        )
+    })
+}
+
+fn probe_image_read_only_host_store(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    probe_path: &str,
+) -> Result<(), String> {
+    let container = unique_name("nix-moat-e2e-host-store-probe");
+    workspace.track_temp_container(&container);
+    let host_mount = format!("{HOST_STORE_ROOT}:{HOST_STORE_CONTAINER_MOUNT}:ro");
+    let nix_config = format!("NIX_CONFIG={HOST_STORE_NIX_CONFIG}");
+    let script = format!(
+        "set -eu\nnix path-info --store {} {} >/dev/null\n",
+        shell_quote(HOST_STORE_READ_ONLY_STORE_URL),
+        shell_quote(probe_path),
+    );
+    let output = workspace
+        .podman_command(&[
+            "run",
+            "--name",
+            &container,
+            "--volume",
+            &host_mount,
+            "--env",
+            &nix_config,
+            image_ref,
+            "sh",
+            "-c",
+            &script,
+        ])
+        .stdin(Stdio::null())
+        .output();
+    let remove_output = workspace.podman(&["rm", "--force", &container]);
+    let removed = !workspace.container_exists(&container);
+    if removed {
+        workspace.untrack_temp_container(&container);
+    }
+    let output = output.map_err(|error| {
+        format!(
+            "failed to run host-store capability probe container from pinned image '{image_ref}': {error}"
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "host-store capability probe from pinned image '{}' could not query the host Nix store read-only; expected exit status 0; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+            image_ref,
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        ));
+    }
+    if !removed {
+        return Err(format!(
+            "host-store capability probe container '{}' should be removable after probing host-store support; podman rm status: {:?}, stderr: {:?}",
+            container,
+            remove_output.status,
+            output_text(&remove_output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn assert_host_store_mount_read_only(mounts: &str, container: &str) {
+    let host_mount = mounts
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let fields: Vec<&str> = entry.split('|').collect();
+            fields.len() == 4
+                && fields[0] == "bind"
+                && fields[1] == HOST_STORE_ROOT
+                && fields[2] == HOST_STORE_CONTAINER_MOUNT
+                && fields[3] == "false"
+        });
+    assert!(
+        host_mount,
+        "warming container '{container}' should mount host Nix store '{HOST_STORE_ROOT}' read-only at '{HOST_STORE_CONTAINER_MOUNT}' when optional host-store substitution is enabled; actual mounts: {mounts:?}"
+    );
+}
+
 fn warm_layer(
     workspace: &TestWorkspace,
     image_ref: &str,
@@ -1023,6 +1311,9 @@ fn warm_layer(
     let container = unique_name(&format!("nix-moat-e2e-warm-{}", spec.name));
     workspace.track_temp_container(&container);
 
+    let host_store_before = HostStoreStateSnapshot::capture();
+    let host_store = host_store_substitution(workspace, image_ref);
+
     let project_text = path_text(&workspace.project);
     let volume_mount = format!("{volume}:/nix");
     let project_mount = format!("{project_text}:{project_text}:rw");
@@ -1030,7 +1321,7 @@ fn warm_layer(
         "set -eu\nnix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {}",
         spec.target_attr
     );
-    let mut command = workspace.podman_command(&[
+    let mut args: Vec<&str> = vec![
         "run",
         "--name",
         &container,
@@ -1038,13 +1329,16 @@ fn warm_layer(
         &volume_mount,
         "--volume",
         &project_mount,
-        "--workdir",
-        project_text,
-        image_ref,
-        "sh",
-        "-c",
-        &script,
-    ]);
+    ];
+    let host_mount;
+    let nix_config;
+    if host_store {
+        host_mount = format!("{HOST_STORE_ROOT}:{HOST_STORE_CONTAINER_MOUNT}:ro");
+        nix_config = format!("NIX_CONFIG={HOST_STORE_NIX_CONFIG}");
+        args.extend(["--volume", &host_mount, "--env", &nix_config]);
+    }
+    args.extend(["--workdir", project_text, image_ref, "sh", "-c", &script]);
+    let mut command = workspace.podman_command(&args);
     command.stdin(Stdio::null());
     let output = match command.output() {
         Ok(output) => output,
@@ -1054,6 +1348,16 @@ fn warm_layer(
             ));
         }
     };
+
+    let host_mounts = if output.status.success() && host_store {
+        Some(workspace.inspect_container(
+            &container,
+            "{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}|{{.RW}};{{end}}",
+        ))
+    } else {
+        None
+    };
+    let host_store_after = host_store.then(HostStoreStateSnapshot::capture);
 
     let remove_output = workspace.podman(&["rm", "--force", &container]);
     let remove_succeeded = remove_output.status.success();
@@ -1080,7 +1384,26 @@ fn warm_layer(
             output_text(&remove_output.stderr)
         ));
     }
+    if let Some(mounts) = host_mounts {
+        assert_host_store_mount_read_only(&mounts, &container);
+    }
+    if let Some(host_store_after) = host_store_after {
+        assert_host_store_state_unchanged(&host_store_before, &host_store_after, spec, volume);
+    }
     Ok(())
+}
+
+fn assert_host_store_state_unchanged(
+    host_store_before: &HostStoreStateSnapshot,
+    host_store_after: &HostStoreStateSnapshot,
+    spec: &LayerSpec,
+    volume: &str,
+) {
+    assert_eq!(
+        host_store_after, host_store_before,
+        "warming {} layer in Podman volume '{volume}' with optional read-only host-store substitution must not write the host Nix store or state; host state before: {:?}; after: {:?}",
+        spec.name, host_store_before.entries, host_store_after.entries
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
