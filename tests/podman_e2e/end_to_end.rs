@@ -41,50 +41,7 @@ pub(crate) fn run() {
         !workspace.container_exists(&container),
         "fresh fixture project should not have a pre-existing moat container; unexpected container: '{container}'"
     );
-    verify_fresh_host_entry(&workspace, &fixture, &run_volume, &container);
-    let container_id = workspace.inspect_container(&container, "{{.Id}}");
-    verify_fixture_moat_package_and_server(
-        &workspace,
-        &container,
-        "fresh-fixture-moat-package",
-        1,
-        None,
-    );
-
-    verify_running_container_reuse(&workspace, &container, &container_id);
-    verify_fixture_moat_package_and_server(
-        &workspace,
-        &container,
-        "running-reuse-fixture-moat-package",
-        2,
-        None,
-    );
-
-    verify_stopped_container_restart(&workspace, &container, &container_id);
-    verify_fixture_moat_package_and_server(
-        &workspace,
-        &container,
-        "restart-fixture-moat-package",
-        3,
-        None,
-    );
-
-    let preserved_cache = verify_manual_teardown_recreates_container(
-        &workspace,
-        &fixture,
-        &container,
-        &container_id,
-        &run_volume,
-    );
-    // The fresh container has fresh logs, so this is its first forwarded
-    // command even though it is the fourth moat package invocation overall.
-    verify_fixture_moat_package_and_server(
-        &workspace,
-        &container,
-        "teardown-restore-fixture-moat-package",
-        1,
-        Some(&preserved_cache),
-    );
+    exercise_lifecycle_scenarios(&workspace, &fixture, &run_volume, &container);
 
     let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
     let verifications_before = verification_container_runs();
@@ -119,6 +76,79 @@ pub(crate) fn run() {
         &run_volume,
         &container,
         [LAYERS[DEPENDENCIES_LAYER_INDEX].volume, binaries_volume],
+    );
+}
+
+fn exercise_lifecycle_scenarios(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    run_volume: &str,
+    container: &str,
+) {
+    let fresh_invocation = verify_fresh_host_entry(
+        workspace,
+        fixture,
+        run_volume,
+        container,
+        "fresh-fixture-moat-package",
+    );
+    let container_id = workspace.inspect_container(container, "{{.Id}}");
+    verify_fixture_moat_package_and_server(
+        workspace,
+        container,
+        "fresh-fixture-moat-package",
+        1,
+        None,
+        &fresh_invocation,
+    );
+
+    let reuse_invocation = verify_running_container_reuse(
+        workspace,
+        container,
+        &container_id,
+        "running-reuse-fixture-moat-package",
+    );
+    verify_fixture_moat_package_and_server(
+        workspace,
+        container,
+        "running-reuse-fixture-moat-package",
+        2,
+        None,
+        &reuse_invocation,
+    );
+
+    let restart_invocation = verify_stopped_container_restart(
+        workspace,
+        container,
+        &container_id,
+        "restart-fixture-moat-package",
+    );
+    verify_fixture_moat_package_and_server(
+        workspace,
+        container,
+        "restart-fixture-moat-package",
+        3,
+        None,
+        &restart_invocation,
+    );
+
+    let (preserved_cache, teardown_invocation) = verify_manual_teardown_recreates_container(
+        workspace,
+        fixture,
+        container,
+        &container_id,
+        run_volume,
+        "teardown-restore-fixture-moat-package",
+    );
+    // The fresh container has fresh logs, so this is its first forwarded
+    // command even though it is the fourth moat package invocation overall.
+    verify_fixture_moat_package_and_server(
+        workspace,
+        container,
+        "teardown-restore-fixture-moat-package",
+        1,
+        Some(&preserved_cache),
+        &teardown_invocation,
     );
 }
 
