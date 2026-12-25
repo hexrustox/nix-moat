@@ -722,19 +722,7 @@ fn assert_success_with_states(output: &Output, expected_states: &[&str], context
 }
 
 fn assert_success(output: &Output, context: &str) {
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{context}; expected exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.stderr.is_empty(),
-        "{context}; successful run must not write to stderr; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success_with_stderr(output, "", context);
 }
 
 fn assert_failure(output: &Output, context: &str) {
@@ -906,11 +894,14 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         .output()
         .expect("moat-ctl should run");
 
-    let expected_stderr = expected_state_messages(&[
-        &format!("creating moat container '{container}'"),
-        "waiting for moat server",
-    ]);
-    assert_success_with_stderr(&output, &expected_stderr, "fresh host entry should succeed");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "fresh host entry should succeed",
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         expected_stdout(&project, &container),
@@ -1784,11 +1775,9 @@ fn existing_stopped_container_is_started_without_image_work() {
         .output()
         .expect("moat-ctl should run");
 
-    let expected_stderr =
-        expected_state_messages(&[&format!("starting moat container '{container}'")]);
-    assert_success_with_stderr(
+    assert_success_with_states(
         &output,
-        &expected_stderr,
+        &[&format!("starting moat container '{container}'")],
         "stopped container start should succeed",
     );
     assert_eq!(
@@ -2093,13 +2082,12 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
 
     send_startup_message(&project, SERVER_READY_TOKEN, "labeled stopped start token");
     let output = wait_for_child_output(child, "labeled stopped container start");
-    let expected_stderr = expected_state_messages(&[
-        &format!("starting moat container '{container}'"),
-        "waiting for moat server",
-    ]);
-    assert_success_with_stderr(
+    assert_success_with_states(
         &output,
-        &expected_stderr,
+        &[
+            &format!("starting moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "labeled stopped container start should succeed",
     );
     assert_startup_socket_removed(&project, "labeled stopped container start");
@@ -2124,11 +2112,9 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
         .expect("moat-ctl should spawn");
     let output = wait_for_child_output(child, "legacy stopped container start");
 
-    let expected_stderr =
-        expected_state_messages(&[&format!("starting moat container '{container}'")]);
-    assert_success_with_stderr(
+    assert_success_with_states(
         &output,
-        &expected_stderr,
+        &[&format!("starting moat container '{container}'")],
         "legacy stopped container start should succeed",
     );
     assert!(
@@ -2474,13 +2460,12 @@ fn changed_watch_file_content_recreates_running_container() {
         .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
-    let first_stderr = expected_state_messages(&[
-        &format!("creating moat container '{container}'"),
-        "waiting for moat server",
-    ]);
-    assert_success_with_stderr(
+    assert_success_with_states(
         &first_output,
-        &first_stderr,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "initial watched container creation should succeed",
     );
     workspace.clear_logs();
@@ -2493,13 +2478,12 @@ fn changed_watch_file_content_recreates_running_container() {
         .output()
         .expect("moat-ctl should run");
 
-    let second_stderr = expected_state_messages(&[
-        &format!("recreating moat container '{container}'"),
-        "waiting for moat server",
-    ]);
-    assert_success_with_stderr(
+    assert_success_with_states(
         &second_output,
-        &second_stderr,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "changed watch file content should trigger recreation",
     );
     assert_eq!(
@@ -4177,8 +4161,9 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
         assert_failure(&output, &format!("{label} must fail startup"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("NIX_MOAT_CTL_CONFIG") && stderr.contains(expected_detail),
-            "{label} error must name NIX_MOAT_CTL_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
+            stderr.starts_with("moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: ")
+                && stderr.contains(expected_detail),
+            "{label} error must start with the parsed configuration diagnostic and include the violated contract ({expected_detail:?}); actual: {stderr:?}"
         );
         assert!(
             stderr.contains("moat-ctl: hint: enter the host devshell"),
@@ -4218,9 +4203,9 @@ fn invalid_ctl_config_preserves_existing_cache() {
     assert_failure(&output, "malformed configuration must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("NIX_MOAT_CTL_CONFIG")
+        stderr.starts_with("moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: ")
             && stderr.contains("moat-ctl: hint: enter the host devshell"),
-        "malformed configuration error must name NIX_MOAT_CTL_CONFIG and include the host-devshell hint; actual: {stderr:?}"
+        "malformed configuration error must start with the parsed configuration diagnostic and include the host-devshell hint; actual: {stderr:?}"
     );
     cache.assert_intact("malformed configuration failure");
     assert!(
