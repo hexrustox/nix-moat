@@ -1,6 +1,6 @@
 # Rootless Podman checks
 
-These ignored checks drive real Nix and rootless Podman. `warm_only` exercises the shared dependency and binaries store volumes; `end_to_end` exercises the host devshell over an immutable binaries volume. Run them after changes to either area.
+These ignored checks drive real Nix and rootless Podman. `warm_only` exercises the shared dependency and binaries store volumes; `end_to_end` exercises the host devshell over an immutable binaries volume; `base_image` exercises the optional base image and resulting moat image. Run them after changes to those areas.
 
 ## Prerequisites
 
@@ -10,7 +10,7 @@ These ignored checks drive real Nix and rootless Podman. `warm_only` exercises t
 
 ## Run
 
-Run both checks:
+Run all checks:
 
 ```sh
 cargo test --test podman_e2e --locked -- --ignored --nocapture
@@ -21,6 +21,7 @@ Filter to one check:
 ```sh
 cargo test --test podman_e2e --locked -- --ignored --nocapture warm_only
 cargo test --test podman_e2e --locked -- --ignored --nocapture end_to_end
+cargo test --test podman_e2e --locked -- --ignored --nocapture base_image
 ```
 
 `--nocapture` shows the phase timings and substitution/copy diagnostics on stderr.

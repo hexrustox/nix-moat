@@ -1068,42 +1068,53 @@ pub(crate) fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &Evaluated
         return loaded_image_reference(workspace, &fixture.image_ref);
     }
 
-    let image_path = {
-        let _build_phase = Phase::new("build_image");
-        let mut build = Command::new("nix");
-        build.current_dir(&workspace.project).args([
-            "build",
-            "--no-link",
-            "--print-out-paths",
-            "--no-write-lock-file",
-            IMAGE_PACKAGE_ATTR,
-        ]);
-        let output = run_ok(
-            &mut build,
-            "pinned fixture moat image should build; a cold build requires network access or configured substituters",
-        );
-        let image_path = output_text(&output.stdout).trim().to_owned();
-        assert!(
-            !image_path.is_empty() && PathBuf::from(&image_path).is_file(),
-            "built pinned fixture moat image should be a file; actual: {image_path:?}"
-        );
-        image_path
-    };
+    let image_path = build_package_image(&workspace.project, IMAGE_PACKAGE_ATTR);
+    load_image_package(workspace, &fixture.image_ref, &image_path)
+}
 
-    workspace.track_image_for_cleanup(&fixture.image_ref);
-    {
-        let _load_phase = Phase::new("load_image");
-        workspace.podman_ok(
-            &["load", "-i", &image_path],
-            "pinned fixture moat image should load into Podman",
-        );
-        assert!(
-            podman_image_loaded(workspace, &fixture.image_ref),
-            "pinned fixture moat image {:?} should be loaded after `podman load -i {image_path}`",
-            fixture.image_ref
-        );
-    }
-    loaded_image_reference(workspace, &fixture.image_ref)
+pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
+    let _phase = Phase::new(format!("build_package/{attribute}"));
+    let mut command = Command::new("nix");
+    command.current_dir(project).args([
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "--no-write-lock-file",
+        attribute,
+    ]);
+    let output = run_ok(
+        &mut command,
+        &format!(
+            "package '{attribute}' should build; a cold build requires network access or configured substituters"
+        ),
+    );
+    let path = output_text(&output.stdout).trim().to_owned();
+    assert!(
+        !path.is_empty() && PathBuf::from(&path).is_file(),
+        "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
+    );
+    path
+}
+
+pub(crate) fn load_image_package(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+) -> String {
+    let _phase = Phase::new("load_image");
+    workspace.track_image_for_cleanup(canonical_ref);
+    workspace.podman_ok(
+        &["load", "-i", image_path],
+        &format!(
+            "pinned fixture moat image '{canonical_ref}' should load into Podman from '{image_path}'"
+        ),
+    );
+    let loaded = loaded_image_reference(workspace, canonical_ref);
+    assert!(
+        podman_image_loaded(workspace, canonical_ref),
+        "pinned fixture moat image '{canonical_ref}' should be loaded after `podman load -i '{image_path}'`; expected: loaded reference, actual: loaded reference '{loaded}'"
+    );
+    loaded
 }
 
 pub(crate) fn podman_image_exists(workspace: &TestWorkspace, reference: &str) -> bool {
@@ -1125,7 +1136,7 @@ fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> Str
         let local_ref = format!("localhost/{canonical_ref}");
         assert!(
             podman_image_exists(workspace, &local_ref),
-            "pinned fixture moat image {canonical_ref:?} should be loaded in Podman before warming"
+            "pinned fixture moat image should be loaded in Podman; expected reference: '{canonical_ref}' or '{local_ref}'; actual: neither is loaded"
         );
         local_ref
     }
