@@ -5,9 +5,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -660,6 +659,16 @@ pub(crate) fn bootstrap_and_check_layers(
                 ),
             );
         }
+        if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
+            let podman_log = workspace.podman_log();
+            for forbidden in ["volume export ", "volume import "] {
+                assert!(
+                    !podman_log.lines().any(|line| line.starts_with(forbidden)),
+                    "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
+                    spec.name
+                );
+            }
+        }
 
         let volume =
             if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
@@ -1056,85 +1065,141 @@ fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &L
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMechanism {
+    Reflink,
+    Normal,
+}
+
+impl CopyMechanism {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reflink => "reflink",
+            Self::Normal => "normal-copy",
+        }
+    }
+
+    fn cp_flag(self) -> &'static str {
+        match self {
+            Self::Reflink => "--reflink=always",
+            Self::Normal => "--reflink=never",
+        }
+    }
+}
+
+struct ReflinkProbe {
+    supported: bool,
+    diagnostics: String,
+}
+
+fn probe_reflink_support(destination_mountpoint: &Path, context: &str) -> ReflinkProbe {
+    let probe_name = unique_name(".nix-moat-e2e-reflink-probe");
+    let probe_source = destination_mountpoint.join(format!("{probe_name}-source"));
+    let probe_target = destination_mountpoint.join(format!("{probe_name}-target"));
+    let _source_guard = RemoveFileOnDrop::new(probe_source.clone());
+    let _target_guard = RemoveFileOnDrop::new(probe_target.clone());
+    fs::write(&probe_source, b"reflink probe\n").unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot write reflink probe file '{}' in destination volume mountpoint '{}': {error}",
+            probe_source.display(),
+            destination_mountpoint.display()
+        )
+    });
+    let output = Command::new("cp")
+        .args(["--reflink=always", "--"])
+        .arg(&probe_source)
+        .arg(&probe_target)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "{context}; cannot run `cp --reflink=always` to probe destination volume mountpoint '{}': {error}",
+                destination_mountpoint.display()
+            )
+        });
+    let diagnostics = format!(
+        "reflink probe: `cp --reflink=always -- '{}' '{}'`; probe status: {:?}; probe stdout: {:?}; probe stderr: {:?}",
+        probe_source.display(),
+        probe_target.display(),
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr),
+    );
+    ReflinkProbe {
+        supported: output.status.success(),
+        diagnostics,
+    }
+}
+
+fn volume_filesystem_device(volume: &VolumeInfo, role: &str, context: &str) -> u64 {
+    fs::metadata(&volume.mountpoint)
+        .unwrap_or_else(|error| {
+            panic!(
+                "{context}; cannot inspect {role} volume '{}' mountpoint '{}': {error}",
+                volume.name,
+                volume.mountpoint.display()
+            )
+        })
+        .dev()
+}
+
 pub(crate) fn copy_volume(workspace: &TestWorkspace, source: &str, destination: &str) {
     let _phase = Phase::new(format!("copy_volume/{source}->{destination}"));
-    let mut export = workspace
-        .podman_command(&["volume", "export", source])
+    let context = format!(
+        "cannot copy Podman volume '{source}' to '{destination}' with a direct reflink-aware copy"
+    );
+    let source_volume = inspect_volume(workspace, source).unwrap_or_else(|| {
+        panic!("{context}; source volume '{source}' should exist before copying")
+    });
+    let destination_volume = inspect_volume(workspace, destination).unwrap_or_else(|| {
+        panic!("{context}; destination volume '{destination}' should exist before copying")
+    });
+    let source_device = volume_filesystem_device(&source_volume, "source", &context);
+    let destination_device = volume_filesystem_device(&destination_volume, "destination", &context);
+    let (mechanism, probe_diagnostics) = if source_device == destination_device {
+        let probe = probe_reflink_support(&destination_volume.mountpoint, &context);
+        let mechanism = if probe.supported {
+            CopyMechanism::Reflink
+        } else {
+            CopyMechanism::Normal
+        };
+        (mechanism, probe.diagnostics)
+    } else {
+        (
+            CopyMechanism::Normal,
+            format!(
+                "reflink probe skipped because source and destination volume mountpoints are on different filesystems; source device: {source_device}; destination device: {destination_device}"
+            ),
+        )
+    };
+
+    let source_root = source_volume.mountpoint.join(".");
+    let destination_root = destination_volume.mountpoint.join(".");
+    let output = Command::new("cp")
+        .args(["-a", mechanism.cp_flag(), "--"])
+        .arg(&source_root)
+        .arg(&destination_root)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap_or_else(|error| {
             panic!(
-                "failed to start `podman volume export {source}` for copying to '{destination}': {error}"
+                "{context}; failed to start direct copy; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; error: {error}; {probe_diagnostics}",
+                mechanism.name(),
+                mechanism.cp_flag(),
+                source_root.display(),
+                destination_root.display(),
             )
         });
-    let mut import = workspace
-        .podman_command(&["volume", "import", destination, "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| {
-            let _ = export.kill();
-            let _ = export.wait();
-            panic!(
-                "failed to start `podman volume import {destination} -` from '{source}': {error}"
-            )
-        });
-
-    let mut export_stderr = export
-        .stderr
-        .take()
-        .expect("volume export stderr should be piped");
-    let mut import_stderr = import
-        .stderr
-        .take()
-        .expect("volume import stderr should be piped");
-    let export_stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = export_stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let import_stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = import_stderr.read_to_end(&mut bytes);
-        bytes
-    });
-
-    let mut export_stdout = export
-        .stdout
-        .take()
-        .expect("volume export stdout should be piped");
-    let mut import_stdin = import
-        .stdin
-        .take()
-        .expect("volume import stdin should be piped");
-    let copy_result = std::io::copy(&mut export_stdout, &mut import_stdin);
-    drop(import_stdin);
-    drop(export_stdout);
-
-    let export_status = export.wait().unwrap_or_else(|error| {
-        panic!("failed to wait for `podman volume export {source}`: {error}")
-    });
-    let import_status = import.wait().unwrap_or_else(|error| {
-        panic!("failed to wait for `podman volume import {destination} -`: {error}")
-    });
-    let export_stderr = export_stderr_reader
-        .join()
-        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
-    let import_stderr = import_stderr_reader
-        .join()
-        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
-
     assert!(
-        copy_result.is_ok() && export_status.success() && import_status.success(),
-        "cannot copy Podman volume '{source}' to '{destination}' using volume export/import; copy error: {:?}, export status: {:?}, export stderr: {:?}, import status: {:?}, import stderr: {:?}",
-        copy_result.err(),
-        export_status,
-        output_text(&export_stderr),
-        import_status,
-        output_text(&import_stderr)
+        output.status.success(),
+        "{context}; direct copy failed; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; status: {:?}; stdout: {:?}; stderr: {:?}; destination volume '{destination}' may contain a partial copy; {probe_diagnostics}",
+        mechanism.name(),
+        mechanism.cp_flag(),
+        source_root.display(),
+        destination_root.display(),
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr),
     );
 }
 
