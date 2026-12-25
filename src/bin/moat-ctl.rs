@@ -2,22 +2,30 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, Permissions};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use nix_moat::{
-    Detail, Failure,
+    Detail, Failure, MOAT_DIR,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
+    ensure_gitignore, ensure_moat_dir,
     fingerprint::Fingerprint,
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
+    startup_handshake::{
+        MAX_HANDSHAKE_BYTES, SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL,
+        STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+    },
     watch_files::WatchFiles,
 };
 
@@ -60,6 +68,9 @@ fn run() -> Result<(), Failure> {
     let config = parse_config()?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
+    env::set_current_dir(&root).map_err(|error| {
+        Failure::cannot("change working directory to", quote(root.display())).cause(error)
+    })?;
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let fingerprints = Fingerprints {
         moat_dev_shell_fingerprint: watch_files.fingerprint(&root, &config.moat_dev_shell_name)?,
@@ -247,7 +258,242 @@ fn ensure_container(
         .command_failure("podman", &exists));
     }
 
-    create_container(config, root, container, fingerprints, launcher_config)
+    let startup = StartupSocket::acquire()?;
+    create_container(config, root, container, fingerprints, launcher_config)?;
+    startup.wait_for_server_ready()
+}
+
+struct StartupSocket {
+    listener: UnixListener,
+    socket_path: PathBuf,
+    temp_path: Option<PathBuf>,
+    owns_socket_path: bool,
+}
+
+impl StartupSocket {
+    fn acquire() -> Result<Self, Failure> {
+        let moat_dir = Path::new(MOAT_DIR);
+        ensure_moat_dir(moat_dir)
+            .map_err(|error| Failure::cannot("prepare", quote(MOAT_DIR)).cause(error))?;
+        let gitignore = moat_dir.join(".gitignore");
+        ensure_gitignore(&gitignore)
+            .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
+
+        let socket_path = PathBuf::from(STARTUP_SOCKET_PATH);
+        let temp_path = PathBuf::from(format!("{STARTUP_SOCKET_PATH}.{}", std::process::id()));
+        let listener = UnixListener::bind(&temp_path).map_err(|error| {
+            Failure::cannot(
+                "bind",
+                format!("startup handshake socket {}", quote(temp_path.display())),
+            )
+            .cause(error)
+        })?;
+        let mut guard = Self {
+            listener,
+            socket_path,
+            temp_path: Some(temp_path.clone()),
+            owns_socket_path: false,
+        };
+        fs::set_permissions(&temp_path, Permissions::from_mode(0o600)).map_err(|error| {
+            Failure::cannot(
+                "secure",
+                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+            )
+            .cause(error)
+        })?;
+
+        loop {
+            match fs::hard_link(&temp_path, &guard.socket_path) {
+                Ok(()) => {
+                    guard.owns_socket_path = true;
+                    if let Some(temp_path) = guard.temp_path.take() {
+                        let _ = fs::remove_file(temp_path);
+                    }
+                    return Ok(guard);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    match probe_existing_socket()? {
+                        ExistingSocket::Active => {
+                            return Err(Failure::cannot(
+                                "acquire",
+                                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+                            )
+                            .cause(Detail::new("another moat-ctl is already waiting")));
+                        }
+                        ExistingSocket::Absent => {}
+                        ExistingSocket::Stale => match fs::remove_file(&guard.socket_path) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(Failure::cannot(
+                                    "remove",
+                                    format!(
+                                        "stale startup handshake socket {}",
+                                        quote(STARTUP_SOCKET_PATH)
+                                    ),
+                                )
+                                .cause(error));
+                            }
+                        },
+                    }
+                }
+                Err(error) => {
+                    return Err(Failure::cannot(
+                        "publish",
+                        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+                    )
+                    .cause(error));
+                }
+            }
+        }
+    }
+
+    fn wait_for_server_ready(&self) -> Result<(), Failure> {
+        // TODO: detect the container exiting while waiting so launcher or server
+        // failure does not require interrupting `moat-ctl`.
+        loop {
+            let (stream, _) = match self.listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(Failure::cannot(
+                        "accept",
+                        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+                    )
+                    .cause(error));
+                }
+            };
+            match read_handshake(stream)? {
+                HandshakeRead::Probe => {}
+                HandshakeRead::Ready => return Ok(()),
+                HandshakeRead::Unexpected(message) => {
+                    return Err(Failure::cannot(
+                        "verify",
+                        format!(
+                            "server-start handshake from socket {}",
+                            quote(STARTUP_SOCKET_PATH)
+                        ),
+                    )
+                    .cause(Detail::new(format!(
+                        "unexpected message {}",
+                        quote(String::from_utf8_lossy(&message))
+                    ))));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StartupSocket {
+    fn drop(&mut self) {
+        if self.owns_socket_path {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+        if let Some(temp_path) = &self.temp_path {
+            let _ = fs::remove_file(temp_path);
+        }
+    }
+}
+
+enum ExistingSocket {
+    Active,
+    Stale,
+    Absent,
+}
+
+fn probe_existing_socket() -> Result<ExistingSocket, Failure> {
+    let metadata = match fs::symlink_metadata(STARTUP_SOCKET_PATH) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ExistingSocket::Absent);
+        }
+        Err(error) => {
+            return Err(Failure::cannot(
+                "inspect",
+                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+            )
+            .cause(error));
+        }
+    };
+    if !metadata.file_type().is_socket() {
+        return Err(Failure::cannot(
+            "acquire",
+            format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+        )
+        .cause(Detail::new("path exists but is not a Unix socket")));
+    }
+
+    match UnixStream::connect(STARTUP_SOCKET_PATH) {
+        Ok(_probe) => Ok(ExistingSocket::Active),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(ExistingSocket::Stale),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ExistingSocket::Absent),
+        Err(error) => Err(Failure::cannot(
+            "probe",
+            format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+        )
+        .cause(error)),
+    }
+}
+
+enum HandshakeRead {
+    Probe,
+    Ready,
+    Unexpected(Vec<u8>),
+}
+
+fn read_handshake(mut stream: UnixStream) -> Result<HandshakeRead, Failure> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(|error| {
+            Failure::cannot(
+                "prepare",
+                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+            )
+            .cause(error)
+        })?;
+    let mut message = Vec::new();
+    let mut buffer = [0_u8; 64];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(bytes_read) => {
+                message.extend_from_slice(&buffer[..bytes_read]);
+                if message.len() > MAX_HANDSHAKE_BYTES {
+                    return Ok(HandshakeRead::Unexpected(message));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(if message.is_empty() {
+                    HandshakeRead::Probe
+                } else {
+                    HandshakeRead::Unexpected(message)
+                });
+            }
+            Err(error) => {
+                return Err(Failure::cannot(
+                    "read",
+                    format!(
+                        "server-start handshake from socket {}",
+                        quote(STARTUP_SOCKET_PATH)
+                    ),
+                )
+                .cause(error));
+            }
+        }
+    }
+    if message.is_empty() {
+        Ok(HandshakeRead::Probe)
+    } else if message == SERVER_READY_TOKEN {
+        Ok(HandshakeRead::Ready)
+    } else {
+        Ok(HandshakeRead::Unexpected(message))
+    }
 }
 
 fn ensure_existing_container(
@@ -269,23 +515,34 @@ fn ensure_existing_container(
         }
     };
     if !current {
+        let startup = StartupSocket::acquire()?;
         if running {
             stop_container(container)?;
         }
         remove_container(container)?;
-        return create_container(config, root, container, fingerprints, launcher_config);
+        create_container(config, root, container, fingerprints, launcher_config)?;
+        return startup.wait_for_server_ready();
     }
 
     if running {
         return Ok(());
     }
 
+    let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
+    let startup = if handshake_version == STARTUP_HANDSHAKE_VERSION {
+        Some(StartupSocket::acquire()?)
+    } else {
+        None
+    };
     let start = podman(&[OsStr::new("start"), OsStr::new(container)])?;
     if !start.status.success() {
         return Err(
             Failure::cannot("start", format!("existing container {}", quote(container)))
                 .command_failure("podman", &start),
         );
+    }
+    if let Some(startup) = startup {
+        startup.wait_for_server_ready()?;
     }
     Ok(())
 }
@@ -357,6 +614,7 @@ fn create_container(
         MoatDevShellFingerprint::Empty => None,
     };
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
+    let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
     let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
     let mut arguments = vec![
         OsStr::new("create"),
@@ -376,6 +634,8 @@ fn create_container(
     arguments.extend([
         OsStr::new("--label"),
         OsStr::new(&options_label),
+        OsStr::new("--label"),
+        OsStr::new(&handshake_label),
         OsStr::new("--env"),
         OsStr::new(&launcher_environment),
         config.reference.as_os_str(),

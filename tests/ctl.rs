@@ -3,14 +3,21 @@
 //! Each test runs `moat-ctl` in a temporary project root with fake `podman` and
 //! `nix-store` executables first on `PATH`, recording every invocation in logs.
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions};
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -24,6 +31,10 @@ const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-i
 const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
 const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
+const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
+const STARTUP_HANDSHAKE_VERSION: &str = "v1";
+const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
+const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const EMPTY_OPTIONS_FINGERPRINT: &str =
@@ -41,6 +52,9 @@ struct Workspace {
     nix_store_log: PathBuf,
     podman_env_log: PathBuf,
     nix_store_env_log: PathBuf,
+    auto_handshake: Arc<AtomicBool>,
+    stop_watcher: Arc<AtomicBool>,
+    watcher: Option<thread::JoinHandle<()>>,
 }
 
 impl Workspace {
@@ -73,6 +87,14 @@ impl Workspace {
                     }
                     write_script(&fake_bin, "podman", FAKE_PODMAN_SCRIPT);
                     write_script(&fake_bin, "nix-store", fake_nix_store_script());
+                    let auto_handshake = Arc::new(AtomicBool::new(true));
+                    let stop_watcher = Arc::new(AtomicBool::new(false));
+                    let watcher_root = root.clone();
+                    let watcher_auto = Arc::clone(&auto_handshake);
+                    let watcher_stop = Arc::clone(&stop_watcher);
+                    let watcher = thread::spawn(move || {
+                        watch_startup_sockets(&watcher_root, &watcher_auto, &watcher_stop);
+                    });
                     return Self {
                         root,
                         fake_bin,
@@ -81,6 +103,9 @@ impl Workspace {
                         nix_store_log,
                         podman_env_log,
                         nix_store_env_log,
+                        auto_handshake,
+                        stop_watcher,
+                        watcher: Some(watcher),
                     };
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -236,6 +261,10 @@ impl Workspace {
         }
     }
 
+    fn disable_auto_handshake(&self) {
+        self.auto_handshake.store(false, Ordering::Relaxed);
+    }
+
     fn set_container_running(&self, name: &str, running: bool) {
         let container = self.state_dir.join(name);
         fs::create_dir_all(&container).expect("fake container directory should be creatable");
@@ -314,7 +343,71 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.stop_watcher.store(true, Ordering::Relaxed);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn watch_startup_sockets(root: &Path, auto_handshake: &AtomicBool, stop: &AtomicBool) {
+    let mut notified = HashSet::new();
+    while !stop.load(Ordering::Relaxed) {
+        if auto_handshake.load(Ordering::Relaxed) {
+            let mut sockets = HashSet::new();
+            collect_startup_sockets(root, &mut sockets);
+            for socket in &sockets {
+                if notified.contains(socket) {
+                    continue;
+                }
+                if let Ok(mut stream) = connect_startup_socket(socket)
+                    && stream.write_all(SERVER_READY_TOKEN).is_ok()
+                {
+                    notified.insert(socket.clone());
+                }
+            }
+            notified.retain(|socket| sockets.contains(socket));
+        } else {
+            notified.clear();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn connect_startup_socket(socket: &Path) -> std::io::Result<UnixStream> {
+    let project_root = socket
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no project root"))?;
+    let directory = File::open(project_root)?;
+    let path = format!(
+        "/proc/self/fd/{}/.nix-moat/startup.sock",
+        directory.as_raw_fd()
+    );
+    UnixStream::connect(path)
+}
+
+fn collect_startup_sockets(directory: &Path, sockets: &mut HashSet<PathBuf>) {
+    let socket = directory.join(STARTUP_SOCKET_PATH);
+    if fs::symlink_metadata(&socket).is_ok() {
+        sockets.insert(socket);
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path.file_name().is_some_and(|name| name == ".nix-moat") {
+            continue;
+        }
+        collect_startup_sockets(&path, sockets);
     }
 }
 
@@ -403,6 +496,14 @@ case "$subcommand" in
         ;;
       '{{index .Config.Labels "nix-moat.options-fingerprint"}}')
         label_file="$FAKE_PODMAN_STATE/$name/label.nix-moat.options-fingerprint"
+        if [ -f "$label_file" ]; then
+          cat "$label_file"
+        else
+          printf '<no value>\n'
+        fi
+        ;;
+      '{{index .Config.Labels "nix-moat.startup-handshake"}}')
+        label_file="$FAKE_PODMAN_STATE/$name/label.nix-moat.startup-handshake"
         if [ -f "$label_file" ]; then
           cat "$label_file"
         else
@@ -544,6 +645,51 @@ fn string_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
+fn wait_for_startup_socket(project: &Path, context: &str) {
+    let socket = project.join(STARTUP_SOCKET_PATH);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if fs::symlink_metadata(&socket).is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: expected startup handshake socket {socket:?} to appear"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn send_startup_message(project: &Path, message: &[u8], context: &str) {
+    let socket = project.join(STARTUP_SOCKET_PATH);
+    let mut stream = connect_startup_socket(&socket)
+        .unwrap_or_else(|error| panic!("{context}: failed to connect startup socket: {error}"));
+    stream
+        .write_all(message)
+        .unwrap_or_else(|error| panic!("{context}: failed to write startup message: {error}"));
+}
+
+fn wait_for_child_output(mut child: Child, context: &str) -> Output {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if child
+            .try_wait()
+            .unwrap_or_else(|error| panic!("{context}: failed to poll child: {error}"))
+            .is_some()
+        {
+            return child.wait_with_output().unwrap_or_else(|error| {
+                panic!("{context}: failed to collect child output: {error}")
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{context}: child did not exit within 10 seconds");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn assert_success(output: &Output, context: &str) {
     assert_eq!(
         output.status.code(),
@@ -578,6 +724,24 @@ fn assert_failure(output: &Output, context: &str) {
         output.stdout.is_empty(),
         "{context}; failure must not print assignments to stdout; actual: {:?}",
         String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn assert_startup_socket_removed(project: &Path, context: &str) {
+    let moat_dir = project.join(".nix-moat");
+    assert!(
+        moat_dir.is_dir(),
+        "{context}: expected runtime directory {moat_dir:?} to exist"
+    );
+    assert!(
+        !moat_dir.join("startup.sock").exists(),
+        "{context}: expected startup handshake socket to be removed after success"
+    );
+    let gitignore = fs::read_to_string(moat_dir.join(".gitignore"))
+        .unwrap_or_else(|error| panic!("{context}: expected .nix-moat/.gitignore: {error}"));
+    assert!(
+        gitignore.lines().any(|line| line == "*"),
+        "{context}: expected .nix-moat/.gitignore to contain '*'; actual: {gitignore:?}"
     );
 }
 
@@ -662,6 +826,7 @@ fn expected_create_call_with_name_and_watch_files(
     let moat_dev_shell_fingerprint_label = moat_dev_shell_fingerprint
         .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
+    let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
     let launcher_config = format!(
         "NIX_MOAT_LAUNCHER_CONFIG={}",
         launcher_config_json_with_devshell_name(
@@ -688,6 +853,8 @@ fn expected_create_call_with_name_and_watch_files(
     args.extend(string_args(&[
         "--label",
         &options_label,
+        "--label",
+        &handshake_label,
         "--env",
         &launcher_config,
     ]));
@@ -696,7 +863,7 @@ fn expected_create_call_with_name_and_watch_files(
 }
 
 #[test]
-fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_untouched() {
+fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handshake() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let subdirectory = project.join("nested/deeper");
@@ -749,14 +916,16 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_leaves_moat_dir_u
         "fresh entry with empty podmanCreateOptions must store the deterministic empty options fingerprint"
     );
     assert_eq!(
+        workspace.container_label_for(&container, STARTUP_HANDSHAKE_LABEL),
+        Some(STARTUP_HANDSHAKE_VERSION.to_owned()),
+        "fresh entry must label the container with the startup handshake version v1"
+    );
+    assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json(None, &[])),
         "fresh entry with empty watchFiles must pass an explicit empty moat devshell fingerprint state"
     );
-    assert!(
-        !project.join(".nix-moat").exists(),
-        "setup must never create or modify .nix-moat"
-    );
+    assert_startup_socket_removed(&project, "fresh entry handshake");
 }
 
 #[test]
@@ -802,10 +971,7 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
         Some(config),
         "created container environment must record the launcher configuration"
     );
-    assert!(
-        !project.join(".nix-moat").exists(),
-        "moat-ctl must not read or modify .nix-moat while creating the container"
-    );
+    assert_startup_socket_removed(&project, "fresh entry with a watch file after handshake");
 }
 
 #[test]
@@ -1446,6 +1612,7 @@ fn unreadable_watch_path_fails_clearly_before_invoking_tools() {
 #[test]
 fn existing_running_container_is_left_untouched() {
     let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
@@ -1552,6 +1719,12 @@ fn existing_stopped_container_is_started_without_image_work() {
                 "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.startup-handshake\"}}",
+                &container,
+            ]),
             string_args(&["start", &container]),
         ],
         "matching stopped container must be inspected and started without load or create"
@@ -1559,6 +1732,246 @@ fn existing_stopped_container_is_started_without_image_work() {
     assert!(
         workspace.container_running(&container),
         "started container must be running"
+    );
+}
+
+#[test]
+fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let mut child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "waiting for handshake");
+    let early_status = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        early_status.is_none(),
+        "moat-ctl must block before the server sends the startup token; actual status: {early_status:?}"
+    );
+
+    send_startup_message(&project, b"", "empty probe");
+    thread::sleep(Duration::from_millis(150));
+    let status_after_probe = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        status_after_probe.is_none(),
+        "empty probe connections must not satisfy the handshake; actual status: {status_after_probe:?}"
+    );
+
+    send_startup_message(&project, SERVER_READY_TOKEN, "server ready token");
+    let output = wait_for_child_output(child, "handshake completion");
+    assert_success(&output, "server token should complete the handshake");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "moat-ctl must print assignments only after the handshake"
+    );
+    assert_startup_socket_removed(&project, "completed handshake");
+}
+
+#[test]
+fn ctl_rejects_unexpected_startup_handshake_message() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "unexpected handshake");
+    send_startup_message(&project, b"nope", "unexpected token");
+    let output = wait_for_child_output(child, "unexpected handshake failure");
+
+    assert_failure(&output, "unexpected handshake message must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "moat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nope'\n",
+        "unexpected handshake must report a protocol mismatch"
+    );
+    assert_startup_socket_removed(&project, "failed handshake cleanup");
+}
+
+#[test]
+fn active_startup_listener_fails_before_container_actions() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect(".nix-moat should be creatable");
+    let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
+        .expect("active startup listener should bind");
+
+    let output = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "active startup listener must reject a concurrent moat-ctl",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "moat-ctl: cannot acquire startup handshake socket '.nix-moat/startup.sock': another moat-ctl is already waiting\n",
+        "active startup listener must report the concurrent moat-ctl"
+    );
+    let container = expected_container_name("project", &project);
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![string_args(&["container", "exists", &container])],
+        "active startup listener must fail before mutating the container; actual: {:?}",
+        workspace.podman_calls()
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "active startup listener must fail before invoking nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert!(
+        project.join(STARTUP_SOCKET_PATH).exists(),
+        "moat-ctl must not remove another process's active startup socket"
+    );
+    drop(listener);
+}
+
+#[test]
+fn stale_startup_socket_is_replaced_before_container_creation() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect(".nix-moat should be creatable");
+    {
+        let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
+            .expect("stale startup listener should bind");
+        drop(listener);
+    }
+
+    let output = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_success(&output, "stale startup socket should be replaced");
+    assert!(
+        workspace.container_exists(&container) && workspace.container_running(&container),
+        "container should be created and started after replacing stale startup socket"
+    );
+    assert_startup_socket_removed(&project, "stale socket replacement");
+}
+
+#[test]
+fn non_socket_startup_path_fails_without_removing_it() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect(".nix-moat should be creatable");
+    let startup_path = project.join(STARTUP_SOCKET_PATH);
+    fs::write(&startup_path, "keep-me").expect("non-socket startup path should be writable");
+
+    let output = workspace
+        .command(&project)
+        .output()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "non-socket startup path must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "moat-ctl: cannot acquire startup handshake socket '.nix-moat/startup.sock': path exists but is not a Unix socket\n",
+        "non-socket startup path must report the invalid path"
+    );
+    assert_eq!(
+        fs::read_to_string(&startup_path).expect("non-socket startup path should remain readable"),
+        "keep-me",
+        "moat-ctl must not delete a non-socket startup path"
+    );
+    let container = expected_container_name("project", &project);
+    assert_eq!(
+        workspace.podman_calls(),
+        vec![string_args(&["container", "exists", &container])],
+        "non-socket startup path must fail before mutating the container; actual: {:?}",
+        workspace.podman_calls()
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "non-socket startup path must fail before invoking nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
+fn existing_stopped_labeled_container_waits_for_handshake() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
+    workspace.set_container_label_for(
+        &container,
+        STARTUP_HANDSHAKE_LABEL,
+        STARTUP_HANDSHAKE_VERSION,
+    );
+
+    let mut child = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+    wait_for_startup_socket(&project, "labeled stopped container start");
+    let early_status = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        early_status.is_none(),
+        "labeled stopped container start must wait for the handshake; actual status: {early_status:?}"
+    );
+
+    send_startup_message(&project, SERVER_READY_TOKEN, "labeled stopped start token");
+    let output = wait_for_child_output(child, "labeled stopped container start");
+    assert_success(&output, "labeled stopped container start should succeed");
+    assert_startup_socket_removed(&project, "labeled stopped container start");
+}
+
+#[test]
+fn existing_stopped_legacy_container_starts_without_waiting() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
+
+    let child = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+    let output = wait_for_child_output(child, "legacy stopped container start");
+
+    assert_success(&output, "legacy stopped container start should succeed");
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "legacy stopped containers must not create a startup handshake socket"
     );
 }
 
@@ -1757,10 +2170,7 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
         Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
         "recreated container must carry the current options fingerprint"
     );
-    assert!(
-        !project.join(".nix-moat").exists(),
-        "recreation must never touch .nix-moat"
-    );
+    assert_startup_socket_removed(&project, "recreation with missing label");
 }
 
 #[test]
@@ -2591,6 +3001,12 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
                 "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.startup-handshake\"}}",
+                &container,
+            ]),
             string_args(&["start", &container]),
         ],
         "existing container start failure must not load or create the container"
@@ -2953,7 +3369,7 @@ impl SeededCache {
 fn seed_devshell_cache(project: &Path, fingerprint: &str) -> SeededCache {
     const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
     let moat_dir = project.join(".nix-moat");
-    fs::create_dir(&moat_dir).expect("cache directory should be creatable");
+    fs::create_dir_all(&moat_dir).expect("cache directory should be creatable");
     let env_script = b"# cached devshell environment\n".to_vec();
     let closure_paths = b"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0\n".to_vec();
     let profile_export = b"FAKE_EXPORT\n".to_vec();
