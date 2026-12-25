@@ -13,8 +13,19 @@ const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-linux";
 const CONTROLLED_DEPENDENCY_PATHS_ATTR: &str = ".#controlledDependencyPaths.x86_64-linux";
 const CONTROLLED_DEPENDENCY_FILE: &str = "controlled-dependency.txt";
-const EXTRA_DEPENDENCY_FILE: &str = "extra-dependency";
-const DEPENDENCY_WARMING_FAILURE_FILE: &str = "fail-dependency-warming";
+struct FixtureFlag {
+    file_name: &'static str,
+    description: &'static str,
+}
+
+const EXTRA_DEPENDENCY_FLAG: FixtureFlag = FixtureFlag {
+    file_name: "extra-dependency",
+    description: "extra dependency",
+};
+const DEPENDENCY_WARMING_FAILURE_FLAG: FixtureFlag = FixtureFlag {
+    file_name: "fail-dependency-warming",
+    description: "dependency warming failure",
+};
 
 pub(crate) struct EvaluatedLayer {
     pub(crate) key: Option<String>,
@@ -38,68 +49,56 @@ impl EvaluatedFixture {
     pub(crate) fn layer(&self, index: usize) -> &EvaluatedLayer {
         &self.layers[index]
     }
+
+    pub(crate) fn required_layer_key(&self, index: usize) -> &str {
+        self.layer(index)
+            .key
+            .as_deref()
+            .unwrap_or_else(|| panic!("{} layer should expose a key", LAYERS[index].name))
+    }
+}
+
+struct RawFixture {
+    image_tag: String,
+    fixture_moat_package_paths: Vec<String>,
+    controlled_dependency_paths: Vec<String>,
+    layers: Vec<RawLayer>,
+}
+
+struct RawLayer {
+    key: Option<String>,
+    paths: Vec<String>,
+    target: String,
 }
 
 fn evaluate_per_attribute(project: &Path) -> EvaluatedFixture {
     let layers = LAYERS
         .iter()
-        .map(|spec| {
-            evaluate_layer(
-                project,
-                spec.name,
-                spec.key_attr,
-                spec.paths_attr,
-                spec.target_attr,
-            )
-        })
+        .map(|spec| evaluate_layer(project, spec))
         .collect();
     let image_tag = nix_eval_raw(
         project,
         IMAGE_TAG_ATTR,
         "fixture pinned moat image tag should be evaluable",
     );
-    assert!(
-        !image_tag.is_empty(),
-        "fixture pinned moat image tag must be non-empty; actual: {image_tag:?}"
-    );
     let fixture_moat_package_paths = nix_eval_json_paths(
         project,
         FIXTURE_MOAT_PACKAGE_PATHS_ATTR,
         "fixture moat package store paths should be evaluable",
-    );
-    assert!(
-        !fixture_moat_package_paths.is_empty(),
-        "fixture moat package store paths must be non-empty"
     );
     let controlled_dependency_paths = nix_eval_json_paths(
         project,
         CONTROLLED_DEPENDENCY_PATHS_ATTR,
         "fixture controlled dependency store paths should be evaluable",
     );
-    assert!(
-        !controlled_dependency_paths.is_empty(),
-        "fixture controlled dependency store paths must be non-empty"
-    );
 
-    EvaluatedFixture {
-        layers,
-        image_ref: format!("nix-moat:{image_tag}"),
+    validate_fixture(RawFixture {
+        image_tag,
         fixture_moat_package_paths,
         controlled_dependency_paths,
-    }
-}
-
-struct BatchFixture {
-    image_tag: String,
-    fixture_moat_package_paths: Vec<String>,
-    controlled_dependency_paths: Vec<String>,
-    layers: Vec<BatchLayer>,
-}
-
-struct BatchLayer {
-    key: Option<String>,
-    paths: Vec<String>,
-    target: String,
+        layers,
+    })
+    .unwrap_or_else(|reason| panic!("{reason}"))
 }
 
 fn evaluate_batch(project: &Path) -> Option<EvaluatedFixture> {
@@ -142,7 +141,15 @@ fn evaluate_batch(project: &Path) -> Option<EvaluatedFixture> {
         );
         return None;
     };
-    Some(validate_batch_fixture(raw))
+    match validate_fixture(raw) {
+        Ok(fixture) => Some(fixture),
+        Err(reason) => {
+            eprintln!(
+                "nix-moat e2e fixture batch evaluation failed a value check; falling back to per-attribute evaluation: {reason}"
+            );
+            None
+        }
+    }
 }
 
 fn batch_evaluation_expression() -> String {
@@ -177,7 +184,7 @@ fn nix_attribute_expression(attribute: &str) -> String {
     })
 }
 
-fn parse_batch_fixture(value: Value) -> Option<BatchFixture> {
+fn parse_batch_fixture(value: Value) -> Option<RawFixture> {
     let Value::Object(mut object) = value else {
         return None;
     };
@@ -200,9 +207,9 @@ fn parse_batch_fixture(value: Value) -> Option<BatchFixture> {
         };
         let paths = take_string_list(&mut layer_object, "paths")?;
         let target = take_string(&mut layer_object, "target")?;
-        parsed_layers.push(BatchLayer { key, paths, target });
+        parsed_layers.push(RawLayer { key, paths, target });
     }
-    Some(BatchFixture {
+    Some(RawFixture {
         image_tag,
         fixture_moat_package_paths,
         controlled_dependency_paths,
@@ -230,113 +237,88 @@ fn take_string_list(object: &mut serde_json::Map<String, Value>, key: &str) -> O
         .collect()
 }
 
-fn validate_batch_fixture(raw: BatchFixture) -> EvaluatedFixture {
+fn validate_fixture(raw: RawFixture) -> Result<EvaluatedFixture, String> {
     let mut layers = Vec::with_capacity(raw.layers.len());
     for (spec, raw_layer) in LAYERS.iter().zip(raw.layers) {
-        if let Some(key) = &raw_layer.key {
-            assert!(
-                !key.is_empty(),
-                "fixture {} layer key must be non-empty; actual: {key:?}",
-                spec.name
-            );
+        if raw_layer.key.is_some() != spec.key_attr.is_some() {
+            return Err(format!(
+                "fixture {} layer key presence should match key attribute {:?}; actual key: {:?}",
+                spec.name, spec.key_attr, raw_layer.key
+            ));
         }
-        let paths_context = format!(
-            "fixture {} layer store paths should be evaluable",
-            spec.name
-        );
-        assert_store_paths(&raw_layer.paths, &paths_context);
-        assert!(
-            raw_layer.target.starts_with("/nix/store/"),
-            "fixture {} layer target must be a Nix store path; actual: {:?}",
-            spec.name,
-            raw_layer.target
-        );
-        assert!(
-            !raw_layer.paths.is_empty(),
-            "fixture {} layer store paths must be non-empty",
-            spec.name
-        );
-        layers.push(EvaluatedLayer {
-            key: raw_layer.key,
-            paths: raw_layer.paths,
-            target: raw_layer.target,
-        });
+        layers.push(validate_layer(spec.name, raw_layer)?);
     }
-    assert!(
-        !raw.image_tag.is_empty(),
-        "fixture pinned moat image tag must be non-empty; actual: {:?}",
-        raw.image_tag
-    );
-    assert_store_paths(
+    if raw.image_tag.is_empty() {
+        return Err(format!(
+            "fixture pinned moat image tag must be non-empty; actual: {:?}",
+            raw.image_tag
+        ));
+    }
+    validate_store_paths(
         &raw.fixture_moat_package_paths,
         "fixture moat package store paths should be evaluable",
-    );
-    assert!(
-        !raw.fixture_moat_package_paths.is_empty(),
-        "fixture moat package store paths must be non-empty"
-    );
-    assert_store_paths(
+    )?;
+    if raw.fixture_moat_package_paths.is_empty() {
+        return Err("fixture moat package store paths must be non-empty".to_owned());
+    }
+    validate_store_paths(
         &raw.controlled_dependency_paths,
         "fixture controlled dependency store paths should be evaluable",
-    );
-    assert!(
-        !raw.controlled_dependency_paths.is_empty(),
-        "fixture controlled dependency store paths must be non-empty"
-    );
-    EvaluatedFixture {
+    )?;
+    if raw.controlled_dependency_paths.is_empty() {
+        return Err("fixture controlled dependency store paths must be non-empty".to_owned());
+    }
+    Ok(EvaluatedFixture {
         layers,
         image_ref: format!("nix-moat:{}", raw.image_tag),
         fixture_moat_package_paths: raw.fixture_moat_package_paths,
         controlled_dependency_paths: raw.controlled_dependency_paths,
+    })
+}
+
+fn validate_layer(layer_name: &str, raw_layer: RawLayer) -> Result<EvaluatedLayer, String> {
+    if let Some(key) = &raw_layer.key
+        && key.is_empty()
+    {
+        return Err(format!(
+            "fixture {layer_name} layer key must be non-empty; actual: {key:?}"
+        ));
     }
+    validate_store_paths(
+        &raw_layer.paths,
+        &format!("fixture {layer_name} layer store paths should be evaluable"),
+    )?;
+    if !raw_layer.target.starts_with("/nix/store/") {
+        return Err(format!(
+            "fixture {layer_name} layer target must be a Nix store path; actual: {:?}",
+            raw_layer.target
+        ));
+    }
+    if raw_layer.paths.is_empty() {
+        return Err(format!(
+            "fixture {layer_name} layer store paths must be non-empty"
+        ));
+    }
+    Ok(EvaluatedLayer {
+        key: raw_layer.key,
+        paths: raw_layer.paths,
+        target: raw_layer.target,
+    })
 }
 
 pub(crate) fn set_extra_dependency(project: &Path, enabled: bool) {
     let _phase = Phase::new(format!("set_extra_dependency/{enabled}"));
-    set_flag_file(
-        project,
-        EXTRA_DEPENDENCY_FILE,
-        enabled,
-        "extra dependency",
-        "enable extra dependency",
-        "disable extra dependency",
-    );
+    set_flag_file(project, &EXTRA_DEPENDENCY_FLAG, enabled);
 }
 
 pub(crate) fn set_dependency_warming_failure(project: &Path, enabled: bool) {
     let _phase = Phase::new(format!("set_dependency_warming_failure/{enabled}"));
-    set_flag_file(
-        project,
-        DEPENDENCY_WARMING_FAILURE_FILE,
-        enabled,
-        "dependency warming failure",
-        "enable dependency warming failure",
-        "disable dependency warming failure",
-    );
+    set_flag_file(project, &DEPENDENCY_WARMING_FAILURE_FLAG, enabled);
 }
 
-pub(crate) fn set_controlled_dependency_token(project: &Path, token: &str) {
-    let _phase = Phase::new("set_controlled_dependency_token");
-    let path = project.join(CONTROLLED_DEPENDENCY_FILE);
-    fs::write(&path, format!("{token}\n")).unwrap_or_else(|error| {
-        panic!("failed to write fixture controlled dependency token {path:?}: {error}")
-    });
-    commit_fixture_change(
-        project,
-        "controlled dependency token should be committed",
-        "update controlled dependency token",
-    );
-}
-
-fn set_flag_file(
-    project: &Path,
-    file_name: &str,
-    enabled: bool,
-    description: &str,
-    enable_message: &str,
-    disable_message: &str,
-) {
-    let path = project.join(file_name);
+fn set_flag_file(project: &Path, flag: &FixtureFlag, enabled: bool) {
+    let path = project.join(flag.file_name);
+    let description = flag.description;
     if enabled {
         fs::write(&path, "enabled\n").unwrap_or_else(|error| {
             panic!("failed to write fixture {description} marker {path:?}: {error}")
@@ -346,19 +328,11 @@ fn set_flag_file(
             panic!("failed to remove fixture {description} marker {path:?}: {error}")
         });
     }
-    let commit = if enabled {
-        format!("fixture enabled {description} should be committed")
-    } else {
-        format!("fixture disabled {description} should be committed")
-    };
+    let action = if enabled { "enabled" } else { "disabled" };
     commit_fixture_change(
         project,
-        &commit,
-        if enabled {
-            enable_message
-        } else {
-            disable_message
-        },
+        &format!("fixture {action} {description} should be committed"),
+        &format!("{action} {description}"),
     );
 }
 
@@ -371,47 +345,35 @@ fn commit_fixture_change(project: &Path, context: &str, message: &str) {
     );
 }
 
-fn evaluate_layer(
-    project: &Path,
-    layer_name: &str,
-    key_attr: Option<&str>,
-    paths_attr: &str,
-    target_attr: &str,
-) -> EvaluatedLayer {
-    let _phase = Phase::new(format!("evaluate_layer/{layer_name}"));
-    let key = key_attr.map(|attribute| {
-        let key = nix_eval_raw(
+fn evaluate_layer(project: &Path, spec: &crate::layers::LayerSpec) -> RawLayer {
+    let _phase = Phase::new(format!("evaluate_layer/{}", spec.name));
+    let key = spec.key_attr.map(|attribute| {
+        nix_eval_raw(
             project,
             attribute,
             &format!(
-                "fixture {layer_name} layer key should be evaluable; the rootless Podman checks require Nix with flakes enabled"
+                "fixture {} layer key should be evaluable; the rootless Podman checks require Nix with flakes enabled",
+                spec.name
             ),
-        );
-        assert!(
-            !key.is_empty(),
-            "fixture {layer_name} layer key must be non-empty; actual: {key:?}"
-        );
-        key
+        )
     });
     let target = nix_eval_raw(
         project,
-        target_attr,
-        &format!("fixture canonical {layer_name} layer target should be evaluable"),
+        spec.target_attr,
+        &format!(
+            "fixture canonical {} layer target should be evaluable",
+            spec.name
+        ),
     );
     let paths = nix_eval_json_paths(
         project,
-        paths_attr,
-        &format!("fixture {layer_name} layer store paths should be evaluable"),
+        spec.paths_attr,
+        &format!(
+            "fixture {} layer store paths should be evaluable",
+            spec.name
+        ),
     );
-    assert!(
-        target.starts_with("/nix/store/"),
-        "fixture {layer_name} layer target must be a Nix store path; actual: {target:?}"
-    );
-    assert!(
-        !paths.is_empty(),
-        "fixture {layer_name} layer store paths must be non-empty"
-    );
-    EvaluatedLayer { key, paths, target }
+    RawLayer { key, paths, target }
 }
 
 fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
@@ -432,19 +394,19 @@ pub(crate) fn nix_eval_json_paths(project: &Path, attribute: &str, context: &str
         .args(["eval", "--json", attribute]);
     let output = run_ok(&mut command, context);
     let text = output_text(&output.stdout);
-    let paths: Vec<String> = serde_json::from_str(&text)
-        .unwrap_or_else(|error| panic!("{context}; invalid JSON {text:?}: {error}"));
-    assert_store_paths(&paths, context);
-    paths
+    serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{context}; invalid JSON {text:?}: {error}"))
 }
 
-fn assert_store_paths(paths: &[String], context: &str) {
+fn validate_store_paths(paths: &[String], context: &str) -> Result<(), String> {
     for path in paths {
-        assert!(
-            path.starts_with("/nix/store/"),
-            "{context}; expected Nix store path; actual: {path:?}"
-        );
+        if !path.starts_with("/nix/store/") {
+            return Err(format!(
+                "{context}; expected Nix store path; actual: {path:?}"
+            ));
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {

@@ -2,7 +2,6 @@
 //! per-run upper, fresh host devshell entry, container reuse, restart, manual
 //! teardown, cache restoration, and fixture moat package forwarding.
 
-use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -11,13 +10,14 @@ use sha2::{Digest, Sha256};
 
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
-    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, inspect_volume,
-    overlay_volume_spec, run_quiet_podman, unique_name, verify_rootless_overlay_prerequisite,
+    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, create_overlay_upper_work_volume,
+    inspect_volume, overlay_volume_spec, run_quiet_podman, unique_name,
+    verify_rootless_overlay_prerequisite,
 };
 use crate::layers::{
-    LAYERS, VolumeBaseline, all_layer_store_paths, assert_volume_store_contents,
-    bootstrap_layers_with_validation, ensure_pinned_image_in_workspace, layer_store_paths_up_to,
-    snapshot_volume_for_mutation,
+    BINARIES_LAYER_INDEX, DEPENDENCIES_LAYER_INDEX, LAYERS, VolumeBaseline,
+    assert_volume_store_contents_fresh, bootstrap_layers_with_validation, ensure_pinned_image,
+    required_layer_store_paths, snapshot_volume_for_mutation, verification_container_runs,
 };
 use crate::lifecycle::{
     verify_fixture_moat_package_and_server, verify_fresh_host_entry,
@@ -34,11 +34,9 @@ pub(crate) fn run() {
     let _lock = StoreLayersLock::acquire();
     let workspace = TestWorkspace::new();
     let (run_volume, fixture) = materialize_overlay_fixture(&workspace);
-    let dependency_index = 0;
-    let binaries_index = LAYERS.len() - 1;
-    let binaries_volume = LAYERS[binaries_index].volume;
+    let binaries_volume = LAYERS[BINARIES_LAYER_INDEX].volume;
     let (base_dependency_before, base_binaries_before) =
-        bootstrap_and_baseline_base_volumes(&workspace, &fixture, dependency_index, binaries_index);
+        bootstrap_and_baseline_base_volumes(&workspace, &fixture);
 
     let container = container_name(&workspace.project);
     workspace.track_temp_container(&container);
@@ -91,23 +89,29 @@ pub(crate) fn run() {
         Some(&preserved_cache),
     );
 
-    let dependency_paths = layer_store_paths_up_to(&fixture, dependency_index);
+    let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
+    let verifications_before = verification_container_runs();
     assert_base_volume_unmutated(
         &workspace,
         &fixture,
-        dependency_index,
+        DEPENDENCIES_LAYER_INDEX,
         &base_dependency_before,
         &dependency_paths,
         "the end-to-end check must preserve the dependency base volume",
     );
-    let binaries_paths = all_layer_store_paths(&fixture);
+    let binaries_paths = required_layer_store_paths(&fixture, BINARIES_LAYER_INDEX);
     assert_base_volume_unmutated(
         &workspace,
         &fixture,
-        binaries_index,
+        BINARIES_LAYER_INDEX,
         &base_binaries_before,
         &binaries_paths,
         "the end-to-end check must preserve the binaries base volume",
+    );
+    let verifications_run = verification_container_runs() - verifications_before;
+    assert!(
+        verifications_run >= 2,
+        "final post-run base-volume immutability checks should run fresh container verification for both base volumes regardless of the verification memo; expected at least 2 runs; actual: {verifications_run}"
     );
 
     // Cleanup owns the per-run overlay upper/work volume and moat container
@@ -117,7 +121,7 @@ pub(crate) fn run() {
         workspace,
         &run_volume,
         &container,
-        [LAYERS[dependency_index].volume, binaries_volume],
+        [LAYERS[DEPENDENCIES_LAYER_INDEX].volume, binaries_volume],
     );
 }
 
@@ -165,14 +169,14 @@ fn materialize_overlay_fixture(workspace: &TestWorkspace) -> (String, EvaluatedF
     let run_volume = unique_name("nix-moat-e2e-run");
     workspace.track_temp_volume(&run_volume);
     let (upper_dir, work_dir) = prepare_overlay_volume(workspace, &run_volume);
-    let binaries_volume = LAYERS[LAYERS.len() - 1].volume;
+    let binaries_volume = LAYERS[BINARIES_LAYER_INDEX].volume;
     let podman_options = vec![
         "--volume".to_owned(),
         overlay_volume_spec(binaries_volume, &upper_dir, &work_dir),
     ];
     materialize_fixture(&workspace.project, &podman_options);
     let fixture = EvaluatedFixture::evaluate(&workspace.project);
-    let image_ref = ensure_pinned_image_in_workspace(workspace, &fixture);
+    let image_ref = ensure_pinned_image(workspace, &fixture);
     verify_rootless_overlay_prerequisite(workspace, &image_ref, "rootless Podman end-to-end check");
     (run_volume, fixture)
 }
@@ -183,33 +187,17 @@ fn prepare_overlay_volume(workspace: &TestWorkspace, run_volume: &str) -> (PathB
         !workspace.volume_exists(run_volume),
         "disposable per-run overlay upper/work volume '{run_volume}' should not already exist"
     );
-    workspace.podman_ok(
-        &["volume", "create", run_volume],
-        "disposable per-run overlay upper/work volume should be creatable",
+    let (_volume, upper_dir, work_dir) = create_overlay_upper_work_volume(
+        workspace,
+        run_volume,
+        "disposable per-run overlay upper/work volume",
     );
-    let volume = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
-        panic!(
-            "disposable per-run overlay upper/work volume '{run_volume}' should exist after creation"
-        )
-    });
-    let upper_dir = volume.mountpoint.join("upper");
-    let work_dir = volume.mountpoint.join("work");
-    for (label, directory) in [("upper", &upper_dir), ("work", &work_dir)] {
-        fs::create_dir(directory).unwrap_or_else(|error| {
-            panic!(
-                "failed to create overlay {label} directory '{}' for per-run volume '{run_volume}': {error}",
-                directory.display()
-            )
-        });
-    }
     (upper_dir, work_dir)
 }
 
 fn bootstrap_and_baseline_base_volumes(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
-    dependency_index: usize,
-    binaries_index: usize,
 ) -> (VolumeBaseline, VolumeBaseline) {
     let _ = bootstrap_layers_with_validation(
         workspace,
@@ -218,12 +206,12 @@ fn bootstrap_and_baseline_base_volumes(
     );
     let dependency = base_volume_baseline(
         workspace,
-        dependency_index,
+        DEPENDENCIES_LAYER_INDEX,
         "dependency base volume should exist after bootstrap",
     );
     let binaries = base_volume_baseline(
         workspace,
-        binaries_index,
+        BINARIES_LAYER_INDEX,
         "binaries base volume should exist after bootstrap",
     );
     (dependency, binaries)
@@ -236,10 +224,7 @@ fn base_volume_baseline(
 ) -> VolumeBaseline {
     let volume = inspect_volume(workspace, LAYERS[layer_index].volume)
         .unwrap_or_else(|| panic!("{context}; volume '{}' missing", LAYERS[layer_index].volume));
-    VolumeBaseline {
-        snapshot: snapshot_volume_for_mutation(&volume),
-        volume,
-    }
+    VolumeBaseline::capture(volume)
 }
 
 fn assert_base_volume_unmutated(
@@ -250,7 +235,7 @@ fn assert_base_volume_unmutated(
     paths: &[&str],
     context: &str,
 ) {
-    let after = assert_volume_store_contents(
+    let after = assert_volume_store_contents_fresh(
         workspace,
         fixture,
         LAYERS[layer_index].volume,

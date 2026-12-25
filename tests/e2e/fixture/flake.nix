@@ -19,10 +19,11 @@
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
       };
-      layerStorePaths =
-        layer:
-        map (root: builtins.unsafeDiscardStringContext root.outPath) layer.roots
-        ++ map (source: builtins.unsafeDiscardStringContext source) layer.pinnedSources;
+      mapLayerPaths =
+        roots: pinnedSources:
+        map (root: builtins.unsafeDiscardStringContext root.outPath) roots
+        ++ map (source: builtins.unsafeDiscardStringContext source) pinnedSources;
+      layerStorePaths = layer: mapLayerPaths layer.roots layer.pinnedSources;
       withPathContext =
         source:
         builtins.appendContext source {
@@ -40,9 +41,7 @@
         ++ layers.crates.roots
         ++ pkgs.lib.optionals extraDependencyEnabled [ controlledDependency ];
       dependencyPinnedSources = layers.deps.pinnedSources ++ layers.crates.pinnedSources;
-      dependencyLayerPaths =
-        map (root: builtins.unsafeDiscardStringContext root.outPath) dependencyRoots
-        ++ map (source: builtins.unsafeDiscardStringContext source) dependencyPinnedSources;
+      dependencyLayerPaths = mapLayerPaths dependencyRoots dependencyPinnedSources;
       dependencyLayerTarget =
         pkgs.runCommand "nix-moat-e2e-layer-dependencies"
           {
