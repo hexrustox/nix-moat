@@ -334,7 +334,7 @@ fn verify_fresh_entry_store_usage(
             && warmed_package_names.contains(package_name)
         {
             panic!(
-                "fresh host entry must only build fixture moat packages, not new warmed dependency or project binary store entries; unexpected added upper entry '{entry_name}' for warmed package '{package_name}'; added entries: {added_entries:?}"
+                "fresh host entry must only build fixture project packages, not new warmed dependency or project binary store entries; unexpected added upper entry '{entry_name}' for warmed package '{package_name}'; added entries: {added_entries:?}"
             );
         }
     }
@@ -345,7 +345,7 @@ fn verify_fresh_entry_store_usage(
         workspace,
         container,
         &all_paths,
-        "fresh host entry should keep warmed dependencies and project binaries in the immutable lower while building fixture moat packages only in the per-run upper",
+        "fresh host entry should keep warmed dependencies and project binaries in the immutable lower while building fixture project packages only in the per-run upper",
     );
 }
 

@@ -2001,7 +2001,7 @@ fn missing_external_tool_reports_run_failure_with_os_cause() {
 }
 
 #[test]
-fn moat_shell_hook_runs_exactly_once_on_every_start() {
+fn devshell_shell_hook_runs_exactly_once_on_every_start() {
     let workspace = Workspace::new();
     let first = workspace
         .launcher()

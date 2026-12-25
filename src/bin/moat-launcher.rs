@@ -80,13 +80,17 @@ fn run() -> Result<(), Failure> {
 }
 
 fn configured_server_path() -> OsString {
-    let configured = env::var_os(SERVER_PATH_ENV);
+    select_server_path(take_env_var(SERVER_PATH_ENV))
+}
+
+fn take_env_var(name: &str) -> Option<OsString> {
+    let value = env::var_os(name);
     // SAFETY: The launcher is single-threaded during startup, so no other code
     // accesses the process environment concurrently.
     unsafe {
-        env::remove_var(SERVER_PATH_ENV);
+        env::remove_var(name);
     }
-    select_server_path(configured)
+    value
 }
 
 fn select_server_path(configured: Option<OsString>) -> OsString {
@@ -94,19 +98,13 @@ fn select_server_path(configured: Option<OsString>) -> OsString {
 }
 
 fn parse_config() -> Result<Config, Failure> {
-    let value = env::var_os(LAUNCHER_CONFIG_ENV).ok_or_else(|| {
+    let value = take_env_var(LAUNCHER_CONFIG_ENV).ok_or_else(|| {
         Failure::invalid(format!("environment variable {LAUNCHER_CONFIG_ENV}"))
             .cause(Detail::new("value is not set"))
             .hint("enter the host devshell")
     })?;
     let config = LauncherConfig::parse(value.as_bytes())
         .map_err(|failure| failure.hint("enter the host devshell"))?;
-
-    // SAFETY: The launcher is single-threaded during startup, so no other code
-    // accesses the process environment concurrently.
-    unsafe {
-        env::remove_var(LAUNCHER_CONFIG_ENV);
-    }
 
     Ok(Config {
         moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().clone(),

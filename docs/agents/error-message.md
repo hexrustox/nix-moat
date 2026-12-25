@@ -34,7 +34,7 @@ Use the library's shared `failure` types for user-facing failures:
 ## Exceptions
 
 - `moat-server` operational logs are not user-facing diagnostics. Leave server logging and server-shared `io::Result` helpers unchanged.
-- The embedded bash bootstrap in `moat-launcher` is an `exec`-based shell exception. Format its source-failure and missing-server diagnostics manually to match this convention, including the `moat-launcher:` prefix, quoting for the sourced path, the exit status when available, and the cache-regeneration hint.
+- The embedded bash bootstrap in `moat-launcher` is an `exec`-based shell exception. Format its source-failure diagnostic manually to match this convention, including the `moat-launcher:` prefix, quoting for the sourced path, and the exit status. The launcher does not pre-check or format a missing-server diagnostic: the **moat image** supplies the server, and a missing or unexecutable configured server fails when the bootstrap executes it. Do not add a cache-regeneration hint for that failure.
 
 For example:
 
