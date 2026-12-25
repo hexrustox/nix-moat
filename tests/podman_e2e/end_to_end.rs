@@ -1,18 +1,22 @@
-//! End-to-end check: fresh host devshell entry, container reuse, restart,
-//! manual teardown, cache restoration, and fixture moat package forwarding.
+//! End-to-end check: overlay the immutable binaries base with a disposable
+//! per-run upper, fresh host devshell entry, container reuse, restart, manual
+//! teardown, cache restoration, and fixture moat package forwarding.
 
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
 
 use nix_moat::hex_encode;
 use sha2::{Digest, Sha256};
 
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
-    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, inspect_volume, unique_name,
+    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, inspect_volume,
+    overlay_volume_spec, run_quiet_podman, unique_name, verify_rootless_overlay_prerequisite,
 };
 use crate::layers::{
     LAYERS, VolumeBaseline, all_layer_store_paths, assert_volume_store_contents,
-    bootstrap_layers_with_validation, layer_store_paths_up_to, prepare_private_store_copy,
+    bootstrap_layers_with_validation, ensure_pinned_image_in_workspace, layer_store_paths_up_to,
     snapshot_volume_for_mutation,
 };
 use crate::lifecycle::{
@@ -24,34 +28,17 @@ use crate::lifecycle::{
 pub(crate) fn run() {
     let _root_phase = Phase::new("end_to_end");
     check_prerequisites("rootless Podman end-to-end check");
-    // Hold the shared lock while bootstrapping base layers and copying the
-    // binaries layer for this run so concurrent ignored runs serialize.
+    // Hold the shared lock while bootstrapping base layers and preparing the
+    // disposable overlay upper for this run so concurrent ignored runs
+    // serialize.
     let _lock = StoreLayersLock::acquire();
     let workspace = TestWorkspace::new();
-    let run_volume = unique_name("nix-moat-e2e-run");
-    workspace.track_temp_volume(&run_volume);
-    let podman_options = vec!["--volume".to_owned(), format!("{run_volume}:/nix")];
-    materialize_fixture(&workspace.project, &podman_options);
-    let fixture = EvaluatedFixture::evaluate(&workspace.project);
-    let _ = bootstrap_layers_with_validation(
-        &workspace,
-        &fixture,
-        "end-to-end check should bootstrap or reuse both base volumes while preserving existing dependency contents",
-    );
-
+    let (run_volume, fixture) = materialize_overlay_fixture(&workspace);
     let dependency_index = 0;
     let binaries_index = LAYERS.len() - 1;
-    let base_dependency_before = base_volume_baseline(
-        &workspace,
-        dependency_index,
-        "dependency base volume should exist after bootstrap",
-    );
-    let base_binaries_before = base_volume_baseline(
-        &workspace,
-        binaries_index,
-        "binaries base volume should exist after bootstrap",
-    );
-    prepare_private_store_copy(&workspace, &fixture, &run_volume);
+    let binaries_volume = LAYERS[binaries_index].volume;
+    let (base_dependency_before, base_binaries_before) =
+        bootstrap_and_baseline_base_volumes(&workspace, &fixture, dependency_index, binaries_index);
 
     let container = container_name(&workspace.project);
     workspace.track_temp_container(&container);
@@ -122,6 +109,124 @@ pub(crate) fn run() {
         &binaries_paths,
         "the end-to-end check must preserve the binaries base volume",
     );
+
+    // Cleanup owns the per-run overlay upper/work volume and moat container
+    // through TestWorkspace tracking; drop the workspace explicitly so the
+    // success path verifies removal while both base volumes remain.
+    verify_cleanup_after_success(
+        workspace,
+        &run_volume,
+        &container,
+        [LAYERS[dependency_index].volume, binaries_volume],
+    );
+}
+
+fn verify_cleanup_after_success(
+    workspace: TestWorkspace,
+    run_volume: &str,
+    container: &str,
+    base_volumes: [&str; 2],
+) {
+    let real_podman = workspace.real_podman().to_path_buf();
+    let workspace_root = workspace.root.clone();
+    drop(workspace);
+
+    assert!(
+        !workspace_root.exists(),
+        "end-to-end check workspace '{}' should be removed after success",
+        workspace_root.display()
+    );
+    let container_status = run_quiet_podman(&real_podman, &["container", "exists", container]);
+    assert!(
+        container_status
+            .as_ref()
+            .is_some_and(|status| !status.success()),
+        "per-run moat container '{container}' should be removed after end-to-end success; expected: absent; actual podman status: {container_status:?}"
+    );
+    let run_volume_status = run_quiet_podman(&real_podman, &["volume", "exists", run_volume]);
+    assert!(
+        run_volume_status
+            .as_ref()
+            .is_some_and(|status| !status.success()),
+        "per-run overlay upper/work volume '{run_volume}' should be removed after end-to-end success; expected: absent; actual podman status: {run_volume_status:?}"
+    );
+    for volume in base_volumes {
+        let base_status = run_quiet_podman(&real_podman, &["volume", "exists", volume]);
+        assert!(
+            base_status
+                .as_ref()
+                .is_some_and(std::process::ExitStatus::success),
+            "base volume '{volume}' should remain after end-to-end success; expected: present; actual podman status: {base_status:?}"
+        );
+    }
+}
+
+fn materialize_overlay_fixture(workspace: &TestWorkspace) -> (String, EvaluatedFixture) {
+    let run_volume = unique_name("nix-moat-e2e-run");
+    workspace.track_temp_volume(&run_volume);
+    let (upper_dir, work_dir) = prepare_overlay_volume(workspace, &run_volume);
+    let binaries_volume = LAYERS[LAYERS.len() - 1].volume;
+    let podman_options = vec![
+        "--volume".to_owned(),
+        overlay_volume_spec(binaries_volume, &upper_dir, &work_dir),
+    ];
+    materialize_fixture(&workspace.project, &podman_options);
+    let fixture = EvaluatedFixture::evaluate(&workspace.project);
+    let image_ref = ensure_pinned_image_in_workspace(workspace, &fixture);
+    verify_rootless_overlay_prerequisite(workspace, &image_ref, "rootless Podman end-to-end check");
+    (run_volume, fixture)
+}
+
+fn prepare_overlay_volume(workspace: &TestWorkspace, run_volume: &str) -> (PathBuf, PathBuf) {
+    let _phase = Phase::new("prepare_overlay_volume");
+    assert!(
+        !workspace.volume_exists(run_volume),
+        "disposable per-run overlay upper/work volume '{run_volume}' should not already exist"
+    );
+    workspace.podman_ok(
+        &["volume", "create", run_volume],
+        "disposable per-run overlay upper/work volume should be creatable",
+    );
+    let volume = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
+        panic!(
+            "disposable per-run overlay upper/work volume '{run_volume}' should exist after creation"
+        )
+    });
+    let upper_dir = volume.mountpoint.join("upper");
+    let work_dir = volume.mountpoint.join("work");
+    for (label, directory) in [("upper", &upper_dir), ("work", &work_dir)] {
+        fs::create_dir(directory).unwrap_or_else(|error| {
+            panic!(
+                "failed to create overlay {label} directory '{}' for per-run volume '{run_volume}': {error}",
+                directory.display()
+            )
+        });
+    }
+    (upper_dir, work_dir)
+}
+
+fn bootstrap_and_baseline_base_volumes(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    dependency_index: usize,
+    binaries_index: usize,
+) -> (VolumeBaseline, VolumeBaseline) {
+    let _ = bootstrap_layers_with_validation(
+        workspace,
+        fixture,
+        "end-to-end check should bootstrap or reuse both base volumes while preserving existing dependency contents",
+    );
+    let dependency = base_volume_baseline(
+        workspace,
+        dependency_index,
+        "dependency base volume should exist after bootstrap",
+    );
+    let binaries = base_volume_baseline(
+        workspace,
+        binaries_index,
+        "binaries base volume should exist after bootstrap",
+    );
+    (dependency, binaries)
 }
 
 fn base_volume_baseline(

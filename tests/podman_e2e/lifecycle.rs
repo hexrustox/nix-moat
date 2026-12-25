@@ -1,7 +1,7 @@
 //! Container lifecycle, host devshell re-entry, moat client forwarding, and
 //! moat devshell cache observations for the end-to-end check.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -14,12 +14,13 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
     FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase, SERVER_READY_TIMEOUT, TestWorkspace,
-    assert_has_line, assert_nix_store_invocation_count, assert_podman_subcommand_count,
-    inspect_volume, log_line_count, output_text, path_text, run_ok, sha256_hex, shell_quote,
+    VolumeInfo, assert_has_line, assert_nix_store_invocation_count, assert_podman_subcommand_count,
+    inspect_volume, log_line_count, output_text, overlay_volume_spec, path_text, run_ok,
+    sha256_hex, shell_quote,
 };
 use crate::layers::{
-    StoreEntryState, all_layer_store_paths, assert_volume_store_contents, podman_image_exists,
-    store_entry_manifest, store_entry_package_name, store_path_basename,
+    LAYERS, all_layer_store_paths, podman_image_exists, store_entry_package_name,
+    store_path_basename, store_path_in_volume,
 };
 
 const CACHE_ARTIFACTS: [&str; 4] = ["metadata", "env.sh", "closure-paths", "profile.export"];
@@ -118,6 +119,70 @@ fn nix_develop(
     command
 }
 
+fn overlay_lower_volume_name() -> &'static str {
+    LAYERS[LAYERS.len() - 1].volume
+}
+
+fn upper_store_entry_names(run_volume: &VolumeInfo) -> BTreeSet<String> {
+    let store_dir = run_volume.mountpoint.join("upper").join("store");
+    match fs::read_dir(&store_dir) {
+        Ok(entries) => entries
+            .map(|entry| {
+                let entry = entry.unwrap_or_else(|error| {
+                    panic!(
+                        "failed to read entry in overlay upper store directory '{}': {error}",
+                        store_dir.display()
+                    )
+                });
+                entry.file_name().into_string().unwrap_or_else(|name| {
+                    panic!("expected UTF-8 overlay upper store entry name; actual: {name:?}")
+                })
+            })
+            .collect(),
+        Err(error) if error.kind() == ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) => panic!(
+            "failed to read overlay upper store directory '{}': {error}",
+            store_dir.display()
+        ),
+    }
+}
+
+fn verify_merged_overlay_store(
+    workspace: &TestWorkspace,
+    container: &str,
+    paths: &[&str],
+    context: &str,
+) {
+    let _phase = Phase::new("verify_merged_overlay_store");
+    let mut script = String::from(
+        "set -eu\ntest -f /nix/var/nix/db/db.sqlite\nnix-store --dump-db >/dev/null\n",
+    );
+    let path_checks = paths
+        .iter()
+        .map(|store_path| format!("test -e {}", shell_quote(store_path)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    script.push_str(&path_checks);
+    script.push('\n');
+    workspace.exec_container(
+        container,
+        &["sh", "-c", &script],
+        &format!(
+            "{context}; merged overlay store inside container '{container}' should expose a valid Nix validity database and every expected store path"
+        ),
+    );
+
+    let mut args: Vec<&str> = vec!["nix", "store", "verify", "--no-trust"];
+    args.extend(paths.iter().copied());
+    workspace.exec_container(
+        container,
+        &args,
+        &format!(
+            "{context}; merged overlay store inside container '{container}' should pass `nix store verify --no-trust`"
+        ),
+    );
+}
+
 pub(crate) fn verify_fresh_host_entry(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
@@ -126,10 +191,40 @@ pub(crate) fn verify_fresh_host_entry(
 ) {
     let _phase = Phase::new("verify_fresh_host_entry");
     let run_volume_before = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
-        panic!("per-run store copy volume '{run_volume}' should exist before fresh host entry")
+        panic!(
+            "per-run overlay upper/work volume '{run_volume}' should exist before fresh host entry"
+        )
     });
-    let store_before = store_entry_manifest(&run_volume_before);
+    let upper_entries_before = upper_store_entry_names(&run_volume_before);
+    let binaries_volume_name = overlay_lower_volume_name();
+    let binaries_before = inspect_volume(workspace, binaries_volume_name).unwrap_or_else(|| {
+        panic!(
+            "immutable binaries base volume '{binaries_volume_name}' should exist before fresh host entry"
+        )
+    });
     let warmed_paths = all_layer_store_paths(fixture);
+    for store_path in &warmed_paths {
+        let basename = store_path_basename(store_path);
+        assert!(
+            !upper_entries_before.contains(basename),
+            "pre-run overlay upper should be clean and must not contain warmed layer path '{store_path}'; actual upper store entries: {upper_entries_before:?}"
+        );
+        assert!(
+            store_path_in_volume(&binaries_before, store_path),
+            "immutable binaries base lower '{binaries_volume_name}' should contain warmed layer path '{store_path}' before fresh host entry"
+        );
+    }
+    for store_path in &fixture.fixture_moat_package_paths {
+        let basename = store_path_basename(store_path);
+        assert!(
+            !upper_entries_before.contains(basename),
+            "fixture moat package '{store_path}' should not be pre-populated in the per-run overlay upper before fresh host entry; actual upper store entries: {upper_entries_before:?}"
+        );
+        assert!(
+            !store_path_in_volume(&binaries_before, store_path),
+            "fixture moat package '{store_path}' should not be present in the immutable binaries base lower before fresh host entry"
+        );
+    }
 
     let _ = run_host_entry(
         workspace,
@@ -142,12 +237,17 @@ pub(crate) fn verify_fresh_host_entry(
         LifecycleWork::CREATE_FROM_IMAGE,
     );
     let podman_log = workspace.podman_log();
-    let expected_volume_option = format!("--volume {run_volume}:/nix");
+    let expected_volume_spec = overlay_volume_spec(
+        binaries_volume_name,
+        &run_volume_before.mountpoint.join("upper"),
+        &run_volume_before.mountpoint.join("work"),
+    );
+    let expected_volume_option = format!("--volume {expected_volume_spec}");
     assert!(
         podman_log
             .lines()
             .any(|line| line.starts_with("create ") && line.contains(&expected_volume_option)),
-        "fresh host devshell entry should pass the private store mount through Podman creation options; expected create invocation containing {expected_volume_option:?}; podman log: {podman_log:?}"
+        "fresh host devshell entry should mount the immutable binaries base '{binaries_volume_name}' as the single overlay lower with per-run upper and work directories through Podman creation options; expected create invocation containing {expected_volume_option:?}; podman log: {podman_log:?}"
     );
 
     assert!(
@@ -162,36 +262,47 @@ pub(crate) fn verify_fresh_host_entry(
     assert_container_spec(workspace, fixture, container, run_volume);
     let socket = workspace.project.join(".nix-moat/server.sock");
     wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
-    verify_fresh_entry_store_usage(workspace, fixture, run_volume, &store_before, &warmed_paths);
+    verify_fresh_entry_store_usage(
+        workspace,
+        fixture,
+        container,
+        run_volume,
+        &upper_entries_before,
+        &warmed_paths,
+    );
 }
 
 fn verify_fresh_entry_store_usage(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
+    container: &str,
     run_volume: &str,
-    store_before: &BTreeMap<String, StoreEntryState>,
+    upper_entries_before: &BTreeSet<String>,
     warmed_paths: &[&str],
 ) {
     let _phase = Phase::new("verify_fresh_entry_store_usage");
     let run_volume_after = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
-        panic!("per-run store copy volume '{run_volume}' should exist after fresh host entry")
+        panic!(
+            "per-run overlay upper/work volume '{run_volume}' should exist after fresh host entry"
+        )
     });
-    let store_after = store_entry_manifest(&run_volume_after);
+    let upper_entries_after = upper_store_entry_names(&run_volume_after);
+    let binaries_volume_name = overlay_lower_volume_name();
+    let binaries_after = inspect_volume(workspace, binaries_volume_name).unwrap_or_else(|| {
+        panic!(
+            "immutable binaries base volume '{binaries_volume_name}' should exist after fresh host entry"
+        )
+    });
+
     for store_path in warmed_paths {
         let basename = store_path_basename(store_path);
-        let before = store_before.get(basename).unwrap_or_else(|| {
-            panic!(
-                "pre-populated per-run store should contain warmed layer path '{store_path}' before fresh host entry"
-            )
-        });
-        let after = store_after.get(basename).unwrap_or_else(|| {
-            panic!(
-                "fresh host entry should keep warmed layer path '{store_path}' in the per-run store"
-            )
-        });
-        assert_eq!(
-            after, before,
-            "fresh host entry must not rewrite, rebuild, or replace pre-populated warmed layer store path '{store_path}'"
+        assert!(
+            store_path_in_volume(&binaries_after, store_path),
+            "fresh host entry should keep warmed layer path '{store_path}' in the immutable binaries base lower '{binaries_volume_name}'"
+        );
+        assert!(
+            !upper_entries_after.contains(basename),
+            "fresh host entry must not rewrite, rebuild, or copy up pre-populated warmed layer store path '{store_path}' into the per-run overlay upper; actual upper store entries: {upper_entries_after:?}"
         );
     }
 
@@ -199,12 +310,16 @@ fn verify_fresh_entry_store_usage(
     for store_path in fixture_package_paths {
         let basename = store_path_basename(store_path);
         assert!(
-            !store_before.contains_key(basename),
-            "fixture moat package '{store_path}' should be built by fresh host entry, not pre-populated in the binaries layer copy"
+            !upper_entries_before.contains(basename),
+            "fixture moat package '{store_path}' should not be pre-populated in the per-run overlay upper before fresh host entry"
         );
         assert!(
-            store_after.contains_key(basename),
-            "fresh host entry should build fixture moat package '{store_path}' into the per-run store"
+            !store_path_in_volume(&binaries_after, store_path),
+            "fixture moat package '{store_path}' should appear only in the per-run overlay upper, not in the immutable binaries base lower '{binaries_volume_name}'"
+        );
+        assert!(
+            upper_entries_after.contains(basename),
+            "fresh host entry should build fixture moat package '{store_path}' into the per-run overlay upper; actual upper store entries: {upper_entries_after:?}"
         );
     }
 
@@ -213,9 +328,9 @@ fn verify_fresh_entry_store_usage(
         .filter_map(|path| store_entry_package_name(store_path_basename(path)))
         .filter(|name| *name != "source")
         .collect();
-    let added_entries: Vec<&str> = store_after
-        .keys()
-        .filter(|name| !store_before.contains_key(*name))
+    let added_entries: Vec<&str> = upper_entries_after
+        .iter()
+        .filter(|name| !upper_entries_before.contains(*name))
         .map(String::as_str)
         .collect();
     for entry_name in &added_entries {
@@ -223,19 +338,18 @@ fn verify_fresh_entry_store_usage(
             && warmed_package_names.contains(package_name)
         {
             panic!(
-                "fresh host entry must only build fixture moat packages, not new warmed dependency or project binary store entries; unexpected added entry '{entry_name}' for warmed package '{package_name}'; added entries: {added_entries:?}"
+                "fresh host entry must only build fixture moat packages, not new warmed dependency or project binary store entries; unexpected added upper entry '{entry_name}' for warmed package '{package_name}'; added entries: {added_entries:?}"
             );
         }
     }
 
     let mut all_paths = warmed_paths.to_vec();
     all_paths.extend(fixture_package_paths.iter().map(String::as_str));
-    let _ = assert_volume_store_contents(
+    verify_merged_overlay_store(
         workspace,
-        fixture,
-        run_volume,
+        container,
         &all_paths,
-        "fresh host entry should use the pre-populated store and preserve warmed dependencies and project binaries while building fixture moat packages",
+        "fresh host entry should keep warmed dependencies and project binaries in the immutable lower while building fixture moat packages only in the per-run upper",
     );
 }
 
@@ -256,24 +370,55 @@ fn assert_container_spec(
         "pinned moat image '{image_name}' must be loaded into Podman"
     );
 
+    let run_volume_info = inspect_volume(workspace, run_volume).unwrap_or_else(|| {
+        panic!(
+            "per-run overlay upper/work volume '{run_volume}' should exist while checking container '{container}'"
+        )
+    });
+    let binaries_volume_name = overlay_lower_volume_name();
+    let binaries_volume = inspect_volume(workspace, binaries_volume_name).unwrap_or_else(|| {
+        panic!(
+            "immutable binaries base volume '{binaries_volume_name}' should exist while checking container '{container}'"
+        )
+    });
+    let expected_upper_option = format!(
+        "upperdir={}",
+        path_text(&run_volume_info.mountpoint.join("upper"))
+    );
+    let expected_work_option = format!(
+        "workdir={}",
+        path_text(&run_volume_info.mountpoint.join("work"))
+    );
+    let expected_source = path_text(&binaries_volume.mountpoint).to_owned();
+
     let mounts = workspace.inspect_container(
         container,
-        "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}};{{end}}",
+        "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}}|{{range .Options}}{{.}},{{end}};{{end}}",
     );
     let nix_mount = mounts
         .split(';')
         .filter(|entry| !entry.is_empty())
         .find(|entry| {
             let fields: Vec<&str> = entry.split('|').collect();
-            fields.len() == 5
-                && fields[0] == "volume"
-                && fields[1] == run_volume
+            if fields.len() != 6 {
+                return false;
+            }
+            let options: Vec<&str> = fields[5]
+                .split(',')
+                .filter(|option| !option.is_empty())
+                .collect();
+            fields[0] == "volume"
+                && fields[1] == binaries_volume_name
+                && fields[2] == expected_source
                 && fields[3] == "/nix"
                 && fields[4] == "true"
+                && options.contains(&"O")
+                && options.contains(&expected_upper_option.as_str())
+                && options.contains(&expected_work_option.as_str())
         });
     assert!(
         nix_mount.is_some(),
-        "container '{container}' must mount the private per-run store volume '{run_volume}' at /nix read-write through configured Podman creation options; actual mounts: {mounts:?}"
+        "container '{container}' must mount the immutable binaries base volume '{binaries_volume_name}' at /nix read-write as the single overlay lower with Options including O, {expected_upper_option:?}, and {expected_work_option:?} from the disposable per-run upper/work volume '{run_volume}' (expected source: '{expected_source}'); actual mounts: {mounts:?}"
     );
 }
 
