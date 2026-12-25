@@ -14,6 +14,7 @@ use crate::layers::{
     BINARIES_LAYER_INDEX, DEPENDENCIES_LAYER_INDEX, LAYERS, VolumeBaseline,
     assert_volume_store_contents_fresh, bootstrap_layers_with_validation, ensure_pinned_image,
     required_layer_store_paths, snapshot_volume_for_mutation, verification_container_runs,
+    warm_base_volume_baselines,
 };
 use crate::lifecycle::{
     verify_fixture_moat_package_and_server, verify_fresh_host_entry,
@@ -32,7 +33,7 @@ pub(crate) fn run() {
     let (run_volume, fixture) = materialize_overlay_fixture(&workspace);
     let binaries_volume = LAYERS[BINARIES_LAYER_INDEX].volume;
     let (base_dependency_before, base_binaries_before) =
-        bootstrap_and_baseline_base_volumes(&workspace, &fixture);
+        preflight_or_bootstrap_base_volumes(&workspace, &fixture);
 
     let container = container_name(&workspace.project);
     workspace.track_temp_container(&container);
@@ -189,6 +190,26 @@ fn prepare_overlay_volume(workspace: &TestWorkspace, run_volume: &str) -> (PathB
         "disposable per-run overlay upper/work volume",
     );
     (upper_dir, work_dir)
+}
+
+fn preflight_or_bootstrap_base_volumes(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+) -> (VolumeBaseline, VolumeBaseline) {
+    let verifications_before = verification_container_runs();
+    if let Some(baselines) = warm_base_volume_baselines(
+        workspace,
+        fixture,
+        "end-to-end warm preflight should confirm complete base volumes before lifecycle work",
+    ) {
+        let verifications_run = verification_container_runs() - verifications_before;
+        assert_eq!(
+            verifications_run, 0,
+            "warm end-to-end preflight with complete base volumes must skip full bootstrap store verification; expected container verification runs: 0; actual: {verifications_run}"
+        );
+        return baselines;
+    }
+    bootstrap_and_baseline_base_volumes(workspace, fixture)
 }
 
 fn bootstrap_and_baseline_base_volumes(
