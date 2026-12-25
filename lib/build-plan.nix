@@ -50,7 +50,13 @@ let
 
   mkBuildPlan =
     pkgs:
+    {
+      baseImage ? null,
+    }:
     let
+      baseImageSanitizer = import ./base-image.nix { inherit pkgs; };
+      sanitizedBaseImage = if baseImage == null then null else baseImageSanitizer.sanitize baseImage;
+
       projectSource = pkgs.lib.fileset.toSource {
         root = src;
         fileset = pkgs.lib.fileset.unions [
@@ -116,6 +122,7 @@ let
 
       image = pkgs.dockerTools.buildImage {
         name = imageName;
+        fromImage = sanitizedBaseImage;
         # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
         copyToRoot = imageSupportPackages ++ [
           moat-launcher
