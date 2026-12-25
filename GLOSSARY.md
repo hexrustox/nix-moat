@@ -62,9 +62,13 @@ _Avoid_: Workspace, repo root, project directory
 The identifier derived from a project's canonical **project root** that distinguishes projects and checkouts. Together with the sanitized basename of the **project root**, it determines the name of the **moat container**.
 _Avoid_: Hash, slug, project key
 
+**Base image**:
+An optional project-supplied image beneath the **moat image**, given to `mkMoat` as `image` when it is a Nix derivation or a path to a single-image Linux Docker archive matching the target system architecture. It provides container-level filesystem content and tools that do not belong in **host packages** or the **moat devshell**; nix-moat's managed layer sits above it, base tags are discarded, and base configuration is ignored except for inherited `Env` rules.
+_Avoid_: Parent image, upstream image, base layer, root filesystem
+
 **Moat image**:
-The pinned, Nix-built OCI image used to create a **moat container**. It provides Nix, the **moat launcher**, the **moat server**, and minimal bootstrap tools but none of the project's packages or source.
-_Avoid_: Base image, Docker image, container image
+The pinned, Nix-built OCI image used to create a **moat container**. It is built on top of an optional **base image** with nix-moat's managed layer above it, providing Nix, the **moat launcher**, the **moat server**, and minimal bootstrap tools but none of the project's packages or source.
+_Avoid_: Docker image, container image
 
 ### Configuration and lifecycle
 
