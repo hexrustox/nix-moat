@@ -1,6 +1,6 @@
 # Rootless Podman checks
 
-These ignored checks drive real Nix and rootless Podman. `warm_only` exercises the shared dependency and binaries store volumes; `end_to_end` exercises the host devshell over an immutable binaries volume; `base_image` exercises the optional base image and resulting moat image. Run them after changes to those areas.
+These ignored checks drive real Nix and rootless Podman and are slow, especially cold runs that build and boot real containers. Run only the check whose area your change touches: `warm_only` exercises the shared dependency and binaries store volumes; `end_to_end` exercises the host devshell over an immutable binaries volume; `base_image` exercises the optional base image and resulting moat image. Run more than one only when the change spans those areas.
 
 ## Prerequisites
 
