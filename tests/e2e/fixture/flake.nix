@@ -10,14 +10,113 @@
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
       layers = nix-moat.lib.nixMoat.layers pkgs;
-      fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
-        printf 'moat-tool\n'
-      '';
-      moat = nix-moat.lib.nixMoat.mkMoat {
+      nixMoatLibrary = import ./nix-moat/lib {
+        src = ./nix-moat;
+        rustOverlay = nix-moat.inputs.rust-overlay.overlays.default;
+        rustOverlaySrc = nix-moat.inputs.rust-overlay.outPath;
+      };
+      libraryMoat = nixMoatLibrary.mkMoat {
         inherit pkgs;
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
       };
+      fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+        printf 'moat-tool\n'
+      '';
+      mkFixtureMoat =
+        extra:
+        nix-moat.lib.nixMoat.mkMoat (
+          {
+            inherit pkgs;
+            watchFiles = [ "flake.nix" ];
+            podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
+          }
+          // extra
+        );
+      moat = mkFixtureMoat { };
+      moatWithBase = mkFixtureMoat { image = baseImage; };
+      moatWithAlternateBase = mkFixtureMoat { image = alternateBaseImage; };
+      moatWithBasePath = mkFixtureMoat { image = ./base-image.tar; };
+      moatWithMalformedBase = mkFixtureMoat { image = malformedBaseArchive; };
+      moatWithMissingManifestBase = mkFixtureMoat { image = missingManifestArchive; };
+      moatWithMissingConfigBase = mkFixtureMoat { image = missingConfigArchive; };
+      moatWithMultiImageBase = mkFixtureMoat { image = multiImageArchive; };
+      moatWithMissingLayerBase = mkFixtureMoat { image = missingLayerArchive; };
+      mkBaseRoot =
+        name: marker:
+        pkgs.runCommand name { } ''
+          mkdir -p $out/opt/moat-e2e-base $out/bin $out/etc/nix $out/base-working-dir
+          mkdir -p $out/nix/store/00000000000000000000000000000000-moat-base-sentinel
+          mkdir -p $out/nix/var/nix/db
+          printf '%s\n' ${pkgs.lib.escapeShellArg marker} > $out/opt/moat-e2e-base/non-managed.txt
+          printf 'nix-moat-e2e-base-sentinel\n' > $out/nix/store/00000000000000000000000000000000-moat-base-sentinel/marker
+          printf 'base-nix-conf\n' > $out/etc/nix/nix.conf
+          printf 'base-invalid-db\n' > $out/nix/var/nix/db/db.sqlite
+          printf '#!/bin/sh\necho base-launcher >&2\nexit 1\n' > $out/bin/moat-launcher
+          printf '#!/bin/sh\necho base-server >&2\nexit 1\n' > $out/bin/moat-server
+          printf '#!/bin/sh\necho base-cmd >&2\nexit 1\n' > $out/bin/base-cmd
+          printf '#!/bin/sh\necho base-entrypoint >&2\nexit 1\n' > $out/bin/base-entrypoint
+          chmod 755 $out/bin/moat-launcher $out/bin/moat-server $out/bin/base-cmd $out/bin/base-entrypoint
+        '';
+      baseRoot = mkBaseRoot "nix-moat-e2e-base-root" "nix-moat-e2e-base-file";
+      alternateBaseRoot = mkBaseRoot "nix-moat-e2e-alternate-base-root" "nix-moat-e2e-alternate-base-file";
+      baseConfig = {
+        Cmd = [ "/bin/base-cmd" ];
+        Entrypoint = [ "/bin/base-entrypoint" ];
+        Env = [
+          "BASE_ONLY=base-env"
+          "HOME=/base-home"
+          "PATH=/base-path"
+          "SSL_CERT_FILE=/base-cert"
+        ];
+        Labels = {
+          "org.example.base-image" = "true";
+        };
+        User = "12345:12345";
+        WorkingDir = "/base-working-dir";
+      };
+      baseImage = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "base-tag";
+        copyToRoot = [ baseRoot ];
+        config = baseConfig;
+      };
+      taggedBaseImage = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "other-ignored-tag";
+        copyToRoot = [ baseRoot ];
+        config = baseConfig;
+      };
+      alternateBaseImage = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "alternate-base-tag";
+        copyToRoot = [ alternateBaseRoot ];
+        config = {
+          Cmd = [ "/bin/base-cmd" ];
+        };
+      };
+      baseImageSanitizer = import ./nix-moat/lib/base-image.nix { inherit pkgs; };
+      mkTarArchive =
+        name: script:
+        pkgs.runCommand name { nativeBuildInputs = [ pkgs.gnutar ]; } ''
+          mkdir root
+          ${script}
+          tar --sort=name --mtime=@0 --owner=0 --group=0 -C root -cf $out .
+        '';
+      malformedBaseArchive = pkgs.writeText "nix-moat-e2e-malformed-base.tar" "not a tar archive\n";
+      missingManifestArchive = mkTarArchive "nix-moat-e2e-missing-manifest.tar" ''
+        printf 'unrelated\n' > root/unrelated.txt
+      '';
+      missingConfigArchive = mkTarArchive "nix-moat-e2e-missing-config.tar" ''
+        printf '[{"Config":"missing-config.json","RepoTags":[],"Layers":[]}]\n' > root/manifest.json
+      '';
+      multiImageArchive = mkTarArchive "nix-moat-e2e-multi-image.tar" ''
+        printf '[{"Config":"one.json","RepoTags":["one:tag"],"Layers":[]},{"Config":"two.json","RepoTags":["two:tag"],"Layers":[]}]\n' > root/manifest.json
+      '';
+      missingLayerArchive = mkTarArchive "nix-moat-e2e-missing-layer.tar" ''
+        printf '{"config":{}}\n' > root/config.json
+        printf '[{"Config":"config.json","RepoTags":[],"Layers":["missing-layer/layer.tar"]}]\n' > root/manifest.json
+      '';
       mapLayerPaths =
         roots: pinnedSources:
         map (root: builtins.unsafeDiscardStringContext root.outPath) roots
@@ -54,11 +153,24 @@
     {
       packages.${system} = {
         image = moat.image;
+        image-with-base = moatWithBase.image;
+        image-with-alternate-base = moatWithAlternateBase.image;
+        image-with-base-path = moatWithBasePath.image;
+        base-image = baseImage;
+        alternate-base-image = alternateBaseImage;
+        invalid-base-malformed = moatWithMalformedBase.image;
+        invalid-base-missing-manifest = moatWithMissingManifestBase.image;
+        invalid-base-missing-config = moatWithMissingConfigBase.image;
+        invalid-base-multi-image = moatWithMultiImageBase.image;
+        invalid-base-missing-layer = moatWithMissingLayerBase.image;
+        sanitized-base-image = baseImageSanitizer.sanitize baseImage;
+        sanitized-tagged-base-image = baseImageSanitizer.sanitize taggedBaseImage;
         layer-dependencies = dependencyLayerTarget;
         layer-binaries = layers.binaries.target;
       };
       devShells.${system} = {
         host = moat.hostDevShell;
+        host-base = moatWithBase.hostDevShell;
         moat = pkgs.mkShellNoCC {
           packages = [ fixtureMoatPackage ];
         };
@@ -76,5 +188,24 @@
       fixtureMoatPackagePaths.${system} = [
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
       ];
+      defaultImagePaths.${system} = {
+        moatImage = builtins.unsafeDiscardStringContext libraryMoat.image.outPath;
+        moatImageDrv = builtins.unsafeDiscardStringContext libraryMoat.image.drvPath;
+        mkPackagesImage = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
+          .image.outPath;
+        mkPackagesImageDrv = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
+          .image.drvPath;
+      };
+      baseImageTags.${system} = {
+        withDerivation = moatWithBase.image.imageTag;
+        withAlternateDerivation = moatWithAlternateBase.image.imageTag;
+        withPath = moatWithBasePath.image.imageTag;
+      };
+      invalidImages.${system} = {
+        registryReference = (mkFixtureMoat { image = "ghcr.io/example/base:latest"; }).image.imageTag;
+        list = (mkFixtureMoat { image = [ baseImage ]; }).image.imageTag;
+        number = (mkFixtureMoat { image = 42; }).image.imageTag;
+        attrset = (mkFixtureMoat { image = { }; }).image.imageTag;
+      };
     };
 }
