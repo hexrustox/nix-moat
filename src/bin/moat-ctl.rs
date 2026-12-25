@@ -2,14 +2,15 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Permissions};
+use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -23,8 +24,7 @@ use nix_moat::{
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
     startup_handshake::{
-        MAX_HANDSHAKE_BYTES, SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL,
-        STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+        SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
     },
     watch_files::WatchFiles,
 };
@@ -68,9 +68,6 @@ fn run() -> Result<(), Failure> {
     let config = parse_config()?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
-    env::set_current_dir(&root).map_err(|error| {
-        Failure::cannot("change working directory to", quote(root.display())).cause(error)
-    })?;
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let fingerprints = Fingerprints {
         moat_dev_shell_fingerprint: watch_files.fingerprint(&root, &config.moat_dev_shell_name)?,
@@ -258,49 +255,66 @@ fn ensure_container(
         .command_failure("podman", &exists));
     }
 
-    let startup = StartupSocket::acquire()?;
+    let startup = StartupSocket::acquire(root)?;
     create_container(config, root, container, fingerprints, launcher_config)?;
     startup.wait_for_server_ready()
 }
 
 struct StartupSocket {
     listener: UnixListener,
+    moat_dir: File,
     socket_path: PathBuf,
     temp_path: Option<PathBuf>,
     owns_socket_path: bool,
 }
 
 impl StartupSocket {
-    fn acquire() -> Result<Self, Failure> {
-        let moat_dir = Path::new(MOAT_DIR);
-        ensure_moat_dir(moat_dir)
-            .map_err(|error| Failure::cannot("prepare", quote(MOAT_DIR)).cause(error))?;
+    fn acquire(root: &Path) -> Result<Self, Failure> {
+        let moat_dir = root.join(MOAT_DIR);
+        ensure_moat_dir(&moat_dir)
+            .map_err(|error| Failure::cannot("prepare", quote(moat_dir.display())).cause(error))?;
         let gitignore = moat_dir.join(".gitignore");
         ensure_gitignore(&gitignore)
             .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
-
-        let socket_path = PathBuf::from(STARTUP_SOCKET_PATH);
-        let temp_path = PathBuf::from(format!("{STARTUP_SOCKET_PATH}.{}", std::process::id()));
-        let listener = UnixListener::bind(&temp_path).map_err(|error| {
+        let moat_dir_file = File::open(&moat_dir).map_err(|error| {
             Failure::cannot(
-                "bind",
-                format!("startup handshake socket {}", quote(temp_path.display())),
+                "open",
+                format!("startup handshake directory {}", quote(moat_dir.display())),
             )
             .cause(error)
         })?;
+        match moat_dir_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(concurrent_ctl_failure()),
+            Err(TryLockError::Error(error)) => {
+                return Err(Failure::cannot(
+                    "lock",
+                    format!("startup handshake directory {}", quote(moat_dir.display())),
+                )
+                .cause(error));
+            }
+        }
+
+        let socket_base = format!("/proc/self/fd/{}", moat_dir_file.as_raw_fd());
+        let socket_path = PathBuf::from(format!("{socket_base}/startup.sock"));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let temp_path = PathBuf::from(format!(
+            "{socket_base}/startup.sock.{}.{nonce}",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&temp_path)
+            .map_err(|error| startup_socket_failure("bind").cause(error))?;
         let mut guard = Self {
             listener,
+            moat_dir: moat_dir_file,
             socket_path,
             temp_path: Some(temp_path.clone()),
             owns_socket_path: false,
         };
-        fs::set_permissions(&temp_path, Permissions::from_mode(0o600)).map_err(|error| {
-            Failure::cannot(
-                "secure",
-                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-            )
-            .cause(error)
-        })?;
+        fs::set_permissions(&temp_path, Permissions::from_mode(0o600))
+            .map_err(|error| startup_socket_failure("secure").cause(error))?;
 
         loop {
             match fs::hard_link(&temp_path, &guard.socket_path) {
@@ -309,40 +323,27 @@ impl StartupSocket {
                     if let Some(temp_path) = guard.temp_path.take() {
                         let _ = fs::remove_file(temp_path);
                     }
+                    guard
+                        .moat_dir
+                        .unlock()
+                        .map_err(|error| startup_socket_failure("unlock").cause(error))?;
                     return Ok(guard);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    match probe_existing_socket()? {
-                        ExistingSocket::Active => {
-                            return Err(Failure::cannot(
-                                "acquire",
-                                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-                            )
-                            .cause(Detail::new("another moat-ctl is already waiting")));
-                        }
+                    match probe_existing_socket(&guard.socket_path)? {
+                        ExistingSocket::Active => return Err(concurrent_ctl_failure()),
                         ExistingSocket::Absent => {}
                         ExistingSocket::Stale => match fs::remove_file(&guard.socket_path) {
                             Ok(()) => {}
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                             Err(error) => {
-                                return Err(Failure::cannot(
-                                    "remove",
-                                    format!(
-                                        "stale startup handshake socket {}",
-                                        quote(STARTUP_SOCKET_PATH)
-                                    ),
-                                )
-                                .cause(error));
+                                return Err(startup_socket_failure("remove").cause(error));
                             }
                         },
                     }
                 }
                 Err(error) => {
-                    return Err(Failure::cannot(
-                        "publish",
-                        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-                    )
-                    .cause(error));
+                    return Err(startup_socket_failure("publish").cause(error));
                 }
             }
         }
@@ -356,25 +357,14 @@ impl StartupSocket {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    return Err(Failure::cannot(
-                        "accept",
-                        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-                    )
-                    .cause(error));
+                    return Err(startup_socket_failure("accept").cause(error));
                 }
             };
             match read_handshake(stream)? {
                 HandshakeRead::Probe => {}
                 HandshakeRead::Ready => return Ok(()),
                 HandshakeRead::Unexpected(message) => {
-                    return Err(Failure::cannot(
-                        "verify",
-                        format!(
-                            "server-start handshake from socket {}",
-                            quote(STARTUP_SOCKET_PATH)
-                        ),
-                    )
-                    .cause(Detail::new(format!(
+                    return Err(handshake_failure("verify").cause(Detail::new(format!(
                         "unexpected message {}",
                         quote(String::from_utf8_lossy(&message))
                     ))));
@@ -395,43 +385,53 @@ impl Drop for StartupSocket {
     }
 }
 
+fn startup_socket_failure(action: &str) -> Failure {
+    Failure::cannot(
+        action,
+        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+    )
+}
+
+fn handshake_failure(action: &str) -> Failure {
+    Failure::cannot(
+        action,
+        format!(
+            "server-start handshake from socket {}",
+            quote(STARTUP_SOCKET_PATH)
+        ),
+    )
+}
+
+fn concurrent_ctl_failure() -> Failure {
+    startup_socket_failure("acquire").cause(Detail::new("another moat-ctl is already waiting"))
+}
+
 enum ExistingSocket {
     Active,
     Stale,
     Absent,
 }
 
-fn probe_existing_socket() -> Result<ExistingSocket, Failure> {
-    let metadata = match fs::symlink_metadata(STARTUP_SOCKET_PATH) {
+fn probe_existing_socket(socket_path: &Path) -> Result<ExistingSocket, Failure> {
+    let metadata = match fs::symlink_metadata(socket_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(ExistingSocket::Absent);
         }
         Err(error) => {
-            return Err(Failure::cannot(
-                "inspect",
-                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-            )
-            .cause(error));
+            return Err(startup_socket_failure("inspect").cause(error));
         }
     };
     if !metadata.file_type().is_socket() {
-        return Err(Failure::cannot(
-            "acquire",
-            format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-        )
-        .cause(Detail::new("path exists but is not a Unix socket")));
+        return Err(startup_socket_failure("acquire")
+            .cause(Detail::new("path exists but is not a Unix socket")));
     }
 
-    match UnixStream::connect(STARTUP_SOCKET_PATH) {
+    match UnixStream::connect(socket_path) {
         Ok(_probe) => Ok(ExistingSocket::Active),
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(ExistingSocket::Stale),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ExistingSocket::Absent),
-        Err(error) => Err(Failure::cannot(
-            "probe",
-            format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-        )
-        .cause(error)),
+        Err(error) => Err(startup_socket_failure("probe").cause(error)),
     }
 }
 
@@ -444,21 +444,18 @@ enum HandshakeRead {
 fn read_handshake(mut stream: UnixStream) -> Result<HandshakeRead, Failure> {
     stream
         .set_read_timeout(Some(Duration::from_millis(250)))
-        .map_err(|error| {
-            Failure::cannot(
-                "prepare",
-                format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-            )
-            .cause(error)
-        })?;
+        .map_err(|error| startup_socket_failure("prepare").cause(error))?;
     let mut message = Vec::new();
     let mut buffer = [0_u8; 64];
     loop {
         match stream.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => return Ok(classify_handshake(message)),
             Ok(bytes_read) => {
                 message.extend_from_slice(&buffer[..bytes_read]);
-                if message.len() > MAX_HANDSHAKE_BYTES {
+                if message == SERVER_READY_TOKEN {
+                    return Ok(HandshakeRead::Ready);
+                }
+                if !SERVER_READY_TOKEN.starts_with(&message) {
                     return Ok(HandshakeRead::Unexpected(message));
                 }
             }
@@ -469,30 +466,22 @@ fn read_handshake(mut stream: UnixStream) -> Result<HandshakeRead, Failure> {
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Ok(if message.is_empty() {
-                    HandshakeRead::Probe
-                } else {
-                    HandshakeRead::Unexpected(message)
-                });
+                return Ok(HandshakeRead::Probe);
             }
             Err(error) => {
-                return Err(Failure::cannot(
-                    "read",
-                    format!(
-                        "server-start handshake from socket {}",
-                        quote(STARTUP_SOCKET_PATH)
-                    ),
-                )
-                .cause(error));
+                return Err(handshake_failure("read").cause(error));
             }
         }
     }
+}
+
+fn classify_handshake(message: Vec<u8>) -> HandshakeRead {
     if message.is_empty() {
-        Ok(HandshakeRead::Probe)
+        HandshakeRead::Probe
     } else if message == SERVER_READY_TOKEN {
-        Ok(HandshakeRead::Ready)
+        HandshakeRead::Ready
     } else {
-        Ok(HandshakeRead::Unexpected(message))
+        HandshakeRead::Unexpected(message)
     }
 }
 
@@ -515,7 +504,7 @@ fn ensure_existing_container(
         }
     };
     if !current {
-        let startup = StartupSocket::acquire()?;
+        let startup = StartupSocket::acquire(root)?;
         if running {
             stop_container(container)?;
         }
@@ -530,7 +519,7 @@ fn ensure_existing_container(
 
     let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
     let startup = if handshake_version == STARTUP_HANDSHAKE_VERSION {
-        Some(StartupSocket::acquire()?)
+        Some(StartupSocket::acquire(root)?)
     } else {
         None
     };

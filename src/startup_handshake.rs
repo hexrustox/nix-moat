@@ -19,9 +19,6 @@ pub const STARTUP_HANDSHAKE_VERSION: &str = "v1";
 /// Exact message sent by `moat-server` after binding its command socket.
 pub const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 
-/// Maximum handshake message size accepted by a waiting `moat-ctl`.
-pub const MAX_HANDSHAKE_BYTES: usize = SERVER_READY_TOKEN.len();
-
 /// Notifies a waiting `moat-ctl` that this server is listening.
 ///
 /// The notification is best-effort so that starting the container outside a
