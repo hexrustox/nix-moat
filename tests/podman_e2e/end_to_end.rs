@@ -11,8 +11,9 @@ use crate::harness::{
     Phase, StoreLayersLock, TestWorkspace, check_prerequisites, inspect_volume, unique_name,
 };
 use crate::layers::{
-    LAYERS, VolumeBaseline, assert_layer_volume_contents, bootstrap_layers_with_validation,
-    prepare_private_store_copy, snapshot_volume_for_mutation,
+    LAYERS, VolumeBaseline, all_layer_store_paths, assert_volume_store_contents,
+    bootstrap_layers_with_validation, layer_store_paths_up_to, prepare_private_store_copy,
+    snapshot_volume_for_mutation,
 };
 use crate::lifecycle::{
     verify_fixture_moat_package_and_server, verify_fresh_host_entry,
@@ -35,16 +36,21 @@ pub(crate) fn run() {
     let _ = bootstrap_layers_with_validation(
         &workspace,
         &fixture,
-        "end-to-end check should bootstrap or reuse layered base volumes and preserve earlier layers",
+        "end-to-end check should bootstrap or reuse both base volumes while preserving existing dependency contents",
     );
 
+    let dependency_index = 0;
     let binaries_index = LAYERS.len() - 1;
-    let base_binaries_volume = inspect_volume(&workspace, LAYERS[binaries_index].volume)
-        .expect("binaries base layer volume should exist after bootstrap");
-    let base_binaries_before = VolumeBaseline {
-        snapshot: snapshot_volume_for_mutation(&base_binaries_volume),
-        volume: base_binaries_volume,
-    };
+    let base_dependency_before = base_volume_baseline(
+        &workspace,
+        dependency_index,
+        "dependency base volume should exist after bootstrap",
+    );
+    let base_binaries_before = base_volume_baseline(
+        &workspace,
+        binaries_index,
+        "binaries base volume should exist after bootstrap",
+    );
     prepare_private_store_copy(&workspace, &fixture, &run_volume);
 
     let container = container_name(&workspace.project);
@@ -98,21 +104,69 @@ pub(crate) fn run() {
         Some(&preserved_cache),
     );
 
-    let base_binaries_after = assert_layer_volume_contents(
+    let dependency_paths = layer_store_paths_up_to(&fixture, dependency_index);
+    assert_base_volume_unmutated(
+        &workspace,
+        &fixture,
+        dependency_index,
+        &base_dependency_before,
+        &dependency_paths,
+        "the end-to-end check must preserve the dependency base volume",
+    );
+    let binaries_paths = all_layer_store_paths(&fixture);
+    assert_base_volume_unmutated(
         &workspace,
         &fixture,
         binaries_index,
-        "end-to-end check must preserve the binaries base layer volume",
+        &base_binaries_before,
+        &binaries_paths,
+        "the end-to-end check must preserve the binaries base volume",
+    );
+}
+
+fn base_volume_baseline(
+    workspace: &TestWorkspace,
+    layer_index: usize,
+    context: &str,
+) -> VolumeBaseline {
+    let volume = inspect_volume(workspace, LAYERS[layer_index].volume)
+        .unwrap_or_else(|| panic!("{context}; volume '{}' missing", LAYERS[layer_index].volume));
+    VolumeBaseline {
+        snapshot: snapshot_volume_for_mutation(&volume),
+        volume,
+    }
+}
+
+fn assert_base_volume_unmutated(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    before: &VolumeBaseline,
+    paths: &[&str],
+    context: &str,
+) {
+    let after = assert_volume_store_contents(
+        workspace,
+        fixture,
+        LAYERS[layer_index].volume,
+        paths,
+        context,
     );
     assert_eq!(
-        base_binaries_after.created_at, base_binaries_before.volume.created_at,
-        "the end-to-end check must not recreate or replace the binaries base layer volume; before CreatedAt: {}, after CreatedAt: {}",
-        base_binaries_before.volume.created_at, base_binaries_after.created_at
+        after.created_at, before.volume.created_at,
+        "{context}; volume '{}' must not be recreated or replaced; before CreatedAt: {}, after CreatedAt: {}",
+        LAYERS[layer_index].volume, before.volume.created_at, after.created_at
     );
     assert_eq!(
-        snapshot_volume_for_mutation(&base_binaries_after),
-        base_binaries_before.snapshot,
-        "the end-to-end check must not mutate the binaries base layer volume Nix store or validity database"
+        after.label, before.volume.label,
+        "{context}; volume '{}' label must not change; before label: {:?}, after label: {:?}",
+        LAYERS[layer_index].volume, before.volume.label, after.label
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&after),
+        before.snapshot,
+        "{context}; volume '{}' Nix store or validity database must not mutate",
+        LAYERS[layer_index].volume
     );
 }
 

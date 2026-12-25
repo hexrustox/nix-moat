@@ -1,10 +1,10 @@
-//! Explicit rootless Podman checks for the layered end-to-end store, fresh
+//! Explicit rootless Podman checks for the shared base store volumes, fresh
 //! host devshell entry, container reuse, restart, and cache restoration after
 //! manual teardown.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
-//! when a shared layer store volume is cold. Run the warm-only check and the
+//! when a shared base store volume is cold. Run the warm-only check and the
 //! end-to-end check explicitly with:
 //!
 //! ```sh

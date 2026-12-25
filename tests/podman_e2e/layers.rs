@@ -1,5 +1,5 @@
-//! Layered Nix store volume descriptors, bootstrapping, invalidation, copy
-//! checks, and Nix store/validity-database verification.
+//! Shared base Nix store volume descriptors, bootstrapping, additive
+//! convergence, copy checks, and Nix store/validity-database verification.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -12,45 +12,44 @@ use std::time::SystemTime;
 
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
-    LAYER_KEY_LABEL, Phase, TestWorkspace, assert_reuse_without_layer_work, assert_success,
-    inspect_volume, output_text, path_text, run_ok, run_quiet_podman, sha256_hex, unique_name,
+    LAYER_KEY_LABEL, Phase, TestWorkspace, VolumeInfo, assert_reuse_without_layer_work,
+    assert_success, inspect_volume, output_text, path_text, run_ok, run_quiet_podman, sha256_hex,
+    unique_name,
 };
 
 pub(crate) const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
 
 const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayerKind {
+    Dependencies,
+    Binaries,
+}
+
 pub(crate) struct LayerSpec {
     pub(crate) name: &'static str,
+    pub(crate) kind: LayerKind,
     pub(crate) volume: &'static str,
-    pub(crate) source: Option<usize>,
-    pub(crate) key_attr: &'static str,
+    pub(crate) key_attr: Option<&'static str>,
     pub(crate) paths_attr: &'static str,
     pub(crate) target_attr: &'static str,
 }
 
-pub(crate) const LAYERS: [LayerSpec; 3] = [
+pub(crate) const LAYERS: [LayerSpec; 2] = [
     LayerSpec {
         name: "deps",
+        kind: LayerKind::Dependencies,
         volume: "nix-moat-e2e-test-store-deps",
-        source: None,
-        key_attr: ".#layerKeys.x86_64-linux.deps",
-        paths_attr: ".#layerPaths.x86_64-linux.deps",
-        target_attr: ".#packages.x86_64-linux.layer-deps",
-    },
-    LayerSpec {
-        name: "crates",
-        volume: "nix-moat-e2e-test-store-crates",
-        source: Some(0),
-        key_attr: ".#layerKeys.x86_64-linux.crates",
-        paths_attr: ".#layerPaths.x86_64-linux.crates",
-        target_attr: ".#packages.x86_64-linux.layer-crates",
+        key_attr: None,
+        paths_attr: ".#layerPaths.x86_64-linux.dependencies",
+        target_attr: ".#packages.x86_64-linux.layer-dependencies",
     },
     LayerSpec {
         name: "binaries",
+        kind: LayerKind::Binaries,
         volume: "nix-moat-e2e-test-store-binaries",
-        source: Some(1),
-        key_attr: ".#layerKeys.x86_64-linux.binaries",
+        key_attr: Some(".#layerKeys.x86_64-linux.binaries"),
         paths_attr: ".#layerPaths.x86_64-linux.binaries",
         target_attr: ".#packages.x86_64-linux.layer-binaries",
     },
@@ -59,38 +58,75 @@ pub(crate) const LAYERS: [LayerSpec; 3] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootstrapOutcome {
     Reused,
+    Created,
+    Updated,
     Rebuilt,
+}
+
+pub(crate) fn store_path_in_volume(volume: &VolumeInfo, store_path: &str) -> bool {
+    let relative = store_path
+        .strip_prefix("/nix/")
+        .unwrap_or_else(|| panic!("expected store path under /nix; actual: {store_path:?}"));
+    volume.mountpoint.join(relative).exists()
+}
+
+fn missing_store_paths<'a>(volume: &VolumeInfo, paths: &'a [&'a str]) -> Vec<&'a str> {
+    paths
+        .iter()
+        .copied()
+        .filter(|path| !store_path_in_volume(volume, path))
+        .collect()
+}
+
+pub(crate) fn required_layer_store_paths(
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+) -> Vec<&str> {
+    let layer = fixture.layer(layer_index);
+    let mut paths: Vec<&str> = layer.paths.iter().map(String::as_str).collect();
+    paths.push(layer.target.as_str());
+    paths
 }
 
 pub(crate) fn expected_outcomes(
     fixture: &EvaluatedFixture,
-    states: &[Option<crate::harness::VolumeInfo>],
+    states: &[Option<VolumeInfo>],
 ) -> Vec<BootstrapOutcome> {
     let mut outcomes: Vec<BootstrapOutcome> = Vec::with_capacity(LAYERS.len());
-    for index in 0..LAYERS.len() {
-        let label_matches = states
-            .get(index)
-            .and_then(|state| state.as_ref())
-            .and_then(|volume| volume.label.as_deref())
-            == Some(fixture.layer(index).key.as_str());
-        let source_reused = match outcomes.last() {
-            None => true,
-            Some(outcome) => *outcome == BootstrapOutcome::Reused,
-        };
-        let outcome = if label_matches && source_reused {
-            BootstrapOutcome::Reused
-        } else {
-            BootstrapOutcome::Rebuilt
+    for (index, spec) in LAYERS.iter().enumerate() {
+        let state = states.get(index).and_then(|state| state.as_ref());
+        let required = required_layer_store_paths(fixture, index);
+        let outcome = match spec.kind {
+            LayerKind::Dependencies => match state {
+                None => BootstrapOutcome::Created,
+                Some(volume) if missing_store_paths(volume, &required).is_empty() => {
+                    BootstrapOutcome::Reused
+                }
+                Some(_) => BootstrapOutcome::Updated,
+            },
+            LayerKind::Binaries => {
+                let key = fixture
+                    .layer(index)
+                    .key
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("binaries layer should expose a key"));
+                match state {
+                    Some(volume)
+                        if volume.label.as_deref() == Some(key)
+                            && missing_store_paths(volume, &required).is_empty() =>
+                    {
+                        BootstrapOutcome::Reused
+                    }
+                    _ => BootstrapOutcome::Rebuilt,
+                }
+            }
         };
         outcomes.push(outcome);
     }
     outcomes
 }
 
-pub(crate) fn mark_stale_sentinels(
-    states: &[Option<crate::harness::VolumeInfo>],
-    expected: &[BootstrapOutcome],
-) {
+pub(crate) fn mark_stale_sentinels(states: &[Option<VolumeInfo>], expected: &[BootstrapOutcome]) {
     for (index, volume) in states.iter().enumerate() {
         if expected[index] == BootstrapOutcome::Rebuilt
             && let Some(volume) = volume
@@ -100,33 +136,29 @@ pub(crate) fn mark_stale_sentinels(
     }
 }
 
-fn mark_stale_volume(volume: &crate::harness::VolumeInfo, layer_name: &str) {
+fn mark_stale_volume(volume: &VolumeInfo, layer_name: &str) {
     let sentinel = volume.mountpoint.join(STALE_SENTINEL);
     fs::write(&sentinel, "stale\n").unwrap_or_else(|error| {
         panic!("failed to mark stale {layer_name} volume at {sentinel:?}: {error}")
     });
 }
 
-fn assert_stale_volume_replaced(
-    old: &crate::harness::VolumeInfo,
-    new: &crate::harness::VolumeInfo,
-    layer_name: &str,
-) {
+fn assert_stale_volume_replaced(old: &VolumeInfo, new: &VolumeInfo, layer_name: &str) {
     assert_ne!(
         new.created_at, old.created_at,
-        "missing, stale, or cascaded {layer_name} volume should be removed and recreated in place; old CreatedAt: {}, new CreatedAt: {}",
+        "stale or incomplete {layer_name} volume should be removed and recreated in place; old CreatedAt: {}, new CreatedAt: {}",
         old.created_at, new.created_at
     );
     let sentinel = new.mountpoint.join(STALE_SENTINEL);
     assert!(
         !sentinel.exists(),
-        "recreated {layer_name} volume should not retain contents of the stale or cascaded volume; unexpected sentinel: {}",
+        "recreated {layer_name} volume should not retain contents of the stale or incomplete volume; unexpected sentinel: {}",
         sentinel.display()
     );
 }
 
 pub(crate) struct VolumeBaseline {
-    pub(crate) volume: crate::harness::VolumeInfo,
+    pub(crate) volume: VolumeInfo,
     pub(crate) snapshot: VolumeMutationSnapshot,
 }
 
@@ -144,9 +176,7 @@ pub(crate) struct VolumeMutationSnapshot {
     validity_db_dump_sha256: String,
 }
 
-pub(crate) fn store_entry_manifest(
-    volume: &crate::harness::VolumeInfo,
-) -> BTreeMap<String, StoreEntryState> {
+pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
     let _phase = Phase::new("store_entry_manifest");
     let store_dir = volume.mountpoint.join("store");
     let mut entries = BTreeMap::new();
@@ -196,9 +226,26 @@ pub(crate) fn store_entry_manifest(
     entries
 }
 
-pub(crate) fn snapshot_volume_for_mutation(
-    volume: &crate::harness::VolumeInfo,
-) -> VolumeMutationSnapshot {
+pub(crate) fn assert_store_entries_preserved(
+    before: &BTreeMap<String, StoreEntryState>,
+    after: &BTreeMap<String, StoreEntryState>,
+    layer_name: &str,
+    context: &str,
+) {
+    for (name, expected) in before {
+        let actual = after.get(name).unwrap_or_else(|| {
+            panic!(
+                "{context}; additive update of {layer_name} volume must retain old store entry '{name}'"
+            )
+        });
+        assert_eq!(
+            actual, expected,
+            "{context}; additive update of {layer_name} volume must not change old store entry '{name}'"
+        );
+    }
+}
+
+pub(crate) fn snapshot_volume_for_mutation(volume: &VolumeInfo) -> VolumeMutationSnapshot {
     let _phase = Phase::new(format!("snapshot_volume/{}", volume.name));
     let store_entries = store_entry_manifest(volume);
     let state_dir = volume.mountpoint.join("var/nix");
@@ -242,9 +289,7 @@ pub(crate) fn layer_store_paths_up_to(
 ) -> Vec<&str> {
     let mut paths = Vec::new();
     for layer_index in 0..=last_layer_index {
-        let layer = fixture.layer(layer_index);
-        paths.extend(layer.paths.iter().map(String::as_str));
-        paths.push(layer.target.as_str());
+        paths.extend(required_layer_store_paths(fixture, layer_index));
     }
     paths
 }
@@ -264,7 +309,7 @@ pub(crate) fn store_entry_package_name(entry_name: &str) -> Option<&str> {
 }
 
 fn assert_store_paths_in_volume(
-    volume: &crate::harness::VolumeInfo,
+    volume: &VolumeInfo,
     volume_name: &str,
     paths: &[&str],
     context: &str,
@@ -325,7 +370,7 @@ pub(crate) fn assert_volume_store_contents(
     volume_name: &str,
     paths: &[&str],
     context: &str,
-) -> crate::harness::VolumeInfo {
+) -> VolumeInfo {
     let _phase = Phase::new(format!("check_volume/{volume_name}"));
     let volume = inspect_volume(workspace, volume_name)
         .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
@@ -346,16 +391,53 @@ pub(crate) fn assert_layer_volume_contents(
     fixture: &EvaluatedFixture,
     layer_index: usize,
     context: &str,
-) -> crate::harness::VolumeInfo {
+) -> VolumeInfo {
     let spec = &LAYERS[layer_index];
     let _phase = Phase::new(format!("check_layer/{}", spec.name));
-    let expected_key = fixture.layer(layer_index).key.as_str();
     let existing = inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
         panic!(
             "{context}; {} layer volume '{}' should exist after bootstrap",
             spec.name, spec.volume
         )
     });
+    if spec.kind == LayerKind::Binaries {
+        let expected_key = fixture
+            .layer(layer_index)
+            .key
+            .as_deref()
+            .unwrap_or_else(|| panic!("binaries layer should expose a key"));
+        assert_eq!(
+            existing.label.as_deref(),
+            Some(expected_key),
+            "{context}; {} layer volume '{}' should carry the evaluated {} key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
+            spec.name,
+            spec.volume,
+            spec.name,
+            existing.label
+        );
+    }
+    let paths = required_layer_store_paths(fixture, layer_index);
+    assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
+}
+
+fn assert_rebuilt_binaries_volume_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> VolumeInfo {
+    let spec = &LAYERS[1];
+    let _phase = Phase::new(format!("check_layer/{}", spec.name));
+    let existing = inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
+        panic!(
+            "{context}; {} layer volume '{}' should exist after bootstrap",
+            spec.name, spec.volume
+        )
+    });
+    let expected_key = fixture
+        .layer(1)
+        .key
+        .as_deref()
+        .unwrap_or_else(|| panic!("binaries layer should expose a key"));
     assert_eq!(
         existing.label.as_deref(),
         Some(expected_key),
@@ -365,7 +447,7 @@ pub(crate) fn assert_layer_volume_contents(
         spec.name,
         existing.label
     );
-    let paths = layer_store_paths_up_to(fixture, layer_index);
+    let paths = layer_store_paths_up_to(fixture, 1);
     assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
 }
 
@@ -373,9 +455,9 @@ pub(crate) fn bootstrap_layers_with_validation(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     context: &str,
-) -> Vec<crate::harness::VolumeInfo> {
+) -> Vec<VolumeInfo> {
     let _phase = Phase::new("bootstrap_layers");
-    let states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
+    let states: Vec<Option<VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| inspect_volume(workspace, spec.volume))
         .collect();
@@ -388,9 +470,9 @@ pub(crate) fn reuse_layers_without_work(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     context: &str,
-) -> Vec<crate::harness::VolumeInfo> {
+) -> Vec<VolumeInfo> {
     let _phase = Phase::new("reuse_layers");
-    let states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
+    let states: Vec<Option<VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| inspect_volume(workspace, spec.volume))
         .collect();
@@ -402,15 +484,29 @@ pub(crate) fn reuse_layers_without_work(
                 spec.name, spec.volume
             )
         });
-        let expected_key = fixture.layer(index).key.as_str();
-        assert_eq!(
-            volume.label.as_deref(),
-            Some(expected_key),
-            "{context}; {} layer volume '{}' should carry matching key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
+        let required = required_layer_store_paths(fixture, index);
+        let missing = missing_store_paths(volume, &required);
+        assert!(
+            missing.is_empty(),
+            "{context}; {} layer volume '{}' should contain every required store path before reuse check; missing: {missing:?}",
             spec.name,
-            spec.volume,
-            volume.label
+            spec.volume
         );
+        if spec.kind == LayerKind::Binaries {
+            let expected_key = fixture
+                .layer(index)
+                .key
+                .as_deref()
+                .unwrap_or_else(|| panic!("binaries layer should expose a key"));
+            assert_eq!(
+                volume.label.as_deref(),
+                Some(expected_key),
+                "{context}; {} layer volume '{}' should carry matching key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
+                spec.name,
+                spec.volume,
+                volume.label
+            );
+        }
         expected.push(BootstrapOutcome::Reused);
     }
     bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
@@ -420,9 +516,9 @@ pub(crate) fn bootstrap_and_check_layers(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     expected: &[BootstrapOutcome],
-    initial_volumes: &[Option<crate::harness::VolumeInfo>],
+    initial_volumes: &[Option<VolumeInfo>],
     context: &str,
-) -> Vec<crate::harness::VolumeInfo> {
+) -> Vec<VolumeInfo> {
     let layer_count = LAYERS.len();
     assert_eq!(
         expected.len(),
@@ -434,42 +530,25 @@ pub(crate) fn bootstrap_and_check_layers(
         layer_count,
         "{context}; initial volume count should match layer count"
     );
-    let pre_baselines: Vec<Option<VolumeBaseline>> = (0..layer_count)
-        .map(|index| {
-            if expected[index] == BootstrapOutcome::Reused {
-                initial_volumes[index]
-                    .as_ref()
-                    .map(|volume| VolumeBaseline {
-                        snapshot: snapshot_volume_for_mutation(volume),
-                        volume: volume.clone(),
-                    })
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut outcomes = Vec::with_capacity(layer_count);
+    let pre_baselines = pre_bootstrap_baselines(expected, initial_volumes);
     let mut baselines: Vec<Option<VolumeBaseline>> = (0..layer_count).map(|_| None).collect();
     let mut volumes = Vec::with_capacity(layer_count);
 
     for index in 0..layer_count {
         let spec = &LAYERS[index];
-        let source_outcome = if index == 0 {
-            None
-        } else {
-            Some(outcomes[index - 1])
-        };
-        let marker = if expected[index] == BootstrapOutcome::Rebuilt {
-            spec.source.map(|source_index| {
-                let source_volume = &volumes[source_index];
-                CopyMarker::write(source_volume, LAYERS[source_index].name)
-            })
-        } else {
-            None
-        };
+        let marker =
+            if expected[index] == BootstrapOutcome::Rebuilt && spec.kind == LayerKind::Binaries {
+                let source_volume = &volumes[0];
+                Some(CopyMarker::write(source_volume, LAYERS[0].name))
+            } else {
+                None
+            };
 
         workspace.reset_podman_log();
-        let outcome = bootstrap_layer(workspace, fixture, index, source_outcome);
+        let outcome = match spec.kind {
+            LayerKind::Dependencies => bootstrap_dependency(workspace, fixture),
+            LayerKind::Binaries => bootstrap_binaries(workspace, fixture),
+        };
         assert_eq!(
             outcome, expected[index],
             "{context}; {} layer bootstrap outcome; expected: {:?}; actual: {:?}",
@@ -484,30 +563,27 @@ pub(crate) fn bootstrap_and_check_layers(
                 ),
             );
         }
-        outcomes.push(outcome);
 
-        let volume = assert_layer_volume_contents(workspace, fixture, index, context);
+        let volume =
+            if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
+                assert_rebuilt_binaries_volume_contents(workspace, fixture, context)
+            } else {
+                assert_layer_volume_contents(workspace, fixture, index, context)
+            };
+        assert_dependency_label_unchanged(index, &volume, initial_volumes, expected, context);
         if let Some(marker) = marker {
             marker.assert_copied_to(&volume, spec.name, context);
         }
+        assert_layer_outcome_preserved(
+            index,
+            &volume,
+            expected[index],
+            pre_baselines[index].as_ref(),
+            initial_volumes[index].as_ref(),
+            context,
+        );
 
-        match expected[index] {
-            BootstrapOutcome::Rebuilt => {
-                if let Some(old) = initial_volumes[index].as_ref() {
-                    assert_stale_volume_replaced(old, &volume, spec.name);
-                }
-            }
-            BootstrapOutcome::Reused => {
-                assert_reused_layer_unmutated(
-                    &volume,
-                    pre_baselines[index].as_ref(),
-                    spec.name,
-                    context,
-                );
-            }
-        }
-
-        if expected[index] == BootstrapOutcome::Rebuilt {
+        if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
             assert_earlier_layers_unmutated(
                 workspace, fixture, index, &baselines, spec.name, context,
             );
@@ -522,8 +598,106 @@ pub(crate) fn bootstrap_and_check_layers(
     volumes
 }
 
+fn pre_bootstrap_baselines(
+    expected: &[BootstrapOutcome],
+    initial_volumes: &[Option<VolumeInfo>],
+) -> Vec<Option<VolumeBaseline>> {
+    (0..LAYERS.len())
+        .map(|index| {
+            if matches!(
+                expected[index],
+                BootstrapOutcome::Reused | BootstrapOutcome::Updated
+            ) {
+                initial_volumes[index]
+                    .as_ref()
+                    .map(|volume| VolumeBaseline {
+                        snapshot: snapshot_volume_for_mutation(volume),
+                        volume: volume.clone(),
+                    })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn assert_dependency_label_unchanged(
+    index: usize,
+    volume: &VolumeInfo,
+    initial_volumes: &[Option<VolumeInfo>],
+    expected: &[BootstrapOutcome],
+    context: &str,
+) {
+    let spec = &LAYERS[index];
+    if spec.kind != LayerKind::Dependencies {
+        return;
+    }
+    if expected[index] == BootstrapOutcome::Created {
+        assert_eq!(
+            volume.label, None,
+            "{context}; newly created {} dependency volume '{}' must not carry a layer key label; actual label: {:?}",
+            spec.name, spec.volume, volume.label
+        );
+    }
+    if let Some(initial) = initial_volumes[index].as_ref() {
+        assert_eq!(
+            volume.label, initial.label,
+            "{context}; dependency volume '{}' label must not be added or changed by bootstrap; before: {:?}; after: {:?}",
+            spec.volume, initial.label, volume.label
+        );
+    }
+}
+
+fn assert_layer_outcome_preserved(
+    index: usize,
+    volume: &VolumeInfo,
+    outcome: BootstrapOutcome,
+    before: Option<&VolumeBaseline>,
+    initial: Option<&VolumeInfo>,
+    context: &str,
+) {
+    let spec = &LAYERS[index];
+    match outcome {
+        BootstrapOutcome::Rebuilt => {
+            if let Some(old) = initial {
+                assert_stale_volume_replaced(old, volume, spec.name);
+            }
+        }
+        BootstrapOutcome::Reused => {
+            assert_reused_layer_unmutated(volume, before, spec.name, context);
+        }
+        BootstrapOutcome::Updated => {
+            let before = before.unwrap_or_else(|| {
+                panic!(
+                    "{context}; updated {} layer should have existed before bootstrap with a snapshot baseline",
+                    spec.name
+                )
+            });
+            assert_eq!(
+                volume.created_at, before.volume.created_at,
+                "{context}; additive update of {} volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
+                spec.name, before.volume.created_at, volume.created_at
+            );
+            let after_entries = store_entry_manifest(volume);
+            assert_store_entries_preserved(
+                &before.snapshot.store_entries,
+                &after_entries,
+                spec.name,
+                context,
+            );
+        }
+        BootstrapOutcome::Created => {
+            assert!(
+                initial.is_none(),
+                "{context}; {} layer should have been missing before being created",
+                spec.name
+            );
+        }
+    }
+}
+
 fn assert_reused_layer_unmutated(
-    volume: &crate::harness::VolumeInfo,
+    volume: &VolumeInfo,
     before: Option<&VolumeBaseline>,
     layer_name: &str,
     context: &str,
@@ -578,41 +752,66 @@ fn assert_earlier_layers_unmutated(
     }
 }
 
-fn bootstrap_layer(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    layer_index: usize,
-    source_outcome: Option<BootstrapOutcome>,
-) -> BootstrapOutcome {
-    let spec = &LAYERS[layer_index];
+fn bootstrap_dependency(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
+    let spec = &LAYERS[0];
     let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
     let state = inspect_volume(workspace, spec.volume);
-    let label_matches = state.as_ref().and_then(|volume| volume.label.as_deref())
-        == Some(fixture.layer(layer_index).key.as_str());
-    let source_reused = match source_outcome {
-        None => true,
-        Some(outcome) => outcome == BootstrapOutcome::Reused,
-    };
-    if label_matches && source_reused {
+    let required = required_layer_store_paths(fixture, 0);
+    if let Some(volume) = &state {
+        if missing_store_paths(volume, &required).is_empty() {
+            return BootstrapOutcome::Reused;
+        }
+        let image_ref = ensure_pinned_image(workspace, fixture);
+        warm_layer(workspace, &image_ref, spec.volume, spec);
+        return BootstrapOutcome::Updated;
+    }
+
+    let image_ref = ensure_pinned_image(workspace, fixture);
+    workspace.podman_ok(
+        &["volume", "create", spec.volume],
+        &format!(
+            "missing {} dependency volume '{}' should be creatable",
+            spec.name, spec.volume
+        ),
+    );
+    warm_layer(workspace, &image_ref, spec.volume, spec);
+    BootstrapOutcome::Created
+}
+
+fn bootstrap_binaries(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
+    let spec = &LAYERS[1];
+    let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
+    let state = inspect_volume(workspace, spec.volume);
+    let key = fixture
+        .layer(1)
+        .key
+        .as_deref()
+        .unwrap_or_else(|| panic!("binaries layer should expose a key"));
+    let required = required_layer_store_paths(fixture, 1);
+    if let Some(volume) = &state
+        && volume.label.as_deref() == Some(key)
+        && missing_store_paths(volume, &required).is_empty()
+    {
         return BootstrapOutcome::Reused;
     }
 
     let image_ref = ensure_pinned_image(workspace, fixture);
     let staging = unique_name(&format!("{}-staging", spec.volume));
     workspace.track_temp_volume(&staging);
-    let label = format!("{LAYER_KEY_LABEL}={}", fixture.layer(layer_index).key);
+    let label = format!("{LAYER_KEY_LABEL}={key}");
     workspace.podman_ok(
         &["volume", "create", "--label", &label, &staging],
         &format!("staging {} layer volume should be creatable", spec.name),
     );
-    if let Some(source_index) = spec.source {
-        copy_volume(workspace, LAYERS[source_index].volume, &staging);
-    }
+    copy_volume(workspace, LAYERS[0].volume, &staging);
     warm_layer(workspace, &image_ref, &staging, spec);
     if state.is_some() {
         workspace.podman_ok(
             &["volume", "rm", spec.volume],
-            &format!("stale {} layer volume should be removed", spec.name),
+            &format!(
+                "stale or incomplete {} layer volume should be removed",
+                spec.name
+            ),
         );
     }
     workspace.podman_ok(
@@ -871,37 +1070,65 @@ pub(crate) fn remove_volume(workspace: &TestWorkspace, volume: &str, context: &s
     workspace.podman_ok(&["volume", "rm", volume], context);
 }
 
-pub(crate) fn create_stale_labeled_volume(
+fn create_labeled_volume(
     workspace: &TestWorkspace,
     layer_index: usize,
-) -> crate::harness::VolumeInfo {
+    label: &str,
+    context: &str,
+) -> VolumeInfo {
     let spec = &LAYERS[layer_index];
     remove_volume(
         workspace,
         spec.volume,
         &format!(
-            "{} layer volume should be removable before stale-label scenario",
+            "{} layer volume should be removable before {context}",
             spec.name
         ),
     );
-    let stale_label = format!(
-        "{LAYER_KEY_LABEL}=stale-{}-{}",
-        spec.name,
-        unique_name("label")
-    );
     workspace.podman_ok(
-        &["volume", "create", "--label", &stale_label, spec.volume],
+        &["volume", "create", "--label", label, spec.volume],
         &format!(
-            "stale-labeled {} layer volume should be creatable",
+            "{} layer volume should be creatable for {context}",
             spec.name
         ),
     );
     inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
         panic!(
-            "stale-labeled {} layer volume '{}' should exist after creation",
+            "{} layer volume '{}' should exist after creation for {context}",
             spec.name, spec.volume
         )
     })
+}
+
+pub(crate) fn create_stale_labeled_volume(
+    workspace: &TestWorkspace,
+    layer_index: usize,
+) -> VolumeInfo {
+    let stale_label = format!(
+        "{LAYER_KEY_LABEL}=stale-{}-{}",
+        LAYERS[layer_index].name,
+        unique_name("label")
+    );
+    create_labeled_volume(workspace, layer_index, &stale_label, "stale-label scenario")
+}
+
+pub(crate) fn create_matching_labeled_volume(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+) -> VolumeInfo {
+    let key = fixture
+        .layer(layer_index)
+        .key
+        .as_deref()
+        .unwrap_or_else(|| panic!("{} layer should expose a key", LAYERS[layer_index].name));
+    let label = format!("{LAYER_KEY_LABEL}={key}");
+    create_labeled_volume(
+        workspace,
+        layer_index,
+        &label,
+        "missing-required-paths scenario",
+    )
 }
 
 struct CopyMarker {
@@ -911,7 +1138,7 @@ struct CopyMarker {
 }
 
 impl CopyMarker {
-    fn write(source_volume: &crate::harness::VolumeInfo, source_name: &str) -> Self {
+    fn write(source_volume: &VolumeInfo, source_name: &str) -> Self {
         let file_name = format!("e2e-copy-{source_name}-sentinel");
         let content = format!("{source_name} untouched\n");
         let source_path = source_volume.mountpoint.join(&file_name);
@@ -925,12 +1152,7 @@ impl CopyMarker {
         }
     }
 
-    fn assert_copied_to(
-        &self,
-        target_volume: &crate::harness::VolumeInfo,
-        target_layer: &str,
-        context: &str,
-    ) {
+    fn assert_copied_to(&self, target_volume: &VolumeInfo, target_layer: &str, context: &str) {
         let target_path = target_volume.mountpoint.join(&self.file_name);
         let _target_guard = RemoveFileOnDrop::new(target_path.clone());
         let source_contents = fs::read_to_string(&self.source_path).unwrap_or_else(|error| {
@@ -947,14 +1169,14 @@ impl CopyMarker {
         );
         let target_contents = fs::read_to_string(&target_path).unwrap_or_else(|error| {
             panic!(
-                "{context}; {target_layer} volume should be copied from the previous layer and contain marker '{}': {error}",
+                "{context}; {target_layer} volume should be copied from the dependency volume and contain marker '{}': {error}",
                 target_path.display()
             )
         });
         assert_eq!(
             target_contents,
             self.content,
-            "{context}; {target_layer} volume should copy the previous layer contents; marker '{}'",
+            "{context}; {target_layer} volume should copy the dependency volume contents; marker '{}'",
             target_path.display()
         );
     }

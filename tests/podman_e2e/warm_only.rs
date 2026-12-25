@@ -1,5 +1,5 @@
-//! Warm-only check: bootstraps, reuses, invalidates, and cascades the layered
-//! base store volumes; verifies lock serialization and failure cleanup.
+//! Warm-only check: bootstraps, reuses, and converges the two base store
+//! volumes; verifies lock serialization and failure cleanup.
 
 use std::env;
 use std::fs::{self, File};
@@ -8,15 +8,17 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fixture::{EvaluatedFixture, materialize_fixture};
+use crate::fixture::{EvaluatedFixture, materialize_fixture, set_extra_dependency};
 use crate::harness::{
     LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, Phase, REUSE_ONLY_ENV, StoreLayersLock,
-    TestWorkspace, check_prerequisites, unique_name,
+    TestWorkspace, VolumeInfo, check_prerequisites, inspect_volume, unique_name,
 };
 use crate::layers::{
-    BootstrapOutcome, LAYERS, bootstrap_and_check_layers, bootstrap_layers_with_validation,
-    create_stale_labeled_volume, ensure_pinned_image_in_workspace, expected_outcomes,
-    mark_stale_sentinels, remove_volume, reuse_layers_without_work,
+    BootstrapOutcome, LAYERS, VolumeBaseline, bootstrap_and_check_layers,
+    bootstrap_layers_with_validation, create_matching_labeled_volume, create_stale_labeled_volume,
+    ensure_pinned_image_in_workspace, expected_outcomes, mark_stale_sentinels, remove_volume,
+    required_layer_store_paths, reuse_layers_without_work, snapshot_volume_for_mutation,
+    store_entry_manifest, store_path_in_volume,
 };
 
 pub(crate) const WARM_ONLY_TEST_NAME: &str =
@@ -25,12 +27,6 @@ pub(crate) const WARM_ONLY_TEST_NAME: &str =
 const LOCK_MARKER_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCK_BLOCK_OBSERVATION: Duration = Duration::from_secs(1);
 const CHILD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(300);
-
-#[derive(Clone, Copy)]
-enum StaleMode {
-    Missing,
-    StaleLabel,
-}
 
 pub(crate) fn run() {
     let _root_phase = Phase::new("warm_only");
@@ -45,7 +41,7 @@ pub(crate) fn run() {
         let _ = reuse_layers_without_work(
             &workspace,
             &fixture,
-            "concurrent warm-only bootstrap with matching keys should wait for the lock, then reuse all base layers without layer work",
+            "concurrent warm-only bootstrap with complete base volumes should wait for the lock, then reuse both without layer work",
         );
         return;
     }
@@ -53,44 +49,267 @@ pub(crate) fn run() {
     let _ = bootstrap_layers_with_validation(
         &workspace,
         &fixture,
-        "initial warm-only bootstrap should create or rebuild layers and preserve earlier layers",
+        "initial warm-only bootstrap should create, update, or reuse both base volumes while preserving existing dependency contents",
     );
     let _ = reuse_layers_without_work(
         &workspace,
         &fixture,
-        "second warm-only bootstrap with matching keys should reuse all base layers without layer work",
+        "second warm-only bootstrap with complete base volumes should reuse both without layer work",
     );
 
     verify_lock_serializes_second_bootstrap(&workspace, &mut lock);
 
-    exercise_stale_scenario(
-        &workspace,
-        &fixture,
-        0,
-        StaleMode::StaleLabel,
-        "warm-only check with a stale deps label should rebuild deps, crates, and binaries",
-    );
-    exercise_stale_scenario(
-        &workspace,
-        &fixture,
-        1,
-        StaleMode::Missing,
-        "warm-only check with a missing crates volume should rebuild crates and binaries while reusing deps",
-    );
-    exercise_stale_scenario(
-        &workspace,
-        &fixture,
-        2,
-        StaleMode::StaleLabel,
-        "warm-only check with a stale binaries label should rebuild only binaries",
-    );
+    exercise_missing_dependency_volume(&workspace, &fixture);
+    exercise_additive_dependency_update(&workspace);
+    exercise_stale_binaries_label(&workspace, &fixture);
+    exercise_missing_binaries_paths(&workspace, &fixture);
 
     verify_failure_cleanup(&workspace, &fixture);
 
     let _ = reuse_layers_without_work(
         &workspace,
         &fixture,
-        "final warm-only bootstrap after stale scenarios should reuse restored warm base layers without layer work",
+        "final warm-only bootstrap after base volume scenarios should reuse restored warm base volumes without layer work",
+    );
+}
+
+fn inspect_layer_states(workspace: &TestWorkspace) -> Vec<Option<VolumeInfo>> {
+    LAYERS
+        .iter()
+        .map(|spec| inspect_volume(workspace, spec.volume))
+        .collect()
+}
+
+fn exercise_missing_dependency_volume(workspace: &TestWorkspace, fixture: &EvaluatedFixture) {
+    let _phase = Phase::new("missing_dependency_volume");
+    let old_dependency = inspect_volume(workspace, LAYERS[0].volume)
+        .expect("dependency base volume should exist before missing-volume scenario");
+    let binaries_before = inspect_volume(workspace, LAYERS[1].volume)
+        .expect("binaries base volume should exist before missing-volume scenario");
+    let binaries_baseline = VolumeBaseline {
+        snapshot: snapshot_volume_for_mutation(&binaries_before),
+        volume: binaries_before.clone(),
+    };
+    remove_volume(
+        workspace,
+        LAYERS[0].volume,
+        "dependency base volume should be manually removable as its reset mechanism",
+    );
+    assert!(
+        !workspace.volume_exists(LAYERS[0].volume),
+        "manually removed dependency volume '{}' should be absent before bootstrap",
+        LAYERS[0].volume
+    );
+
+    let states = inspect_layer_states(workspace);
+    let expected = expected_outcomes(fixture, &states);
+    assert_eq!(
+        expected[0],
+        BootstrapOutcome::Created,
+        "missing dependency volume scenario; expected deps outcome: {:?}; actual: {:?}",
+        BootstrapOutcome::Created,
+        expected[0]
+    );
+    assert_eq!(
+        expected[1],
+        BootstrapOutcome::Reused,
+        "missing dependency volume scenario; valid binaries should be reused; expected: {:?}; actual: {:?}",
+        BootstrapOutcome::Reused,
+        expected[1]
+    );
+    let volumes = bootstrap_and_check_layers(
+        workspace,
+        fixture,
+        &expected,
+        &states,
+        "warm-only check with a missing dependency volume should create and warm it while reusing the valid binaries volume without layer work",
+    );
+    assert_ne!(
+        volumes[0].created_at, old_dependency.created_at,
+        "newly created dependency volume should be a fresh volume incarnation; old CreatedAt: {}, new CreatedAt: {}",
+        old_dependency.created_at, volumes[0].created_at
+    );
+    assert_eq!(
+        volumes[0].label, None,
+        "newly created dependency volume '{}' must carry no layer key label; actual label: {:?}",
+        LAYERS[0].volume, volumes[0].label
+    );
+    assert_eq!(
+        volumes[1].created_at, binaries_before.created_at,
+        "dependency volume removal and recreation must not recreate valid binaries volume; before CreatedAt: {}, after CreatedAt: {}",
+        binaries_before.created_at, volumes[1].created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&volumes[1]),
+        binaries_baseline.snapshot,
+        "dependency volume removal and recreation must not mutate valid binaries volume Nix store or validity database"
+    );
+}
+
+fn exercise_additive_dependency_update(workspace: &TestWorkspace) {
+    let _phase = Phase::new("additive_dependency_update");
+    let dependency_before = inspect_volume(workspace, LAYERS[0].volume)
+        .expect("dependency base volume should exist before additive-update scenario");
+    let binaries_before = inspect_volume(workspace, LAYERS[1].volume)
+        .expect("binaries base volume should exist before additive-update scenario");
+    let dependency_entries_before = store_entry_manifest(&dependency_before);
+    let binaries_snapshot_before = snapshot_volume_for_mutation(&binaries_before);
+
+    set_extra_dependency(&workspace.project, true);
+    let updated_fixture = EvaluatedFixture::evaluate(&workspace.project);
+    let controlled_paths = updated_fixture.controlled_dependency_paths.clone();
+    for path in &controlled_paths {
+        assert!(
+            !store_path_in_volume(&dependency_before, path),
+            "controlled real Nix dependency path '{path}' should be absent from dependency volume before additive update; host path: {}",
+            dependency_before.mountpoint.display()
+        );
+    }
+
+    let states = inspect_layer_states(workspace);
+    let expected = expected_outcomes(&updated_fixture, &states);
+    assert_eq!(
+        expected[0],
+        BootstrapOutcome::Updated,
+        "incomplete dependency volume scenario; expected deps outcome: {:?}; actual: {:?}",
+        BootstrapOutcome::Updated,
+        expected[0]
+    );
+    assert_eq!(
+        expected[1],
+        BootstrapOutcome::Reused,
+        "additive dependency update scenario; valid binaries should be reused; expected: {:?}; actual: {:?}",
+        BootstrapOutcome::Reused,
+        expected[1]
+    );
+    let volumes = bootstrap_and_check_layers(
+        workspace,
+        &updated_fixture,
+        &expected,
+        &states,
+        "warm-only check with a new controlled dependency path should add missing dependency paths onto the existing volume and reuse valid binaries",
+    );
+    let dependency_after = &volumes[0];
+    assert_eq!(
+        dependency_after.created_at, dependency_before.created_at,
+        "additive dependency update must preserve dependency volume identity; before CreatedAt: {}, after CreatedAt: {}",
+        dependency_before.created_at, dependency_after.created_at
+    );
+    let dependency_entries_after = store_entry_manifest(dependency_after);
+    crate::layers::assert_store_entries_preserved(
+        &dependency_entries_before,
+        &dependency_entries_after,
+        "deps",
+        "warm-only check additive dependency update",
+    );
+    for path in &controlled_paths {
+        assert!(
+            store_path_in_volume(dependency_after, path),
+            "additive dependency update should add controlled real Nix dependency path '{path}' to dependency volume"
+        );
+    }
+    assert_eq!(
+        volumes[1].created_at, binaries_before.created_at,
+        "additive dependency update must not recreate valid binaries volume; before CreatedAt: {}, after CreatedAt: {}",
+        binaries_before.created_at, volumes[1].created_at
+    );
+    assert_eq!(
+        snapshot_volume_for_mutation(&volumes[1]),
+        binaries_snapshot_before,
+        "additive dependency update must not mutate valid binaries volume Nix store or validity database"
+    );
+
+    set_extra_dependency(&workspace.project, false);
+    let restored_fixture = EvaluatedFixture::evaluate(&workspace.project);
+    let restored = reuse_layers_without_work(
+        workspace,
+        &restored_fixture,
+        "warm-only check after removing the controlled extra dependency requirement should reuse the dependency volume and valid binaries without layer work",
+    );
+    for path in &controlled_paths {
+        assert!(
+            store_path_in_volume(&restored[0], path),
+            "dependency volume must retain additive controlled store path '{path}' as an old path after the requirement is removed"
+        );
+    }
+}
+
+fn exercise_stale_binaries_label(workspace: &TestWorkspace, fixture: &EvaluatedFixture) {
+    let _phase = Phase::new("stale_binaries_label");
+    let mut states = inspect_layer_states(workspace);
+    states[1] = Some(create_stale_labeled_volume(workspace, 1));
+    let expected = expected_outcomes(fixture, &states);
+    assert_eq!(
+        expected[0],
+        BootstrapOutcome::Reused,
+        "stale binaries label scenario; dependency volume should be reused; expected: {:?}; actual: {:?}",
+        BootstrapOutcome::Reused,
+        expected[0]
+    );
+    assert_eq!(
+        expected[1],
+        BootstrapOutcome::Rebuilt,
+        "stale binaries label scenario; expected binaries outcome: {:?}; actual: {:?}",
+        BootstrapOutcome::Rebuilt,
+        expected[1]
+    );
+    mark_stale_sentinels(&states, &expected);
+    let _ = bootstrap_and_check_layers(
+        workspace,
+        fixture,
+        &expected,
+        &states,
+        "warm-only check with a stale binaries label should rebuild only binaries from the converged dependency volume while preserving the dependency volume",
+    );
+}
+
+fn exercise_missing_binaries_paths(workspace: &TestWorkspace, fixture: &EvaluatedFixture) {
+    let _phase = Phase::new("missing_binaries_paths");
+    let mut states = inspect_layer_states(workspace);
+    states[1] = Some(create_matching_labeled_volume(workspace, fixture, 1));
+    let binaries = states[1]
+        .as_ref()
+        .expect("matching-label binaries volume should exist");
+    let expected_key = fixture
+        .layer(1)
+        .key
+        .as_deref()
+        .expect("binaries layer should expose a key");
+    assert_eq!(
+        binaries.label.as_deref(),
+        Some(expected_key),
+        "missing binaries paths scenario precondition; expected matching label {expected_key:?}; actual label: {:?}",
+        binaries.label
+    );
+    let required = required_layer_store_paths(fixture, 1);
+    assert!(
+        required
+            .iter()
+            .any(|path| !store_path_in_volume(binaries, path)),
+        "missing binaries paths scenario precondition; matching-label volume should lack at least one required binary path; checked paths: {required:?}"
+    );
+    let expected = expected_outcomes(fixture, &states);
+    assert_eq!(
+        expected[0],
+        BootstrapOutcome::Reused,
+        "missing binaries paths scenario; dependency volume should be reused; expected: {:?}; actual: {:?}",
+        BootstrapOutcome::Reused,
+        expected[0]
+    );
+    assert_eq!(
+        expected[1],
+        BootstrapOutcome::Rebuilt,
+        "matching-label binaries volume missing required paths; expected outcome: {:?}; actual: {:?}",
+        BootstrapOutcome::Rebuilt,
+        expected[1]
+    );
+    mark_stale_sentinels(&states, &expected);
+    let _ = bootstrap_and_check_layers(
+        workspace,
+        fixture,
+        &expected,
+        &states,
+        "warm-only check with a matching binaries label but missing required paths should rebuild binaries from the converged dependency volume",
     );
 }
 
@@ -225,52 +444,6 @@ fn wait_for_lock_marker(
 
 fn read_lossy(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|error| format!("<failed to read {path:?}: {error}>"))
-}
-
-fn exercise_stale_scenario(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    target_index: usize,
-    mode: StaleMode,
-    context: &str,
-) {
-    let _phase = Phase::new(format!("stale_scenario/{}", LAYERS[target_index].name));
-    let mut states: Vec<Option<crate::harness::VolumeInfo>> = LAYERS
-        .iter()
-        .map(|spec| crate::harness::inspect_volume(workspace, spec.volume))
-        .collect();
-    let target = &LAYERS[target_index];
-    match mode {
-        StaleMode::Missing => {
-            remove_volume(
-                workspace,
-                target.volume,
-                &format!(
-                    "{context}; old {} layer volume should be removable",
-                    target.name
-                ),
-            );
-            states[target_index] = None;
-        }
-        StaleMode::StaleLabel => {
-            states[target_index] = Some(create_stale_labeled_volume(workspace, target_index));
-        }
-    }
-    let expected = expected_outcomes(fixture, &states);
-    for (index, outcome) in expected.iter().enumerate() {
-        let expected_outcome = if index < target_index {
-            BootstrapOutcome::Reused
-        } else {
-            BootstrapOutcome::Rebuilt
-        };
-        assert_eq!(
-            *outcome, expected_outcome,
-            "{context}; {} layer expected outcome mismatch",
-            LAYERS[index].name
-        );
-    }
-    mark_stale_sentinels(&states, &expected);
-    let _ = bootstrap_and_check_layers(workspace, fixture, &expected, &states, context);
 }
 
 fn verify_failure_cleanup(workspace: &TestWorkspace, fixture: &EvaluatedFixture) {
