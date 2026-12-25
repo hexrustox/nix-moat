@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::env;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -836,4 +837,31 @@ pub(crate) fn inspect_volume(workspace: &TestWorkspace, name: &str) -> Option<Vo
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&Sha256::digest(bytes))
+}
+
+pub(crate) fn container_name(project: &Path) -> String {
+    let name = project
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let sanitized: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed =
+        sanitized.trim_start_matches(|character: char| !character.is_ascii_alphanumeric());
+    let basename = if trimmed.is_empty() {
+        "project"
+    } else {
+        trimmed
+    };
+    let digest = Sha256::digest(project.as_os_str().as_bytes());
+    let mut id = hex_encode(&digest);
+    id.truncate(12);
+    format!("nix-moat-{basename}-{id}")
 }

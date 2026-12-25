@@ -47,6 +47,6 @@ fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
 
 #[test]
 #[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
-fn base_image_builds_sanitized_moat_image_and_end_to_end_contract() {
+fn base_image_satisfies_moat_image_contract() {
     base_image::run();
 }

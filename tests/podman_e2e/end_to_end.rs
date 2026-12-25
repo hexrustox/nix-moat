@@ -2,17 +2,13 @@
 //! per-run upper, fresh host devshell entry, container reuse, restart, manual
 //! teardown, cache restoration, and fixture moat package forwarding.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-
-use nix_moat::hex_encode;
-use sha2::{Digest, Sha256};
 
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
-    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, create_overlay_upper_work_volume,
-    inspect_volume, overlay_volume_spec, run_quiet_podman, unique_name,
-    verify_rootless_overlay_prerequisite,
+    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, container_name,
+    create_overlay_upper_work_volume, inspect_volume, overlay_volume_spec, run_quiet_podman,
+    unique_name, verify_rootless_overlay_prerequisite,
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, DEPENDENCIES_LAYER_INDEX, LAYERS, VolumeBaseline,
@@ -258,31 +254,4 @@ fn assert_base_volume_unmutated(
         "{context}; volume '{}' Nix store or validity database must not mutate",
         LAYERS[layer_index].volume
     );
-}
-
-fn container_name(project: &std::path::Path) -> String {
-    let name = project
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let sanitized: String = name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed =
-        sanitized.trim_start_matches(|character: char| !character.is_ascii_alphanumeric());
-    let basename = if trimmed.is_empty() {
-        "project"
-    } else {
-        trimmed
-    };
-    let digest = Sha256::digest(project.as_os_str().as_bytes());
-    let mut id = hex_encode(&digest);
-    id.truncate(12);
-    format!("nix-moat-{basename}-{id}")
 }
