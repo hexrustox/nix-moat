@@ -36,6 +36,10 @@
       moat = mkFixtureMoat { };
       moatWithBase = mkFixtureMoat { image = baseImage; };
       moatWithAlternateBase = mkFixtureMoat { image = alternateBaseImage; };
+      moatWithBaseMissingEnvKeys = mkFixtureMoat { image = baseImageMissingEnvKeys; };
+      moatWithBaseEmptyEnv = mkFixtureMoat { image = baseImageEmptyEnv; };
+      moatWithBaseEmptyEnvValues = mkFixtureMoat { image = baseImageEmptyEnvValues; };
+      moatWithBaseLiteralPath = mkFixtureMoat { image = baseImageLiteralPath; };
       moatWithBasePath = mkFixtureMoat { image = ./base-image.tar; };
       moatWithMalformedBase = mkFixtureMoat { image = malformedBaseArchive; };
       moatWithMissingManifestBase = mkFixtureMoat { image = missingManifestArchive; };
@@ -93,6 +97,47 @@
         copyToRoot = [ alternateBaseRoot ];
         config = {
           Cmd = [ "/bin/base-cmd" ];
+        };
+      };
+      baseImageMissingEnvKeys = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "missing-env-keys";
+        copyToRoot = [ baseRoot ];
+        config = {
+          Env = [ "BASE_ONLY=missing-env-keys" ];
+        };
+      };
+      baseImageEmptyEnv = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "empty-env";
+        copyToRoot = [ baseRoot ];
+        config = {
+          Env = [ ];
+        };
+      };
+      baseImageEmptyEnvValues = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "empty-env-values";
+        copyToRoot = [ baseRoot ];
+        config = {
+          Env = [
+            "BASE_ONLY=empty-env-values"
+            "HOME="
+            "PATH="
+          ];
+        };
+      };
+      baseImageLiteralPath = pkgs.dockerTools.buildImage {
+        name = "nix-moat-e2e-base";
+        tag = "literal-path";
+        copyToRoot = [ baseRoot ];
+        config = {
+          Env = [
+            "HOME=/literal-home"
+            "PATH=/bin:"
+            "BASE_ONLY=literal-path"
+            "SSL_CERT_FILE=/base-cert"
+          ];
         };
       };
       baseImageSanitizer = import ./nix-moat/lib/base-image.nix { inherit pkgs; };
@@ -155,6 +200,10 @@
         image = moat.image;
         image-with-base = moatWithBase.image;
         image-with-alternate-base = moatWithAlternateBase.image;
+        image-with-base-missing-env-keys = moatWithBaseMissingEnvKeys.image;
+        image-with-base-empty-env = moatWithBaseEmptyEnv.image;
+        image-with-base-empty-env-values = moatWithBaseEmptyEnvValues.image;
+        image-with-base-literal-path = moatWithBaseLiteralPath.image;
         image-with-base-path = moatWithBasePath.image;
         base-image = baseImage;
         alternate-base-image = alternateBaseImage;
@@ -200,6 +249,10 @@
       baseImageTags.${system} = {
         withDerivation = moatWithBase.image.imageTag;
         withAlternateDerivation = moatWithAlternateBase.image.imageTag;
+        withMissingEnvKeys = moatWithBaseMissingEnvKeys.image.imageTag;
+        withEmptyEnv = moatWithBaseEmptyEnv.image.imageTag;
+        withEmptyEnvValues = moatWithBaseEmptyEnvValues.image.imageTag;
+        withLiteralPath = moatWithBaseLiteralPath.image.imageTag;
         withPath = moatWithBasePath.image.imageTag;
       };
       invalidImages.${system} = {

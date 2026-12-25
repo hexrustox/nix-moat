@@ -1,6 +1,7 @@
 //! Rootless Podman and Nix API checks for the optional base image used to
 //! build the moat image.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -28,9 +29,21 @@ use crate::lifecycle::{
 const BASE_IMAGE_MARKER: &str = "nix-moat-e2e-base-file";
 const ALTERNATE_BASE_IMAGE_MARKER: &str = "nix-moat-e2e-alternate-base-file";
 const BASE_STORE_SENTINEL: &str = "/nix/store/00000000000000000000000000000000-moat-base-sentinel";
+const MOAT_SSL_CERT_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
 const DEFAULT_IMAGE_ENV: [&str; 3] = [
     "HOME=/root",
     "PATH=/bin",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+];
+const BASE_SANITIZED_ENV: [&str; 3] = [
+    "BASE_ONLY=base-env",
+    "HOME=/base-home",
+    "PATH=/base-path:/bin",
+];
+const BASE_IMAGE_ENV: [&str; 4] = [
+    "BASE_ONLY=base-env",
+    "HOME=/base-home",
+    "PATH=/base-path:/bin",
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
 ];
 
@@ -49,6 +62,7 @@ pub(crate) fn run() {
     materialize_fixture(&workspace.project, &podman_options);
 
     verify_default_image_unchanged(&workspace.project);
+    verify_default_image_environment(&workspace);
     verify_invalid_image_values_fail_evaluation(&workspace.project);
 
     let base_tag = eval_raw(
@@ -73,7 +87,7 @@ pub(crate) fn run() {
     );
 
     verify_invalid_base_archives_fail_build(&workspace.project);
-    verify_sanitization_is_deterministic(&workspace.project);
+    verify_sanitization_is_deterministic(&workspace);
 
     let base_image_ref = format!("nix-moat:{base_tag}");
     let image_path = build_package_image(
@@ -83,6 +97,18 @@ pub(crate) fn run() {
     let loaded_ref = ensure_image_loaded(&workspace, &base_image_ref, &image_path);
     verify_image_config_and_tags(&workspace, &loaded_ref, &base_tag);
     verify_image_filesystem_and_store(&workspace, &loaded_ref);
+    verify_container_environment(
+        &workspace,
+        &loaded_ref,
+        "base",
+        &[
+            ("BASE_ONLY", "base-env"),
+            ("HOME", "/base-home"),
+            ("PATH", "/base-path:/bin"),
+            ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+        ],
+    );
+    verify_base_image_env_variants(&workspace);
     verify_host_base_shell(&workspace, &base_image_ref, &base_tag);
 
     let alternate_image_ref = format!("nix-moat:{alternate_tag}");
@@ -141,6 +167,159 @@ fn verify_default_image_unchanged(project: &Path) {
         "default fixture moat image should keep the nix-moat image reference; actual: {:?}",
         fixture.image_ref
     );
+}
+
+fn verify_default_image_environment(workspace: &TestWorkspace) {
+    let _phase = Phase::new("verify_default_image_environment");
+    let image_path = build_package_image(&workspace.project, ".#packages.x86_64-linux.image");
+    let image_tag = eval_raw(&workspace.project, ".#packages.x86_64-linux.image.imageTag");
+    let image_ref = format!("nix-moat:{image_tag}");
+    let loaded_ref = ensure_image_loaded(workspace, &image_ref, &image_path);
+    verify_image_env_config(
+        workspace,
+        &loaded_ref,
+        &DEFAULT_IMAGE_ENV,
+        "default moat image should keep the existing HOME, PATH, and SSL_CERT_FILE environment",
+    );
+    verify_container_environment(
+        workspace,
+        &loaded_ref,
+        "default",
+        &[
+            ("HOME", "/root"),
+            ("PATH", "/bin"),
+            ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+        ],
+    );
+}
+
+fn verify_base_image_env_variants(workspace: &TestWorkspace) {
+    let _phase = Phase::new("verify_base_image_env_variants");
+    for (label, tag_attr, package_attr, expected) in [
+        (
+            "alternate-missing-env",
+            ".#baseImageTags.x86_64-linux.withAlternateDerivation",
+            ".#packages.x86_64-linux.image-with-alternate-base",
+            &[
+                ("HOME", "/root"),
+                ("PATH", "/bin"),
+                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+            ][..],
+        ),
+        (
+            "missing-env-keys",
+            ".#baseImageTags.x86_64-linux.withMissingEnvKeys",
+            ".#packages.x86_64-linux.image-with-base-missing-env-keys",
+            &[
+                ("BASE_ONLY", "missing-env-keys"),
+                ("HOME", "/root"),
+                ("PATH", "/bin"),
+                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+            ][..],
+        ),
+        (
+            "empty-env",
+            ".#baseImageTags.x86_64-linux.withEmptyEnv",
+            ".#packages.x86_64-linux.image-with-base-empty-env",
+            &[
+                ("HOME", "/root"),
+                ("PATH", "/bin"),
+                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+            ][..],
+        ),
+        (
+            "empty-env-values",
+            ".#baseImageTags.x86_64-linux.withEmptyEnvValues",
+            ".#packages.x86_64-linux.image-with-base-empty-env-values",
+            &[
+                ("BASE_ONLY", "empty-env-values"),
+                ("HOME", "/root"),
+                ("PATH", "/bin"),
+                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+            ][..],
+        ),
+        (
+            "literal-path",
+            ".#baseImageTags.x86_64-linux.withLiteralPath",
+            ".#packages.x86_64-linux.image-with-base-literal-path",
+            &[
+                ("BASE_ONLY", "literal-path"),
+                ("HOME", "/literal-home"),
+                ("PATH", "/bin::/bin"),
+                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+            ][..],
+        ),
+    ] {
+        let tag = eval_raw(&workspace.project, tag_attr);
+        let image_path = build_package_image(&workspace.project, package_attr);
+        let image_ref = format!("nix-moat:{tag}");
+        let loaded_ref = ensure_image_loaded(workspace, &image_ref, &image_path);
+        verify_container_environment(workspace, &loaded_ref, label, expected);
+    }
+}
+
+fn verify_container_environment(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    label: &str,
+    expected: &[(&str, &str)],
+) {
+    let _phase = Phase::new(format!("verify_container_environment/{label}"));
+    let container = unique_name("nix-moat-e2e-env-inspect");
+    workspace.track_temp_container(&container);
+    let mut script = String::from("set -eu\n");
+    for (name, value) in expected {
+        let value_quoted = shell_quote(value);
+        let name_quoted = shell_quote(name);
+        write!(
+            script,
+            "actual=\"${{{name}-}}\"\nif ! test \"$actual\" = {value_quoted}; then printf '%s: expected [%s], got [%s]\\n' {name_quoted} {value_quoted} \"$actual\" >&2; exit 1; fi\n",
+        )
+        .expect("writing container environment assertion script to String should succeed");
+    }
+    workspace.podman_ok(
+        &[
+            "run",
+            "--rm",
+            "--name",
+            &container,
+            image_ref,
+            "/bin/sh",
+            "-c",
+            &script,
+        ],
+        &format!(
+            "{label} moat image container should expose the expected environment inside the container; expected: {expected:?}"
+        ),
+    );
+}
+
+fn verify_image_env_config(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    expected: &[&str],
+    context: &str,
+) {
+    let _phase = Phase::new(format!("verify_image_env_config/{image_ref}"));
+    let output = workspace.podman_ok(
+        &[
+            "image",
+            "inspect",
+            "--format",
+            "{{json .Config.Env}}",
+            image_ref,
+        ],
+        "image environment should be inspectable",
+    );
+    let env: Vec<String> =
+        serde_json::from_str(output_text(&output.stdout).trim()).unwrap_or_else(|error| {
+            panic!(
+                "image Env should be valid JSON: {error}; actual stdout: {:?}",
+                output_text(&output.stdout)
+            )
+        });
+    let actual: Vec<&str> = env.iter().map(String::as_str).collect();
+    assert_eq!(actual, expected, "{context}; actual Env: {actual:?}");
 }
 
 fn verify_invalid_image_values_fail_evaluation(project: &Path) {
@@ -220,8 +399,9 @@ fn verify_invalid_base_archives_fail_build(project: &Path) {
     }
 }
 
-fn verify_sanitization_is_deterministic(project: &Path) {
+fn verify_sanitization_is_deterministic(workspace: &TestWorkspace) {
     let _phase = Phase::new("verify_sanitization_is_deterministic");
+    let project = &workspace.project;
     let first = build_package_image(project, ".#packages.x86_64-linux.sanitized-base-image");
     let second = build_package_image(
         project,
@@ -240,6 +420,7 @@ fn verify_sanitization_is_deterministic(project: &Path) {
         first_bytes, second_bytes,
         "sanitizing base archives that differ only by discarded tags should produce identical deterministic archives"
     );
+    verify_sanitized_archive_config(workspace, &first);
     let output = run_nix(
         project,
         &[
@@ -257,6 +438,120 @@ fn verify_sanitization_is_deterministic(project: &Path) {
         output_text(&output.stdout),
         output_text(&output.stderr)
     );
+}
+
+fn verify_sanitized_archive_config(workspace: &TestWorkspace, archive_path: &str) {
+    let _phase = Phase::new("verify_sanitized_archive_config");
+    let extract_dir = workspace.root.join("sanitized-base");
+    if extract_dir.exists() {
+        fs::remove_dir_all(&extract_dir).unwrap_or_else(|error| {
+            panic!("failed to clear sanitized archive directory {extract_dir:?}: {error}")
+        });
+    }
+    fs::create_dir_all(&extract_dir).unwrap_or_else(|error| {
+        panic!("failed to create sanitized archive directory {extract_dir:?}: {error}")
+    });
+    let mut command = Command::new("tar");
+    command.args(["-xf", archive_path, "-C", path_text(&extract_dir)]);
+    let _ = run_ok(
+        &mut command,
+        "sanitized base archive should be extractable for config inspection",
+    );
+
+    let manifest_data = fs::read(extract_dir.join("manifest.json")).unwrap_or_else(|error| {
+        panic!("sanitized base archive should contain manifest.json: {error}")
+    });
+    let manifest: Value = serde_json::from_slice(&manifest_data)
+        .unwrap_or_else(|error| panic!("sanitized manifest should be valid JSON: {error}"));
+    let images = manifest.as_array().unwrap_or_else(|| {
+        panic!("sanitized manifest should be a JSON array; actual: {manifest:?}")
+    });
+    assert_eq!(
+        images.len(),
+        1,
+        "sanitized manifest should contain exactly one image; actual: {manifest:?}"
+    );
+    let image = images[0].as_object().unwrap_or_else(|| {
+        panic!("sanitized manifest entry should be a JSON object; actual: {manifest:?}")
+    });
+    assert_eq!(
+        image.get("RepoTags"),
+        Some(&serde_json::json!([])),
+        "sanitized manifest should discard base image tags; actual manifest: {manifest:?}"
+    );
+    let config_name = image
+        .get("Config")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("sanitized manifest should reference a config file; actual: {manifest:?}")
+        });
+    let config_path = extract_dir.join(config_name);
+    assert!(
+        config_path.is_file(),
+        "sanitized manifest config reference {config_name:?} should exist in the archive"
+    );
+    let actual_json_names = root_json_names(&extract_dir);
+    let mut expected_json_names = vec!["manifest.json".to_owned(), config_name.to_owned()];
+    expected_json_names.sort();
+    assert_eq!(
+        actual_json_names, expected_json_names,
+        "sanitized archive should contain only the manifest and the config referenced by it"
+    );
+    let config_data = fs::read(&config_path)
+        .unwrap_or_else(|error| panic!("failed to read sanitized config {config_path:?}: {error}"));
+    let config: Value = serde_json::from_slice(&config_data)
+        .unwrap_or_else(|error| panic!("sanitized config should be valid JSON: {error}"));
+    let config_section = config
+        .get("config")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| {
+            panic!("sanitized config should contain a config object; actual: {config:?}")
+        });
+    assert_eq!(
+        config_section.len(),
+        1,
+        "sanitized config should discard all base config fields except Env; actual: {config_section:?}"
+    );
+    let env: Vec<&str> = config_section
+        .get("Env")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| {
+            panic!("sanitized config should contain config.Env; actual config: {config:?}")
+        })
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("sanitized Env entries should be strings: {value:?}"))
+        })
+        .collect();
+    assert_eq!(
+        env, BASE_SANITIZED_ENV,
+        "sanitized base config should apply the base Env rules; actual Env: {env:?}"
+    );
+}
+
+fn root_json_names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory)
+        .unwrap_or_else(|error| {
+            panic!("failed to read sanitized archive directory {directory:?}: {error}")
+        })
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|error| panic!("failed to read sanitized archive entry: {error}"))
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 fn materialize_and_evaluate_base_path(project: &Path) -> String {
@@ -371,8 +666,8 @@ fn verify_image_config_and_tags(workspace: &TestWorkspace, image_ref: &str, imag
         })
         .collect();
     assert_eq!(
-        env, DEFAULT_IMAGE_ENV,
-        "base image Env handling is deferred; this slice should keep the default environment; actual Env: {env:?}"
+        env, BASE_IMAGE_ENV,
+        "resulting base-backed moat image should inherit sanitized base Env with nix-moat's managed SSL_CERT_FILE; actual Env: {env:?}"
     );
     assert!(
         config

@@ -39,6 +39,36 @@ def parse_json(data, name, description):
         fail(f"malformed {description} '{name}': {error}")
 
 
+def sanitize_env(config, config_name):
+    config_section = config.get("config")
+    if config_section is None:
+        config_section = {}
+    if not isinstance(config_section, dict):
+        fail(f"malformed image config '{config_name}': config is not an object")
+    env = config_section.get("Env")
+    if env is None:
+        env = []
+    if not isinstance(env, list) or not all(isinstance(entry, str) for entry in env):
+        fail(f"malformed image config '{config_name}': Env is not a list of strings")
+    home = ""
+    path = ""
+    preserved = []
+    for entry in env:
+        key, separator, value = entry.partition("=")
+        if key == "SSL_CERT_FILE":
+            continue
+        if key == "HOME":
+            home = value if separator else ""
+            continue
+        if key == "PATH":
+            path = value if separator else ""
+            continue
+        preserved.append(entry)
+    home_value = home if home else "/root"
+    path_value = f"{path}:/bin" if path else "/bin"
+    return preserved + [f"HOME={home_value}", f"PATH={path_value}"]
+
+
 def sanitize(source_path, destination_path):
     try:
         archive = tarfile.open(source_path, "r:*")
@@ -101,10 +131,10 @@ def sanitize(source_path, destination_path):
                 fail(f"missing image layer '{layer_name}'")
             layer_names.append(layer_name)
 
-        # Base Env handling is deferred to a follow-up; for now discard base
-        # config fields so the moat image uses its existing default environment.
+        # Keep only the settled base Env rules; discard all other base config
+        # fields so the moat image keeps its managed configuration.
         sanitized_config = dict(config)
-        sanitized_config["config"] = {}
+        sanitized_config["config"] = {"Env": sanitize_env(config, config_name)}
         config_bytes = json.dumps(
             sanitized_config,
             ensure_ascii=False,
