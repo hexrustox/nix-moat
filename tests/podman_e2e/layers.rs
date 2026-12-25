@@ -1106,31 +1106,6 @@ pub(crate) fn copy_volume(workspace: &TestWorkspace, source: &str, destination: 
     );
 }
 
-pub(crate) fn prepare_private_store_copy(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    run_volume: &str,
-) {
-    let _phase = Phase::new("prepare_private_store_copy");
-    assert!(
-        !workspace.volume_exists(run_volume),
-        "per-run store copy volume '{run_volume}' should not already exist before copying"
-    );
-    workspace.podman_ok(
-        &["volume", "create", run_volume],
-        "per-run store copy volume should be creatable",
-    );
-    copy_volume(workspace, LAYERS[LAYERS.len() - 1].volume, run_volume);
-    let paths = all_layer_store_paths(fixture);
-    let _ = assert_volume_store_contents(
-        workspace,
-        fixture,
-        run_volume,
-        &paths,
-        "per-run store copy should contain all warmed layer store paths consistent with its Nix validity database",
-    );
-}
-
 pub(crate) fn remove_volume(workspace: &TestWorkspace, volume: &str, context: &str) {
     workspace.podman_ok(&["volume", "rm", volume], context);
 }

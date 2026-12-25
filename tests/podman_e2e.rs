@@ -1,11 +1,11 @@
 //! Explicit rootless Podman checks for the shared base store volumes, fresh
-//! host devshell entry, container reuse, restart, and cache restoration after
-//! manual teardown.
+//! host devshell entry over a disposable overlay upper, container reuse,
+//! restart, and cache restoration after manual teardown.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
-//! working rootless Podman installation, and network or substituter access
-//! when a shared base store volume is cold. Run the warm-only check and the
-//! end-to-end check explicitly with:
+//! working rootless Podman installation with overlay volume support, and
+//! network or substituter access when a shared base store volume is cold. Run
+//! the warm-only check and the end-to-end check explicitly with:
 //!
 //! ```sh
 //! cargo test --test podman_e2e -- --ignored --nocapture
