@@ -615,7 +615,7 @@ fn write_tool_wrapper(wrapper_dir: &Path, tool: &str, real_tool: &Path, log: &Pa
         .unwrap_or_else(|error| panic!("failed to chmod `{tool}` wrapper {wrapper:?}: {error}"));
 }
 
-fn find_executable_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable_on_path(name: &str) -> Option<PathBuf> {
     let paths = env::var_os("PATH")?;
     env::split_paths(&paths).find_map(|directory| {
         let candidate = directory.join(name);
