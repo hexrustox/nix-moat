@@ -3,10 +3,12 @@
 //! teardown, cache restoration, and fixture moat package forwarding.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
-    Phase, StoreLayersLock, TestWorkspace, check_prerequisites, container_name,
+    Phase, StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, container_name,
     create_overlay_upper_work_volume, inspect_volume, overlay_volume_spec, run_quiet_podman,
     unique_name, verify_rootless_overlay_prerequisite,
 };
@@ -44,23 +46,15 @@ pub(crate) fn run() {
     exercise_lifecycle_scenarios(&workspace, &fixture, &run_volume, &container);
 
     let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
-    let verifications_before = verification_container_runs();
-    assert_base_volume_unmutated(
-        &workspace,
-        &fixture,
-        DEPENDENCIES_LAYER_INDEX,
-        &base_dependency_before,
-        &dependency_paths,
-        "the end-to-end check must preserve the dependency base volume",
-    );
     let binaries_paths = required_layer_store_paths(&fixture, BINARIES_LAYER_INDEX);
-    assert_base_volume_unmutated(
+    let verifications_before = verification_container_runs();
+    run_final_verification_and_cleanup(
         &workspace,
         &fixture,
-        BINARIES_LAYER_INDEX,
+        &base_dependency_before,
         &base_binaries_before,
+        &dependency_paths,
         &binaries_paths,
-        "the end-to-end check must preserve the binaries base volume",
     );
     let verifications_run = verification_container_runs() - verifications_before;
     assert!(
@@ -77,6 +71,130 @@ pub(crate) fn run() {
         &container,
         [LAYERS[DEPENDENCIES_LAYER_INDEX].volume, binaries_volume],
     );
+}
+
+fn run_final_verification_and_cleanup(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    base_dependency_before: &VolumeBaseline,
+    base_binaries_before: &VolumeBaseline,
+    dependency_paths: &[&str],
+    binaries_paths: &[&str],
+) {
+    let _phase = Phase::new("final_verification_and_cleanup");
+    let image_use = ImageUseTracker::new(2);
+    thread::scope(|scope| {
+        let cleanup_handle = scope.spawn(|| {
+            let _cleanup_phase = Phase::new("cleanup");
+            workspace.cleanup_tracked_containers();
+            workspace.cleanup_tracked_volumes();
+            {
+                let _wait_phase = Phase::new("wait_for_image_release");
+                image_use.wait_until_released();
+            }
+            workspace.cleanup_tracked_images();
+        });
+        let dependency_handle = scope.spawn(|| {
+            verify_base_volume_fresh_and_unmutated(
+                workspace,
+                fixture,
+                DEPENDENCIES_LAYER_INDEX,
+                base_dependency_before,
+                dependency_paths,
+                &image_use,
+                "the end-to-end check must preserve the dependency base volume",
+            );
+        });
+        let binaries_handle = scope.spawn(|| {
+            verify_base_volume_fresh_and_unmutated(
+                workspace,
+                fixture,
+                BINARIES_LAYER_INDEX,
+                base_binaries_before,
+                binaries_paths,
+                &image_use,
+                "the end-to-end check must preserve the binaries base volume",
+            );
+        });
+        let results = [
+            dependency_handle.join(),
+            binaries_handle.join(),
+            cleanup_handle.join(),
+        ];
+        for result in results {
+            if let Err(payload) = result {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+}
+
+fn verify_base_volume_fresh_and_unmutated(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    before: &VolumeBaseline,
+    paths: &[&str],
+    image_use: &Arc<ImageUseTracker>,
+    context: &str,
+) {
+    let image_use_guard = image_use.guard();
+    let volume_name = LAYERS[layer_index].volume;
+    let _phase = Phase::new(format!("final_fresh_verify/{}", LAYERS[layer_index].name));
+    let after = assert_volume_store_contents_fresh(workspace, fixture, volume_name, paths, context);
+    drop(image_use_guard);
+    assert_base_volume_unmutated(layer_index, before, &after, context);
+}
+
+struct ImageUseTracker {
+    remaining: Mutex<usize>,
+    released: Condvar,
+}
+
+impl ImageUseTracker {
+    fn new(users: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: Mutex::new(users),
+            released: Condvar::new(),
+        })
+    }
+
+    fn guard(self: &Arc<Self>) -> ImageUseGuard {
+        ImageUseGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn wait_until_released(&self) {
+        let mut remaining = self
+            .remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *remaining > 0 {
+            remaining = self
+                .released
+                .wait(remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+struct ImageUseGuard {
+    tracker: Arc<ImageUseTracker>,
+}
+
+impl Drop for ImageUseGuard {
+    fn drop(&mut self) {
+        let mut remaining = self
+            .tracker
+            .remaining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.tracker.released.notify_all();
+        }
+    }
 }
 
 fn exercise_lifecycle_scenarios(
@@ -275,20 +393,11 @@ fn base_volume_baseline(
 }
 
 fn assert_base_volume_unmutated(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
     layer_index: usize,
     before: &VolumeBaseline,
-    paths: &[&str],
+    after: &VolumeInfo,
     context: &str,
 ) {
-    let after = assert_volume_store_contents_fresh(
-        workspace,
-        fixture,
-        LAYERS[layer_index].volume,
-        paths,
-        context,
-    );
     assert_eq!(
         after.created_at, before.volume.created_at,
         "{context}; volume '{}' must not be recreated or replaced; before CreatedAt: {}, after CreatedAt: {}",
@@ -300,7 +409,7 @@ fn assert_base_volume_unmutated(
         LAYERS[layer_index].volume, before.volume.label, after.label
     );
     assert_eq!(
-        snapshot_volume_for_mutation(&after),
+        snapshot_volume_for_mutation(after),
         before.snapshot,
         "{context}; volume '{}' Nix store or validity database must not mutate",
         LAYERS[layer_index].volume

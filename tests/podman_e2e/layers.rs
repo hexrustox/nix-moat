@@ -18,7 +18,8 @@ use crate::fixture::EvaluatedFixture;
 use crate::harness::{
     LAYER_KEY_LABEL, Phase, TestWorkspace, VolumeInfo, assert_reuse_without_layer_work,
     assert_success, find_executable_on_path, force_remove_temp_container, inspect_volume,
-    output_text, path_text, run_ok, run_quiet_podman, sha256_hex, shell_quote, unique_name,
+    inspect_volume_quiet, output_text, path_text, run_ok, run_quiet_podman, sha256_hex,
+    shell_quote, unique_name,
 };
 
 pub(crate) const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
@@ -566,7 +567,10 @@ fn verify_volume_store_paths(
                 .unwrap_or_else(|| panic!("expected UTF-8 podman argument; actual: {argument:?}"))
         })
         .collect();
-    let output = workspace.podman(&arg_refs);
+    let output = match policy {
+        VerificationPolicy::Memoized => workspace.podman(&arg_refs),
+        VerificationPolicy::Fresh => workspace.raw_podman(&arg_refs),
+    };
     assert_success(
         &output,
         &format!("{context}; `podman {}`", arg_refs.join(" ")),
@@ -618,8 +622,11 @@ fn assert_volume_store_contents_with_policy(
     policy: VerificationPolicy,
 ) -> VolumeInfo {
     let _phase = Phase::new(format!("check_volume/{volume_name}"));
-    let volume = inspect_volume(workspace, volume_name)
-        .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
+    let volume = match policy {
+        VerificationPolicy::Memoized => inspect_volume(workspace, volume_name),
+        VerificationPolicy::Fresh => inspect_volume_quiet(workspace, volume_name),
+    }
+    .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
     assert_store_paths_in_volume(&volume, volume_name, paths, context);
     let validity_db = volume.mountpoint.join("var/nix/db/db.sqlite");
     assert!(
