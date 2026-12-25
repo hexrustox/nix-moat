@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix_moat::startup_handshake::{
+    SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+};
+
 mod common;
 
 use common::{
@@ -31,10 +35,6 @@ const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-i
 const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
 const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
-const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
-const STARTUP_HANDSHAKE_VERSION: &str = "v1";
-const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
-const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const EMPTY_OPTIONS_FINGERPRINT: &str =
@@ -734,7 +734,7 @@ fn assert_startup_socket_removed(project: &Path, context: &str) {
         "{context}: expected runtime directory {moat_dir:?} to exist"
     );
     assert!(
-        !moat_dir.join("startup.sock").exists(),
+        !project.join(STARTUP_SOCKET_PATH).exists(),
         "{context}: expected startup handshake socket to be removed after success"
     );
     let gitignore = fs::read_to_string(moat_dir.join(".gitignore"))
@@ -1776,6 +1776,33 @@ fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
         "moat-ctl must print assignments only after the handshake"
     );
     assert_startup_socket_removed(&project, "completed handshake");
+}
+
+#[test]
+fn ctl_accepts_exact_token_even_when_peer_stays_open() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "open-peer handshake");
+    let mut stream = connect_startup_socket(&project.join(STARTUP_SOCKET_PATH))
+        .expect("server-side peer should connect to startup socket");
+    stream
+        .write_all(SERVER_READY_TOKEN)
+        .expect("server-side peer should send readiness token");
+    thread::sleep(Duration::from_millis(400));
+    let output = wait_for_child_output(child, "open-peer handshake completion");
+    assert_success(
+        &output,
+        "exact token should complete handshake without waiting for peer close",
+    );
+    drop(stream);
 }
 
 #[test]
