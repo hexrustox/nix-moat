@@ -171,6 +171,7 @@
       devShells.${system} = {
         host = moat.hostDevShell;
         host-base = moatWithBase.hostDevShell;
+        host-base-alternate = moatWithAlternateBase.hostDevShell;
         moat = pkgs.mkShellNoCC {
           packages = [ fixtureMoatPackage ];
         };
