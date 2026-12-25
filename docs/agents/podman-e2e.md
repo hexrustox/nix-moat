@@ -24,7 +24,7 @@ cargo test --test podman_e2e --locked -- --ignored --nocapture end_to_end
 cargo test --test podman_e2e --locked -- --ignored --nocapture base_image
 ```
 
-`--nocapture` shows the phase timings and substitution/copy diagnostics on stderr.
+`--nocapture` shows substitution/copy diagnostics on stderr. Set `NIX_MOAT_E2E_PHASE_TIMINGS=1` to also print phase timings.
 
 ## Persistent volumes
 
