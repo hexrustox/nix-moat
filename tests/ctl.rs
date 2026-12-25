@@ -690,6 +690,37 @@ fn wait_for_child_output(mut child: Child, context: &str) -> Output {
     }
 }
 
+fn expected_state_messages(lines: &[&str]) -> String {
+    let mut messages = String::new();
+    for line in lines {
+        messages.push_str("moat-ctl: ");
+        messages.push_str(line);
+        messages.push('\n');
+    }
+    messages
+}
+
+fn assert_success_with_stderr(output: &Output, expected_stderr: &str, context: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{context}; expected exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        expected_stderr,
+        "{context}; expected stderr: {expected_stderr:?}; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_success_with_states(output: &Output, expected_states: &[&str], context: &str) {
+    assert_success_with_stderr(output, &expected_state_messages(expected_states), context);
+}
+
 fn assert_success(output: &Output, context: &str) {
     assert_eq!(
         output.status.code(),
@@ -875,12 +906,11 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "fresh host entry should succeed");
-    assert!(
-        output.stderr.is_empty(),
-        "fresh host entry must not log errors; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let expected_stderr = expected_state_messages(&[
+        &format!("creating moat container '{container}'"),
+        "waiting for moat server",
+    ]);
+    assert_success_with_stderr(&output, &expected_stderr, "fresh host entry should succeed");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         expected_stdout(&project, &container),
@@ -942,7 +972,14 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "fresh entry with a watch file should succeed");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "fresh entry with a watch file should succeed",
+    );
     let create = workspace
         .podman_calls()
         .into_iter()
@@ -985,8 +1022,12 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "fresh entry with a custom moat devshell name should succeed",
     );
     let expected_config = launcher_config_json_with_devshell_name("my-moat", None, &[]);
@@ -1026,8 +1067,12 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "fresh entry with a custom moat devshell name and watch file should succeed",
     );
     assert_eq!(
@@ -1071,7 +1116,14 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
         .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
-    assert_success(&first, "initial watched container creation should succeed");
+    assert_success_with_states(
+        &first,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "initial watched container creation should succeed",
+    );
     assert_eq!(
         workspace.container_label(&container),
         Some(original_fingerprint.clone()),
@@ -1084,8 +1136,12 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &second,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "changing only the moat devshell name should recreate the running container",
     );
     assert_eq!(
@@ -1149,8 +1205,12 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
         .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
-    assert_success(
+    assert_success_with_states(
         &first,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "initial container creation with a configured moat devshell name should succeed",
     );
     assert_eq!(
@@ -1165,8 +1225,9 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &second,
+        &[],
         "keeping the moat devshell name and watch files unchanged should reuse the running container",
     );
     assert!(
@@ -1208,8 +1269,12 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "empty watch files with a configured moat devshell name must always recreate the container",
     );
     assert_eq!(
@@ -1271,8 +1336,12 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "fresh entry with multiple watch files should succeed",
     );
     let create = workspace
@@ -1336,8 +1405,12 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "JSON-special watch file paths should serialize safely into launcher configuration",
     );
     let expected_config = launcher_config_json(Some(&expected_fingerprint), &watch_files);
@@ -1412,7 +1485,14 @@ fn missing_watch_file_fingerprints_with_existence_zero() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "missing watch file should still be fingerprinted");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "missing watch file should still be fingerprinted",
+    );
     assert_eq!(
         workspace.container_label(&container),
         Some(expected),
@@ -1434,8 +1514,12 @@ fn broken_watch_symlink_fingerprints_with_existence_zero() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "broken watch symlink should still be fingerprinted",
     );
     assert_eq!(
@@ -1461,8 +1545,12 @@ fn symlink_to_watch_file_is_read_through() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "symlinked watch file should fingerprint target content",
     );
     assert_eq!(
@@ -1489,8 +1577,12 @@ fn reordered_and_duplicate_watch_files_fingerprint_identically() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "reordered and duplicate watch files should be fingerprinted",
     );
     assert_eq!(
@@ -1521,9 +1613,20 @@ fn dot_prefixed_and_plain_watch_paths_remain_distinct() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&plain_output, "plain watch path should be fingerprinted");
-    assert_success(
+    assert_success_with_states(
+        &plain_output,
+        &[
+            &format!("creating moat container '{plain_container}'"),
+            "waiting for moat server",
+        ],
+        "plain watch path should be fingerprinted",
+    );
+    assert_success_with_states(
         &dot_output,
+        &[
+            &format!("creating moat container '{dot_container}'"),
+            "waiting for moat server",
+        ],
         "dot-prefixed watch path should be fingerprinted",
     );
     assert_eq!(
@@ -1625,12 +1728,7 @@ fn existing_running_container_is_left_untouched() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "running container reuse should succeed");
-    assert!(
-        output.stderr.is_empty(),
-        "successful reuse must not log errors; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success_with_states(&output, &[], "running container reuse should succeed");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         expected_stdout(&project, &container),
@@ -1686,11 +1784,12 @@ fn existing_stopped_container_is_started_without_image_work() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "stopped container start should succeed");
-    assert!(
-        output.stderr.is_empty(),
-        "starting a stopped container must not log errors; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+    let expected_stderr =
+        expected_state_messages(&[&format!("starting moat container '{container}'")]);
+    assert_success_with_stderr(
+        &output,
+        &expected_stderr,
+        "stopped container start should succeed",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -1769,7 +1868,14 @@ fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
 
     send_startup_message(&project, SERVER_READY_TOKEN, "server ready token");
     let output = wait_for_child_output(child, "handshake completion");
-    assert_success(&output, "server token should complete the handshake");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "server token should complete the handshake",
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         expected_stdout(&project, &container),
@@ -1783,6 +1889,7 @@ fn ctl_accepts_exact_token_even_when_peer_stays_open() {
     let workspace = Workspace::new();
     workspace.disable_auto_handshake();
     let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
     let child = workspace
         .command(&project)
         .stdout(Stdio::piped())
@@ -1798,8 +1905,12 @@ fn ctl_accepts_exact_token_even_when_peer_stays_open() {
         .expect("server-side peer should send readiness token");
     thread::sleep(Duration::from_millis(400));
     let output = wait_for_child_output(child, "open-peer handshake completion");
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "exact token should complete handshake without waiting for peer close",
     );
     drop(stream);
@@ -1810,6 +1921,7 @@ fn ctl_rejects_unexpected_startup_handshake_message() {
     let workspace = Workspace::new();
     workspace.disable_auto_handshake();
     let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
     let child = workspace
         .command(&project)
         .stdout(Stdio::piped())
@@ -1824,8 +1936,10 @@ fn ctl_rejects_unexpected_startup_handshake_message() {
     assert_failure(&output, "unexpected handshake message must fail setup");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "moat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nope'\n",
-        "unexpected handshake must report a protocol mismatch"
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nope'\n"
+        ),
+        "unexpected handshake must report the preceding state messages and protocol mismatch"
     );
     assert_startup_socket_removed(&project, "failed handshake cleanup");
 }
@@ -1891,7 +2005,14 @@ fn stale_startup_socket_is_replaced_before_container_creation() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "stale startup socket should be replaced");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "stale startup socket should be replaced",
+    );
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
         "container should be created and started after replacing stale startup socket"
@@ -1972,7 +2093,15 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
 
     send_startup_message(&project, SERVER_READY_TOKEN, "labeled stopped start token");
     let output = wait_for_child_output(child, "labeled stopped container start");
-    assert_success(&output, "labeled stopped container start should succeed");
+    let expected_stderr = expected_state_messages(&[
+        &format!("starting moat container '{container}'"),
+        "waiting for moat server",
+    ]);
+    assert_success_with_stderr(
+        &output,
+        &expected_stderr,
+        "labeled stopped container start should succeed",
+    );
     assert_startup_socket_removed(&project, "labeled stopped container start");
 }
 
@@ -1995,7 +2124,13 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
         .expect("moat-ctl should spawn");
     let output = wait_for_child_output(child, "legacy stopped container start");
 
-    assert_success(&output, "legacy stopped container start should succeed");
+    let expected_stderr =
+        expected_state_messages(&[&format!("starting moat container '{container}'")]);
+    assert_success_with_stderr(
+        &output,
+        &expected_stderr,
+        "legacy stopped container start should succeed",
+    );
     assert!(
         !project.join(".nix-moat").exists(),
         "legacy stopped containers must not create a startup handshake socket"
@@ -2014,8 +2149,12 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "empty watchFiles must always recreate an existing container",
     );
     assert_eq!(
@@ -2052,8 +2191,12 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         .command(&project)
         .output()
         .expect("moat-ctl should run");
-    assert_success(
+    assert_success_with_states(
         &second,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "empty watchFiles must recreate again even when the existing container has no fingerprint label",
     );
     assert_eq!(
@@ -2085,8 +2228,12 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
         .command_with_watch_files(&project, &["a.lock", "b.lock"])
         .output()
         .expect("moat-ctl should run");
-    assert_success(
+    assert_success_with_states(
         &first_output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "initial watched container creation should succeed",
     );
     workspace.clear_logs();
@@ -2096,8 +2243,9 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &second_output,
+        &[],
         "reordered and duplicated watch files should reuse the container",
     );
     assert!(
@@ -2142,8 +2290,12 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "missing moat devshell fingerprint label should trigger recreation",
     );
     assert_eq!(
@@ -2216,7 +2368,14 @@ fn existing_running_container_with_old_moat_dev_shell_fingerprint_label_is_recre
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "old fingerprint label should trigger recreation");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "old fingerprint label should trigger recreation",
+    );
     assert_eq!(
         workspace.nix_store_calls(),
         vec![string_args(&["--realise", IMAGE_DRV])],
@@ -2253,8 +2412,12 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "mismatching moat devshell fingerprint label should trigger recreation",
     );
     assert_eq!(
@@ -2311,8 +2474,13 @@ fn changed_watch_file_content_recreates_running_container() {
         .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
-    assert_success(
+    let first_stderr = expected_state_messages(&[
+        &format!("creating moat container '{container}'"),
+        "waiting for moat server",
+    ]);
+    assert_success_with_stderr(
         &first_output,
+        &first_stderr,
         "initial watched container creation should succeed",
     );
     workspace.clear_logs();
@@ -2325,8 +2493,13 @@ fn changed_watch_file_content_recreates_running_container() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    let second_stderr = expected_state_messages(&[
+        &format!("recreating moat container '{container}'"),
+        "waiting for moat server",
+    ]);
+    assert_success_with_stderr(
         &second_output,
+        &second_stderr,
         "changed watch file content should trigger recreation",
     );
     assert_eq!(
@@ -2388,9 +2561,9 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot stop outdated container '{container}': 'podman' exited with status 1\nfake podman stop failure\n"
+            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: cannot stop outdated container '{container}': 'podman' exited with status 1\nfake podman stop failure\n"
         ),
-        "stop failure must name the container, tool status, and raw stderr"
+        "stop failure must keep the recreating state message and name the container, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -2432,9 +2605,9 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot remove outdated container '{container}': 'podman' exited with status 1\nfake podman rm failure\n"
+            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: cannot remove outdated container '{container}': 'podman' exited with status 1\nfake podman rm failure\n"
         ),
-        "removal failure must name the container, tool status, and raw stderr"
+        "removal failure must keep the recreating state message and name the container, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -2477,7 +2650,14 @@ fn project_root_is_nearest_ancestor_flake_after_canonicalizing_symlinks() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "symlinked subdirectory discovery should succeed");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "symlinked subdirectory discovery should succeed",
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         expected_stdout(&canonical_inner, &container),
@@ -2517,8 +2697,12 @@ fn container_basename_is_sanitized_deterministically() {
             .output()
             .expect("moat-ctl should run");
 
-        assert_success(
+        assert_success_with_states(
             &output,
+            &[
+                &format!("creating moat container '{container}'"),
+                "waiting for moat server",
+            ],
             &format!("project directory name {directory_name:?} should be accepted"),
         );
         assert_eq!(
@@ -2573,17 +2757,20 @@ fn exported_assignments_remain_exported_and_safe_to_evaluate_for_hostile_paths()
     let project = workspace.create_project(directory_name);
     let expected_id = project_id(&project);
     let expected_suffix = format!("-{expected_id}");
+    let container = expected_container_name("pro-ject-s----touch-pwned----echo--", &project);
 
     let output = workspace
         .command(&project)
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "hostile project path should still succeed");
-    assert!(
-        output.stderr.is_empty(),
-        "hostile project path setup must not log errors; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "hostile project path should still succeed",
     );
 
     let assignments_path = workspace.root.join("assignments.sh");
@@ -2686,13 +2873,15 @@ fn missing_nix_store_reports_clear_error_and_fails() {
         .expect("moat-ctl should run");
 
     assert_failure(&output, "missing nix-store must fail setup");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.starts_with("moat-ctl: cannot run 'nix-store': ")
-            && stderr.contains("No such file or directory"),
-        "missing nix-store error must report running nix-store with the operating-system cause; actual: {stderr:?}"
-    );
     let container = expected_container_name("project", &project);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot run 'nix-store': "
+    );
+    assert!(
+        stderr.starts_with(&expected_prefix) && stderr.contains("No such file or directory"),
+        "missing nix-store error must keep the creating state message and report running nix-store with the operating-system cause; expected prefix: {expected_prefix:?}; actual: {stderr:?}"
+    );
     assert_eq!(
         workspace.podman_calls(),
         vec![string_args(&["container", "exists", &container])],
@@ -2720,9 +2909,9 @@ fn nix_store_realize_failure_reports_error_and_aborts_before_image_load() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot realize pinned image '{IMAGE_REF}' from '{IMAGE_DRV}': 'nix-store' exited with status 1\nfake nix-store failure\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot realize pinned image '{IMAGE_REF}' from '{IMAGE_DRV}': 'nix-store' exited with status 1\nfake nix-store failure\n"
         ),
-        "realization failure must identify the image, tool status, and raw stderr"
+        "realization failure must keep the creating state message and identify the image, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -2751,9 +2940,9 @@ fn image_load_failure_reports_error_and_aborts_before_create() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot load pinned image '{IMAGE_REF}' into Podman: 'podman' exited with status 1\nfake podman load failure\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot load pinned image '{IMAGE_REF}' into Podman: 'podman' exited with status 1\nfake podman load failure\n"
         ),
-        "load failure must identify the image, tool status, and raw stderr"
+        "load failure must keep the creating state message and identify the image, tool status, and raw stderr"
     );
     assert_eq!(
         workspace.podman_calls(),
@@ -2932,9 +3121,9 @@ fn create_failure_reports_error_and_does_not_start_container() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot create container '{container}' from image '{IMAGE_REF}': 'podman' exited with status 1\nfake podman create failure\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot create container '{container}' from image '{IMAGE_REF}': 'podman' exited with status 1\nfake podman create failure\n"
         ),
-        "creation error must name the container, image, tool status, and raw stderr"
+        "creation error must keep the creating state message and name the container, image, tool status, and raw stderr"
     );
     assert!(
         workspace
@@ -2966,9 +3155,9 @@ fn start_failure_for_new_container_reports_error() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot start newly created container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot start newly created container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
         ),
-        "new-container start error must name the container, tool status, and raw stderr"
+        "new-container start error must keep the creating state message and name the container, tool status, and raw stderr"
     );
     assert!(
         workspace.container_exists(&container),
@@ -3003,9 +3192,9 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot start existing container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
+            "moat-ctl: starting moat container '{container}'\nmoat-ctl: cannot start existing container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
         ),
-        "existing-container start error must name the container, tool status, and raw stderr"
+        "existing-container start error must keep the starting state message and name the container, tool status, and raw stderr"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -3110,7 +3299,14 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(&output, "allowed podman create options should be forwarded");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "allowed podman create options should be forwarded",
+    );
     assert_eq!(
         workspace.podman_calls(),
         vec![
@@ -3156,7 +3352,14 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
         .command_with_watch_files_and_options(&project, &["flake.lock"], &first_options)
         .output()
         .expect("moat-ctl should run");
-    assert_success(&first_output, "initial options creation should succeed");
+    assert_success_with_states(
+        &first_output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "initial options creation should succeed",
+    );
     workspace.clear_logs();
 
     let second_output = workspace
@@ -3164,8 +3367,12 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &second_output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "reordered podman create options should recreate the container",
     );
     assert_eq!(
@@ -3223,8 +3430,12 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "missing options-fingerprint label should trigger recreation",
     );
     assert_eq!(
@@ -3288,8 +3499,12 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "mismatching options-fingerprint label should trigger recreation",
     );
     assert_eq!(
@@ -3344,8 +3559,12 @@ fn old_style_container_name_is_left_untouched() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "creating the readable container name should succeed",
     );
     assert!(
@@ -3441,7 +3660,14 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
         .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
-    assert_success(&first, "initial container creation should succeed");
+    assert_success_with_states(
+        &first,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "initial container creation should succeed",
+    );
     assert_eq!(
         workspace.container_label(&container),
         Some(combined_fingerprint.clone()),
@@ -3457,8 +3683,12 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &second,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "changing only Podman creation options should recreate the container",
     );
     assert_eq!(
@@ -3489,7 +3719,14 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         .command(&project)
         .output()
         .expect("moat-ctl should run");
-    assert_success(&first, "initial container creation should succeed");
+    assert_success_with_states(
+        &first,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "initial container creation should succeed",
+    );
     let container_state = workspace.state_dir.join(&container);
     fs::remove_dir_all(&container_state)
         .expect("manual teardown should remove the container state");
@@ -3501,8 +3738,12 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &second,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "entry after manual teardown should create a fresh container",
     );
     assert_eq!(
@@ -3532,7 +3773,12 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         .command_with_watch_files(&project, &["flake.lock"])
         .output()
         .expect("moat-ctl should run");
-    assert_success(&first, "initial container creation should succeed");
+    let creating = format!("creating moat container '{container}'");
+    assert_success_with_states(
+        &first,
+        &[&creating, "waiting for moat server"],
+        "initial container creation should succeed",
+    );
     let combined_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     let cache = seed_devshell_cache(&project, &combined_fingerprint);
@@ -3552,9 +3798,9 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         )
         .output()
         .expect("moat-ctl should run");
-
-    assert_success(
+    assert_success_with_states(
         &second,
+        &[],
         "changed image arguments should leave a matching container untouched",
     );
     assert_eq!(
@@ -3583,7 +3829,6 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         workspace.nix_store_calls()
     );
     cache.assert_intact("changed image with reused container");
-
     fs::remove_dir_all(workspace.state_dir.join(&container))
         .expect("simulated manual teardown should remove the container");
     workspace.clear_logs();
@@ -3599,8 +3844,9 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &third,
+        &[&creating, "waiting for moat server"],
         "fresh container after manual teardown should use the changed image",
     );
     assert_eq!(
@@ -4006,8 +4252,12 @@ fn moat_ctl_ignores_command_line_arguments() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "moat-ctl must ignore command-line arguments and use environment configuration",
     );
     assert_eq!(
@@ -4045,14 +4295,19 @@ fn moat_ctl_ignores_command_line_arguments() {
 fn child_processes_never_inherit_ctl_config() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
 
     let output = workspace
         .command(&project)
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "fresh entry with environment configuration should succeed",
     );
     workspace.assert_children_did_not_inherit_ctl_config("fresh entry");
@@ -4099,8 +4354,14 @@ fi
         .output()
         .expect("shell script should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "exported NIX_MOAT_CTL_CONFIG must survive moat-ctl invocations and be refreshed by re-exporting",
     );
     let create_count = workspace
@@ -4175,8 +4436,12 @@ fn ctl_config_serializes_special_characters_safely() {
         .output()
         .expect("moat-ctl should run");
 
-    assert_success(
+    assert_success_with_states(
         &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
         "JSON-special values in NIX_MOAT_CTL_CONFIG should be accepted safely",
     );
     assert_eq!(

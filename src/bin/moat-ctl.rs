@@ -64,6 +64,11 @@ fn main() -> ExitCode {
     }
 }
 
+fn print_state_message(phrase: &str) {
+    let rendered = format!("{}: {phrase}\n", env!("CARGO_BIN_NAME"));
+    let _ = io::stderr().lock().write_all(rendered.as_bytes());
+}
+
 fn run() -> Result<(), Failure> {
     let config = parse_config()?;
     validate_podman_create_options(&config.podman_create_options)?;
@@ -256,6 +261,7 @@ fn ensure_container(
     }
 
     let startup = StartupSocket::acquire(root)?;
+    print_state_message(&format!("creating moat container {}", quote(container)));
     create_container(config, root, container, fingerprints, launcher_config)?;
     startup.wait_for_server_ready()
 }
@@ -350,6 +356,7 @@ impl StartupSocket {
     }
 
     fn wait_for_server_ready(&self) -> Result<(), Failure> {
+        print_state_message("waiting for moat server");
         // TODO: detect the container exiting while waiting so launcher or server
         // failure does not require interrupting `moat-ctl`.
         loop {
@@ -505,6 +512,7 @@ fn ensure_existing_container(
     };
     if !current {
         let startup = StartupSocket::acquire(root)?;
+        print_state_message(&format!("recreating moat container {}", quote(container)));
         if running {
             stop_container(container)?;
         }
@@ -523,6 +531,7 @@ fn ensure_existing_container(
     } else {
         None
     };
+    print_state_message(&format!("starting moat container {}", quote(container)));
     let start = podman(&[OsStr::new("start"), OsStr::new(container)])?;
     if !start.status.success() {
         return Err(
