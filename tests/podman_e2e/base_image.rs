@@ -16,11 +16,17 @@ use sha2::{Digest, Sha256};
 use crate::fixture::{EvaluatedFixture, materialize_fixture};
 use crate::harness::{
     FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, Phase, SERVER_READY_TIMEOUT, StoreLayersLock,
-    TestWorkspace, check_prerequisites, output_text, path_text, run_ok, shell_quote, unique_name,
+    TestWorkspace, assert_has_line, check_prerequisites, output_text, path_text, run_ok,
+    shell_quote, unique_name,
 };
 use crate::layers::podman_image_exists;
+use crate::lifecycle::{
+    LifecycleWork, MoatDevshellCacheSnapshot, assert_lifecycle_work,
+    assert_moat_devshell_cache_restored, snapshot_moat_devshell_cache,
+};
 
 const BASE_IMAGE_MARKER: &str = "nix-moat-e2e-base-file";
+const ALTERNATE_BASE_IMAGE_MARKER: &str = "nix-moat-e2e-alternate-base-file";
 const BASE_STORE_SENTINEL: &str = "/nix/store/00000000000000000000000000000000-moat-base-sentinel";
 const DEFAULT_IMAGE_ENV: [&str; 3] = [
     "HOME=/root",
@@ -33,7 +39,14 @@ pub(crate) fn run() {
     check_prerequisites("rootless Podman base image check");
     let _lock = StoreLayersLock::acquire();
     let workspace = TestWorkspace::new();
-    materialize_fixture(&workspace.project, &[]);
+    let nix_volume = unique_name("nix-moat-e2e-base-image-nix");
+    workspace.track_temp_volume(&nix_volume);
+    workspace.podman_ok(
+        &["volume", "create", &nix_volume],
+        "base-image moat container persistent Nix volume should be creatable",
+    );
+    let podman_options = vec!["--volume".to_owned(), format!("{nix_volume}:/nix:rw")];
+    materialize_fixture(&workspace.project, &podman_options);
 
     verify_default_image_unchanged(&workspace.project);
     verify_invalid_image_values_fail_evaluation(&workspace.project);
@@ -71,6 +84,24 @@ pub(crate) fn run() {
     verify_image_config_and_tags(&workspace, &loaded_ref, &base_tag);
     verify_image_filesystem_and_store(&workspace, &loaded_ref);
     verify_host_base_shell(&workspace, &base_image_ref, &base_tag);
+
+    let alternate_image_ref = format!("nix-moat:{alternate_tag}");
+    let alternate_image_path = build_package_image(
+        &workspace.project,
+        ".#packages.x86_64-linux.image-with-alternate-base",
+    );
+    let loaded_alternate_ref =
+        ensure_image_loaded(&workspace, &alternate_image_ref, &alternate_image_path);
+    assert!(
+        loaded_alternate_ref.ends_with(&alternate_image_ref),
+        "alternate-base moat image should load under the nix-moat name and deterministic tag {alternate_image_ref:?}; actual reference: {loaded_alternate_ref:?}"
+    );
+    verify_base_image_manual_teardown_lifecycle(
+        &workspace,
+        &base_image_ref,
+        &alternate_image_ref,
+        &nix_volume,
+    );
 
     let path_tag = materialize_and_evaluate_base_path(&workspace.project);
     assert!(
@@ -511,6 +542,295 @@ fn verify_host_base_shell(workspace: &TestWorkspace, base_image_ref: &str, base_
         fs::read_to_string(&stderr_path).ok()
     );
     wait_for_forwarded_command(workspace, &container);
+}
+
+fn verify_base_image_manual_teardown_lifecycle(
+    workspace: &TestWorkspace,
+    base_image_ref: &str,
+    alternate_image_ref: &str,
+    nix_volume: &str,
+) {
+    let _phase = Phase::new("verify_base_image_manual_teardown_lifecycle");
+    let container = container_name(&workspace.project);
+    workspace.track_temp_container(&container);
+    assert!(
+        workspace.container_exists(&container),
+        "existing base-image moat container '{container}' should exist before changing the base image"
+    );
+    let old_container_id = workspace.inspect_container(&container, "{{.Id}}");
+    let old_image_name = workspace.inspect_container(&container, "{{.ImageName}}");
+    assert!(
+        old_image_name.ends_with(base_image_ref),
+        "existing moat container should run the base-image moat image {base_image_ref:?}; actual image name: {old_image_name:?}"
+    );
+    let socket = workspace.project.join(".nix-moat/server.sock");
+    let preserved_cache =
+        snapshot_moat_devshell_cache(&workspace.project, "before base image change");
+
+    verify_updated_image_reuses_running_container(
+        workspace,
+        &container,
+        &old_container_id,
+        &old_image_name,
+        &preserved_cache,
+    );
+    verify_updated_image_restarts_stopped_container(
+        workspace,
+        &container,
+        &socket,
+        &old_container_id,
+        &old_image_name,
+        &preserved_cache,
+    );
+    verify_manual_teardown_preserves_base_image_cache(
+        workspace,
+        &container,
+        nix_volume,
+        &preserved_cache,
+    );
+    verify_recreated_container_uses_updated_image(
+        workspace,
+        &container,
+        &socket,
+        &old_container_id,
+        &old_image_name,
+        alternate_image_ref,
+        &preserved_cache,
+    );
+}
+
+fn verify_updated_image_reuses_running_container(
+    workspace: &TestWorkspace,
+    container: &str,
+    old_container_id: &str,
+    old_image_name: &str,
+    preserved_cache: &MoatDevshellCacheSnapshot,
+) {
+    let _phase = Phase::new("verify_updated_image_reuses_running_container");
+    let _ = run_host_shell_entry(
+        workspace,
+        "host-base-alternate",
+        "updated-base-running",
+        "entering the host devshell with an updated moat image while the existing moat container is running should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "entering host devshell with an updated moat image while the existing moat container is running",
+        LifecycleWork::NONE,
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.Id}}"),
+        old_container_id,
+        "entering host devshell with an updated moat image must reuse the existing moat container instead of recreating it"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.State.Running}}"),
+        "true",
+        "reused moat container '{container}' must remain running after entering host devshell with an updated moat image"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.ImageName}}"),
+        old_image_name,
+        "existing moat container must keep running the old moat image until manual teardown"
+    );
+    assert_moat_devshell_cache_restored(
+        &workspace.project,
+        preserved_cache,
+        "entering host devshell with an updated moat image must preserve the existing moat devshell cache",
+    );
+}
+
+fn verify_updated_image_restarts_stopped_container(
+    workspace: &TestWorkspace,
+    container: &str,
+    socket: &Path,
+    old_container_id: &str,
+    old_image_name: &str,
+    preserved_cache: &MoatDevshellCacheSnapshot,
+) {
+    let _phase = Phase::new("verify_updated_image_restarts_stopped_container");
+    workspace.podman_ok(
+        &["stop", "--time", "2", container],
+        "stopping the existing base-image moat container should succeed",
+    );
+    let _ = run_host_shell_entry(
+        workspace,
+        "host-base-alternate",
+        "updated-base-restart",
+        "entering the host devshell with an updated moat image and stopped moat container should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "restarting the existing moat container after entering host devshell with an updated moat image",
+        LifecycleWork::START_EXISTING,
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.Id}}"),
+        old_container_id,
+        "entering host devshell with an updated moat image must restart the existing stopped moat container instead of recreating it"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.State.Running}}"),
+        "true",
+        "restarted moat container '{container}' must be running"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.ImageName}}"),
+        old_image_name,
+        "restarted moat container must keep running the old moat image until manual teardown"
+    );
+    wait_for_server_ready(workspace, container, socket);
+    assert_moat_devshell_cache_restored(
+        &workspace.project,
+        preserved_cache,
+        "restarting the existing moat container after entering host devshell with an updated moat image must preserve the existing moat devshell cache",
+    );
+}
+
+fn verify_manual_teardown_preserves_base_image_cache(
+    workspace: &TestWorkspace,
+    container: &str,
+    nix_volume: &str,
+    preserved_cache: &MoatDevshellCacheSnapshot,
+) {
+    let _phase = Phase::new("verify_manual_teardown_preserves_base_image_cache");
+    workspace.podman_ok(
+        &["rm", "--force", container],
+        "manual teardown should remove the base-image moat container",
+    );
+    assert!(
+        !workspace.container_exists(container),
+        "manual teardown must remove the moat container; expected missing: '{container}'"
+    );
+    assert_eq!(
+        snapshot_moat_devshell_cache(&workspace.project, "after manual teardown"),
+        *preserved_cache,
+        "manual teardown must remove only the moat container and preserve the moat devshell cache"
+    );
+    assert!(
+        workspace.volume_exists(nix_volume),
+        "manual teardown must remove only the moat container and keep the persistent Nix volume '{nix_volume}'"
+    );
+}
+
+fn verify_recreated_container_uses_updated_image(
+    workspace: &TestWorkspace,
+    container: &str,
+    socket: &Path,
+    old_container_id: &str,
+    old_image_name: &str,
+    alternate_image_ref: &str,
+    preserved_cache: &MoatDevshellCacheSnapshot,
+) {
+    let _phase = Phase::new("verify_recreated_container_uses_updated_image");
+    let _ = run_host_shell_entry(
+        workspace,
+        "host-base-alternate",
+        "updated-base-teardown",
+        "entering the host devshell with an updated moat image after manual teardown should succeed",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "entering host devshell with an updated moat image after manual teardown",
+        LifecycleWork::CREATE_FROM_IMAGE,
+    );
+    assert!(
+        workspace.container_exists(container),
+        "entering host devshell after manual teardown must create a new moat container '{container}'"
+    );
+    let new_container_id = workspace.inspect_container(container, "{{.Id}}");
+    assert_ne!(
+        new_container_id, old_container_id,
+        "manual teardown and host devshell entry must create a moat container with a different container ID; old container id: {old_container_id}; new container id: {new_container_id}"
+    );
+    assert_eq!(
+        workspace.inspect_container(container, "{{.State.Running}}"),
+        "true",
+        "fresh moat container '{container}' must be running after manual teardown and host devshell entry"
+    );
+    let new_image_name = workspace.inspect_container(container, "{{.ImageName}}");
+    assert!(
+        new_image_name.ends_with(alternate_image_ref),
+        "after manual teardown the host devshell must create a container from the updated moat image with nix-moat name and deterministic tag {alternate_image_ref:?}; actual image name: {new_image_name:?}"
+    );
+    assert_ne!(
+        new_image_name, old_image_name,
+        "after manual teardown the new moat container must use the updated moat image instead of the old image"
+    );
+    assert!(
+        !new_image_name.contains("nix-moat-e2e-base")
+            && !new_image_name.contains("base-tag")
+            && !new_image_name.contains("alternate-base-tag"),
+        "the updated moat container must discard base image tags; actual image name: {new_image_name:?}"
+    );
+    wait_for_server_ready(workspace, container, socket);
+    assert_moat_devshell_cache_restored(
+        &workspace.project,
+        preserved_cache,
+        "the next host devshell entry after manual teardown must create a container from the updated moat image while preserving the valid moat devshell cache",
+    );
+    let base_file = workspace.exec_container(
+        container,
+        &["cat", "/opt/moat-e2e-base/non-managed.txt"],
+        "the new moat container from the updated moat image should expose the updated base image content",
+    );
+    assert_eq!(
+        output_text(&base_file.stdout).trim(),
+        ALTERNATE_BASE_IMAGE_MARKER,
+        "the new moat container from the updated moat image should expose the updated non-managed base file"
+    );
+    verify_updated_container_forwarding(workspace, container);
+}
+
+fn run_host_shell_entry(
+    workspace: &TestWorkspace,
+    shell: &str,
+    marker: &str,
+    context: &str,
+) -> Output {
+    let _phase = Phase::new(format!("host_entry/{shell}/{marker}"));
+    workspace.reset_tool_logs();
+    let script = format!("printf '{marker}\\n'");
+    let output = run_host_shell(workspace, &workspace.project, shell, &script, context);
+    assert_has_line(
+        &output_text(&output.stdout),
+        marker,
+        &format!("{context}; fixture host devshell command should run"),
+    );
+    output
+}
+
+fn verify_updated_container_forwarding(workspace: &TestWorkspace, container: &str) {
+    let _phase = Phase::new("verify_updated_container_forwarding");
+    let capture_dir = workspace.root.join("updated-base-capture");
+    fs::create_dir_all(&capture_dir).expect("updated base capture directory should be creatable");
+    let stdout_path = capture_dir.join("moat.stdout");
+    let stderr_path = capture_dir.join("moat.stderr");
+    let status_path = capture_dir.join("moat.status");
+    let script = format!(
+        "moat {tool} >{stdout} 2>{stderr}\nstatus=$?\nprintf '%s' \"$status\" >{status}\n",
+        tool = shell_quote(FIXTURE_MOAT_TOOL),
+        stdout = shell_quote(path_text(&stdout_path)),
+        stderr = shell_quote(path_text(&stderr_path)),
+        status = shell_quote(path_text(&status_path)),
+    );
+    let _ = run_host_shell(
+        workspace,
+        &workspace.project,
+        "host-base-alternate",
+        &script,
+        "moat client invocation in host-base-alternate devshell should run",
+    );
+    let status_text = fs::read_to_string(&status_path)
+        .unwrap_or_else(|error| panic!("failed to read moat status {status_path:?}: {error}"));
+    assert_eq!(
+        status_text.trim(),
+        "0",
+        "moat client should forward a command to the image-owned moat server in a container recreated from the updated moat image; stdout: {:?}; stderr: {:?}",
+        fs::read_to_string(&stdout_path).ok(),
+        fs::read_to_string(&stderr_path).ok()
+    );
+    wait_for_forwarded_command(workspace, container);
 }
 
 fn wait_for_server_ready(workspace: &TestWorkspace, container: &str, socket: &Path) {

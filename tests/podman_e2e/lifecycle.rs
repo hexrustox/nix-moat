@@ -27,7 +27,7 @@ const CACHE_ARTIFACTS: [&str; 4] = ["metadata", "env.sh", "closure-paths", "prof
 const CACHE_PROFILE_LINK: &str = "profile";
 
 #[derive(Debug, Clone, Copy)]
-struct LifecycleWork {
+pub(crate) struct LifecycleWork {
     image_realizations: usize,
     image_loads: usize,
     container_creates: usize,
@@ -35,21 +35,21 @@ struct LifecycleWork {
 }
 
 impl LifecycleWork {
-    const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         image_realizations: 0,
         image_loads: 0,
         container_creates: 0,
         container_starts: 0,
     };
 
-    const CREATE_FROM_IMAGE: Self = Self {
+    pub(crate) const CREATE_FROM_IMAGE: Self = Self {
         image_realizations: 1,
         image_loads: 1,
         container_creates: 1,
         container_starts: 1,
     };
 
-    const START_EXISTING: Self = Self {
+    pub(crate) const START_EXISTING: Self = Self {
         image_realizations: 0,
         image_loads: 0,
         container_creates: 0,
@@ -57,7 +57,11 @@ impl LifecycleWork {
     };
 }
 
-fn assert_lifecycle_work(workspace: &TestWorkspace, context: &str, expected: LifecycleWork) {
+pub(crate) fn assert_lifecycle_work(
+    workspace: &TestWorkspace,
+    context: &str,
+    expected: LifecycleWork,
+) {
     assert_nix_store_invocation_count(
         workspace,
         expected.image_realizations,
@@ -780,7 +784,10 @@ pub(crate) struct MoatDevshellCacheSnapshot {
     profile: PreservedCacheLink,
 }
 
-fn snapshot_moat_devshell_cache(project: &Path, context: &str) -> MoatDevshellCacheSnapshot {
+pub(crate) fn snapshot_moat_devshell_cache(
+    project: &Path,
+    context: &str,
+) -> MoatDevshellCacheSnapshot {
     let _phase = Phase::new("snapshot_moat_devshell_cache");
     let moat_dir = project.join(".nix-moat");
     let mut files = Vec::new();
@@ -858,7 +865,7 @@ fn snapshot_moat_devshell_cache(project: &Path, context: &str) -> MoatDevshellCa
     }
 }
 
-fn assert_moat_devshell_cache_restored(
+pub(crate) fn assert_moat_devshell_cache_restored(
     project: &Path,
     preserved: &MoatDevshellCacheSnapshot,
     context: &str,
