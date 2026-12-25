@@ -2,14 +2,16 @@
 //! convergence, copy checks, and Nix store/validity-database verification.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nix_moat::hex_encode;
+use sha2::{Digest, Sha256};
 
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
@@ -265,8 +267,7 @@ pub(crate) struct VolumeMutationSnapshot {
     validity_db_dump_sha256: String,
 }
 
-pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
-    let _phase = Phase::new("store_entry_manifest");
+fn read_store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
     let store_dir = volume.mountpoint.join("store");
     let mut entries = BTreeMap::new();
     for entry in fs::read_dir(&store_dir).unwrap_or_else(|error| {
@@ -315,6 +316,40 @@ pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, Stor
     entries
 }
 
+pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
+    let _phase = Phase::new("store_entry_manifest");
+    read_store_entry_manifest(volume)
+}
+
+fn dump_validity_db(volume: &VolumeInfo) -> Vec<u8> {
+    let state_dir = volume.mountpoint.join("var/nix");
+    let db_path = state_dir.join("db/db.sqlite");
+    assert!(
+        db_path.is_file(),
+        "Nix validity database '{}' should exist before inspecting mutation state",
+        db_path.display()
+    );
+    let output = Command::new("nix-store")
+        .arg("--dump-db")
+        .env("NIX_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to dump Nix validity database '{}': {error}",
+                db_path.display()
+            )
+        });
+    assert_success(
+        &output,
+        &format!(
+            "failed to dump Nix validity database '{}'",
+            db_path.display()
+        ),
+    );
+    output.stdout
+}
+
 pub(crate) fn assert_store_entries_preserved(
     before: &BTreeMap<String, StoreEntryState>,
     after: &BTreeMap<String, StoreEntryState>,
@@ -337,39 +372,93 @@ pub(crate) fn assert_store_entries_preserved(
 pub(crate) fn snapshot_volume_for_mutation(volume: &VolumeInfo) -> VolumeMutationSnapshot {
     let _phase = Phase::new(format!("snapshot_volume/{}", volume.name));
     let store_entries = store_entry_manifest(volume);
-    let state_dir = volume.mountpoint.join("var/nix");
-    let db_path = state_dir.join("db/db.sqlite");
-    assert!(
-        db_path.is_file(),
-        "Nix validity database '{}' should exist before snapshotting mutation state",
-        db_path.display()
-    );
-    let output = {
+    let db_dump = {
         let _dump_phase = Phase::new("dump_validity_db");
-        let output = Command::new("nix-store")
-            .arg("--dump-db")
-            .env("NIX_STATE_DIR", &state_dir)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap_or_else(|error| {
-                panic!(
-                    "failed to dump Nix validity database '{}' for mutation snapshot: {error}",
-                    db_path.display()
-                )
-            });
-        assert_success(
-            &output,
-            &format!(
-                "failed to dump Nix validity database '{}' for mutation snapshot",
-                db_path.display()
-            ),
-        );
-        output
+        dump_validity_db(volume)
     };
     VolumeMutationSnapshot {
         store_entries,
-        validity_db_dump_sha256: sha256_hex(&output.stdout),
+        validity_db_dump_sha256: sha256_hex(&db_dump),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VolumeVerificationKey {
+    volume_name: String,
+    created_at: String,
+    mountpoint: PathBuf,
+    mutation_digest: String,
+}
+
+thread_local! {
+    static VERIFIED_VOLUME_PATHS: RefCell<BTreeMap<VolumeVerificationKey, BTreeSet<String>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn update_digest_str(hasher: &mut Sha256, value: &str) {
+    hasher.update(value.len().to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn volume_mutation_digest(volume: &VolumeInfo) -> String {
+    let entries = read_store_entry_manifest(volume);
+    let db_dump = dump_validity_db(volume);
+    let mut hasher = Sha256::new();
+    hasher.update(entries.len().to_le_bytes());
+    for (name, entry) in &entries {
+        update_digest_str(&mut hasher, name);
+        update_digest_str(&mut hasher, entry.file_type);
+        hasher.update(entry.len.to_le_bytes());
+        hasher.update(entry.mode.to_le_bytes());
+        match entry.modified.duration_since(UNIX_EPOCH) {
+            Ok(duration) => {
+                hasher.update([0]);
+                hasher.update(duration.as_secs().to_le_bytes());
+                hasher.update(duration.subsec_nanos().to_le_bytes());
+            }
+            Err(error) => {
+                let duration = error.duration();
+                hasher.update([1]);
+                hasher.update(duration.as_secs().to_le_bytes());
+                hasher.update(duration.subsec_nanos().to_le_bytes());
+            }
+        }
+    }
+    hasher.update(db_dump.len().to_le_bytes());
+    hasher.update(&db_dump);
+    hex_encode(&hasher.finalize())
+}
+
+fn volume_verification_key(volume: &VolumeInfo) -> VolumeVerificationKey {
+    VolumeVerificationKey {
+        volume_name: volume.name.clone(),
+        created_at: volume.created_at.clone(),
+        mountpoint: volume.mountpoint.clone(),
+        mutation_digest: volume_mutation_digest(volume),
+    }
+}
+
+fn unverified_volume_paths<'a>(key: &VolumeVerificationKey, paths: &[&'a str]) -> Vec<&'a str> {
+    VERIFIED_VOLUME_PATHS.with(|memo| {
+        let memo = memo.borrow();
+        match memo.get(key) {
+            Some(verified) => paths
+                .iter()
+                .copied()
+                .filter(|store_path| !verified.contains(*store_path))
+                .collect(),
+            None => paths.to_vec(),
+        }
+    })
+}
+
+fn remember_volume_verification(key: VolumeVerificationKey, paths: &[&str]) {
+    VERIFIED_VOLUME_PATHS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        memo.entry(key)
+            .or_default()
+            .extend(paths.iter().map(|store_path| (*store_path).to_owned()));
+    });
 }
 
 pub(crate) fn layer_store_paths_up_to(
@@ -420,12 +509,17 @@ fn assert_store_paths_in_volume(
 fn verify_volume_store_paths(
     workspace: &TestWorkspace,
     image_ref: &str,
-    volume: &str,
+    volume: &VolumeInfo,
     paths: &[&str],
     context: &str,
 ) {
-    let _phase = Phase::new(format!("store_verify/{volume}"));
-    let volume_mount = format!("{volume}:/nix");
+    let key = volume_verification_key(volume);
+    let paths_to_verify = unverified_volume_paths(&key, paths);
+    if paths_to_verify.is_empty() {
+        return;
+    }
+    let _phase = Phase::new(format!("store_verify/{}", volume.name));
+    let volume_mount = format!("{}:/nix", volume.name);
     let mut args: Vec<OsString> = vec![
         "run".into(),
         "--rm".into(),
@@ -437,7 +531,7 @@ fn verify_volume_store_paths(
         "verify".into(),
         "--no-trust".into(),
     ];
-    args.extend(paths.iter().map(OsString::from));
+    args.extend(paths_to_verify.iter().map(OsString::from));
     let arg_refs: Vec<&str> = args
         .iter()
         .map(|argument| {
@@ -451,6 +545,7 @@ fn verify_volume_store_paths(
         &output,
         &format!("{context}; `podman {}`", arg_refs.join(" ")),
     );
+    remember_volume_verification(key, paths);
 }
 
 pub(crate) fn assert_volume_store_contents(
@@ -471,7 +566,7 @@ pub(crate) fn assert_volume_store_contents(
         validity_db.display()
     );
     let image_ref = ensure_pinned_image(workspace, fixture);
-    verify_volume_store_paths(workspace, &image_ref, volume_name, paths, context);
+    verify_volume_store_paths(workspace, &image_ref, &volume, paths, context);
     volume
 }
 
@@ -651,6 +746,16 @@ pub(crate) fn bootstrap_and_check_layers(
                     spec.name
                 ),
             );
+        }
+        if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
+            let podman_log = workspace.podman_log();
+            for forbidden in ["volume export ", "volume import "] {
+                assert!(
+                    !podman_log.lines().any(|line| line.starts_with(forbidden)),
+                    "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
+                    spec.name
+                );
+            }
         }
 
         let volume =
@@ -1274,85 +1379,141 @@ fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &L
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyMechanism {
+    Reflink,
+    Normal,
+}
+
+impl CopyMechanism {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reflink => "reflink",
+            Self::Normal => "normal-copy",
+        }
+    }
+
+    fn cp_flag(self) -> &'static str {
+        match self {
+            Self::Reflink => "--reflink=always",
+            Self::Normal => "--reflink=never",
+        }
+    }
+}
+
+struct ReflinkProbe {
+    supported: bool,
+    diagnostics: String,
+}
+
+fn probe_reflink_support(destination_mountpoint: &Path, context: &str) -> ReflinkProbe {
+    let probe_name = unique_name(".nix-moat-e2e-reflink-probe");
+    let probe_source = destination_mountpoint.join(format!("{probe_name}-source"));
+    let probe_target = destination_mountpoint.join(format!("{probe_name}-target"));
+    let _source_guard = RemoveFileOnDrop::new(probe_source.clone());
+    let _target_guard = RemoveFileOnDrop::new(probe_target.clone());
+    fs::write(&probe_source, b"reflink probe\n").unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot write reflink probe file '{}' in destination volume mountpoint '{}': {error}",
+            probe_source.display(),
+            destination_mountpoint.display()
+        )
+    });
+    let output = Command::new("cp")
+        .args(["--reflink=always", "--"])
+        .arg(&probe_source)
+        .arg(&probe_target)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "{context}; cannot run `cp --reflink=always` to probe destination volume mountpoint '{}': {error}",
+                destination_mountpoint.display()
+            )
+        });
+    let diagnostics = format!(
+        "reflink probe: `cp --reflink=always -- '{}' '{}'`; probe status: {:?}; probe stdout: {:?}; probe stderr: {:?}",
+        probe_source.display(),
+        probe_target.display(),
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr),
+    );
+    ReflinkProbe {
+        supported: output.status.success(),
+        diagnostics,
+    }
+}
+
+fn volume_filesystem_device(volume: &VolumeInfo, role: &str, context: &str) -> u64 {
+    fs::metadata(&volume.mountpoint)
+        .unwrap_or_else(|error| {
+            panic!(
+                "{context}; cannot inspect {role} volume '{}' mountpoint '{}': {error}",
+                volume.name,
+                volume.mountpoint.display()
+            )
+        })
+        .dev()
+}
+
 pub(crate) fn copy_volume(workspace: &TestWorkspace, source: &str, destination: &str) {
     let _phase = Phase::new(format!("copy_volume/{source}->{destination}"));
-    let mut export = workspace
-        .podman_command(&["volume", "export", source])
+    let context = format!(
+        "cannot copy Podman volume '{source}' to '{destination}' with a direct reflink-aware copy"
+    );
+    let source_volume = inspect_volume(workspace, source).unwrap_or_else(|| {
+        panic!("{context}; source volume '{source}' should exist before copying")
+    });
+    let destination_volume = inspect_volume(workspace, destination).unwrap_or_else(|| {
+        panic!("{context}; destination volume '{destination}' should exist before copying")
+    });
+    let source_device = volume_filesystem_device(&source_volume, "source", &context);
+    let destination_device = volume_filesystem_device(&destination_volume, "destination", &context);
+    let (mechanism, probe_diagnostics) = if source_device == destination_device {
+        let probe = probe_reflink_support(&destination_volume.mountpoint, &context);
+        let mechanism = if probe.supported {
+            CopyMechanism::Reflink
+        } else {
+            CopyMechanism::Normal
+        };
+        (mechanism, probe.diagnostics)
+    } else {
+        (
+            CopyMechanism::Normal,
+            format!(
+                "reflink probe skipped because source and destination volume mountpoints are on different filesystems; source device: {source_device}; destination device: {destination_device}"
+            ),
+        )
+    };
+
+    let source_root = source_volume.mountpoint.join(".");
+    let destination_root = destination_volume.mountpoint.join(".");
+    let output = Command::new("cp")
+        .args(["-a", mechanism.cp_flag(), "--"])
+        .arg(&source_root)
+        .arg(&destination_root)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap_or_else(|error| {
             panic!(
-                "failed to start `podman volume export {source}` for copying to '{destination}': {error}"
+                "{context}; failed to start direct copy; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; error: {error}; {probe_diagnostics}",
+                mechanism.name(),
+                mechanism.cp_flag(),
+                source_root.display(),
+                destination_root.display(),
             )
         });
-    let mut import = workspace
-        .podman_command(&["volume", "import", destination, "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| {
-            let _ = export.kill();
-            let _ = export.wait();
-            panic!(
-                "failed to start `podman volume import {destination} -` from '{source}': {error}"
-            )
-        });
-
-    let mut export_stderr = export
-        .stderr
-        .take()
-        .expect("volume export stderr should be piped");
-    let mut import_stderr = import
-        .stderr
-        .take()
-        .expect("volume import stderr should be piped");
-    let export_stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = export_stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let import_stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = import_stderr.read_to_end(&mut bytes);
-        bytes
-    });
-
-    let mut export_stdout = export
-        .stdout
-        .take()
-        .expect("volume export stdout should be piped");
-    let mut import_stdin = import
-        .stdin
-        .take()
-        .expect("volume import stdin should be piped");
-    let copy_result = std::io::copy(&mut export_stdout, &mut import_stdin);
-    drop(import_stdin);
-    drop(export_stdout);
-
-    let export_status = export.wait().unwrap_or_else(|error| {
-        panic!("failed to wait for `podman volume export {source}`: {error}")
-    });
-    let import_status = import.wait().unwrap_or_else(|error| {
-        panic!("failed to wait for `podman volume import {destination} -`: {error}")
-    });
-    let export_stderr = export_stderr_reader
-        .join()
-        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
-    let import_stderr = import_stderr_reader
-        .join()
-        .unwrap_or_else(|_| b"failed to read stderr".to_vec());
-
     assert!(
-        copy_result.is_ok() && export_status.success() && import_status.success(),
-        "cannot copy Podman volume '{source}' to '{destination}' using volume export/import; copy error: {:?}, export status: {:?}, export stderr: {:?}, import status: {:?}, import stderr: {:?}",
-        copy_result.err(),
-        export_status,
-        output_text(&export_stderr),
-        import_status,
-        output_text(&import_stderr)
+        output.status.success(),
+        "{context}; direct copy failed; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; status: {:?}; stdout: {:?}; stderr: {:?}; destination volume '{destination}' may contain a partial copy; {probe_diagnostics}",
+        mechanism.name(),
+        mechanism.cp_flag(),
+        source_root.display(),
+        destination_root.display(),
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr),
     );
 }
 
