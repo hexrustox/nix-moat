@@ -50,7 +50,12 @@ let
 
   mkBuildPlan =
     pkgs:
+    {
+      baseImage ? null,
+    }:
     let
+      baseImageSanitizer = import ./base-image.nix { inherit pkgs; };
+
       projectSource = pkgs.lib.fileset.toSource {
         root = src;
         fileset = pkgs.lib.fileset.unions [
@@ -114,23 +119,44 @@ let
         nix
       ];
 
+      imageContents = imageSupportPackages ++ [
+        moat-launcher
+        moat-server
+      ];
+      managedStorePaths = pkgs.writeClosure imageContents;
+      sanitizedBaseImage =
+        if baseImage == null then
+          null
+        else
+          baseImageSanitizer.sanitize {
+            image = baseImage;
+            inherit managedStorePaths;
+          };
+
+      managedEnv = [
+        "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+      ];
+      imageEnv =
+        if baseImage == null then
+          [
+            "HOME=/root"
+            "PATH=/bin"
+          ]
+          ++ managedEnv
+        else
+          managedEnv;
+
       image = pkgs.dockerTools.buildImage {
         name = imageName;
+        fromImage = sanitizedBaseImage;
         # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
-        copyToRoot = imageSupportPackages ++ [
-          moat-launcher
-          moat-server
-        ];
+        copyToRoot = imageContents;
         includeNixDB = true;
         config = {
           Cmd = [
             "/bin/moat-launcher"
           ];
-          Env = [
-            "HOME=/root"
-            "PATH=/bin"
-            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
-          ];
+          Env = imageEnv;
           WorkingDir = "/";
         };
         extraCommands = ''

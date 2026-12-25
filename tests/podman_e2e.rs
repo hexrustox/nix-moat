@@ -1,6 +1,7 @@
 //! Explicit rootless Podman checks for the shared base store volumes, fresh
 //! host devshell entry over a disposable overlay upper, container reuse,
-//! restart, and cache restoration after manual teardown.
+//! restart, cache restoration after manual teardown, and the optional base
+//! image.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
@@ -13,9 +14,12 @@
 //! cargo test --test podman_e2e -- --ignored --nocapture
 //! ```
 //!
-//! Run only the warm-only check with the filter `warm_only`, or only the
-//! end-to-end check with the filter `end_to_end`.
+//! Run only the warm-only check with the filter `warm_only`, the end-to-end
+//! check with the filter `end_to_end`, or the base image check with the filter
+//! `base_image`.
 
+#[path = "podman_e2e/base_image.rs"]
+mod base_image;
 #[path = "podman_e2e/end_to_end.rs"]
 mod end_to_end;
 #[path = "podman_e2e/fixture.rs"]
@@ -39,4 +43,10 @@ fn warm_only_bootstraps_and_invalidates_layered_store_volumes() {
 #[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
 fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     end_to_end::run();
+}
+
+#[test]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
+fn base_image_satisfies_moat_image_contract() {
+    base_image::run();
 }
