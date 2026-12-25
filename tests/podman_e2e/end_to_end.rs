@@ -14,9 +14,9 @@ use crate::harness::{
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, DEPENDENCIES_LAYER_INDEX, LAYERS, VolumeBaseline,
-    assert_volume_store_contents_fresh, bootstrap_layers_with_validation, ensure_pinned_image,
-    required_layer_store_paths, snapshot_volume_for_mutation, verification_container_runs,
-    warm_base_volume_baselines,
+    assert_volume_store_contents_fresh, bootstrap_layers_with_validation,
+    build_pinned_image_package, ensure_pinned_image_from_package, required_layer_store_paths,
+    snapshot_volume_for_mutation, verification_container_runs, warm_base_volume_baselines,
 };
 use crate::lifecycle::{
     verify_fixture_moat_package_and_server, verify_fresh_host_entry,
@@ -32,10 +32,10 @@ pub(crate) fn run() {
     // serialize.
     let _lock = StoreLayersLock::acquire();
     let workspace = TestWorkspace::new();
-    let (run_volume, fixture) = materialize_overlay_fixture(&workspace);
+    let (run_volume, fixture, image_ref) = materialize_overlay_fixture(&workspace);
     let binaries_volume = LAYERS[BINARIES_LAYER_INDEX].volume;
     let (base_dependency_before, base_binaries_before) =
-        preflight_or_bootstrap_base_volumes(&workspace, &fixture);
+        prepare_overlay_prerequisite_and_base_volumes(&workspace, &fixture, &image_ref);
 
     let container = container_name(&workspace.project);
     workspace.track_temp_container(&container);
@@ -310,7 +310,7 @@ fn verify_cleanup_after_success(
     }
 }
 
-fn materialize_overlay_fixture(workspace: &TestWorkspace) -> (String, EvaluatedFixture) {
+fn materialize_overlay_fixture(workspace: &TestWorkspace) -> (String, EvaluatedFixture, String) {
     let run_volume = unique_name("nix-moat-e2e-run");
     workspace.track_temp_volume(&run_volume);
     let (upper_dir, work_dir) = prepare_overlay_volume(workspace, &run_volume);
@@ -320,10 +320,22 @@ fn materialize_overlay_fixture(workspace: &TestWorkspace) -> (String, EvaluatedF
         overlay_volume_spec(binaries_volume, &upper_dir, &work_dir),
     ];
     materialize_fixture(&workspace.project, &podman_options);
-    let fixture = EvaluatedFixture::evaluate(&workspace.project);
-    let image_ref = ensure_pinned_image(workspace, &fixture);
-    verify_rootless_overlay_prerequisite(workspace, &image_ref, "rootless Podman end-to-end check");
-    (run_volume, fixture)
+    let (fixture, image_ref) = prepare_fixture_and_pinned_image(workspace);
+    (run_volume, fixture, image_ref)
+}
+
+fn prepare_fixture_and_pinned_image(workspace: &TestWorkspace) -> (EvaluatedFixture, String) {
+    let _phase = Phase::new("prepare_fixture_and_pinned_image");
+    let fixture_context = Phase::context();
+    thread::scope(|scope| {
+        let fixture_handle = scope
+            .spawn(move || fixture_context.run(|| EvaluatedFixture::evaluate(&workspace.project)));
+        let _image_phase = Phase::new("ensure_pinned_image");
+        let image_path = build_pinned_image_package(workspace);
+        let fixture = join_scoped(fixture_handle);
+        let image_ref = ensure_pinned_image_from_package(workspace, &fixture, &image_path);
+        (fixture, image_ref)
+    })
 }
 
 fn prepare_overlay_volume(workspace: &TestWorkspace, run_volume: &str) -> (PathBuf, PathBuf) {
@@ -340,16 +352,33 @@ fn prepare_overlay_volume(workspace: &TestWorkspace, run_volume: &str) -> (PathB
     (upper_dir, work_dir)
 }
 
-fn preflight_or_bootstrap_base_volumes(
+fn prepare_overlay_prerequisite_and_base_volumes(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
+    image_ref: &str,
 ) -> (VolumeBaseline, VolumeBaseline) {
+    let _phase = Phase::new("overlay_prerequisite_and_base_volumes");
     let verifications_before = verification_container_runs();
-    if let Some(baselines) = warm_base_volume_baselines(
-        workspace,
-        fixture,
-        "end-to-end warm preflight should confirm complete base volumes before lifecycle work",
-    ) {
+    let overlay_context = Phase::context();
+    let warm_baselines = thread::scope(|scope| {
+        let overlay_handle = scope.spawn(move || {
+            overlay_context.run(|| {
+                verify_rootless_overlay_prerequisite(
+                    workspace,
+                    image_ref,
+                    "rootless Podman end-to-end check",
+                );
+            });
+        });
+        let baselines = warm_base_volume_baselines(
+            workspace,
+            fixture,
+            "end-to-end warm preflight should confirm complete base volumes before lifecycle work",
+        );
+        join_scoped(overlay_handle);
+        baselines
+    });
+    if let Some(baselines) = warm_baselines {
         let verifications_run = verification_container_runs() - verifications_before;
         assert_eq!(
             verifications_run, 0,
@@ -358,6 +387,13 @@ fn preflight_or_bootstrap_base_volumes(
         return baselines;
     }
     bootstrap_and_baseline_base_volumes(workspace, fixture)
+}
+
+fn join_scoped<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 fn bootstrap_and_baseline_base_volumes(
