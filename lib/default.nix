@@ -27,9 +27,7 @@ in
     {
       pkgs,
       packages ? [ ],
-      moatPackages ? [ ],
       shellHook ? "",
-      moatShellHook ? "",
       watchFiles ? [ ],
       moatDevShellName ? "moat",
       podmanOptions ? [ ],
@@ -71,10 +69,6 @@ in
         ]
         ++ packages;
         shellHook = hostShell;
-      };
-      moatDevShell = pkgs.mkShellNoCC {
-        packages = [ builtPackages.moat-server ] ++ moatPackages;
-        shellHook = moatShellHook;
       };
     };
 }

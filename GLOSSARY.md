@@ -25,7 +25,7 @@ The devshell entered on the **host** for a project. Its managed lifecycle ensure
 _Avoid_: Outer shell, wrapper shell
 
 **Moat devshell**:
-The project devshell exposed as `devShells.<system>.<moat devshell name>` and run inside the **moat container**. It provides the **moat server** and the project's **moat packages**. Its name is part of the **moat devshell fingerprint**, so changing the **moat devshell name** replaces the **moat container** and invalidates the **moat devshell cache**.
+The project-defined devshell exposed as `devShells.<system>.<moat devshell name>` and run inside the **moat container**. It provides the project's packages and environment; nix-moat does not construct it, and it does not provide the **moat server**. Its name is part of the **moat devshell fingerprint**, so changing the **moat devshell name** replaces the **moat container** and invalidates the **moat devshell cache**.
 _Avoid_: Inner devshell, container shell
 
 **Moat launcher**:
@@ -45,7 +45,7 @@ The `moat` executable in the **host devshell**. It is a pure forwarder of comman
 _Avoid_: CLI, wrapper, proxy
 
 **Moat server**:
-The foreground process running inside the **moat container** from the **moat devshell**. It receives commands from the **moat client** and executes them sequentially in the **project root** with the **moat devshell**'s environment.
+The foreground process running inside the **moat container** from the **moat image**. It receives commands from the **moat client** and executes them sequentially in the **project root** with the **moat devshell**'s environment.
 _Avoid_: Daemon, agent, runner
 
 **Forwarded command**:
@@ -63,7 +63,7 @@ The identifier derived from a project's canonical **project root** that distingu
 _Avoid_: Hash, slug, project key
 
 **Moat image**:
-The pinned, Nix-built OCI image used to create a **moat container**. It provides Nix and minimal bootstrap tools but none of the project's **moat packages** or source.
+The pinned, Nix-built OCI image used to create a **moat container**. It provides Nix, the **moat launcher**, the **moat server**, and minimal bootstrap tools but none of the project's packages or source.
 _Avoid_: Base image, Docker image, container image
 
 ### Configuration and lifecycle
@@ -72,10 +72,6 @@ _Avoid_: Base image, Docker image, container image
 The packages passed to `mkMoat` as `packages` and made available only in the **host devshell**.
 _Avoid_: System packages, local tools
 
-**Moat packages**:
-The packages passed to `mkMoat` as `moatPackages` and made available only in the **moat devshell** inside the **moat container**.
-_Avoid_: Container packages, runtime tools
-
 **Moat devshell name** (`moatDevShellName`):
 The flake output name of the **moat devshell**, defaulting to `moat`. It must match `[A-Za-z_][A-Za-z0-9_'-]*` and is part of the **moat devshell fingerprint**, so changing it replaces the **moat container** and invalidates the **moat devshell cache**.
 _Avoid_: Devshell output, shell name
@@ -83,10 +79,6 @@ _Avoid_: Devshell output, shell name
 **Host shellHook** (`shellHook`):
 Optional project-provided setup commands that run in the **host devshell** after nix-moat's managed host setup.
 _Avoid_: Host hook, post-start script
-
-**Moat shellHook** (`moatShellHook`):
-Optional project-provided setup commands that run in the **moat devshell** before the **moat server** starts, so their exported environment is inherited by the server and its commands.
-_Avoid_: Moat hook, startup hook
 
 **Watch files** (`watchFiles`):
 **Project-root**-relative paths whose content and existence, together with the configured **moat devshell name**, determine the **moat devshell fingerprint** and therefore whether a **moat container** is current and whether the **moat devshell cache** applies. When none are configured, there is no **moat devshell fingerprint**: the **moat container** is always recreated and the **moat devshell cache** is always stale.
@@ -105,5 +97,5 @@ A fixed-length value derived from the configured **Podman creation options** in 
 _Avoid_: Option hash, config hash
 
 **Manual teardown**:
-The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It removes only the **moat container** and preserves the **moat devshell cache** under `.nix-moat/`, so it no longer refreshes the **moat devshell** environment. It remains the escape hatch for changes not captured by the **moat devshell name**, **watch files**, or **Podman creation options**, such as changes to the **moat image** or nix-moat itself; deleting the cache under `.nix-moat/` is the escape hatch for **moat devshell** changes not covered by the **moat devshell name** or **watch files**.
+The explicit removal of a project's **moat container** so the next **host devshell** entry creates a fresh one. It removes only the **moat container** and preserves the **moat devshell cache** under `.nix-moat/`, so it no longer refreshes the **moat devshell** environment. It remains the escape hatch for changes not captured by the **moat devshell name**, **watch files**, or **Podman creation options**, such as changes to the **moat image**, including the **moat server**, or nix-moat itself; deleting the cache under `.nix-moat/` is the escape hatch for **moat devshell** changes not covered by the **moat devshell name** or **watch files**.
 _Avoid_: Reset, rebuild, cleanup

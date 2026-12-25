@@ -117,7 +117,10 @@ let
       image = pkgs.dockerTools.buildImage {
         name = imageName;
         # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
-        copyToRoot = imageSupportPackages ++ [ moat-launcher ];
+        copyToRoot = imageSupportPackages ++ [
+          moat-launcher
+          moat-server
+        ];
         includeNixDB = true;
         config = {
           Cmd = [
@@ -139,7 +142,7 @@ let
           chmod 700 root
         '';
         meta = {
-          description = "Pinned Nix OCI image with minimal bootstrap tools for moat containers";
+          description = "Pinned Nix OCI image with the moat launcher, moat server, and minimal bootstrap tools for moat containers";
         };
       };
 

@@ -15,7 +15,6 @@
       '';
       moat = nix-moat.lib.nixMoat.mkMoat {
         inherit pkgs;
-        moatPackages = [ fixtureMoatPackage ];
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
       };
@@ -60,7 +59,9 @@
       };
       devShells.${system} = {
         host = moat.hostDevShell;
-        moat = moat.moatDevShell;
+        moat = pkgs.mkShellNoCC {
+          packages = [ fixtureMoatPackage ];
+        };
       };
       layerKeys.${system} = {
         binaries = layers.binaries.key;

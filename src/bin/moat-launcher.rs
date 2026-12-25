@@ -20,6 +20,9 @@ use nix_moat::{
     watch_files::WatchFiles,
 };
 
+const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
+const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
+
 struct Config {
     moat_dev_shell_fingerprint: MoatDevShellFingerprint,
     watch_files: Vec<OsString>,
@@ -39,6 +42,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Failure> {
     let config = parse_config()?;
+    let server_path = configured_server_path();
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let root =
         env::current_dir().map_err(|error| Failure::cannot("read", "project root").cause(error))?;
@@ -52,7 +56,7 @@ fn run() -> Result<(), Failure> {
     let cache = DevshellCache::new(&moat_dir);
     let store = NixDevshellStore::new(&root);
     if let Some(usable) = cache.restore(&config.moat_dev_shell_fingerprint, &store) {
-        return exec_server(usable.env_script_path());
+        return exec_server(usable.env_script_path(), &server_path);
     }
 
     let staged = cache.stage()?;
@@ -72,7 +76,21 @@ fn run() -> Result<(), Failure> {
         &profile_target,
         &store,
     )?;
-    exec_server(usable.env_script_path())
+    exec_server(usable.env_script_path(), &server_path)
+}
+
+fn configured_server_path() -> OsString {
+    let configured = env::var_os(SERVER_PATH_ENV);
+    // SAFETY: The launcher is single-threaded during startup, so no other code
+    // accesses the process environment concurrently.
+    unsafe {
+        env::remove_var(SERVER_PATH_ENV);
+    }
+    select_server_path(configured)
+}
+
+fn select_server_path(configured: Option<OsString>) -> OsString {
+    configured.unwrap_or_else(|| OsString::from(DEFAULT_SERVER_PATH))
 }
 
 fn parse_config() -> Result<Config, Failure> {
@@ -215,8 +233,9 @@ fn export_profile_target(
     Ok(())
 }
 
-fn exec_server(env_script: &Path) -> Result<(), Failure> {
+fn exec_server(env_script: &Path, server_path: &OsStr) -> Result<(), Failure> {
     let script = r#"
+__nix_moat_server_path=$2
 set -a
 if source "$1"; then
   :
@@ -233,18 +252,39 @@ set +a
 while IFS= read -r line; do
   export -f "${line##* }" || exit $?
 done < <(declare -F)
-if ! command -v moat-server >/dev/null 2>&1; then
-  printf "moat-launcher: invalid moat devshell environment: 'moat-server' was not found after sourcing the moat devshell environment\n" >&2
-  printf "moat-launcher: hint: delete '.nix-moat' to regenerate the moat devshell cache\n" >&2
-  exit 127
-fi
-exec moat-server
+exec "$__nix_moat_server_path"
 "#;
     let error = Command::new("bash")
         .arg("-c")
         .arg(script)
         .arg("moat-launcher")
         .arg(env_script)
+        .arg(server_path)
         .exec();
     Err(spawn_failure("bash", error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::select_server_path;
+
+    #[test]
+    fn unset_server_path_defaults_to_bin_moat_server() {
+        assert_eq!(
+            select_server_path(None),
+            OsString::from("/bin/moat-server"),
+            "an unset server path should default to /bin/moat-server"
+        );
+    }
+
+    #[test]
+    fn configured_server_path_replaces_bin_moat_server() {
+        assert_eq!(
+            select_server_path(Some(OsString::from("/tmp/fake moat-server"))),
+            OsString::from("/tmp/fake moat-server"),
+            "a configured server path should be used instead of /bin/moat-server"
+        );
+    }
 }

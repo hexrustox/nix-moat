@@ -138,7 +138,6 @@ impl Workspace {
             .env("FAKE_NIX_STORE_LOG", &self.nix_store_log)
             .env("FAKE_SERVER_LOG", &self.server_log)
             .env("FAKE_HOOK_LOG", &self.hook_log)
-            .env("FAKE_SERVER_BIN", &self.server_bin)
             .env("FAKE_SNAPSHOT_ROOT", &self.snapshot_root)
             .env("FAKE_PROFILE_TARGET", PROFILE_TARGET)
             .env("FAKE_CLOSURE_PATH", CLOSURE_PATH)
@@ -146,6 +145,7 @@ impl Workspace {
             .env("FAKE_NIX_STORE_ENV_LOG", &self.nix_store_env_log)
             .env("FAKE_BASH_ENV_LOG", &self.bash_env_log)
             .env("FAKE_SERVER_ENV_LOG", &self.server_env_log)
+            .env("NIX_MOAT_SERVER_PATH", self.server_bin.join("moat-server"))
             .env_remove("NIX_MOAT_LAUNCHER_CONFIG");
         let mut paths = vec![self.fake_bin.clone()];
         if let Some(path) = env::var_os("PATH") {
@@ -326,7 +326,7 @@ impl Workspace {
         }
     }
 
-    fn assert_children_did_not_inherit_launcher_config(&self, context: &str) {
+    fn assert_children_did_not_inherit_launcher_environment(&self, context: &str) {
         for (process, path) in [
             ("nix", &self.nix_env_log),
             ("nix-store", &self.nix_store_env_log),
@@ -337,10 +337,21 @@ impl Workspace {
                 panic!("{context}: {process} env log should be readable: {error}")
             });
             for line in contents.lines() {
-                assert_eq!(
-                    line, "launcher-config=<unset>",
-                    "{context}: {process} must not inherit NIX_MOAT_LAUNCHER_CONFIG; actual log: {contents:?}"
-                );
+                if let Some(value) = line.strip_prefix("launcher-config=") {
+                    assert_eq!(
+                        value, "<unset>",
+                        "{context}: {process} must not inherit NIX_MOAT_LAUNCHER_CONFIG; actual log: {contents:?}"
+                    );
+                } else if let Some(value) = line.strip_prefix("server-path=") {
+                    assert_eq!(
+                        value, "<unset>",
+                        "{context}: {process} must not inherit NIX_MOAT_SERVER_PATH; actual log: {contents:?}"
+                    );
+                } else {
+                    panic!(
+                        "{context}: {process} wrote an unexpected environment log line: {line:?}"
+                    );
+                }
             }
         }
     }
@@ -436,6 +447,7 @@ const FAKE_NIX_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_ENV_LOG"
+  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_ENV_LOG"
 fi
 printf 'CALL\n' >> "$FAKE_NIX_LOG"
 printf '%s\n' "$PWD" >> "$FAKE_NIX_CWD_LOG"
@@ -568,9 +580,7 @@ cat <<'ENV'
 unset shellHook
 if [ -n "${FAKE_BASH_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_BASH_ENV_LOG"
-fi
-if [ "${FAKE_NIX_OMIT_MOAT_SERVER:-0}" != "1" ]; then
-  PATH="$FAKE_SERVER_BIN:$PATH"
+  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_BASH_ENV_LOG"
 fi
 export PATH
 FAKE_DEVSHELL_VARIABLE=from-devshell
@@ -589,6 +599,7 @@ const FAKE_NIX_STORE_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
 fi
 printf 'CALL\n' >> "$FAKE_NIX_STORE_LOG"
 for arg in "$@"; do
@@ -686,6 +697,7 @@ const FAKE_MOAT_SERVER_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
 fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
 if [ "${FAKE_SERVER_WAIT_FOR_INPUT:-0}" = "1" ]; then
@@ -1101,7 +1113,7 @@ fn first_start_sources_devshell_environment_and_starts_moat_server() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "moatShellHook must run exactly once before moat-server starts"
+        "devshell shellHook must run exactly once before moat-server starts"
     );
 }
 
@@ -1261,7 +1273,7 @@ fn missing_moat_devshell_output_fails_without_starting_moat_server() {
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "missing moat devshell output must not run moatShellHook or start moat-server"
+        "missing moat devshell output must not run devshell shellHook or start moat-server"
     );
     assert!(
         !workspace.project.join(".nix-moat/metadata").exists(),
@@ -1494,7 +1506,7 @@ fn launcher_ignores_command_line_arguments() {
 }
 
 #[test]
-fn child_processes_never_inherit_launcher_config() {
+fn child_processes_never_inherit_launcher_environment() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
 
@@ -1507,7 +1519,7 @@ fn child_processes_never_inherit_launcher_config() {
         .output()
         .expect("moat-launcher should run");
     assert_success(&first, "first start should succeed");
-    workspace.assert_children_did_not_inherit_launcher_config("first start");
+    workspace.assert_children_did_not_inherit_launcher_environment("first start");
     assert!(
         !fs::read_to_string(&workspace.nix_env_log)
             .expect("nix env log should be readable")
@@ -1534,7 +1546,7 @@ fn child_processes_never_inherit_launcher_config() {
         .output()
         .expect("moat-launcher should run");
     assert_success(&second, "cache-hit start should succeed");
-    workspace.assert_children_did_not_inherit_launcher_config("cache-hit start");
+    workspace.assert_children_did_not_inherit_launcher_environment("cache-hit start");
     assert!(
         workspace.nix_calls().is_empty() && workspace.nix_store_calls().is_empty(),
         "cache hit should not invoke nix or nix-store"
@@ -1618,7 +1630,7 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
     );
     assert!(
         workspace.hook_log().is_empty(),
-        "failed generation must not run moatShellHook"
+        "failed generation must not run devshell shellHook"
     );
     let moat_dir = workspace.project.join(".nix-moat");
     assert!(
@@ -1687,7 +1699,7 @@ fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() 
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "failed print-dev-env must not run moatShellHook or start moat-server"
+        "failed print-dev-env must not run devshell shellHook or start moat-server"
     );
     let moat_dir = workspace.project.join(".nix-moat");
     assert!(
@@ -1832,7 +1844,7 @@ fn failed_environment_sourcing_reports_error_and_does_not_start_moat_server() {
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "sourcing failure must not run moatShellHook or start moat-server"
+        "sourcing failure must not run devshell shellHook or start moat-server"
     );
 }
 
@@ -1864,41 +1876,39 @@ fn failed_environment_sourcing_propagates_status_and_quotes_path_with_single_quo
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "sourcing failure must not run moatShellHook or start moat-server"
+        "sourcing failure must not run devshell shellHook or start moat-server"
     );
 }
 
 #[test]
-fn missing_moat_server_reports_invalid_environment_with_regeneration_hint() {
+fn missing_configured_server_fails_after_sourcing_without_cache_regeneration_hint() {
     let workspace = Workspace::new();
+    let missing_server = workspace.root.join("missing-server");
     let output = workspace
         .launcher()
-        .env("FAKE_NIX_OMIT_MOAT_SERVER", "1")
+        .env("NIX_MOAT_SERVER_PATH", &missing_server)
         .output()
         .expect("moat-launcher should run");
 
     assert_eq!(
         output.status.code(),
         Some(127),
-        "missing moat-server after sourcing must exit with status 127; stderr: {:?}",
+        "an exec failure for the configured server must exit with status 127; stderr: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        concat!(
-            "moat-launcher: invalid moat devshell environment: 'moat-server' was not found after sourcing the moat devshell environment\n",
-            "moat-launcher: hint: delete '.nix-moat' to regenerate the moat devshell cache\n",
-        ),
-        "missing moat-server must report the invalid environment and cache-regeneration hint"
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("delete '.nix-moat'"),
+        "a missing image server must not suggest regenerating the moat devshell cache; stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
         workspace.server_log().is_empty(),
-        "missing moat-server must not start moat-server"
+        "a missing configured server must not start another moat-server"
     );
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "missing moat-server is checked after sourcing runs moatShellHook exactly once"
+        "the configured server is executed only after sourcing runs the devshell shellHook exactly once"
     );
 }
 
@@ -2001,7 +2011,7 @@ fn moat_shell_hook_runs_exactly_once_on_every_start() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "first start must run moatShellHook exactly once"
+        "first start must run devshell shellHook exactly once"
     );
 
     fs::write(&workspace.server_log, "").expect("server log should be truncatable");
@@ -2014,7 +2024,7 @@ fn moat_shell_hook_runs_exactly_once_on_every_start() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "each start must run moatShellHook exactly once, not skip or duplicate it"
+        "each start must run devshell shellHook exactly once, not skip or duplicate it"
     );
     assert_eq!(
         workspace.server_log(),
@@ -2063,7 +2073,7 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "cache hit must run moatShellHook exactly once through the sourced environment"
+        "cache hit must run devshell shellHook exactly once through the sourced environment"
     );
     assert_eq!(
         String::from_utf8_lossy(&second.stdout),
@@ -2144,7 +2154,7 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "each empty-watchFiles regeneration must still run moatShellHook exactly once"
+        "each empty-watchFiles regeneration must still run devshell shellHook exactly once"
     );
 }
 
@@ -2259,7 +2269,7 @@ fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "fresh container cache hit must run moatShellHook exactly once"
+        "fresh container cache hit must run devshell shellHook exactly once"
     );
     assert!(
         profile_target.is_dir() && closure_path.is_dir(),
@@ -2323,7 +2333,7 @@ fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "regenerated cache start must still run moatShellHook exactly once"
+        "regenerated cache start must still run devshell shellHook exactly once"
     );
 }
 
@@ -2509,7 +2519,7 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "compatible cache reuse must still run moatShellHook exactly once"
+        "compatible cache reuse must still run devshell shellHook exactly once"
     );
 }
 
@@ -2791,7 +2801,7 @@ fn truncated_or_corrupt_cache_files_regenerate_cache() {
         assert_eq!(
             workspace.hook_log(),
             "hook\n",
-            "{label}: regenerated cache must run moatShellHook exactly once"
+            "{label}: regenerated cache must run devshell shellHook exactly once"
         );
     }
 }
@@ -2850,7 +2860,7 @@ fn missing_or_corrupted_profile_gc_root_is_restored_without_evaluating_devshell(
         assert_eq!(
             workspace.hook_log(),
             "hook\n",
-            "profile GC root restoration (corrupt={corrupt}) must run moatShellHook exactly once"
+            "profile GC root restoration (corrupt={corrupt}) must run devshell shellHook exactly once"
         );
     }
 }
@@ -2934,7 +2944,7 @@ fn unavailable_store_paths_are_restored_from_cache_on_cache_hit() {
         assert_eq!(
             workspace.hook_log(),
             "hook\n",
-            "unavailable {missing}: restored cache must run moatShellHook exactly once"
+            "unavailable {missing}: restored cache must run devshell shellHook exactly once"
         );
         workspace.clear_logs();
     }
@@ -2988,7 +2998,7 @@ fn failed_realization_falls_back_to_regeneration() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "successful fallback regeneration must run moatShellHook exactly once"
+        "successful fallback regeneration must run devshell shellHook exactly once"
     );
 }
 
@@ -3040,7 +3050,7 @@ fn failed_profile_import_falls_back_to_regeneration() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "successful fallback regeneration must run moatShellHook exactly once"
+        "successful fallback regeneration must run devshell shellHook exactly once"
     );
 }
 
@@ -3093,7 +3103,7 @@ fn failed_gc_root_restoration_falls_back_to_regeneration() {
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "successful fallback regeneration must run moatShellHook exactly once"
+        "successful fallback regeneration must run devshell shellHook exactly once"
     );
     assert_eq!(
         fs::read_link(moat_dir.join("profile")).expect("profile GC root should be a symlink"),
@@ -3174,7 +3184,7 @@ fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server()
         }
         assert!(
             workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-            "failed {label} restoration and regeneration must not run moatShellHook or start moat-server"
+            "failed {label} restoration and regeneration must not run devshell shellHook or start moat-server"
         );
     }
 }
@@ -3233,7 +3243,7 @@ fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerat
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "running server start must still have run moatShellHook exactly once"
+        "running server start must still have run devshell shellHook exactly once"
     );
 
     workspace.clear_logs();
@@ -3305,7 +3315,7 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "mismatched snapshot must not run moatShellHook or start moat-server"
+        "mismatched snapshot must not run devshell shellHook or start moat-server"
     );
     assert!(
         fs::read_to_string(workspace.project.join("flake.lock"))
@@ -3390,7 +3400,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "mismatched snapshot must not run moatShellHook or start moat-server"
+        "mismatched snapshot must not run devshell shellHook or start moat-server"
     );
     for (file, expected) in published_files.iter().zip(&before) {
         let actual =
@@ -3490,7 +3500,7 @@ fn snapshot_fingerprint_verification_includes_moat_devshell_name_and_preserves_c
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "name-specific snapshot mismatch must not run moatShellHook or start moat-server"
+        "name-specific snapshot mismatch must not run devshell shellHook or start moat-server"
     );
     for (file, expected) in published_files.iter().zip(&before) {
         let actual =
@@ -3630,7 +3640,7 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
     assert_eq!(
         workspace.hook_log(),
         "hook\n",
-        "matching snapshot must run moatShellHook exactly once"
+        "matching snapshot must run devshell shellHook exactly once"
     );
 }
 
@@ -3675,7 +3685,7 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_
         );
         assert!(
             workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-            "{label} lock failure must not run moatShellHook or start moat-server"
+            "{label} lock failure must not run devshell shellHook or start moat-server"
         );
         let live_lock = fs::read_to_string(workspace.project.join("flake.lock")).ok();
         assert_eq!(
@@ -3786,7 +3796,7 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_conten
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "mismatched snapshot must not run moatShellHook or start moat-server"
+        "mismatched snapshot must not run devshell shellHook or start moat-server"
     );
 }
 
@@ -3832,7 +3842,7 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
     );
     assert!(
         workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "mismatched snapshot must not run moatShellHook or start moat-server"
+        "mismatched snapshot must not run devshell shellHook or start moat-server"
     );
 }
 
