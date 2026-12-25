@@ -164,8 +164,7 @@ let
 
       # Layer membership is explicit data owned by the build plan, so layer
       # consumers use the same derivations as the package builds.
-      depsRoots = sharedBuildInputs ++ imageSupportPackages;
-      crateRoots = [ cargoDeps ];
+      depsRoots = sharedBuildInputs ++ imageSupportPackages ++ [ cargoDeps ];
       binaryRoots = [
         moat
         moat-ctl
@@ -196,51 +195,36 @@ let
         inherit pinnedSources;
         chainedKey = null;
       };
-      cratesLayer = makeLayer {
-        name = "crates";
-        roots = crateRoots;
-        pinnedSources = [ ];
-        chainedKey = depsLayer.key;
-      };
       binariesLayer = makeLayer {
         name = "binaries";
         roots = binaryRoots;
         pinnedSources = [ ];
-        chainedKey = cratesLayer.key;
+        chainedKey = depsLayer.key;
       };
 
       layers = {
         deps = depsLayer;
-        crates = cratesLayer;
         binaries = binariesLayer;
       };
 
-      allRoots = depsRoots ++ crateRoots ++ binaryRoots;
+      allRoots = depsRoots ++ binaryRoots;
       allRootsAreDerivations = builtins.all (
         r: builtins.isAttrs r && r ? outPath && r ? drvPath
       ) allRoots;
       pinnedSourcesValid =
         pinnedSources != [ ]
         && builtins.all (s: isPlainNonEmptyString s && pkgs.lib.isStorePath s) pinnedSources;
-      excludedDepsPaths = [
-        (normalizeStorePath projectSource.outPath)
-        (normalizeStorePath cargoDeps.outPath)
-      ]
-      ++ rootOutPaths binaryRoots;
+      excludedDepsPaths = [ (normalizeStorePath projectSource.outPath) ] ++ rootOutPaths binaryRoots;
       depsRootOutPaths = rootOutPaths depsRoots;
       depsRootsExcludeProjectPaths = builtins.all (
         p: !(builtins.elem p depsRootOutPaths)
       ) excludedDepsPaths;
       layerKeys = map (l: l.key) [
         depsLayer
-        cratesLayer
         binariesLayer
       ];
       layerKeysValid = builtins.all isPlainNonEmptyString layerKeys;
-      layerKeysDistinct =
-        depsLayer.key != cratesLayer.key
-        && depsLayer.key != binariesLayer.key
-        && cratesLayer.key != binariesLayer.key;
+      layerKeysDistinct = depsLayer.key != binariesLayer.key;
 
       assertInvariant =
         condition: message:
@@ -257,7 +241,7 @@ let
       };
     in
     assert assertInvariant depsRootsExcludeProjectPaths
-      "deps roots must not contain the project source, cargo source, or project binaries";
+      "deps roots must not contain the project source or project binaries";
     assert assertInvariant allRootsAreDerivations
       "layer roots must be derivations with outPath and drvPath";
     assert assertInvariant pinnedSourcesValid "pinned sources must be plain non-empty store paths";

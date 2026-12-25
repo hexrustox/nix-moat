@@ -37,10 +37,8 @@
         builtins.readFile ./controlled-dependency.txt
       );
       dependencyRoots =
-        layers.deps.roots
-        ++ layers.crates.roots
-        ++ pkgs.lib.optionals extraDependencyEnabled [ controlledDependency ];
-      dependencyPinnedSources = layers.deps.pinnedSources ++ layers.crates.pinnedSources;
+        layers.deps.roots ++ pkgs.lib.optionals extraDependencyEnabled [ controlledDependency ];
+      dependencyPinnedSources = layers.deps.pinnedSources;
       dependencyLayerPaths = mapLayerPaths dependencyRoots dependencyPinnedSources;
       dependencyLayerTarget =
         pkgs.runCommand "nix-moat-e2e-layer-dependencies"
