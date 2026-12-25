@@ -1,14 +1,18 @@
 //! Shared base Nix store volume descriptors, bootstrapping, additive
 //! convergence, copy checks, and Nix store/validity-database verification.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nix_moat::hex_encode;
+use sha2::{Digest, Sha256};
 
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
@@ -176,8 +180,7 @@ pub(crate) struct VolumeMutationSnapshot {
     validity_db_dump_sha256: String,
 }
 
-pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
-    let _phase = Phase::new("store_entry_manifest");
+fn read_store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
     let store_dir = volume.mountpoint.join("store");
     let mut entries = BTreeMap::new();
     for entry in fs::read_dir(&store_dir).unwrap_or_else(|error| {
@@ -226,6 +229,40 @@ pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, Stor
     entries
 }
 
+pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
+    let _phase = Phase::new("store_entry_manifest");
+    read_store_entry_manifest(volume)
+}
+
+fn dump_validity_db(volume: &VolumeInfo) -> Vec<u8> {
+    let state_dir = volume.mountpoint.join("var/nix");
+    let db_path = state_dir.join("db/db.sqlite");
+    assert!(
+        db_path.is_file(),
+        "Nix validity database '{}' should exist before inspecting mutation state",
+        db_path.display()
+    );
+    let output = Command::new("nix-store")
+        .arg("--dump-db")
+        .env("NIX_STATE_DIR", &state_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to dump Nix validity database '{}': {error}",
+                db_path.display()
+            )
+        });
+    assert_success(
+        &output,
+        &format!(
+            "failed to dump Nix validity database '{}'",
+            db_path.display()
+        ),
+    );
+    output.stdout
+}
+
 pub(crate) fn assert_store_entries_preserved(
     before: &BTreeMap<String, StoreEntryState>,
     after: &BTreeMap<String, StoreEntryState>,
@@ -248,39 +285,93 @@ pub(crate) fn assert_store_entries_preserved(
 pub(crate) fn snapshot_volume_for_mutation(volume: &VolumeInfo) -> VolumeMutationSnapshot {
     let _phase = Phase::new(format!("snapshot_volume/{}", volume.name));
     let store_entries = store_entry_manifest(volume);
-    let state_dir = volume.mountpoint.join("var/nix");
-    let db_path = state_dir.join("db/db.sqlite");
-    assert!(
-        db_path.is_file(),
-        "Nix validity database '{}' should exist before snapshotting mutation state",
-        db_path.display()
-    );
-    let output = {
+    let db_dump = {
         let _dump_phase = Phase::new("dump_validity_db");
-        let output = Command::new("nix-store")
-            .arg("--dump-db")
-            .env("NIX_STATE_DIR", &state_dir)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap_or_else(|error| {
-                panic!(
-                    "failed to dump Nix validity database '{}' for mutation snapshot: {error}",
-                    db_path.display()
-                )
-            });
-        assert_success(
-            &output,
-            &format!(
-                "failed to dump Nix validity database '{}' for mutation snapshot",
-                db_path.display()
-            ),
-        );
-        output
+        dump_validity_db(volume)
     };
     VolumeMutationSnapshot {
         store_entries,
-        validity_db_dump_sha256: sha256_hex(&output.stdout),
+        validity_db_dump_sha256: sha256_hex(&db_dump),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VolumeVerificationKey {
+    volume_name: String,
+    created_at: String,
+    mountpoint: PathBuf,
+    mutation_digest: String,
+}
+
+thread_local! {
+    static VERIFIED_VOLUME_PATHS: RefCell<BTreeMap<VolumeVerificationKey, BTreeSet<String>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn update_digest_str(hasher: &mut Sha256, value: &str) {
+    hasher.update(value.len().to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn volume_mutation_digest(volume: &VolumeInfo) -> String {
+    let entries = read_store_entry_manifest(volume);
+    let db_dump = dump_validity_db(volume);
+    let mut hasher = Sha256::new();
+    hasher.update(entries.len().to_le_bytes());
+    for (name, entry) in &entries {
+        update_digest_str(&mut hasher, name);
+        update_digest_str(&mut hasher, entry.file_type);
+        hasher.update(entry.len.to_le_bytes());
+        hasher.update(entry.mode.to_le_bytes());
+        match entry.modified.duration_since(UNIX_EPOCH) {
+            Ok(duration) => {
+                hasher.update([0]);
+                hasher.update(duration.as_secs().to_le_bytes());
+                hasher.update(duration.subsec_nanos().to_le_bytes());
+            }
+            Err(error) => {
+                let duration = error.duration();
+                hasher.update([1]);
+                hasher.update(duration.as_secs().to_le_bytes());
+                hasher.update(duration.subsec_nanos().to_le_bytes());
+            }
+        }
+    }
+    hasher.update(db_dump.len().to_le_bytes());
+    hasher.update(&db_dump);
+    hex_encode(&hasher.finalize())
+}
+
+fn volume_verification_key(volume: &VolumeInfo) -> VolumeVerificationKey {
+    VolumeVerificationKey {
+        volume_name: volume.name.clone(),
+        created_at: volume.created_at.clone(),
+        mountpoint: volume.mountpoint.clone(),
+        mutation_digest: volume_mutation_digest(volume),
+    }
+}
+
+fn unverified_volume_paths<'a>(key: &VolumeVerificationKey, paths: &[&'a str]) -> Vec<&'a str> {
+    VERIFIED_VOLUME_PATHS.with(|memo| {
+        let memo = memo.borrow();
+        match memo.get(key) {
+            Some(verified) => paths
+                .iter()
+                .copied()
+                .filter(|store_path| !verified.contains(*store_path))
+                .collect(),
+            None => paths.to_vec(),
+        }
+    })
+}
+
+fn remember_volume_verification(key: VolumeVerificationKey, paths: &[&str]) {
+    VERIFIED_VOLUME_PATHS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        memo.entry(key)
+            .or_default()
+            .extend(paths.iter().map(|store_path| (*store_path).to_owned()));
+    });
 }
 
 pub(crate) fn layer_store_paths_up_to(
@@ -331,12 +422,17 @@ fn assert_store_paths_in_volume(
 fn verify_volume_store_paths(
     workspace: &TestWorkspace,
     image_ref: &str,
-    volume: &str,
+    volume: &VolumeInfo,
     paths: &[&str],
     context: &str,
 ) {
-    let _phase = Phase::new(format!("store_verify/{volume}"));
-    let volume_mount = format!("{volume}:/nix");
+    let key = volume_verification_key(volume);
+    let paths_to_verify = unverified_volume_paths(&key, paths);
+    if paths_to_verify.is_empty() {
+        return;
+    }
+    let _phase = Phase::new(format!("store_verify/{}", volume.name));
+    let volume_mount = format!("{}:/nix", volume.name);
     let mut args: Vec<OsString> = vec![
         "run".into(),
         "--rm".into(),
@@ -348,7 +444,7 @@ fn verify_volume_store_paths(
         "verify".into(),
         "--no-trust".into(),
     ];
-    args.extend(paths.iter().map(OsString::from));
+    args.extend(paths_to_verify.iter().map(OsString::from));
     let arg_refs: Vec<&str> = args
         .iter()
         .map(|argument| {
@@ -362,6 +458,7 @@ fn verify_volume_store_paths(
         &output,
         &format!("{context}; `podman {}`", arg_refs.join(" ")),
     );
+    remember_volume_verification(key, paths);
 }
 
 pub(crate) fn assert_volume_store_contents(
@@ -382,7 +479,7 @@ pub(crate) fn assert_volume_store_contents(
         validity_db.display()
     );
     let image_ref = ensure_pinned_image(workspace, fixture);
-    verify_volume_store_paths(workspace, &image_ref, volume_name, paths, context);
+    verify_volume_store_paths(workspace, &image_ref, &volume, paths, context);
     volume
 }
 
