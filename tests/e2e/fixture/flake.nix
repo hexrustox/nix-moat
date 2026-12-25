@@ -31,6 +31,7 @@
           };
         };
       extraDependencyEnabled = builtins.pathExists ./extra-dependency;
+      dependencyWarmingFailureEnabled = builtins.pathExists ./fail-dependency-warming;
       controlledDependency = pkgs.writeText "nix-moat-e2e-controlled-dependency" (
         builtins.readFile ./controlled-dependency.txt
       );
@@ -42,9 +43,17 @@
       dependencyLayerPaths =
         map (root: builtins.unsafeDiscardStringContext root.outPath) dependencyRoots
         ++ map (source: builtins.unsafeDiscardStringContext source) dependencyPinnedSources;
-      dependencyLayerTarget = pkgs.runCommand "nix-moat-e2e-layer-dependencies" {
-        paths = dependencyRoots ++ map withPathContext dependencyPinnedSources;
-      } "mkdir -p $out";
+      dependencyLayerTarget =
+        pkgs.runCommand "nix-moat-e2e-layer-dependencies"
+          {
+            paths = dependencyRoots ++ map withPathContext dependencyPinnedSources;
+          }
+          (
+            if dependencyWarmingFailureEnabled then
+              "echo 'intentional dependency warming failure' >&2\nexit 1"
+            else
+              "mkdir -p $out"
+          );
     in
     {
       packages.${system} = {

@@ -859,17 +859,24 @@ fn assert_earlier_layers_unmutated(
 }
 
 fn bootstrap_dependency(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
+    try_bootstrap_dependency(workspace, fixture).unwrap_or_else(|failure| panic!("{failure}"))
+}
+
+pub(crate) fn try_bootstrap_dependency(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+) -> Result<BootstrapOutcome, String> {
     let spec = &LAYERS[0];
     let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
     let state = inspect_volume(workspace, spec.volume);
     let required = required_layer_store_paths(fixture, 0);
     if let Some(volume) = &state {
         if missing_store_paths(volume, &required).is_empty() {
-            return BootstrapOutcome::Reused;
+            return Ok(BootstrapOutcome::Reused);
         }
         let image_ref = ensure_pinned_image(workspace, fixture);
-        warm_layer(workspace, &image_ref, spec.volume, spec);
-        return BootstrapOutcome::Updated;
+        warm_layer(workspace, &image_ref, spec.volume, spec)?;
+        return Ok(BootstrapOutcome::Updated);
     }
 
     let image_ref = ensure_pinned_image(workspace, fixture);
@@ -880,8 +887,8 @@ fn bootstrap_dependency(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -
             spec.name, spec.volume
         ),
     );
-    warm_layer(workspace, &image_ref, spec.volume, spec);
-    BootstrapOutcome::Created
+    warm_layer(workspace, &image_ref, spec.volume, spec)?;
+    Ok(BootstrapOutcome::Created)
 }
 
 fn bootstrap_binaries(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
@@ -910,7 +917,7 @@ fn bootstrap_binaries(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> 
         &format!("staging {} layer volume should be creatable", spec.name),
     );
     copy_volume(workspace, LAYERS[0].volume, &staging);
-    warm_layer(workspace, &image_ref, &staging, spec);
+    warm_layer(workspace, &image_ref, &staging, spec).unwrap_or_else(|failure| panic!("{failure}"));
     if state.is_some() {
         workspace.podman_ok(
             &["volume", "rm", spec.volume],
@@ -1006,7 +1013,12 @@ fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> Str
     }
 }
 
-fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &LayerSpec) {
+fn warm_layer(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    volume: &str,
+    spec: &LayerSpec,
+) -> Result<(), String> {
     let _phase = Phase::new(format!("warm_layer/{}", spec.name));
     let container = unique_name(&format!("nix-moat-e2e-warm-{}", spec.name));
     workspace.track_temp_container(&container);
@@ -1034,11 +1046,14 @@ fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &L
         &script,
     ]);
     command.stdin(Stdio::null());
-    let output = command.output().unwrap_or_else(|error| {
-        panic!(
-            "failed to start warming container '{container}' from pinned moat image '{image_ref}': {error}"
-        )
-    });
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(error) => {
+            return Err(format!(
+                "failed to start warming container '{container}' from pinned moat image '{image_ref}': {error}"
+            ));
+        }
+    };
 
     let remove_output = workspace.podman(&["rm", "--force", &container]);
     let remove_succeeded = remove_output.status.success();
@@ -1046,23 +1061,26 @@ fn warm_layer(workspace: &TestWorkspace, image_ref: &str, volume: &str, spec: &L
         workspace.untrack_temp_container(&container);
     }
 
-    assert!(
-        output.status.success(),
-        "cannot warm {} layer in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
-        spec.name,
-        spec.target_attr,
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr),
-        remove_output.status
-    );
-    assert!(
-        remove_succeeded,
-        "temporary warming container '{container}' should be removable after warming {} layer; status: {:?}, stderr: {:?}",
-        spec.name,
-        remove_output.status,
-        output_text(&remove_output.stderr)
-    );
+    if !output.status.success() {
+        return Err(format!(
+            "cannot warm {} layer in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
+            spec.name,
+            spec.target_attr,
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr),
+            remove_output.status
+        ));
+    }
+    if !remove_succeeded {
+        return Err(format!(
+            "temporary warming container '{container}' should be removable after warming {} layer; status: {:?}, stderr: {:?}",
+            spec.name,
+            remove_output.status,
+            output_text(&remove_output.stderr)
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -14,6 +14,7 @@ const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-
 const CONTROLLED_DEPENDENCY_PATHS_ATTR: &str = ".#controlledDependencyPaths.x86_64-linux";
 const CONTROLLED_DEPENDENCY_FILE: &str = "controlled-dependency.txt";
 const EXTRA_DEPENDENCY_FILE: &str = "extra-dependency";
+const DEPENDENCY_WARMING_FAILURE_FILE: &str = "fail-dependency-warming";
 
 pub(crate) struct EvaluatedLayer {
     pub(crate) key: Option<String>,
@@ -292,34 +293,80 @@ fn validate_batch_fixture(raw: BatchFixture) -> EvaluatedFixture {
 
 pub(crate) fn set_extra_dependency(project: &Path, enabled: bool) {
     let _phase = Phase::new(format!("set_extra_dependency/{enabled}"));
-    let path = project.join(EXTRA_DEPENDENCY_FILE);
+    set_flag_file(
+        project,
+        EXTRA_DEPENDENCY_FILE,
+        enabled,
+        "extra dependency",
+        "enable extra dependency",
+        "disable extra dependency",
+    );
+}
+
+pub(crate) fn set_dependency_warming_failure(project: &Path, enabled: bool) {
+    let _phase = Phase::new(format!("set_dependency_warming_failure/{enabled}"));
+    set_flag_file(
+        project,
+        DEPENDENCY_WARMING_FAILURE_FILE,
+        enabled,
+        "dependency warming failure",
+        "enable dependency warming failure",
+        "disable dependency warming failure",
+    );
+}
+
+pub(crate) fn set_controlled_dependency_token(project: &Path, token: &str) {
+    let _phase = Phase::new("set_controlled_dependency_token");
+    let path = project.join(CONTROLLED_DEPENDENCY_FILE);
+    fs::write(&path, format!("{token}\n")).unwrap_or_else(|error| {
+        panic!("failed to write fixture controlled dependency token {path:?}: {error}")
+    });
+    commit_fixture_change(
+        project,
+        "controlled dependency token should be committed",
+        "update controlled dependency token",
+    );
+}
+
+fn set_flag_file(
+    project: &Path,
+    file_name: &str,
+    enabled: bool,
+    description: &str,
+    enable_message: &str,
+    disable_message: &str,
+) {
+    let path = project.join(file_name);
     if enabled {
         fs::write(&path, "enabled\n").unwrap_or_else(|error| {
-            panic!("failed to write extra fixture dependency marker {path:?}: {error}")
+            panic!("failed to write fixture {description} marker {path:?}: {error}")
         });
     } else if path.exists() {
         fs::remove_file(&path).unwrap_or_else(|error| {
-            panic!("failed to remove extra fixture dependency marker {path:?}: {error}")
+            panic!("failed to remove fixture {description} marker {path:?}: {error}")
         });
     }
-    let context = if enabled {
-        "fixture enabled extra dependency should be committed"
+    let commit = if enabled {
+        format!("fixture enabled {description} should be committed")
     } else {
-        "fixture disabled extra dependency should be committed"
+        format!("fixture disabled {description} should be committed")
     };
+    commit_fixture_change(
+        project,
+        &commit,
+        if enabled {
+            enable_message
+        } else {
+            disable_message
+        },
+    );
+}
+
+fn commit_fixture_change(project: &Path, context: &str, message: &str) {
     run_git(project, &["add", "-A"], &format!("{context}; git add"));
     run_git(
         project,
-        &[
-            "commit",
-            "-q",
-            "-m",
-            if enabled {
-                "enable extra dependency"
-            } else {
-                "disable extra dependency"
-            },
-        ],
+        &["commit", "-q", "-m", message],
         &format!("{context}; git commit"),
     );
 }
