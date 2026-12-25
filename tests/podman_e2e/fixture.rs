@@ -2,11 +2,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use crate::harness::{Phase, output_text, run_ok, unique_name};
+use crate::harness::{Phase, assert_success, output_text, run_ok, unique_name};
 use crate::layers::LAYERS;
 
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
@@ -376,26 +376,28 @@ fn evaluate_layer(project: &Path, spec: &crate::layers::LayerSpec) -> RawLayer {
     RawLayer { key, paths, target }
 }
 
-fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
+pub(crate) fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
     let _phase = Phase::new(format!("nix_eval/{attribute}"));
-    let mut command = Command::new("nix");
-    command
-        .current_dir(project)
-        .args(["eval", "--raw", attribute]);
-    let output = run_ok(&mut command, context);
+    let output = run_nix(project, &["eval", "--raw", attribute]);
+    assert_success(&output, context);
     output_text(&output.stdout).trim().to_owned()
 }
 
 pub(crate) fn nix_eval_json_paths(project: &Path, attribute: &str, context: &str) -> Vec<String> {
     let _phase = Phase::new(format!("nix_eval/{attribute}"));
-    let mut command = Command::new("nix");
-    command
-        .current_dir(project)
-        .args(["eval", "--json", attribute]);
-    let output = run_ok(&mut command, context);
+    let output = run_nix(project, &["eval", "--json", attribute]);
+    assert_success(&output, context);
     let text = output_text(&output.stdout);
     serde_json::from_str(&text)
         .unwrap_or_else(|error| panic!("{context}; invalid JSON {text:?}: {error}"))
+}
+
+pub(crate) fn run_nix(project: &Path, args: &[&str]) -> Output {
+    Command::new("nix")
+        .current_dir(project)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to spawn `nix {}`: {error}", args.join(" ")))
 }
 
 fn validate_store_paths(paths: &[String], context: &str) -> Result<(), String> {
@@ -513,7 +515,7 @@ fn copy_recursive(source: &Path, destination: &Path) {
     }
 }
 
-fn run_git(project: &Path, args: &[&str], context: &str) {
+pub(crate) fn run_git(project: &Path, args: &[&str], context: &str) {
     let mut command = Command::new("git");
     command.current_dir(project).args(args);
     let _ = run_ok(&mut command, context);

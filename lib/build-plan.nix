@@ -55,7 +55,6 @@ let
     }:
     let
       baseImageSanitizer = import ./base-image.nix { inherit pkgs; };
-      sanitizedBaseImage = if baseImage == null then null else baseImageSanitizer.sanitize baseImage;
 
       projectSource = pkgs.lib.fileset.toSource {
         root = src;
@@ -120,6 +119,20 @@ let
         nix
       ];
 
+      imageContents = imageSupportPackages ++ [
+        moat-launcher
+        moat-server
+      ];
+      managedStorePaths = pkgs.writeClosure imageContents;
+      sanitizedBaseImage =
+        if baseImage == null then
+          null
+        else
+          baseImageSanitizer.sanitize {
+            image = baseImage;
+            inherit managedStorePaths;
+          };
+
       managedEnv = [
         "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
       ];
@@ -137,10 +150,7 @@ let
         name = imageName;
         fromImage = sanitizedBaseImage;
         # Leaving tag unset lets nixpkgs derive a deterministic tag from the image.
-        copyToRoot = imageSupportPackages ++ [
-          moat-launcher
-          moat-server
-        ];
+        copyToRoot = imageContents;
         includeNixDB = true;
         config = {
           Cmd = [
