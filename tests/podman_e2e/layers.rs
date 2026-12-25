@@ -677,7 +677,7 @@ pub(crate) fn warm_base_volume_baselines(
     let _phase = Phase::new("warm_base_preflight");
     let mut volumes = Vec::with_capacity(LAYERS.len());
     for (index, spec) in LAYERS.iter().enumerate() {
-        let Some(volume) = inspect_volume(workspace, spec.volume) else {
+        let Some(volume) = inspect_volume_quiet(workspace, spec.volume) else {
             report_warm_preflight_fallback(&format!(
                 "{context}; {} base volume '{}' is missing",
                 spec.name, spec.volume
@@ -1137,8 +1137,23 @@ pub(crate) fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &Evaluated
         return loaded_image_reference(workspace, &fixture.image_ref);
     }
 
-    let image_path = build_package_image(&workspace.project, IMAGE_PACKAGE_ATTR);
+    let image_path = build_pinned_image_package(workspace);
     load_image_package(workspace, &fixture.image_ref, &image_path)
+}
+
+pub(crate) fn build_pinned_image_package(workspace: &TestWorkspace) -> String {
+    build_package_image(&workspace.project, IMAGE_PACKAGE_ATTR)
+}
+
+pub(crate) fn ensure_pinned_image_from_package(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    image_path: &str,
+) -> String {
+    if podman_image_loaded(workspace, &fixture.image_ref) {
+        return loaded_image_reference(workspace, &fixture.image_ref);
+    }
+    load_image_package(workspace, &fixture.image_ref, image_path)
 }
 
 pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {

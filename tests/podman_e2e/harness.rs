@@ -54,6 +54,36 @@ impl Phase {
         });
         Self { path, started }
     }
+
+    pub(crate) fn context() -> PhaseContext {
+        PhaseContext {
+            stack: PHASE_STACK.with(|stack| stack.borrow().clone()),
+        }
+    }
+}
+
+pub(crate) struct PhaseContext {
+    stack: Vec<String>,
+}
+
+impl PhaseContext {
+    pub(crate) fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        struct Restore(Vec<String>);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = std::mem::take(&mut self.0);
+                PHASE_STACK.with(|stack| {
+                    *stack.borrow_mut() = previous;
+                });
+            }
+        }
+
+        let previous =
+            PHASE_STACK.with(|stack| std::mem::replace(&mut *stack.borrow_mut(), self.stack));
+        let _restore = Restore(previous);
+        f()
+    }
 }
 
 impl Drop for Phase {
@@ -125,7 +155,7 @@ pub(crate) fn create_overlay_upper_work_volume(
         &["volume", "create", volume],
         &format!("{context}; overlay upper/work volume '{volume}' should be creatable"),
     );
-    let info = inspect_volume(workspace, volume).unwrap_or_else(|| {
+    let info = inspect_volume_quiet(workspace, volume).unwrap_or_else(|| {
         panic!("{context}; overlay upper/work volume '{volume}' should exist after creation")
     });
     let upper_dir = info.mountpoint.join("upper");
@@ -164,7 +194,7 @@ pub(crate) fn verify_rootless_overlay_prerequisite(
         &canary_upper,
         &format!("{requirement}; overlay prerequisite canary"),
     );
-    let lower = inspect_volume(workspace, &canary_lower).unwrap_or_else(|| {
+    let lower = inspect_volume_quiet(workspace, &canary_lower).unwrap_or_else(|| {
         panic!(
             "{requirement}; overlay prerequisite canary lower volume '{canary_lower}' should exist after creation"
         )
