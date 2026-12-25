@@ -120,6 +120,19 @@ let
         nix
       ];
 
+      managedEnv = [
+        "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+      ];
+      imageEnv =
+        if baseImage == null then
+          [
+            "HOME=/root"
+            "PATH=/bin"
+          ]
+          ++ managedEnv
+        else
+          managedEnv;
+
       image = pkgs.dockerTools.buildImage {
         name = imageName;
         fromImage = sanitizedBaseImage;
@@ -133,11 +146,7 @@ let
           Cmd = [
             "/bin/moat-launcher"
           ];
-          Env = [
-            "HOME=/root"
-            "PATH=/bin"
-            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
-          ];
+          Env = imageEnv;
           WorkingDir = "/";
         };
         extraCommands = ''
