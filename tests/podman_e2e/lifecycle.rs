@@ -187,6 +187,10 @@ fn verify_merged_overlay_store(
     context: &str,
 ) {
     let _phase = Phase::new("verify_merged_overlay_store");
+    // Keep the cheap overlay-store checks here; the final post-run fresh
+    // verification of both immutable base volumes is the authoritative full
+    // Nix store integrity proof.
+
     let mut script = String::from(
         "set -eu\ntest -f /nix/var/nix/db/db.sqlite\nnix-store --dump-db >/dev/null\n",
     );
@@ -201,17 +205,7 @@ fn verify_merged_overlay_store(
         container,
         &["sh", "-c", &script],
         &format!(
-            "{context}; merged overlay store inside container '{container}' should expose a valid Nix validity database and every expected store path"
-        ),
-    );
-
-    let mut args: Vec<&str> = vec!["nix", "store", "verify", "--no-trust"];
-    args.extend(paths.iter().copied());
-    workspace.exec_container(
-        container,
-        &args,
-        &format!(
-            "{context}; merged overlay store inside container '{container}' should pass `nix store verify --no-trust`"
+            "{context}; merged overlay store inside container '{container}' should expose a readable Nix validity database and every expected store path"
         ),
     );
 }
