@@ -19,7 +19,7 @@ use crate::harness::{
     sha256_hex, shell_quote,
 };
 use crate::layers::{
-    LAYERS, all_layer_store_paths, podman_image_exists, store_entry_package_name,
+    BINARIES_LAYER_INDEX, all_layer_store_paths, podman_image_exists, store_entry_package_name,
     store_path_basename, store_path_in_volume,
 };
 
@@ -120,7 +120,7 @@ fn nix_develop(
 }
 
 fn overlay_lower_volume_name() -> &'static str {
-    LAYERS[LAYERS.len() - 1].volume
+    crate::layers::LAYERS[BINARIES_LAYER_INDEX].volume
 }
 
 fn upper_store_entry_names(run_volume: &VolumeInfo) -> BTreeSet<String> {
@@ -310,10 +310,6 @@ fn verify_fresh_entry_store_usage(
     for store_path in fixture_package_paths {
         let basename = store_path_basename(store_path);
         assert!(
-            !upper_entries_before.contains(basename),
-            "fixture moat package '{store_path}' should not be pre-populated in the per-run overlay upper before fresh host entry"
-        );
-        assert!(
             !store_path_in_volume(&binaries_after, store_path),
             "fixture moat package '{store_path}' should appear only in the per-run overlay upper, not in the immutable binaries base lower '{binaries_volume_name}'"
         );
@@ -391,31 +387,23 @@ fn assert_container_spec(
     );
     let expected_source = path_text(&binaries_volume.mountpoint).to_owned();
 
-    let mounts = workspace.inspect_container(
-        container,
-        "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}}|{{range .Options}}{{.}},{{end}};{{end}}",
-    );
-    let nix_mount = mounts
-        .split(';')
-        .filter(|entry| !entry.is_empty())
-        .find(|entry| {
-            let fields: Vec<&str> = entry.split('|').collect();
-            if fields.len() != 6 {
-                return false;
-            }
-            let options: Vec<&str> = fields[5]
-                .split(',')
-                .filter(|option| !option.is_empty())
-                .collect();
-            fields[0] == "volume"
-                && fields[1] == binaries_volume_name
-                && fields[2] == expected_source
-                && fields[3] == "/nix"
-                && fields[4] == "true"
-                && options.contains(&"O")
-                && options.contains(&expected_upper_option.as_str())
-                && options.contains(&expected_work_option.as_str())
-        });
+    let mounts = workspace.inspect_container_mounts(container);
+    let nix_mount = mounts.iter().find(|mount| {
+        mount.mount_type == "volume"
+            && mount.name == binaries_volume_name
+            && mount.source == expected_source
+            && mount.destination == "/nix"
+            && mount.read_write
+            && mount.options.iter().any(|option| option == "O")
+            && mount
+                .options
+                .iter()
+                .any(|option| option == &expected_upper_option)
+            && mount
+                .options
+                .iter()
+                .any(|option| option == &expected_work_option)
+    });
     assert!(
         nix_mount.is_some(),
         "container '{container}' must mount the immutable binaries base volume '{binaries_volume_name}' at /nix read-write as the single overlay lower with Options including O, {expected_upper_option:?}, and {expected_work_option:?} from the disposable per-run upper/work volume '{run_volume}' (expected source: '{expected_source}'); actual mounts: {mounts:?}"

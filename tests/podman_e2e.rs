@@ -3,9 +3,11 @@
 //! restart, and cache restoration after manual teardown.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
-//! working rootless Podman installation with overlay volume support, and
-//! network or substituter access when a shared base store volume is cold. Run
-//! the warm-only check and the end-to-end check explicitly with:
+//! working rootless Podman installation, and network or substituter access
+//! when a shared base store volume is cold. The `end_to_end` check additionally
+//! requires rootless Podman overlay volume support with explicit `upperdir`
+//! and `workdir` paths; `warm_only` uses default Podman volume options. Run
+//! both checks explicitly with:
 //!
 //! ```sh
 //! cargo test --test podman_e2e -- --ignored --nocapture
@@ -34,7 +36,7 @@ fn warm_only_bootstraps_and_invalidates_layered_store_volumes() {
 }
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
 fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     end_to_end::run();
 }

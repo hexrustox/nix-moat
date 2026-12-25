@@ -114,6 +114,31 @@ fn overlay_volume_spec_for_destination(
     )
 }
 
+pub(crate) fn create_overlay_upper_work_volume(
+    workspace: &TestWorkspace,
+    volume: &str,
+    context: &str,
+) -> (VolumeInfo, PathBuf, PathBuf) {
+    workspace.podman_ok(
+        &["volume", "create", volume],
+        &format!("{context}; overlay upper/work volume '{volume}' should be creatable"),
+    );
+    let info = inspect_volume(workspace, volume).unwrap_or_else(|| {
+        panic!("{context}; overlay upper/work volume '{volume}' should exist after creation")
+    });
+    let upper_dir = info.mountpoint.join("upper");
+    let work_dir = info.mountpoint.join("work");
+    for (label, directory) in [("upper", &upper_dir), ("work", &work_dir)] {
+        fs::create_dir(directory).unwrap_or_else(|error| {
+            panic!(
+                "{context}; failed to create overlay {label} directory '{}' for volume '{volume}': {error}",
+                directory.display()
+            )
+        });
+    }
+    (info, upper_dir, work_dir)
+}
+
 pub(crate) fn verify_rootless_overlay_prerequisite(
     workspace: &TestWorkspace,
     image_ref: &str,
@@ -131,32 +156,17 @@ pub(crate) fn verify_rootless_overlay_prerequisite(
         &["volume", "create", &canary_lower],
         &format!("{requirement}; overlay prerequisite canary lower volume should be creatable"),
     );
-    workspace.podman_ok(
-        &["volume", "create", &canary_upper],
-        &format!(
-            "{requirement}; overlay prerequisite canary upper/work volume should be creatable"
-        ),
+    workspace.track_temp_volume(&canary_upper);
+    let (_upper_volume, upper_dir, work_dir) = create_overlay_upper_work_volume(
+        workspace,
+        &canary_upper,
+        &format!("{requirement}; overlay prerequisite canary"),
     );
     let lower = inspect_volume(workspace, &canary_lower).unwrap_or_else(|| {
         panic!(
             "{requirement}; overlay prerequisite canary lower volume '{canary_lower}' should exist after creation"
         )
     });
-    let upper = inspect_volume(workspace, &canary_upper).unwrap_or_else(|| {
-        panic!(
-            "{requirement}; overlay prerequisite canary upper/work volume '{canary_upper}' should exist after creation"
-        )
-    });
-    let upper_dir = upper.mountpoint.join("upper");
-    let work_dir = upper.mountpoint.join("work");
-    for (label, directory) in [("upper", &upper_dir), ("work", &work_dir)] {
-        fs::create_dir(directory).unwrap_or_else(|error| {
-            panic!(
-                "{requirement}; failed to create overlay prerequisite canary {label} directory '{}': {error}",
-                directory.display()
-            )
-        });
-    }
     let sentinel = lower.mountpoint.join("sentinel");
     fs::write(&sentinel, "overlay-canary-sentinel\n").unwrap_or_else(|error| {
         panic!(
@@ -220,41 +230,39 @@ fn cleanup_overlay_canary(
     canary_container: &str,
     requirement: &str,
 ) {
-    let remove_container = workspace.podman(&["rm", "--force", canary_container]);
-    let container_removed = !workspace.container_exists(canary_container);
-    if container_removed {
-        workspace.untrack_temp_container(canary_container);
-    }
+    let remove_container = force_remove_temp_container(workspace, canary_container);
     assert!(
-        container_removed,
+        !workspace.container_exists(canary_container),
         "{requirement}; overlay prerequisite canary container '{canary_container}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
         remove_container.status,
         output_text(&remove_container.stderr)
     );
 
-    let remove_lower = workspace.podman(&["volume", "rm", "--force", canary_lower]);
-    let lower_removed = !workspace.volume_exists(canary_lower);
-    if lower_removed {
-        workspace.untrack_temp_volume(canary_lower);
+    for (kind, volume) in [("lower", canary_lower), ("upper/work", canary_upper)] {
+        let remove = force_remove_temp_volume(workspace, volume);
+        assert!(
+            !workspace.volume_exists(volume),
+            "{requirement}; overlay prerequisite canary {kind} volume '{volume}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
+            remove.status,
+            output_text(&remove.stderr)
+        );
     }
-    assert!(
-        lower_removed,
-        "{requirement}; overlay prerequisite canary lower volume '{canary_lower}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
-        remove_lower.status,
-        output_text(&remove_lower.stderr)
-    );
+}
 
-    let remove_upper = workspace.podman(&["volume", "rm", "--force", canary_upper]);
-    let upper_removed = !workspace.volume_exists(canary_upper);
-    if upper_removed {
-        workspace.untrack_temp_volume(canary_upper);
+pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: &str) -> Output {
+    let output = workspace.podman(&["rm", "--force", container]);
+    if !workspace.container_exists(container) {
+        workspace.untrack_temp_container(container);
     }
-    assert!(
-        upper_removed,
-        "{requirement}; overlay prerequisite canary upper/work volume '{canary_upper}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
-        remove_upper.status,
-        output_text(&remove_upper.stderr)
-    );
+    output
+}
+
+pub(crate) fn force_remove_temp_volume(workspace: &TestWorkspace, volume: &str) -> Output {
+    let output = workspace.podman(&["volume", "rm", "--force", volume]);
+    if !workspace.volume_exists(volume) {
+        workspace.untrack_temp_volume(volume);
+    }
+    output
 }
 
 fn require_command(name: &str, version_args: &[&str], requirement: &str) {
@@ -522,6 +530,14 @@ impl TestWorkspace {
         output_text(&output.stdout).trim().to_owned()
     }
 
+    pub(crate) fn inspect_container_mounts(&self, container: &str) -> Vec<ContainerMount> {
+        let mounts = self.inspect_container(
+            container,
+            "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}}|{{range .Options}}{{.}},{{end}};{{end}}",
+        );
+        parse_container_mounts(&mounts, container)
+    }
+
     pub(crate) fn container_logs(&self, container: &str) -> String {
         let output = Command::new(&self.real_podman)
             .args(["logs", container])
@@ -713,6 +729,49 @@ pub(crate) fn assert_reuse_without_layer_work(workspace: &TestWorkspace, context
             "{context}; expected only read-only volume queries, unexpected podman invocation: {line:?}; podman log: {log:?}"
         );
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContainerMount {
+    pub(crate) mount_type: String,
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) destination: String,
+    pub(crate) read_write: bool,
+    pub(crate) options: Vec<String>,
+}
+
+fn parse_container_mounts(mounts: &str, container: &str) -> Vec<ContainerMount> {
+    mounts
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let fields: Vec<&str> = entry.split('|').collect();
+            assert!(
+                fields.len() == 6,
+                "container '{container}' mount inspection entry should have 6 fields; actual fields: {fields:?}; raw mounts: {mounts:?}"
+            );
+            let read_write = match fields[4] {
+                "true" => true,
+                "false" => false,
+                actual => panic!(
+                    "container '{container}' mount inspection should report RW as true or false; actual: {actual:?}; raw mounts: {mounts:?}"
+                ),
+            };
+            ContainerMount {
+                mount_type: fields[0].to_owned(),
+                name: fields[1].to_owned(),
+                source: fields[2].to_owned(),
+                destination: fields[3].to_owned(),
+                read_write,
+                options: fields[5]
+                    .split(',')
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone)]
