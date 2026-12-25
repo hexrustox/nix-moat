@@ -4,14 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::harness::{Phase, output_text, run_ok};
+use crate::harness::{Phase, output_text, run_ok, unique_name};
 use crate::layers::LAYERS;
 
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-linux";
+const CONTROLLED_DEPENDENCY_PATHS_ATTR: &str = ".#controlledDependencyPaths.x86_64-linux";
+const CONTROLLED_DEPENDENCY_FILE: &str = "controlled-dependency.txt";
+const EXTRA_DEPENDENCY_FILE: &str = "extra-dependency";
 
 pub(crate) struct EvaluatedLayer {
-    pub(crate) key: String,
+    pub(crate) key: Option<String>,
     pub(crate) paths: Vec<String>,
     pub(crate) target: String,
 }
@@ -20,6 +23,7 @@ pub(crate) struct EvaluatedFixture {
     pub(crate) layers: Vec<EvaluatedLayer>,
     pub(crate) image_ref: String,
     pub(crate) fixture_moat_package_paths: Vec<String>,
+    pub(crate) controlled_dependency_paths: Vec<String>,
 }
 
 impl EvaluatedFixture {
@@ -55,11 +59,21 @@ impl EvaluatedFixture {
             !fixture_moat_package_paths.is_empty(),
             "fixture moat package store paths must be non-empty"
         );
+        let controlled_dependency_paths = nix_eval_json_paths(
+            project,
+            CONTROLLED_DEPENDENCY_PATHS_ATTR,
+            "fixture controlled dependency store paths should be evaluable",
+        );
+        assert!(
+            !controlled_dependency_paths.is_empty(),
+            "fixture controlled dependency store paths must be non-empty"
+        );
 
         Self {
             layers,
             image_ref: format!("nix-moat:{image_tag}"),
             fixture_moat_package_paths,
+            controlled_dependency_paths,
         }
     }
 
@@ -68,21 +82,62 @@ impl EvaluatedFixture {
     }
 }
 
+pub(crate) fn set_extra_dependency(project: &Path, enabled: bool) {
+    let _phase = Phase::new(format!("set_extra_dependency/{enabled}"));
+    let path = project.join(EXTRA_DEPENDENCY_FILE);
+    if enabled {
+        fs::write(&path, "enabled\n").unwrap_or_else(|error| {
+            panic!("failed to write extra fixture dependency marker {path:?}: {error}")
+        });
+    } else if path.exists() {
+        fs::remove_file(&path).unwrap_or_else(|error| {
+            panic!("failed to remove extra fixture dependency marker {path:?}: {error}")
+        });
+    }
+    let context = if enabled {
+        "fixture enabled extra dependency should be committed"
+    } else {
+        "fixture disabled extra dependency should be committed"
+    };
+    run_git(project, &["add", "-A"], &format!("{context}; git add"));
+    run_git(
+        project,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            if enabled {
+                "enable extra dependency"
+            } else {
+                "disable extra dependency"
+            },
+        ],
+        &format!("{context}; git commit"),
+    );
+}
+
 fn evaluate_layer(
     project: &Path,
     layer_name: &str,
-    key_attr: &str,
+    key_attr: Option<&str>,
     paths_attr: &str,
     target_attr: &str,
 ) -> EvaluatedLayer {
     let _phase = Phase::new(format!("evaluate_layer/{layer_name}"));
-    let key = nix_eval_raw(
-        project,
-        key_attr,
-        &format!(
-            "fixture {layer_name} layer key should be evaluable; the rootless Podman checks require Nix with flakes enabled"
-        ),
-    );
+    let key = key_attr.map(|attribute| {
+        let key = nix_eval_raw(
+            project,
+            attribute,
+            &format!(
+                "fixture {layer_name} layer key should be evaluable; the rootless Podman checks require Nix with flakes enabled"
+            ),
+        );
+        assert!(
+            !key.is_empty(),
+            "fixture {layer_name} layer key must be non-empty; actual: {key:?}"
+        );
+        key
+    });
     let target = nix_eval_raw(
         project,
         target_attr,
@@ -92,10 +147,6 @@ fn evaluate_layer(
         project,
         paths_attr,
         &format!("fixture {layer_name} layer store paths should be evaluable"),
-    );
-    assert!(
-        !key.is_empty(),
-        "fixture {layer_name} layer key must be non-empty; actual: {key:?}"
     );
     assert!(
         target.starts_with("/nix/store/"),
@@ -150,6 +201,11 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         format!("{podman_options_json}\n"),
     )
     .expect("fixture podman-options.json should be writable");
+    fs::write(
+        project.join(CONTROLLED_DEPENDENCY_FILE),
+        format!("{}\n", unique_name("controlled-dependency")),
+    )
+    .expect("fixture controlled dependency token should be writable");
     fs::write(project.join(".gitignore"), ".nix-moat/\n")
         .expect("fixture .gitignore should be writable");
 

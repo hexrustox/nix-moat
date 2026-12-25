@@ -23,12 +23,33 @@
         layer:
         map (root: builtins.unsafeDiscardStringContext root.outPath) layer.roots
         ++ map (source: builtins.unsafeDiscardStringContext source) layer.pinnedSources;
+      withPathContext =
+        source:
+        builtins.appendContext source {
+          ${source} = {
+            path = true;
+          };
+        };
+      extraDependencyEnabled = builtins.pathExists ./extra-dependency;
+      controlledDependency = pkgs.writeText "nix-moat-e2e-controlled-dependency" (
+        builtins.readFile ./controlled-dependency.txt
+      );
+      dependencyRoots =
+        layers.deps.roots
+        ++ layers.crates.roots
+        ++ pkgs.lib.optionals extraDependencyEnabled [ controlledDependency ];
+      dependencyPinnedSources = layers.deps.pinnedSources ++ layers.crates.pinnedSources;
+      dependencyLayerPaths =
+        map (root: builtins.unsafeDiscardStringContext root.outPath) dependencyRoots
+        ++ map (source: builtins.unsafeDiscardStringContext source) dependencyPinnedSources;
+      dependencyLayerTarget = pkgs.runCommand "nix-moat-e2e-layer-dependencies" {
+        paths = dependencyRoots ++ map withPathContext dependencyPinnedSources;
+      } "mkdir -p $out";
     in
     {
       packages.${system} = {
         image = moat.image;
-        layer-deps = layers.deps.target;
-        layer-crates = layers.crates.target;
+        layer-dependencies = dependencyLayerTarget;
         layer-binaries = layers.binaries.target;
       };
       devShells.${system} = {
@@ -36,15 +57,15 @@
         moat = moat.moatDevShell;
       };
       layerKeys.${system} = {
-        deps = layers.deps.key;
-        crates = layers.crates.key;
         binaries = layers.binaries.key;
       };
       layerPaths.${system} = {
-        deps = layerStorePaths layers.deps;
-        crates = layerStorePaths layers.crates;
+        dependencies = dependencyLayerPaths;
         binaries = layerStorePaths layers.binaries;
       };
+      controlledDependencyPaths.${system} = [
+        (builtins.unsafeDiscardStringContext controlledDependency.outPath)
+      ];
       fixtureMoatPackagePaths.${system} = [
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
       ];
