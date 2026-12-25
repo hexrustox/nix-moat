@@ -9,8 +9,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nix_moat::hex_encode;
@@ -96,6 +96,12 @@ impl Drop for Phase {
     }
 }
 
+pub(crate) fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub(crate) fn unique_name(prefix: &str) -> String {
     let counter = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -155,7 +161,7 @@ pub(crate) fn create_overlay_upper_work_volume(
         &["volume", "create", volume],
         &format!("{context}; overlay upper/work volume '{volume}' should be creatable"),
     );
-    let info = inspect_volume_quiet(workspace, volume).unwrap_or_else(|| {
+    let info = inspect_volume_untraced(workspace, volume).unwrap_or_else(|| {
         panic!("{context}; overlay upper/work volume '{volume}' should exist after creation")
     });
     let upper_dir = info.mountpoint.join("upper");
@@ -194,7 +200,7 @@ pub(crate) fn verify_rootless_overlay_prerequisite(
         &canary_upper,
         &format!("{requirement}; overlay prerequisite canary"),
     );
-    let lower = inspect_volume_quiet(workspace, &canary_lower).unwrap_or_else(|| {
+    let lower = inspect_volume_untraced(workspace, &canary_lower).unwrap_or_else(|| {
         panic!(
             "{requirement}; overlay prerequisite canary lower volume '{canary_lower}' should exist after creation"
         )
@@ -465,24 +471,27 @@ impl TestWorkspace {
         command
     }
 
-    pub(crate) fn raw_podman_command(&self, args: &[&str]) -> Command {
+    fn raw_podman_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.real_podman);
         command.args(args);
         command
     }
 
-    pub(crate) fn podman(&self, args: &[&str]) -> Output {
-        self.podman_command(args)
+    fn execute_podman_command(command: &mut Command, args: &[&str]) -> Output {
+        command
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|error| panic!("failed to run `podman {}`: {error}", args.join(" ")))
     }
 
+    pub(crate) fn podman(&self, args: &[&str]) -> Output {
+        let mut command = self.podman_command(args);
+        Self::execute_podman_command(&mut command, args)
+    }
+
     pub(crate) fn raw_podman(&self, args: &[&str]) -> Output {
-        self.raw_podman_command(args)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap_or_else(|error| panic!("failed to run `podman {}`: {error}", args.join(" ")))
+        let mut command = self.raw_podman_command(args);
+        Self::execute_podman_command(&mut command, args)
     }
 
     pub(crate) fn podman_ok(&self, args: &[&str], context: &str) -> Output {
@@ -527,38 +536,23 @@ impl TestWorkspace {
     }
 
     pub(crate) fn track_temp_container(&self, name: &str) {
-        self.containers_to_remove
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(name.to_owned());
+        lock_ignoring_poison(&self.containers_to_remove).push(name.to_owned());
     }
 
     pub(crate) fn untrack_temp_container(&self, name: &str) {
-        self.containers_to_remove
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|tracked| tracked != name);
+        lock_ignoring_poison(&self.containers_to_remove).retain(|tracked| tracked != name);
     }
 
     pub(crate) fn track_temp_volume(&self, name: &str) {
-        self.volumes_to_remove
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(name.to_owned());
+        lock_ignoring_poison(&self.volumes_to_remove).push(name.to_owned());
     }
 
     pub(crate) fn untrack_temp_volume(&self, name: &str) {
-        self.volumes_to_remove
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|tracked| tracked != name);
+        lock_ignoring_poison(&self.volumes_to_remove).retain(|tracked| tracked != name);
     }
 
     pub(crate) fn track_image_for_cleanup(&self, image_ref: &str) {
-        self.images_to_remove
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(image_ref.to_owned());
+        lock_ignoring_poison(&self.images_to_remove).push(image_ref.to_owned());
     }
 
     pub(crate) fn container_exists(&self, name: &str) -> bool {
@@ -635,46 +629,37 @@ impl TestWorkspace {
         &self.real_podman
     }
 
-    pub(crate) fn cleanup_tracked_containers(&self) {
-        let containers = std::mem::take(
-            &mut *self
-                .containers_to_remove
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for container in containers {
-            let _phase = Phase::new(format!("container/{container}"));
-            let _ = run_quiet_podman(&self.real_podman, &["rm", "--force", &container]);
+    fn cleanup_tracked(
+        tracked: &Mutex<Vec<String>>,
+        phase_prefix: &str,
+        mut remove: impl FnMut(&str),
+    ) {
+        let items = std::mem::take(&mut *lock_ignoring_poison(tracked));
+        for item in items {
+            let _phase = Phase::new(format!("{phase_prefix}/{item}"));
+            remove(&item);
         }
+    }
+
+    pub(crate) fn cleanup_tracked_containers(&self) {
+        Self::cleanup_tracked(&self.containers_to_remove, "container", |container| {
+            let _ = run_quiet_podman(&self.real_podman, &["rm", "--force", container]);
+        });
     }
 
     pub(crate) fn cleanup_tracked_volumes(&self) {
-        let volumes = std::mem::take(
-            &mut *self
-                .volumes_to_remove
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for volume in volumes {
-            let _phase = Phase::new(format!("volume/{volume}"));
-            let _ = run_quiet_podman(&self.real_podman, &["volume", "rm", "--force", &volume]);
-        }
+        Self::cleanup_tracked(&self.volumes_to_remove, "volume", |volume| {
+            let _ = run_quiet_podman(&self.real_podman, &["volume", "rm", "--force", volume]);
+        });
     }
 
     pub(crate) fn cleanup_tracked_images(&self) {
-        let images = std::mem::take(
-            &mut *self
-                .images_to_remove
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for image_ref in images {
-            let _phase = Phase::new(format!("image/{image_ref}"));
+        Self::cleanup_tracked(&self.images_to_remove, "image", |image_ref| {
             let local_ref = format!("localhost/{image_ref}");
-            for reference in [&image_ref, &local_ref] {
+            for reference in [image_ref, &local_ref] {
                 let _ = run_quiet_podman(&self.real_podman, &["rmi", "--force", reference]);
             }
-        }
+        });
     }
 }
 
@@ -870,7 +855,7 @@ pub(crate) fn inspect_volume(workspace: &TestWorkspace, name: &str) -> Option<Vo
     inspect_volume_with(name, |args| workspace.podman(args))
 }
 
-pub(crate) fn inspect_volume_quiet(workspace: &TestWorkspace, name: &str) -> Option<VolumeInfo> {
+pub(crate) fn inspect_volume_untraced(workspace: &TestWorkspace, name: &str) -> Option<VolumeInfo> {
     // Bypass the workspace logging wrapper for concurrent read-only checks so
     // they do not perturb lifecycle invocation-count assertions.
     inspect_volume_with(name, |args| workspace.raw_podman(args))

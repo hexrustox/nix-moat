@@ -18,13 +18,13 @@ use crate::fixture::EvaluatedFixture;
 use crate::harness::{
     LAYER_KEY_LABEL, Phase, TestWorkspace, VolumeInfo, assert_reuse_without_layer_work,
     assert_success, find_executable_on_path, force_remove_temp_container, inspect_volume,
-    inspect_volume_quiet, output_text, path_text, run_ok, run_quiet_podman, sha256_hex,
+    inspect_volume_untraced, output_text, path_text, run_ok, run_quiet_podman, sha256_hex,
     shell_quote, unique_name,
 };
 
 pub(crate) const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
 
-const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
+pub(crate) const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 
 const HOST_STORE_ROOT: &str = "/nix";
 const HOST_STORE_CONTAINER_MOUNT: &str = "/host-nix/nix";
@@ -274,6 +274,15 @@ pub(crate) struct VolumeBaseline {
     pub(crate) snapshot: VolumeMutationSnapshot,
 }
 
+pub(crate) struct BaseVolumeBaselines {
+    pub(crate) dependency: VolumeBaseline,
+    pub(crate) binaries: VolumeBaseline,
+}
+
+fn validity_db_path(volume: &VolumeInfo) -> PathBuf {
+    volume.mountpoint.join("var/nix/db/db.sqlite")
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct StoreEntryState {
     file_type: &'static str,
@@ -336,7 +345,7 @@ pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, Stor
 
 fn dump_validity_db(volume: &VolumeInfo) -> Vec<u8> {
     let state_dir = volume.mountpoint.join("var/nix");
-    let db_path = state_dir.join("db/db.sqlite");
+    let db_path = validity_db_path(volume);
     assert!(
         db_path.is_file(),
         "Nix validity database '{}' should exist before inspecting mutation state",
@@ -624,11 +633,11 @@ fn assert_volume_store_contents_with_policy(
     let _phase = Phase::new(format!("check_volume/{volume_name}"));
     let volume = match policy {
         VerificationPolicy::Memoized => inspect_volume(workspace, volume_name),
-        VerificationPolicy::Fresh => inspect_volume_quiet(workspace, volume_name),
+        VerificationPolicy::Fresh => inspect_volume_untraced(workspace, volume_name),
     }
     .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
     assert_store_paths_in_volume(&volume, volume_name, paths, context);
-    let validity_db = volume.mountpoint.join("var/nix/db/db.sqlite");
+    let validity_db = validity_db_path(&volume);
     assert!(
         validity_db.is_file(),
         "{context}; volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
@@ -637,6 +646,43 @@ fn assert_volume_store_contents_with_policy(
     let image_ref = ensure_pinned_image(workspace, fixture);
     verify_volume_store_paths(workspace, &image_ref, &volume, paths, context, policy);
     volume
+}
+
+fn validate_layer_volume_structure(
+    volume: &VolumeInfo,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    context: &str,
+    role: &str,
+) -> Result<(), String> {
+    let spec = &LAYERS[layer_index];
+    if spec.kind == LayerKind::Binaries {
+        let expected_key = fixture.required_layer_key(layer_index);
+        if volume.label.as_deref() != Some(expected_key) {
+            return Err(format!(
+                "{context}; {} {role} volume '{}' does not carry the expected layer key label '{LAYER_KEY_LABEL}'; expected label: {expected_key:?}; actual label: {:?}",
+                spec.name, spec.volume, volume.label
+            ));
+        }
+    }
+    let required = required_layer_store_paths(fixture, layer_index);
+    let missing = missing_store_paths(volume, &required);
+    if !missing.is_empty() {
+        return Err(format!(
+            "{context}; {} {role} volume '{}' is missing required store paths; expected all required paths present; actual missing paths: {missing:?}",
+            spec.name, spec.volume
+        ));
+    }
+    let validity_db = validity_db_path(volume);
+    if !validity_db.is_file() {
+        return Err(format!(
+            "{context}; {} {role} volume '{}' is missing its Nix validity database at '{}'",
+            spec.name,
+            spec.volume,
+            validity_db.display()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn assert_layer_volume_contents(
@@ -653,18 +699,8 @@ pub(crate) fn assert_layer_volume_contents(
             spec.name, spec.volume
         )
     });
-    if spec.kind == LayerKind::Binaries {
-        let expected_key = fixture.required_layer_key(layer_index);
-        assert_eq!(
-            existing.label.as_deref(),
-            Some(expected_key),
-            "{context}; {} layer volume '{}' should carry the evaluated {} key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
-            spec.name,
-            spec.volume,
-            spec.name,
-            existing.label
-        );
-    }
+    validate_layer_volume_structure(&existing, fixture, layer_index, context, "layer")
+        .unwrap_or_else(|reason| panic!("{reason}"));
     let paths = required_layer_store_paths(fixture, layer_index);
     assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
 }
@@ -673,44 +709,21 @@ pub(crate) fn warm_base_volume_baselines(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     context: &str,
-) -> Option<(VolumeBaseline, VolumeBaseline)> {
+) -> Option<BaseVolumeBaselines> {
     let _phase = Phase::new("warm_base_preflight");
     let mut volumes = Vec::with_capacity(LAYERS.len());
     for (index, spec) in LAYERS.iter().enumerate() {
-        let Some(volume) = inspect_volume_quiet(workspace, spec.volume) else {
+        let Some(volume) = inspect_volume_untraced(workspace, spec.volume) else {
             report_warm_preflight_fallback(&format!(
                 "{context}; {} base volume '{}' is missing",
                 spec.name, spec.volume
             ));
             return None;
         };
-        if spec.kind == LayerKind::Binaries {
-            let expected_key = fixture.required_layer_key(index);
-            if volume.label.as_deref() != Some(expected_key) {
-                report_warm_preflight_fallback(&format!(
-                    "{context}; {} base volume '{}' does not carry the expected layer key label '{LAYER_KEY_LABEL}'; expected label: {expected_key:?}; actual label: {:?}",
-                    spec.name, spec.volume, volume.label
-                ));
-                return None;
-            }
-        }
-        let required = required_layer_store_paths(fixture, index);
-        let missing = missing_store_paths(&volume, &required);
-        if !missing.is_empty() {
-            report_warm_preflight_fallback(&format!(
-                "{context}; {} base volume '{}' is missing required store paths; expected all required paths present; actual missing paths: {missing:?}",
-                spec.name, spec.volume
-            ));
-            return None;
-        }
-        let validity_db = volume.mountpoint.join("var/nix/db/db.sqlite");
-        if !validity_db.is_file() {
-            report_warm_preflight_fallback(&format!(
-                "{context}; {} base volume '{}' is missing its Nix validity database at '{}'",
-                spec.name,
-                spec.volume,
-                validity_db.display()
-            ));
+        if let Err(reason) =
+            validate_layer_volume_structure(&volume, fixture, index, context, "base")
+        {
+            report_warm_preflight_fallback(&reason);
             return None;
         }
         volumes.push(volume);
@@ -722,7 +735,10 @@ pub(crate) fn warm_base_volume_baselines(
     let binaries = VolumeBaseline::capture(volumes.next().unwrap_or_else(|| {
         panic!("{context}; warm preflight should have inspected the binaries base volume")
     }));
-    Some((dependency, binaries))
+    Some(BaseVolumeBaselines {
+        dependency,
+        binaries,
+    })
 }
 
 fn report_warm_preflight_fallback(reason: &str) {
@@ -1136,24 +1152,8 @@ pub(crate) fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &Evaluated
     if podman_image_loaded(workspace, &fixture.image_ref) {
         return loaded_image_reference(workspace, &fixture.image_ref);
     }
-
-    let image_path = build_pinned_image_package(workspace);
+    let image_path = build_package_image(&workspace.project, IMAGE_PACKAGE_ATTR);
     load_image_package(workspace, &fixture.image_ref, &image_path)
-}
-
-pub(crate) fn build_pinned_image_package(workspace: &TestWorkspace) -> String {
-    build_package_image(&workspace.project, IMAGE_PACKAGE_ATTR)
-}
-
-pub(crate) fn ensure_pinned_image_from_package(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    image_path: &str,
-) -> String {
-    if podman_image_loaded(workspace, &fixture.image_ref) {
-        return loaded_image_reference(workspace, &fixture.image_ref);
-    }
-    load_image_package(workspace, &fixture.image_ref, image_path)
 }
 
 pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {

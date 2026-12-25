@@ -6,16 +6,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use crate::fixture::{EvaluatedFixture, materialize_fixture};
+use crate::fixture::{EvaluatedFixture, evaluate_image_ref, materialize_fixture};
 use crate::harness::{
     Phase, StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, container_name,
-    create_overlay_upper_work_volume, inspect_volume, overlay_volume_spec, run_quiet_podman,
-    unique_name, verify_rootless_overlay_prerequisite,
+    create_overlay_upper_work_volume, inspect_volume, lock_ignoring_poison, overlay_volume_spec,
+    run_quiet_podman, unique_name, verify_rootless_overlay_prerequisite,
 };
 use crate::layers::{
-    BINARIES_LAYER_INDEX, DEPENDENCIES_LAYER_INDEX, LAYERS, VolumeBaseline,
-    assert_volume_store_contents_fresh, bootstrap_layers_with_validation,
-    build_pinned_image_package, ensure_pinned_image_from_package, required_layer_store_paths,
+    BINARIES_LAYER_INDEX, BaseVolumeBaselines, DEPENDENCIES_LAYER_INDEX, IMAGE_PACKAGE_ATTR,
+    LAYERS, VolumeBaseline, assert_volume_store_contents_fresh, bootstrap_layers_with_validation,
+    build_package_image, load_image_package, required_layer_store_paths,
     snapshot_volume_for_mutation, verification_container_runs, warm_base_volume_baselines,
 };
 use crate::lifecycle::{
@@ -34,7 +34,7 @@ pub(crate) fn run() {
     let workspace = TestWorkspace::new();
     let (run_volume, fixture, image_ref) = materialize_overlay_fixture(&workspace);
     let binaries_volume = LAYERS[BINARIES_LAYER_INDEX].volume;
-    let (base_dependency_before, base_binaries_before) =
+    let base_volumes =
         prepare_overlay_prerequisite_and_base_volumes(&workspace, &fixture, &image_ref);
 
     let container = container_name(&workspace.project);
@@ -51,10 +51,20 @@ pub(crate) fn run() {
     run_final_verification_and_cleanup(
         &workspace,
         &fixture,
-        &base_dependency_before,
-        &base_binaries_before,
-        &dependency_paths,
-        &binaries_paths,
+        [
+            BaseVolumeCheck {
+                layer_index: DEPENDENCIES_LAYER_INDEX,
+                before: &base_volumes.dependency,
+                paths: &dependency_paths,
+                context: "the end-to-end check must preserve the dependency base volume",
+            },
+            BaseVolumeCheck {
+                layer_index: BINARIES_LAYER_INDEX,
+                before: &base_volumes.binaries,
+                paths: &binaries_paths,
+                context: "the end-to-end check must preserve the binaries base volume",
+            },
+        ],
     );
     let verifications_run = verification_container_runs() - verifications_before;
     assert!(
@@ -73,16 +83,23 @@ pub(crate) fn run() {
     );
 }
 
+struct BaseVolumeCheck<'a> {
+    layer_index: usize,
+    before: &'a VolumeBaseline,
+    paths: &'a [&'a str],
+    context: &'a str,
+}
+
 fn run_final_verification_and_cleanup(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
-    base_dependency_before: &VolumeBaseline,
-    base_binaries_before: &VolumeBaseline,
-    dependency_paths: &[&str],
-    binaries_paths: &[&str],
+    checks: [BaseVolumeCheck<'_>; 2],
 ) {
     let _phase = Phase::new("final_verification_and_cleanup");
-    let image_use = ImageUseTracker::new(2);
+    let image_use = ImageUseTracker::new();
+    let [dependency_check, binaries_check] = checks;
+    let dependency_guard = image_use.guard();
+    let binaries_guard = image_use.guard();
     thread::scope(|scope| {
         let cleanup_handle = scope.spawn(|| {
             let _cleanup_phase = Phase::new("cleanup");
@@ -94,56 +111,48 @@ fn run_final_verification_and_cleanup(
             }
             workspace.cleanup_tracked_images();
         });
-        let dependency_handle = scope.spawn(|| {
+        let dependency_handle = scope.spawn(move || {
             verify_base_volume_fresh_and_unmutated(
                 workspace,
                 fixture,
-                DEPENDENCIES_LAYER_INDEX,
-                base_dependency_before,
-                dependency_paths,
-                &image_use,
-                "the end-to-end check must preserve the dependency base volume",
+                &dependency_check,
+                dependency_guard,
             );
         });
-        let binaries_handle = scope.spawn(|| {
+        let binaries_handle = scope.spawn(move || {
             verify_base_volume_fresh_and_unmutated(
                 workspace,
                 fixture,
-                BINARIES_LAYER_INDEX,
-                base_binaries_before,
-                binaries_paths,
-                &image_use,
-                "the end-to-end check must preserve the binaries base volume",
+                &binaries_check,
+                binaries_guard,
             );
         });
-        let results = [
-            dependency_handle.join(),
-            binaries_handle.join(),
-            cleanup_handle.join(),
-        ];
-        for result in results {
-            if let Err(payload) = result {
-                std::panic::resume_unwind(payload);
-            }
-        }
+        join_scoped(dependency_handle);
+        join_scoped(binaries_handle);
+        join_scoped(cleanup_handle);
     });
 }
 
 fn verify_base_volume_fresh_and_unmutated(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
-    layer_index: usize,
-    before: &VolumeBaseline,
-    paths: &[&str],
-    image_use: &Arc<ImageUseTracker>,
-    context: &str,
+    check: &BaseVolumeCheck<'_>,
+    image_use_guard: ImageUseGuard,
 ) {
-    let image_use_guard = image_use.guard();
-    let volume_name = LAYERS[layer_index].volume;
-    let _phase = Phase::new(format!("final_fresh_verify/{}", LAYERS[layer_index].name));
-    let after = assert_volume_store_contents_fresh(workspace, fixture, volume_name, paths, context);
+    let volume_name = LAYERS[check.layer_index].volume;
+    let _phase = Phase::new(format!(
+        "final_fresh_verify/{}",
+        LAYERS[check.layer_index].name
+    ));
+    let after = assert_volume_store_contents_fresh(
+        workspace,
+        fixture,
+        volume_name,
+        check.paths,
+        check.context,
+    );
     drop(image_use_guard);
-    assert_base_volume_unmutated(layer_index, before, &after, context);
+    assert_base_volume_unmutated(check.layer_index, check.before, &after, check.context);
 }
 
 struct ImageUseTracker {
@@ -152,24 +161,22 @@ struct ImageUseTracker {
 }
 
 impl ImageUseTracker {
-    fn new(users: usize) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
-            remaining: Mutex::new(users),
+            remaining: Mutex::new(0),
             released: Condvar::new(),
         })
     }
 
     fn guard(self: &Arc<Self>) -> ImageUseGuard {
+        *lock_ignoring_poison(&self.remaining) += 1;
         ImageUseGuard {
             tracker: Arc::clone(self),
         }
     }
 
     fn wait_until_released(&self) {
-        let mut remaining = self
-            .remaining
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut remaining = lock_ignoring_poison(&self.remaining);
         while *remaining > 0 {
             remaining = self
                 .released
@@ -185,11 +192,7 @@ struct ImageUseGuard {
 
 impl Drop for ImageUseGuard {
     fn drop(&mut self) {
-        let mut remaining = self
-            .tracker
-            .remaining
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut remaining = lock_ignoring_poison(&self.tracker.remaining);
         *remaining -= 1;
         if *remaining == 0 {
             self.tracker.released.notify_all();
@@ -326,15 +329,24 @@ fn materialize_overlay_fixture(workspace: &TestWorkspace) -> (String, EvaluatedF
 
 fn prepare_fixture_and_pinned_image(workspace: &TestWorkspace) -> (EvaluatedFixture, String) {
     let _phase = Phase::new("prepare_fixture_and_pinned_image");
+    let image_ref_context = Phase::context();
     let fixture_context = Phase::context();
     thread::scope(|scope| {
-        let fixture_handle = scope
-            .spawn(move || fixture_context.run(|| EvaluatedFixture::evaluate(&workspace.project)));
+        let image_ref_handle =
+            scope.spawn(move || image_ref_context.run(|| evaluate_image_ref(&workspace.project)));
         let _image_phase = Phase::new("ensure_pinned_image");
-        let image_path = build_pinned_image_package(workspace);
+        let image_path = build_package_image(&workspace.project, IMAGE_PACKAGE_ATTR);
+        let image_ref = join_scoped(image_ref_handle);
+        let fixture_project = &workspace.project;
+        let fixture_image_ref = image_ref.clone();
+        let fixture_handle = scope.spawn(move || {
+            fixture_context.run(|| {
+                EvaluatedFixture::evaluate_with_image_ref(fixture_project, &fixture_image_ref)
+            })
+        });
+        let loaded_image_ref = load_image_package(workspace, &image_ref, &image_path);
         let fixture = join_scoped(fixture_handle);
-        let image_ref = ensure_pinned_image_from_package(workspace, &fixture, &image_path);
-        (fixture, image_ref)
+        (fixture, loaded_image_ref)
     })
 }
 
@@ -356,7 +368,7 @@ fn prepare_overlay_prerequisite_and_base_volumes(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     image_ref: &str,
-) -> (VolumeBaseline, VolumeBaseline) {
+) -> BaseVolumeBaselines {
     let _phase = Phase::new("overlay_prerequisite_and_base_volumes");
     let verifications_before = verification_container_runs();
     let overlay_context = Phase::context();
@@ -399,7 +411,7 @@ fn join_scoped<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
 fn bootstrap_and_baseline_base_volumes(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
-) -> (VolumeBaseline, VolumeBaseline) {
+) -> BaseVolumeBaselines {
     let _ = bootstrap_layers_with_validation(
         workspace,
         fixture,
@@ -415,7 +427,10 @@ fn bootstrap_and_baseline_base_volumes(
         BINARIES_LAYER_INDEX,
         "binaries base volume should exist after bootstrap",
     );
-    (dependency, binaries)
+    BaseVolumeBaselines {
+        dependency,
+        binaries,
+    }
 }
 
 fn base_volume_baseline(

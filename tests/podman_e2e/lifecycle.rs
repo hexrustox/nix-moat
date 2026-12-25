@@ -87,15 +87,19 @@ pub(crate) fn assert_lifecycle_work(
     );
 }
 
-pub(crate) fn run_host_entry(
+fn run_host_devshell_script(
     workspace: &TestWorkspace,
     shell: &str,
     marker: &str,
+    script_tail: &str,
     context: &str,
 ) -> Output {
-    let _phase = Phase::new(format!("host_entry/{shell}/{marker}"));
     workspace.reset_tool_logs();
-    let script = format!("printf '{marker}\\n'");
+    let script = if script_tail.is_empty() {
+        format!("printf '{marker}\\n'")
+    } else {
+        format!("printf '{marker}\\n'\n{script_tail}")
+    };
     let mut command = nix_develop(workspace, &workspace.project, shell, &["sh", "-c", &script]);
     let output = run_ok(&mut command, context);
     assert_has_line(
@@ -109,6 +113,16 @@ pub(crate) fn run_host_entry(
     output
 }
 
+pub(crate) fn run_host_entry(
+    workspace: &TestWorkspace,
+    shell: &str,
+    marker: &str,
+    context: &str,
+) -> Output {
+    let _phase = Phase::new(format!("host_entry/{shell}/{marker}"));
+    run_host_devshell_script(workspace, shell, marker, "", context)
+}
+
 pub(crate) fn run_host_entry_with_moat_command(
     workspace: &TestWorkspace,
     shell: &str,
@@ -118,20 +132,9 @@ pub(crate) fn run_host_entry_with_moat_command(
     context: &str,
 ) -> MoatInvocation {
     let _phase = Phase::new(format!("host_entry_with_moat/{shell}/{marker}"));
-    workspace.reset_tool_logs();
     let capture = prepare_moat_capture(workspace, capture_name);
     let moat_script = moat_capture_script(moat_args, &capture);
-    let script = format!("printf '{marker}\\n'\n{moat_script}");
-    let mut command = nix_develop(workspace, &workspace.project, shell, &["sh", "-c", &script]);
-    let output = run_ok(&mut command, context);
-    assert_has_line(
-        &output_text(&output.stdout),
-        marker,
-        &format!(
-            "{context}; fixture host devshell command should run; expected line: {marker:?}; actual stdout: {:?}",
-            output_text(&output.stdout)
-        ),
-    );
+    run_host_devshell_script(workspace, shell, marker, &moat_script, context);
     read_moat_capture(&capture)
 }
 
@@ -468,6 +471,22 @@ fn assert_container_running(
     );
 }
 
+fn assert_container_reused_while_running(
+    workspace: &TestWorkspace,
+    container: &str,
+    container_id: &str,
+    context: &str,
+) {
+    assert_lifecycle_work(workspace, context, LifecycleWork::NONE);
+    assert_container_id(workspace, container, container_id, context);
+    assert_container_running(
+        workspace,
+        container,
+        context,
+        &format!("moat container '{container}' must remain running"),
+    );
+}
+
 pub(crate) fn verify_running_container_reuse(
     workspace: &TestWorkspace,
     container: &str,
@@ -484,14 +503,7 @@ pub(crate) fn verify_running_container_reuse(
         &[FIXTURE_MOAT_TOOL],
         &format!("{context}; host devshell entry should succeed"),
     );
-    assert_lifecycle_work(workspace, context, LifecycleWork::NONE);
-    assert_container_id(workspace, container, container_id, context);
-    assert_container_running(
-        workspace,
-        container,
-        context,
-        &format!("moat container '{container}' must remain running"),
-    );
+    assert_container_reused_while_running(workspace, container, container_id, context);
     invocation
 }
 
@@ -510,14 +522,7 @@ pub(crate) fn verify_running_container_reuse_in_shell(
         marker,
         &format!("{context}; host devshell entry should succeed"),
     );
-    assert_lifecycle_work(workspace, context, LifecycleWork::NONE);
-    assert_container_id(workspace, container, container_id, context);
-    assert_container_running(
-        workspace,
-        container,
-        context,
-        &format!("moat container '{container}' must remain running"),
-    );
+    assert_container_reused_while_running(workspace, container, container_id, context);
 }
 
 fn stop_container_for_restart(workspace: &TestWorkspace, container: &str) {
@@ -530,6 +535,22 @@ fn stop_container_for_restart(workspace: &TestWorkspace, container: &str) {
     assert_eq!(
         stopped_running, "false",
         "moat container '{container}' should be stopped before testing restart; expected running: false; actual running: {stopped_running}"
+    );
+}
+
+fn assert_container_restarted_after_stop(
+    workspace: &TestWorkspace,
+    container: &str,
+    container_id: &str,
+    context: &str,
+) {
+    assert_lifecycle_work(workspace, context, LifecycleWork::START_EXISTING);
+    assert_container_id(workspace, container, container_id, context);
+    assert_container_running(
+        workspace,
+        container,
+        context,
+        &format!("restarted moat container '{container}' must be running"),
     );
 }
 
@@ -550,14 +571,7 @@ pub(crate) fn verify_stopped_container_restart(
         &[FIXTURE_MOAT_TOOL],
         &format!("{context}; host devshell entry should succeed"),
     );
-    assert_lifecycle_work(workspace, context, LifecycleWork::START_EXISTING);
-    assert_container_id(workspace, container, container_id, context);
-    assert_container_running(
-        workspace,
-        container,
-        context,
-        &format!("restarted moat container '{container}' must be running"),
-    );
+    assert_container_restarted_after_stop(workspace, container, container_id, context);
     invocation
 }
 
@@ -577,14 +591,7 @@ pub(crate) fn verify_stopped_container_restart_in_shell(
         marker,
         &format!("{context}; host devshell entry should succeed"),
     );
-    assert_lifecycle_work(workspace, context, LifecycleWork::START_EXISTING);
-    assert_container_id(workspace, container, container_id, context);
-    assert_container_running(
-        workspace,
-        container,
-        context,
-        &format!("restarted moat container '{container}' must be running"),
-    );
+    assert_container_restarted_after_stop(workspace, container, container_id, context);
 }
 
 fn teardown_container_preserving_cache(
@@ -639,6 +646,19 @@ fn assert_recreated_container(
     );
 }
 
+fn reenter_after_manual_teardown<T>(
+    workspace: &TestWorkspace,
+    container: &str,
+    old_container_id: &str,
+    context: &str,
+    run_entry: impl FnOnce() -> T,
+) -> (MoatDevshellCacheSnapshot, T) {
+    let preserved_cache = teardown_container_preserving_cache(workspace, container);
+    let entry_output = run_entry();
+    assert_recreated_container(workspace, container, old_container_id, context);
+    (preserved_cache, entry_output)
+}
+
 pub(crate) fn verify_manual_teardown_recreates_container(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
@@ -651,16 +671,17 @@ pub(crate) fn verify_manual_teardown_recreates_container(
         "verify_manual_teardown_recreates_container/{HOST_SHELL}"
     ));
     let context = "re-entering host devshell after manual teardown";
-    let preserved_cache = teardown_container_preserving_cache(workspace, container);
-    let invocation = run_host_entry_with_moat_command(
-        workspace,
-        HOST_SHELL,
-        "reentered-teardown",
-        capture_name,
-        &[FIXTURE_MOAT_TOOL],
-        &format!("{context}; host devshell entry should succeed"),
-    );
-    assert_recreated_container(workspace, container, old_container_id, context);
+    let (preserved_cache, invocation) =
+        reenter_after_manual_teardown(workspace, container, old_container_id, context, || {
+            run_host_entry_with_moat_command(
+                workspace,
+                HOST_SHELL,
+                "reentered-teardown",
+                capture_name,
+                &[FIXTURE_MOAT_TOOL],
+                &format!("{context}; host devshell entry should succeed"),
+            )
+        });
     assert_container_spec(workspace, fixture, container, run_volume);
     (preserved_cache, invocation)
 }
@@ -676,26 +697,27 @@ pub(crate) fn verify_manual_teardown_recreates_container_in_shell(
     let _phase = Phase::new(format!(
         "verify_manual_teardown_recreates_container/{shell}"
     ));
-    let preserved_cache = teardown_container_preserving_cache(workspace, container);
-    let _ = run_host_entry(
-        workspace,
-        shell,
-        marker,
-        &format!("{context}; host devshell entry should succeed"),
-    );
-    assert_recreated_container(workspace, container, old_container_id, context);
+    let (preserved_cache, _) =
+        reenter_after_manual_teardown(workspace, container, old_container_id, context, || {
+            run_host_entry(
+                workspace,
+                shell,
+                marker,
+                &format!("{context}; host devshell entry should succeed"),
+            )
+        });
     preserved_cache
 }
 
 pub(crate) fn verify_fixture_moat_package_and_server(
     workspace: &TestWorkspace,
     container: &str,
-    capture_name: &str,
+    scenario_name: &str,
     expected_invocations: usize,
     preserved_cache: Option<&MoatDevshellCacheSnapshot>,
     invocation: &MoatInvocation,
 ) {
-    let _phase = Phase::new(format!("verify_fixture_moat_package/{capture_name}"));
+    let _phase = Phase::new(format!("verify_fixture_moat_package/{scenario_name}"));
     let moat_dir = workspace.project.join(".nix-moat");
     let socket = moat_dir.join("server.sock");
     wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
