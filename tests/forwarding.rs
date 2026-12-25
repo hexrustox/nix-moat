@@ -414,6 +414,36 @@ fn server_creates_private_moat_directory_gitignore_and_socket() {
 }
 
 #[test]
+fn server_notifies_listening_startup_handshake_socket_after_ready() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let moat_dir = root.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect("test should create .nix-moat");
+    let startup_socket = moat_dir.join("startup.sock");
+    let listener =
+        UnixListener::bind(&startup_socket).expect("test should bind startup handshake socket");
+
+    let server = Server::start(&root);
+    let mut stream =
+        accept_with_deadline(&listener, "server should notify startup handshake socket");
+    let mut token = Vec::new();
+    stream
+        .read_to_end(&mut token)
+        .expect("test should read server-start token");
+
+    assert_eq!(
+        token,
+        b"nix-moat:server-ready:v1\n",
+        "server must send the versioned readiness token after binding its socket; actual: {:?}",
+        String::from_utf8_lossy(&token)
+    );
+    assert!(
+        server.socket.exists(),
+        "server socket must exist before the startup handshake is sent"
+    );
+}
+
+#[test]
 fn client_without_command_reports_invalid_invocation_and_exits_two() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();

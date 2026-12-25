@@ -10,7 +10,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use nix_moat::{MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir, protocol};
+use nix_moat::{
+    MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir, protocol,
+    startup_handshake::notify_server_ready,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -36,6 +39,7 @@ fn run() -> io::Result<()> {
 
     let listener = UnixListener::bind(socket_path)?;
     fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
+    notify_server_ready();
 
     loop {
         match listener.accept() {

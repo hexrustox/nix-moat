@@ -99,6 +99,7 @@ pub mod fingerprint;
 pub mod launcher_config;
 pub mod moat_dev_shell_fingerprint;
 pub mod protocol;
+pub mod startup_handshake;
 pub mod watch_files;
 
 #[cfg(test)]

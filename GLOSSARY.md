@@ -21,7 +21,7 @@ _Avoid_: Pod, VM, sandbox
 ### Devshells and processes
 
 **Host devshell**:
-The devshell entered on the **host** for a project. Its managed lifecycle ensures the **moat container** is current and running, exports the **project root** and **moat container** name, and provides the **moat client** and `moat-ctl`.
+The devshell entered on the **host** for a project. Its managed lifecycle ensures the **moat container** is current and running, waits for the **server-start handshake** when it starts a container, exports the **project root** and **moat container** name, and provides the **moat client** and `moat-ctl`.
 _Avoid_: Outer shell, wrapper shell
 
 **Moat devshell**:
@@ -45,8 +45,16 @@ The `moat` executable in the **host devshell**. It is a pure forwarder of comman
 _Avoid_: CLI, wrapper, proxy
 
 **Moat server**:
-The foreground process running inside the **moat container** from the **moat image**. It receives commands from the **moat client** and executes them sequentially in the **project root** with the **moat devshell**'s environment.
+The foreground process running inside the **moat container** from the **moat image**. It binds its command socket, sends the **server-start handshake**, and receives commands from the **moat client** to execute them sequentially in the **project root** with the **moat devshell**'s environment.
 _Avoid_: Daemon, agent, runner
+
+**Server-start handshake**:
+The one-way readiness notification from a **moat server** to the waiting `moat-ctl` after the server binds its command socket. `moat-ctl` waits only for **moat containers** that advertise a supported handshake version, and manual container starts continue when no `moat-ctl` is listening.
+_Avoid_: Health check, readiness probe
+
+**Startup handshake socket**:
+The project-local Unix socket `.nix-moat/startup.sock` owned by `moat-ctl` while waiting for a **server-start handshake**. It is independent of the **moat devshell cache** and the **moat server**'s command socket.
+_Avoid_: Ready socket, lock socket
 
 **Forwarded command**:
 A command sent by the **moat client** to the **moat server**, which executes it directly without a shell in the **moat container**. Its input is closed, and its output and exit status remain in the container rather than returning to the **host**.
