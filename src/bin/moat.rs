@@ -7,10 +7,29 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::Parser;
 use nix_moat::{Detail, Failure, SOCKET_PATH, protocol, quote};
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "moat",
+    version,
+    about = "Forward commands to the project's moat server"
+)]
+struct Cli {
+    /// Command and arguments to forward verbatim
+    #[arg(
+        value_name = "COMMAND",
+        required = true,
+        num_args = 1..,
+        trailing_var_arg = true
+    )]
+    command: Vec<OsString>,
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let cli = Cli::parse();
+    match forward(&cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let _ = writeln!(
@@ -21,17 +40,6 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
-}
-
-fn run() -> Result<(), Failure> {
-    let command: Vec<OsString> = env::args_os().skip(1).collect();
-    if command.is_empty() {
-        return Err(Failure::invalid("invocation")
-            .hint("usage: moat COMMAND [ARGS...]")
-            .usage());
-    }
-
-    forward(&command)
 }
 
 fn forward(command: &[OsString]) -> Result<(), Failure> {
