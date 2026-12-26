@@ -48,55 +48,50 @@ enum LoadedImage {
     Alternate,
 }
 
-#[derive(Default)]
-struct LoadedImages {
-    base: bool,
-    alternate: bool,
+impl LoadedImage {
+    fn index(self) -> usize {
+        match self {
+            Self::Base => 0,
+            Self::Alternate => 1,
+        }
+    }
 }
 
 struct LoadGate {
-    state: Mutex<LoadedImages>,
+    loaded: Mutex<[bool; 2]>,
     ready: Condvar,
 }
 
 impl LoadGate {
     fn new() -> Self {
         Self {
-            state: Mutex::new(LoadedImages::default()),
+            loaded: Mutex::new([false; 2]),
             ready: Condvar::new(),
         }
     }
 
     fn mark_loaded(&self, image: LoadedImage) {
-        let mut state = lock_ignoring_poison(&self.state);
-        match image {
-            LoadedImage::Base => state.base = true,
-            LoadedImage::Alternate => state.alternate = true,
-        }
+        let mut loaded = lock_ignoring_poison(&self.loaded);
+        loaded[image.index()] = true;
         self.ready.notify_all();
     }
 
-    fn wait_for(&self, image: LoadedImage) {
-        let mut state = lock_ignoring_poison(&self.state);
-        while !match image {
-            LoadedImage::Base => state.base,
-            LoadedImage::Alternate => state.alternate,
-        } {
-            state = self
+    fn wait_until(&self, is_ready: impl Fn(&[bool; 2]) -> bool) {
+        let mut loaded = lock_ignoring_poison(&self.loaded);
+        while !is_ready(&loaded) {
+            loaded = self
                 .ready
-                .wait(state)
+                .wait(loaded)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
+    fn wait_for(&self, image: LoadedImage) {
+        self.wait_until(|loaded| loaded[image.index()]);
+    }
+
     fn wait_for_base_and_alternate(&self) {
-        let mut state = lock_ignoring_poison(&self.state);
-        while !(state.base && state.alternate) {
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+        self.wait_until(|loaded| loaded.iter().all(|&loaded| loaded));
     }
 }
 
@@ -156,101 +151,69 @@ pub(crate) fn run() {
     let base_image_path = packages.image_with_base.as_str();
     let alternate_image_path = packages.image_with_alternate_base.as_str();
     let path_base_image_path = packages.base_image.as_str();
-    let variant_scenarios = variant_scenarios(&evaluation.base_image_tags, &packages);
 
-    let workspace_ref = &workspace;
-    let nix_volume_ref = nix_volume.as_str();
-    let base_image_ref_ref = base_image_ref.as_str();
-    let alternate_image_ref_ref = alternate_image_ref.as_str();
+    let workspace = &workspace;
+    let nix_volume = nix_volume.as_str();
+    let base_image_ref = base_image_ref.as_str();
+    let alternate_image_ref = alternate_image_ref.as_str();
     let load_gate = LoadGate::new();
-    let load_gate_ref = &load_gate;
+    let load_gate = &load_gate;
     let mut tasks = BoundedTasks::<()>::new();
 
-    // Submit main, alternate, lifecycle, and rebuild before the remaining
-    // independent scenarios. The lifecycle and rebuild tasks wait for the
-    // load gates; because the worker queue is FIFO, the load tasks they
-    // depend on are already popped on every CPU count, so waiting cannot
-    // starve them or deadlock.
+    // Submit main, alternate, lifecycle, and deterministic build before the
+    // remaining independent scenarios. The lifecycle and deterministic build
+    // tasks wait for the load gates; because the worker queue is FIFO, the
+    // load tasks they depend on are already popped on every CPU count, so
+    // waiting cannot starve them or deadlock.
     tasks.push(move || {
         verify_main_base_image_scenario(
-            workspace_ref,
-            base_image_ref_ref,
+            workspace,
+            base_image_ref,
             base_tag,
             base_image_path,
             managed_store_collision,
-            load_gate_ref,
+            load_gate,
         );
     });
     tasks.push(move || {
         verify_alternate_image_scenario(
-            workspace_ref,
-            alternate_image_ref_ref,
+            workspace,
+            alternate_image_ref,
             alternate_image_path,
-            load_gate_ref,
+            load_gate,
         );
     });
     tasks.push(move || {
         verify_lifecycle_scenario(
-            workspace_ref,
-            base_image_ref_ref,
+            workspace,
+            base_image_ref,
             base_tag,
-            alternate_image_ref_ref,
-            nix_volume_ref,
-            load_gate_ref,
+            alternate_image_ref,
+            nix_volume,
+            load_gate,
         );
     });
     tasks.push(move || {
-        verify_rebuild_scenario(workspace_ref, base_image_path, load_gate_ref);
+        verify_deterministic_moat_image_build_scenario(workspace, base_image_path, load_gate);
     });
     tasks.push(move || {
         environment::verify_default_image_environment(
-            workspace_ref,
+            workspace,
             default_image_ref,
             default_image_path,
         );
     });
 
-    for (label, tag, image_path) in variant_scenarios {
+    for variant in environment::BASE_IMAGE_ENV_VARIANTS {
+        let tag = variant.tag(&evaluation.base_image_tags);
+        let image_path = variant.package(&packages);
         tasks.push(move || {
-            environment::verify_base_image_env_variant(workspace_ref, label, tag, image_path);
+            environment::verify_base_image_env_variant(workspace, variant, tag, image_path);
         });
     }
 
     tasks.run();
     verify_path_base_image(&workspace.project, path_base_image_path);
-}
-
-fn variant_scenarios<'a>(
-    tags: &'a evaluation::BaseImageTags,
-    packages: &'a evaluation::BaseImagePackages,
-) -> [(&'static str, &'a str, &'a str); 5] {
-    [
-        (
-            "missing-env-key",
-            tags.missing_env_key.as_str(),
-            packages.image_with_base_missing_env_key.as_str(),
-        ),
-        (
-            "missing-env-keys",
-            tags.missing_env_keys.as_str(),
-            packages.image_with_base_missing_env_keys.as_str(),
-        ),
-        (
-            "empty-env",
-            tags.empty_env.as_str(),
-            packages.image_with_base_empty_env.as_str(),
-        ),
-        (
-            "empty-env-values",
-            tags.empty_env_values.as_str(),
-            packages.image_with_base_empty_env_values.as_str(),
-        ),
-        (
-            "literal-path",
-            tags.literal_path.as_str(),
-            packages.image_with_base_literal_path.as_str(),
-        ),
-    ]
 }
 
 fn verify_main_base_image_scenario(
@@ -320,7 +283,11 @@ fn verify_lifecycle_scenario(
     );
 }
 
-fn verify_rebuild_scenario(workspace: &TestWorkspace, image_path: &str, load_gate: &LoadGate) {
+fn verify_deterministic_moat_image_build_scenario(
+    workspace: &TestWorkspace,
+    image_path: &str,
+    load_gate: &LoadGate,
+) {
     load_gate.wait_for(LoadedImage::Base);
     evaluation::verify_moat_image_build_is_deterministic(
         workspace,

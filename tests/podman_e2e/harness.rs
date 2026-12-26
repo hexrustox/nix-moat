@@ -585,9 +585,13 @@ impl TestWorkspace {
         Self::execute_podman_command(&mut command, args)
     }
 
+    fn assert_podman_success(output: &Output, args: &[&str], context: &str) {
+        assert_success(output, &format!("{context}; `podman {}`", args.join(" ")));
+    }
+
     pub(crate) fn podman_ok(&self, args: &[&str], context: &str) -> Output {
         let output = self.podman(args);
-        assert_success(&output, &format!("{context}; `podman {}`", args.join(" ")));
+        Self::assert_podman_success(&output, args, context);
         output
     }
 
@@ -595,7 +599,7 @@ impl TestWorkspace {
         // Bypass the workspace logging wrapper for concurrent checks so they
         // do not perturb lifecycle invocation-count assertions.
         let output = self.raw_podman(args);
-        assert_success(&output, &format!("{context}; `podman {}`", args.join(" ")));
+        Self::assert_podman_success(&output, args, context);
         output
     }
 
