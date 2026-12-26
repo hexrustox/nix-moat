@@ -13,7 +13,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -318,6 +318,7 @@ fn execute_forwarded_command(
     let child_pid = child.id();
 
     let stop = Arc::new(AtomicBool::new(false));
+    let disconnected = Arc::new(AtomicBool::new(false));
     let output_credits = Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES));
     let input_allowance = Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES));
     let stdout_thread = child.stdout.take().and_then(|stdout| {
@@ -345,12 +346,16 @@ fn execute_forwarded_command(
         Arc::clone(&stop),
         input_allowance,
         Arc::clone(&output_credits),
+        &disconnected,
     );
     drop(child);
 
-    let status = status_receiver.recv();
+    let outcome = wait_for_command_outcome(&status_receiver, &disconnected);
     terminate_process_group(child_pid);
     stop.store(true, Ordering::Release);
+    if !matches!(&outcome, CommandOutcome::Exited(_)) {
+        output_credits.close();
+    }
     if let Some(handle) = stdout_thread {
         let _ = handle.join();
     }
@@ -360,17 +365,58 @@ fn execute_forwarded_command(
     output_credits.close();
     input.close();
 
-    match status {
-        Ok(status) => {
+    report_command_outcome(writer, child_pid, &outcome);
+}
+
+enum CommandOutcome {
+    Exited(ExitStatus),
+    Disconnected,
+    ReaperStopped,
+}
+
+fn report_command_outcome(
+    writer: &FrameWriter<UnixStream>,
+    child_pid: u32,
+    outcome: &CommandOutcome,
+) {
+    match outcome {
+        CommandOutcome::Exited(status) => {
             log(format_args!("child exited: {status}"));
-            let exit_frame = exit_status_frame(status);
+            let exit_frame = exit_status_frame(*status);
             if let Err(error) = writer.send(protocol::KIND_EXIT_STATUS, &exit_frame.encode()) {
                 log(format_args!("failed to send exit status: {error}"));
             }
         }
-        Err(error) => {
-            log(format_args!("failed to wait for child: {error}"));
-            send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
+        CommandOutcome::Disconnected => {
+            log(format_args!(
+                "client disconnected; terminated process group {child_pid}"
+            ));
+        }
+        CommandOutcome::ReaperStopped => {
+            log(format_args!(
+                "failed to wait for child: process reaper stopped"
+            ));
+            send_forward_error(
+                writer,
+                ForwardErrorKind::Runtime,
+                "process reaper stopped".to_owned(),
+            );
+        }
+    }
+}
+
+fn wait_for_command_outcome(
+    status_receiver: &Receiver<ExitStatus>,
+    disconnected: &AtomicBool,
+) -> CommandOutcome {
+    loop {
+        if disconnected.load(Ordering::Acquire) {
+            return CommandOutcome::Disconnected;
+        }
+        match status_receiver.recv_timeout(GROUP_POLL_INTERVAL) {
+            Ok(status) => return CommandOutcome::Exited(status),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return CommandOutcome::ReaperStopped,
         }
     }
 }
@@ -651,6 +697,7 @@ fn spawn_input_forwarding(
     stop: Arc<AtomicBool>,
     input_allowance: Arc<CreditAllowance>,
     output_credits: Arc<CreditWindow>,
+    disconnected: &Arc<AtomicBool>,
 ) -> InputForwarding {
     let queue = Arc::new(StdinQueue::new());
 
@@ -668,6 +715,7 @@ fn spawn_input_forwarding(
             .ok()
     };
 
+    let reader_disconnected = Arc::clone(disconnected);
     let reader_result = {
         let queue = Arc::clone(&queue);
         thread::Builder::new()
@@ -680,11 +728,13 @@ fn spawn_input_forwarding(
                     &input_allowance,
                     &output_credits,
                     &stop,
+                    &reader_disconnected,
                 );
             })
     };
     if let Err(error) = reader_result {
         log(format_args!("failed to start stdin reader: {error}"));
+        disconnected.store(true, Ordering::Release);
     }
 
     InputForwarding {
@@ -754,21 +804,40 @@ fn run_input_reader(
     input_allowance: &CreditAllowance,
     output_credits: &CreditWindow,
     stop: &AtomicBool,
+    disconnected: &AtomicBool,
 ) {
     let mut stdin_eof = false;
     loop {
         let frame = match protocol::read_frame(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                if !stop.load(Ordering::Acquire) {
+                if peer_closed_socket(stream) {
+                    disconnected.store(true, Ordering::Release);
+                    output_credits.close();
+                } else if !stop.load(Ordering::Acquire) {
                     queue.finish();
                 }
+                return;
+            }
+            Err(protocol::ProtocolError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                disconnected.store(true, Ordering::Release);
+                output_credits.close();
                 return;
             }
             Err(error) => {
                 if !stop.load(Ordering::Acquire) {
                     log(format_args!("rejected frame during command: {error}"));
                 }
+                disconnected.store(true, Ordering::Release);
+                output_credits.close();
                 return;
             }
         };
@@ -787,6 +856,8 @@ fn run_input_reader(
                 }
                 if let Err(error) = input_allowance.receive(frame.payload.len()) {
                     log(format_args!("rejected frame during command: {error}"));
+                    disconnected.store(true, Ordering::Release);
+                    output_credits.close();
                     return;
                 }
                 queue.push(&frame.payload);
@@ -799,12 +870,16 @@ fn run_input_reader(
                     log(format_args!(
                         "rejected frame during command: malformed frame: stdin EOF payload is not empty"
                     ));
+                    disconnected.store(true, Ordering::Release);
+                    output_credits.close();
                     return;
                 }
             }
             protocol::KIND_SIGNAL => {
                 if let Err(error) = protocol::decode_signal(&frame.payload) {
                     log(format_args!("rejected frame during command: {error}"));
+                    disconnected.store(true, Ordering::Release);
+                    output_credits.close();
                     return;
                 }
             }
@@ -813,6 +888,8 @@ fn run_input_reader(
                 Ok(credit) => output_credits.grant(credit),
                 Err(error) => {
                     log(format_args!("rejected frame during command: {error}"));
+                    disconnected.store(true, Ordering::Release);
+                    output_credits.close();
                     return;
                 }
             },
@@ -820,8 +897,33 @@ fn run_input_reader(
                 log(format_args!(
                     "rejected frame during command: malformed frame: unexpected frame kind 0x{kind:02x}"
                 ));
+                disconnected.store(true, Ordering::Release);
+                output_credits.close();
                 return;
             }
+        }
+    }
+}
+
+fn peer_closed_socket(stream: &UnixStream) -> bool {
+    // EOF on a half-closed write side is a normal end of client frames while
+    // the client is still reading output. A full close sets POLLHUP, which
+    // means the connection has ended and its command must be cleaned up.
+    let mut poll_fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` reads and writes the single valid `pollfd` entry
+        // `poll_fd` for the duration of the call.
+        let result = unsafe { libc::poll(&raw mut poll_fd, 1, 0) };
+        if result >= 0 {
+            return poll_fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return true;
         }
     }
 }
