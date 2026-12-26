@@ -3,17 +3,19 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use clap::Parser;
 use nix_moat::protocol::{
-    self, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameWriter, ProtocolError,
+    self, CommandFrame, CreditAllowance, CreditWindow, ErrorFrame, ExitStatusFrame,
+    ForwardErrorKind, FrameWriter, ProtocolError,
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 
@@ -90,8 +92,177 @@ fn forward(command: &[OsString]) -> Result<ExitStatusFrame, Failure> {
         .map_err(|error| Failure::cannot("send", "command frame").cause(error))?;
 
     let stop = Arc::new(AtomicBool::new(false));
-    spawn_stdin_forwarder(Arc::clone(&writer), Arc::clone(&stop))?;
-    read_session(&stream, &writer, &stop, &command_frame.argv, &host_cwd)
+    let session = SessionState {
+        writer,
+        input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
+        output_allowance: Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES)),
+        stdout_queue: Arc::new(OutputQueue::new()),
+        stderr_queue: Arc::new(OutputQueue::new()),
+        stop,
+    };
+    let stdout_shutdown = stream
+        .try_clone()
+        .map_err(|error| Failure::cannot("prepare", "stdout forwarding").cause(error))?;
+    let stderr_shutdown = stream
+        .try_clone()
+        .map_err(|error| Failure::cannot("prepare", "stderr forwarding").cause(error))?;
+    let stdout_thread = spawn_output_writer(
+        "stdout",
+        io::stdout,
+        Arc::clone(&session.stdout_queue),
+        Arc::clone(&session.output_allowance),
+        Arc::clone(&session.writer),
+        Arc::clone(&session.stop),
+        stdout_shutdown,
+    )?;
+    let stderr_thread = spawn_output_writer(
+        "stderr",
+        io::stderr,
+        Arc::clone(&session.stderr_queue),
+        Arc::clone(&session.output_allowance),
+        Arc::clone(&session.writer),
+        Arc::clone(&session.stop),
+        stderr_shutdown,
+    )?;
+    spawn_stdin_forwarder(
+        Arc::clone(&session.writer),
+        Arc::clone(&session.input_credits),
+        Arc::clone(&session.stop),
+    )?;
+
+    let result = read_session(&mut stream, &session, &command_frame.argv, &host_cwd);
+    session.stop.store(true, Ordering::Release);
+    session.input_credits.close();
+    session.stdout_queue.close();
+    session.stderr_queue.close();
+
+    let stdout_result = join_output_writer(stdout_thread.join(), "stdout");
+    let stderr_result = join_output_writer(stderr_thread.join(), "stderr");
+    stdout_result?;
+    stderr_result?;
+    result
+}
+
+struct SessionState {
+    writer: Arc<FrameWriter<UnixStream>>,
+    input_credits: Arc<CreditWindow>,
+    output_allowance: Arc<CreditAllowance>,
+    stdout_queue: Arc<OutputQueue>,
+    stderr_queue: Arc<OutputQueue>,
+    stop: Arc<AtomicBool>,
+}
+
+struct OutputQueue {
+    state: Mutex<OutputQueueState>,
+    changed: Condvar,
+}
+
+struct OutputQueueState {
+    pending: Vec<u8>,
+    closed: bool,
+}
+
+impl OutputQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutputQueueState {
+                pending: Vec::new(),
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        state.pending.extend_from_slice(bytes);
+        self.changed.notify_one();
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.changed.notify_all();
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !state.pending.is_empty() {
+                return Some(std::mem::take(&mut state.pending));
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+fn spawn_output_writer<W, F>(
+    name: &'static str,
+    make_stream: F,
+    queue: Arc<OutputQueue>,
+    allowance: Arc<CreditAllowance>,
+    writer: Arc<FrameWriter<UnixStream>>,
+    stop: Arc<AtomicBool>,
+    shutdown: UnixStream,
+) -> Result<JoinHandle<io::Result<()>>, Failure>
+where
+    W: Write,
+    F: FnOnce() -> W + Send + 'static,
+{
+    thread::Builder::new()
+        .name(format!("moat-{name}"))
+        .spawn(move || {
+            let mut stream = make_stream();
+            let result = run_output_writer(&mut stream, &queue, &allowance, &writer, &stop);
+            if result.is_err() {
+                stop.store(true, Ordering::Release);
+                let _ = shutdown.shutdown(Shutdown::Both);
+            }
+            result
+        })
+        .map_err(|error| Failure::cannot("start", "output forwarding").cause(error))
+}
+
+fn run_output_writer<W: Write>(
+    stream: &mut W,
+    queue: &OutputQueue,
+    allowance: &CreditAllowance,
+    writer: &FrameWriter<UnixStream>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    loop {
+        let Some(chunk) = queue.take() else {
+            return Ok(());
+        };
+        stream.write_all(&chunk)?;
+        stream.flush()?;
+        if stop.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Some(grant) = allowance.consume(chunk.len()) {
+            let _ = writer.send(protocol::KIND_CREDIT, &protocol::encode_credit(grant));
+        }
+    }
+}
+
+fn join_output_writer(result: thread::Result<io::Result<()>>, name: &str) -> Result<(), Failure> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(Failure::cannot("write", name).cause(error)),
+        Err(_) => {
+            Err(Failure::cannot("write", name)
+                .cause(Detail::new("output writer stopped unexpectedly")))
+        }
+    }
 }
 
 fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(), Failure> {
@@ -150,12 +321,14 @@ fn incompatible_server(cause: String) -> Failure {
 
 fn spawn_stdin_forwarder(
     writer: Arc<FrameWriter<UnixStream>>,
+    credits: Arc<CreditWindow>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Failure> {
     thread::Builder::new()
         .name("moat-stdin".to_owned())
         .spawn(move || {
-            let mut stdin = io::stdin().lock();
+            let stdin = io::stdin();
+            let mut stdin = stdin.lock();
             let mut buffer = vec![0_u8; protocol::MAX_FRAME_PAYLOAD_BYTES];
             loop {
                 if stop.load(Ordering::Acquire) {
@@ -172,11 +345,19 @@ fn spawn_stdin_forwarder(
                         if stop.load(Ordering::Acquire) {
                             return;
                         }
-                        if writer
-                            .send(protocol::KIND_STDIN_DATA, &buffer[..bytes_read])
-                            .is_err()
-                        {
-                            return;
+                        let mut remaining = &buffer[..bytes_read];
+                        while !remaining.is_empty() {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let Some(credit) = credits.acquire(remaining.len()) else {
+                                return;
+                            };
+                            let (chunk, rest) = remaining.split_at(credit);
+                            if writer.send(protocol::KIND_STDIN_DATA, chunk).is_err() {
+                                return;
+                            }
+                            remaining = rest;
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -189,46 +370,59 @@ fn spawn_stdin_forwarder(
 }
 
 fn read_session(
-    stream: &UnixStream,
-    writer: &Arc<FrameWriter<UnixStream>>,
-    stop: &AtomicBool,
+    stream: &mut UnixStream,
+    session: &SessionState,
     argv: &[Vec<u8>],
     requested_cwd: &Path,
 ) -> Result<ExitStatusFrame, Failure> {
-    let mut reader = stream;
     loop {
-        let frame = match protocol::read_frame(&mut reader) {
+        let frame = match protocol::read_frame(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                stop.store(true, Ordering::Release);
+                session.stop.store(true, Ordering::Release);
                 return Err(Failure::cannot("receive", "exit status from server")
                     .cause(Detail::new("connection closed before exit status")));
             }
             Err(ProtocolError::Io(error)) => {
-                stop.store(true, Ordering::Release);
+                session.stop.store(true, Ordering::Release);
                 return Err(Failure::cannot("receive", "response from server").cause(error));
             }
             Err(error) => {
-                stop.store(true, Ordering::Release);
+                session.stop.store(true, Ordering::Release);
                 return Err(Failure::cannot("interpret", "server response").cause(error));
             }
         };
 
         match frame.kind {
             protocol::KIND_STDOUT_DATA => {
-                write_stream(&mut io::stdout().lock(), &frame.payload, "stdout")?;
+                receive_output(
+                    &frame.payload,
+                    &session.output_allowance,
+                    &session.stdout_queue,
+                )?;
             }
             protocol::KIND_STDERR_DATA => {
-                write_stream(&mut io::stderr().lock(), &frame.payload, "stderr")?;
+                receive_output(
+                    &frame.payload,
+                    &session.output_allowance,
+                    &session.stderr_queue,
+                )?;
+            }
+            protocol::KIND_CREDIT => {
+                let credit = protocol::decode_credit(&frame.payload).map_err(|error| {
+                    session.stop.store(true, Ordering::Release);
+                    Failure::cannot("interpret", "credit frame from server").cause(error)
+                })?;
+                session.input_credits.grant(credit);
             }
             protocol::KIND_EXIT_STATUS => {
-                stop.store(true, Ordering::Release);
+                session.stop.store(true, Ordering::Release);
                 return ExitStatusFrame::decode(&frame.payload).map_err(|error| {
                     Failure::cannot("interpret", "exit status from server").cause(error)
                 });
             }
             protocol::KIND_ERROR => {
-                stop.store(true, Ordering::Release);
+                session.stop.store(true, Ordering::Release);
                 let error = ErrorFrame::decode(&frame.payload).map_err(|error| {
                     Failure::cannot("interpret", "error response from server").cause(error)
                 })?;
@@ -236,14 +430,14 @@ fn read_session(
             }
             protocol::KIND_PROBE => {
                 if !frame.payload.is_empty() {
-                    stop.store(true, Ordering::Release);
+                    session.stop.store(true, Ordering::Release);
                     return Err(Failure::cannot("interpret", "probe from server")
                         .cause(Detail::new("probe frame payload is not empty")));
                 }
-                let _ = writer.send(protocol::KIND_PONG, &[]);
+                let _ = session.writer.send(protocol::KIND_PONG, &[]);
             }
             kind => {
-                stop.store(true, Ordering::Release);
+                session.stop.store(true, Ordering::Release);
                 return Err(Failure::cannot("interpret", "frame from server")
                     .cause(Detail::new(format!("unexpected frame kind 0x{kind:02x}"))));
             }
@@ -251,11 +445,19 @@ fn read_session(
     }
 }
 
-fn write_stream<W: Write>(stream: &mut W, payload: &[u8], name: &str) -> Result<(), Failure> {
-    stream
-        .write_all(payload)
-        .and_then(|()| stream.flush())
-        .map_err(|error| Failure::cannot("write", name).cause(error))
+fn receive_output(
+    payload: &[u8],
+    allowance: &CreditAllowance,
+    queue: &OutputQueue,
+) -> Result<(), Failure> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    allowance
+        .receive(payload.len())
+        .map_err(|error| Failure::cannot("interpret", "server response").cause(error))?;
+    queue.push(payload);
+    Ok(())
 }
 
 fn failure_from_server(error: ErrorFrame, argv: &[Vec<u8>], requested_cwd: &Path) -> Failure {
