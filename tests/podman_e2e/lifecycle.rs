@@ -690,23 +690,24 @@ pub(crate) fn verify_manual_teardown_recreates_container_in_shell(
     workspace: &TestWorkspace,
     shell: &str,
     marker: &str,
+    capture_name: &str,
     container: &str,
     old_container_id: &str,
     context: &str,
-) -> MoatDevshellCacheSnapshot {
+) -> (MoatDevshellCacheSnapshot, MoatInvocation) {
     let _phase = Phase::new(format!(
         "verify_manual_teardown_recreates_container/{shell}"
     ));
-    let (preserved_cache, _) =
-        reenter_after_manual_teardown(workspace, container, old_container_id, context, || {
-            run_host_entry(
-                workspace,
-                shell,
-                marker,
-                &format!("{context}; host devshell entry should succeed"),
-            )
-        });
-    preserved_cache
+    reenter_after_manual_teardown(workspace, container, old_container_id, context, || {
+        run_host_entry_with_moat_command(
+            workspace,
+            shell,
+            marker,
+            capture_name,
+            &[FIXTURE_MOAT_TOOL],
+            &format!("{context}; host devshell entry should succeed"),
+        )
+    })
 }
 
 pub(crate) fn verify_fixture_moat_package_and_server(
@@ -827,23 +828,6 @@ fn read_moat_capture(capture: &MoatCapture) -> MoatInvocation {
         stderr,
         status,
     }
-}
-
-pub(crate) fn run_moat_in_host_shell(
-    workspace: &TestWorkspace,
-    project: &Path,
-    shell: &str,
-    capture_name: &str,
-    moat_args: &[&str],
-) -> MoatInvocation {
-    let _phase = Phase::new(format!("moat_in_host_shell/{capture_name}"));
-    let capture = prepare_moat_capture(workspace, capture_name);
-    let script = moat_capture_script(moat_args, &capture);
-    let mut command = nix_develop(workspace, project, shell, &["sh", "-c", &script]);
-    let context =
-        format!("host devshell moat invocation '{capture_name}' in shell '{shell}' should succeed");
-    run_ok(&mut command, &context);
-    read_moat_capture(&capture)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
