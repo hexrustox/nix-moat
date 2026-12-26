@@ -6,6 +6,7 @@
 //! scripted responder in `ctl_support`.
 
 use std::fs::{self, Permissions};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -17,17 +18,20 @@ use std::time::{Duration, Instant};
 mod common;
 mod ctl_support;
 
-use common::{expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name};
+use common::{
+    LAUNCHER_STATE_KIND, MAX_HANDSHAKE_PAYLOAD, SERVER_READY_FRAME, SERVER_READY_KIND,
+    STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+    expected_moat_dev_shell_fingerprint, handshake_frame, launcher_config_json_with_devshell_name,
+    launcher_state_frame,
+};
 use ctl_support::{
     CommandOutputTimeout, EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT,
-    FAKE_PODMAN_SCRIPT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, LAUNCHER_STATE_KIND,
-    MAX_HANDSHAKE_PAYLOAD, MOAT_CTL_BIN, SERVER_READY_FRAME, SERVER_READY_KIND,
-    STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH, Workspace,
-    assert_failure, assert_startup_socket_removed, assert_success, assert_success_with_states,
-    ctl_config_json, expected_container_name, expected_create_call,
-    expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
-    expected_options_fingerprint, expected_stdout, handshake_frame, invalid_ctl_config_cases,
-    launcher_config_json, launcher_state_frame, project_id, seed_devshell_cache, shell_path,
+    FAKE_PODMAN_SCRIPT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN,
+    Workspace, assert_failure, assert_startup_socket_removed, assert_success,
+    assert_success_with_states, connect_startup_socket, ctl_config_json, expected_container_name,
+    expected_create_call, expected_create_call_with_name_and_watch_files,
+    expected_create_call_with_watch_files, expected_options_fingerprint, expected_stdout,
+    invalid_ctl_config_cases, launcher_config_json, project_id, seed_devshell_cache, shell_path,
     string_args, wait_for_child_output, wait_for_process_exit, wait_for_startup_socket,
     write_script,
 };
@@ -44,6 +48,107 @@ fn spawn_ctl_waiting_for_startup_socket(
         .unwrap_or_else(|error| panic!("{context}: moat-ctl should spawn: {error}"));
     wait_for_startup_socket(project, context);
     child
+}
+
+const STALE_SOCKET_HELPER_ENV: &str = "MOAT_CTL_STALE_SOCKET_HELPER_PATH";
+
+#[test]
+#[ignore = "helper process that leaves a stale startup socket inode"]
+fn stale_startup_socket_creator_helper() {
+    let path = std::env::var_os(STALE_SOCKET_HELPER_ENV).unwrap_or_else(|| {
+        panic!("input: {STALE_SOCKET_HELPER_ENV}; expected: socket path value; actual: unset")
+    });
+    let listener = UnixListener::bind(&path).unwrap_or_else(|error| {
+        panic!("input: socket path {path:?}; expected: stale listener bind success; actual error: {error}")
+    });
+    drop(listener);
+}
+
+fn create_stale_startup_socket(project: &Path, context: &str) {
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir(&moat_dir).unwrap_or_else(|error| {
+        panic!("{context}: input: project {project:?}; expected: .nix-moat creation success; actual error: {error}")
+    });
+    let socket_path = project.join(STARTUP_SOCKET_PATH);
+    let executable = std::env::current_exe().unwrap_or_else(|error| {
+        panic!("{context}: expected current test executable path; actual error: {error}")
+    });
+    let output = Command::new(&executable)
+        .args([
+            "--ignored",
+            "--exact",
+            "stale_startup_socket_creator_helper",
+            "--nocapture",
+        ])
+        .env(STALE_SOCKET_HELPER_ENV, &socket_path)
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("{context}: input: helper executable {executable:?}; expected: successful spawn; actual error: {error}")
+        });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{context}: input: helper executable {executable:?} for socket {socket_path:?}; expected: exit status 0; actual: status {:?}, stdout: {stdout:?}, stderr: {stderr:?}",
+        output.status
+    );
+    assert!(
+        fs::symlink_metadata(&socket_path).is_ok(),
+        "{context}: input: helper created stale socket; expected: {socket_path:?} to exist; actual: missing"
+    );
+}
+
+fn wait_for_file_ending_with(path: &Path, expected_suffix: &str, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let contents = fs::read_to_string(path).unwrap_or_else(|error| {
+            panic!("{context}: input: captured file {path:?}; expected: readable; actual error: {error}")
+        });
+        if contents.ends_with(expected_suffix) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: input: captured file {path:?}; expected: ends with {expected_suffix:?}; actual: {contents:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_no_podman_wait_call(workspace: &Workspace, context: &str) {
+    let calls = workspace.podman_calls();
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("wait")),
+        "{context}: expected no podman wait call; actual calls: {calls:?}"
+    );
+}
+
+fn wait_for_accepted_startup_connection(pid: u32, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut socket_fds = 0;
+        let entries = fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap_or_else(|error| panic!("{context}: failed to inspect fds for {pid}: {error}"));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|error| {
+                panic!("{context}: failed to read fd entry for {pid}: {error}")
+            });
+            let target = fs::read_link(entry.path()).unwrap_or_default();
+            if target.to_string_lossy().starts_with("socket:[") {
+                socket_fds += 1;
+            }
+        }
+        if socket_fds >= 2 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}: input: moat-ctl pid {pid} accepted startup connection; expected: at least 2 socket fds; actual: {socket_fds}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -1015,18 +1120,23 @@ fn container_exit_before_readiness_fails_with_container_status_and_log_hint() {
         .output_with_timeout()
         .expect("moat-ctl should run");
 
-    assert_failure(&output, "container exit before readiness must fail setup");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
-        ),
-        "container exit before readiness must report the container, status, and logs hint"
+    assert_failure(
+        &output,
+        "input: container exit status 17 before readiness; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
     );
     assert_eq!(
-        workspace.podman_calls().last().cloned(),
+        stderr, expected_stderr,
+        "input: container exit status 17 before readiness; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
+    );
+    let calls = workspace.podman_calls();
+    assert_eq!(
+        calls.last().cloned(),
         Some(string_args(&["wait", &container])),
-        "moat-ctl must monitor the container with podman wait"
+        "input: container exit status 17; expected last podman call: wait {container}; actual calls: {calls:?}"
     );
     assert_startup_socket_removed(&project, "early container exit cleanup");
 }
@@ -1044,18 +1154,23 @@ fn container_exit_during_recreation_fails_with_container_status_and_cleans_socke
         .output_with_timeout()
         .expect("moat-ctl should run");
 
-    assert_failure(&output, "container exit during recreate must fail setup");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 23 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
-        ),
-        "recreate early exit must report the container, status, and logs hint"
+    assert_failure(
+        &output,
+        "input: container exit status 23 during recreate; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: recreating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 23 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
     );
     assert_eq!(
-        workspace.podman_calls().last().cloned(),
+        stderr, expected_stderr,
+        "input: container exit status 23 during recreate; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
+    );
+    let calls = workspace.podman_calls();
+    assert_eq!(
+        calls.last().cloned(),
         Some(string_args(&["wait", &container])),
-        "recreate must monitor the container with podman wait"
+        "input: container exit status 23 during recreate; expected last podman call: wait {container}; actual calls: {calls:?}"
     );
     assert_startup_socket_removed(&project, "recreate early exit cleanup");
 }
@@ -1083,19 +1198,21 @@ fn container_exit_during_labeled_stopped_start_fails_with_container_status_and_c
 
     assert_failure(
         &output,
-        "container exit during labeled stopped start must fail setup",
+        "input: container exit status 42 during labeled stopped start; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: starting moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 42 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: starting moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 42 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
-        ),
-        "labeled stopped start early exit must report the container, status, and logs hint"
+        stderr, expected_stderr,
+        "input: container exit status 42 during labeled stopped start; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
+    let calls = workspace.podman_calls();
     assert_eq!(
-        workspace.podman_calls().last().cloned(),
+        calls.last().cloned(),
         Some(string_args(&["wait", &container])),
-        "labeled stopped start must monitor the container with podman wait"
+        "input: container exit status 42 during labeled stopped start; expected last podman call: wait {container}; actual calls: {calls:?}"
     );
     assert_startup_socket_removed(&project, "labeled stopped start early exit cleanup");
 }
@@ -1115,18 +1232,23 @@ fn podman_wait_command_failure_reports_command_diagnostic_without_container_stat
         .output_with_timeout()
         .expect("moat-ctl should run");
 
-    assert_failure(&output, "podman wait failure must fail setup");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: 'podman' exited with status 125\n{raw_stderr}"
-        ),
-        "podman wait command failure must report the command status and raw stderr without claiming a container exit status"
+    assert_failure(
+        &output,
+        "input: podman wait command failure status 125; expected: failure diagnostic",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: 'podman' exited with status 125\n{raw_stderr}"
     );
     assert_eq!(
-        workspace.podman_calls().last().cloned(),
+        stderr, expected_stderr,
+        "input: podman wait command failure status 125 with stderr {raw_stderr:?}; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
+    );
+    let calls = workspace.podman_calls();
+    assert_eq!(
+        calls.last().cloned(),
         Some(string_args(&["wait", &container])),
-        "moat-ctl must invoke podman wait for the container"
+        "input: podman wait command failure; expected last podman call: wait {container}; actual calls: {calls:?}"
     );
     assert_startup_socket_removed(&project, "podman wait failure cleanup");
 }
@@ -1145,22 +1267,25 @@ fn podman_wait_spawn_failure_reports_wait_diagnostic_without_container_status() 
         .output_with_timeout()
         .expect("moat-ctl should run");
 
-    assert_failure(&output, "podman wait spawn failure must fail setup");
+    assert_failure(
+        &output,
+        "input: podman wait spawn missing after startup; expected: failure diagnostic",
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let expected_prefix = format!(
         "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: "
     );
     assert!(
         stderr.starts_with(&expected_prefix),
-        "podman wait spawn failure must keep state messages and use the wait summary; expected prefix: {expected_prefix:?}; actual: {stderr:?}"
+        "input: podman wait spawn failure; expected prefix: {expected_prefix:?}; actual: {stderr:?}"
     );
     assert!(
         stderr.contains("No such file or directory"),
-        "podman wait spawn failure must report the operating-system error; actual: {stderr:?}"
+        "input: podman wait spawn failure; expected stderr containing 'No such file or directory'; actual: {stderr:?}"
     );
     assert!(
         !stderr.contains("before the server-start handshake") && !stderr.contains("hint:"),
-        "podman wait spawn failure must not claim a container exit status or logs hint; actual: {stderr:?}"
+        "input: podman wait spawn failure; expected stderr without container exit status or logs hint; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "podman wait spawn failure cleanup");
 }
@@ -1176,12 +1301,12 @@ fn readiness_terminates_and_reaps_blocked_wait_process_and_completes_open_peer_h
         "readiness wait cleanup",
     );
     let wait_pid = workspace.wait_for_container_wait(&container, "readiness wait cleanup");
-    let early_status = child
-        .try_wait()
-        .expect("moat-ctl status should be readable");
+    let early_status = child.try_wait().unwrap_or_else(|error| {
+        panic!("readiness wait cleanup: expected moat-ctl status readable; actual error: {error}")
+    });
     assert!(
         early_status.is_none(),
-        "moat-ctl must stay blocked while the container runs and no readiness arrives; actual status: {early_status:?}"
+        "input: running container and open peer before readiness; expected moat-ctl still blocked; actual status: {early_status:?}"
     );
 
     workspace.step_handshake(
@@ -1197,17 +1322,19 @@ fn readiness_terminates_and_reaps_blocked_wait_process_and_completes_open_peer_h
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "readiness should complete the handshake even with the peer left open",
+        "input: ready frame with peer left open; expected success states",
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_stdout_text = expected_stdout(&project, &container);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
-        "moat-ctl must print assignments after readiness"
+        stdout, expected_stdout_text,
+        "input: open-peer readiness frame; expected stdout: {expected_stdout_text:?}; actual: {stdout:?}"
     );
+    let calls = workspace.podman_calls();
     assert_eq!(
-        workspace.podman_calls().last().cloned(),
+        calls.last().cloned(),
         Some(string_args(&["wait", &container])),
-        "readiness must follow a podman wait invocation for the container"
+        "input: readiness after blocked wait; expected last podman call: wait {container}; actual calls: {calls:?}"
     );
     wait_for_process_exit(wait_pid, "readiness wait cleanup");
     assert_startup_socket_removed(&project, "readiness wait cleanup");
@@ -1225,13 +1352,32 @@ fn running_container_without_readiness_is_not_timed_out() {
     );
     let wait_pid = workspace.wait_for_container_wait(&container, "no readiness timeout");
 
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let status_while_running = child
-        .try_wait()
-        .expect("moat-ctl status should be readable");
+    // One workflow: drive moat-ctl past its bounded handshake read timeout
+    // with a silent probe, then observe that it still waits for readiness.
+    let mut silent_probe = connect_startup_socket(&project).unwrap_or_else(|error| {
+        panic!(
+            "no readiness timeout: expected startup socket connect success; actual error: {error}"
+        )
+    });
+    silent_probe
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap_or_else(|error| {
+            panic!("no readiness timeout: expected probe read timeout configuration success; actual error: {error}")
+        });
+    let mut probe_byte = [0_u8; 1];
+    let probe_read = silent_probe.read(&mut probe_byte).unwrap_or_else(|error| {
+        panic!("no readiness timeout: expected silent probe EOF after read timeout; actual error: {error}")
+    });
+    assert_eq!(
+        probe_read, 0,
+        "input: silent startup probe; expected moat-ctl to close it after read timeout with 0 bytes; actual: read {probe_read} bytes"
+    );
+    let status_while_running = child.try_wait().unwrap_or_else(|error| {
+        panic!("no readiness timeout: expected child status readable; actual error: {error}")
+    });
     assert!(
         status_while_running.is_none(),
-        "a running container without readiness must not time out; actual status: {status_while_running:?}"
+        "input: running container without readiness; expected moat-ctl still running with no status; actual status: {status_while_running:?}"
     );
 
     workspace.step_handshake(
@@ -1246,10 +1392,66 @@ fn running_container_without_readiness_is_not_timed_out() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "readiness after a long wait should still complete the handshake",
+        "input: silent probe then delayed ready frame; expected: success states",
     );
     wait_for_process_exit(wait_pid, "delayed readiness wait cleanup");
     assert_startup_socket_removed(&project, "delayed readiness wait cleanup");
+}
+
+#[test]
+fn container_exit_during_partial_handshake_frame_fails_with_early_exit_diagnostic() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let wait_status_fifo = workspace.root.join("wait-status.fifo");
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&wait_status_fifo)
+        .status()
+        .unwrap_or_else(|error| panic!("test should run mkfifo for {wait_status_fifo:?}: {error}"));
+    assert!(
+        mkfifo_status.success(),
+        "input: create status fifo {wait_status_fifo:?}; expected: mkfifo exit status 0; actual: {mkfifo_status:?}"
+    );
+    let mut command = workspace.command(&project);
+    command.env("FAKE_PODMAN_WAIT_STATUS_FIFO", &wait_status_fifo);
+    let child =
+        spawn_ctl_waiting_for_startup_socket(command, &project, "partial frame container exit");
+    let wait_pid = workspace.wait_for_container_wait(&container, "partial frame container exit");
+
+    // One workflow: queue a partial handshake frame on an accepted connection,
+    // then let the container exit while the peer keeps the connection open.
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send_and_hold(vec![LAUNCHER_STATE_KIND, 0x05, 0x00]),
+        "partial handshake frame held open",
+    );
+    wait_for_accepted_startup_connection(child.id(), "partial frame container exit");
+    let mut wait_status = fs::OpenOptions::new()
+        .write(true)
+        .open(&wait_status_fifo)
+        .unwrap_or_else(|error| {
+            panic!("test should open status fifo {wait_status_fifo:?}: {error}")
+        });
+    wait_status
+        .write_all(b"17\n")
+        .unwrap_or_else(|error| panic!("test should report container exit status: {error}"));
+    drop(wait_status);
+
+    let output = wait_for_child_output(child, "partial frame container exit failure");
+    assert_failure(
+        &output,
+        "input: container exit during partial handshake frame; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+    );
+    assert_eq!(
+        stderr, expected_stderr,
+        "input: container exits while holding a partial handshake frame; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
+    );
+    wait_for_process_exit(wait_pid, "partial frame container exit cleanup");
+    assert_startup_socket_removed(&project, "partial frame container exit cleanup");
 }
 
 #[test]
@@ -1262,21 +1464,21 @@ fn ctl_waits_for_server_ready_frame_and_ignores_empty_probe_connections() {
         &project,
         "waiting for handshake",
     );
-    let early_status = child
-        .try_wait()
-        .expect("moat-ctl status should be readable");
+    let early_status = child.try_wait().unwrap_or_else(|error| {
+        panic!("waiting for handshake: expected moat-ctl status readable; actual error: {error}")
+    });
     assert!(
         early_status.is_none(),
-        "moat-ctl must block before a probe supplies any readiness; actual status: {early_status:?}"
+        "input: no probe or readiness yet; expected moat-ctl blocked with no status; actual status: {early_status:?}"
     );
 
     workspace.step_handshake(&project, HandshakeReaction::IgnoreProbe, "empty probe");
-    let status_after_probe = child
-        .try_wait()
-        .expect("moat-ctl status should be readable");
+    let status_after_probe = child.try_wait().unwrap_or_else(|error| {
+        panic!("waiting for handshake: expected moat-ctl status readable; actual error: {error}")
+    });
     assert!(
         status_after_probe.is_none(),
-        "empty probe connections must not satisfy the handshake; actual status: {status_after_probe:?}"
+        "input: empty probe connection; expected moat-ctl still blocked with no status; actual status: {status_after_probe:?}"
     );
 
     workspace.step_handshake(&project, HandshakeReaction::Ready, "server ready frame");
@@ -1287,12 +1489,13 @@ fn ctl_waits_for_server_ready_frame_and_ignores_empty_probe_connections() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "server ready frame should complete the handshake",
+        "input: probe then ready frame; expected success states",
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_stdout_text = expected_stdout(&project, &container);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
-        "moat-ctl must print assignments only after the handshake"
+        stdout, expected_stdout_text,
+        "input: probe then ready frame; expected stdout: {expected_stdout_text:?}; actual: {stdout:?}"
     );
     assert_startup_socket_removed(&project, "completed handshake");
 }
@@ -1322,12 +1525,13 @@ fn ctl_processes_queued_probe_and_readiness_reactions_in_order() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "queued probes should be ignored before the queued readiness reaction",
+        "input: queued probe, silent hold, then ready reaction; expected: success states",
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected_stdout_text = expected_stdout(&project, &container);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
-        "moat-ctl must print assignments only after the queued readiness reaction"
+        stdout, expected_stdout_text,
+        "input: probe, silent hold, then ready reaction; expected stdout: {expected_stdout_text:?}; actual: {stdout:?}"
     );
     assert_startup_socket_removed(&project, "queued handshake reactions");
 }
@@ -1354,7 +1558,7 @@ fn ctl_accepts_ready_frame_even_when_peer_stays_open() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "ready frame should complete handshake without waiting for peer close",
+        "input: ready frame with peer left open; expected: success states without waiting for peer close",
     );
     assert_startup_socket_removed(&project, "open-peer handshake");
 }
@@ -1377,13 +1581,17 @@ fn ctl_rejects_unknown_startup_handshake_frame_kind() {
     );
     let output = wait_for_child_output(child, "unknown handshake kind failure");
 
-    assert_failure(&output, "unknown handshake frame kind must fail setup");
+    assert_failure(
+        &output,
+        "input: unknown handshake frame kind 0x03; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unknown frame kind 0x03\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unknown frame kind 0x03\n"
-        ),
-        "unknown handshake frame kind must report the preceding state messages and protocol mismatch"
+        stderr, expected_stderr,
+        "input: unknown handshake frame kind 0x03; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
     wait_for_process_exit(wait_pid, "failed handshake wait cleanup");
     assert_startup_socket_removed(&project, "failed handshake cleanup");
@@ -1404,12 +1612,14 @@ fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
         HandshakeReaction::HoldSilent,
         "silent open connection",
     );
-    let early_status = child
-        .try_wait()
-        .expect("moat-ctl status should be readable");
+    let early_status = child.try_wait().unwrap_or_else(|error| {
+        panic!(
+            "silent connection timeout: expected moat-ctl status readable; actual error: {error}"
+        )
+    });
     assert!(
         early_status.is_none(),
-        "a silent connection must not satisfy the handshake; actual status: {early_status:?}"
+        "input: silent startup connection; expected moat-ctl still blocked with no status; actual status: {early_status:?}"
     );
 
     workspace.step_handshake(
@@ -1424,7 +1634,7 @@ fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "timeout before handshake bytes should be ignored",
+        "input: silent connection then ready frame; expected success states",
     );
     assert_startup_socket_removed(&project, "silent timeout handshake");
 }
@@ -1446,13 +1656,17 @@ fn ctl_rejects_truncated_startup_handshake_header() {
     );
     let output = wait_for_child_output(child, "truncated header handshake failure");
 
-    assert_failure(&output, "truncated handshake header must fail setup");
+    assert_failure(
+        &output,
+        "input: truncated handshake header; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': truncated frame header\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': truncated frame header\n"
-        ),
-        "truncated handshake header must report a protocol mismatch"
+        stderr, expected_stderr,
+        "input: truncated handshake header; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "truncated handshake header cleanup");
 }
@@ -1475,83 +1689,57 @@ fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
     );
     let output = wait_for_child_output(child, "partial timeout handshake failure");
 
-    assert_failure(&output, "timeout after handshake bytes must fail setup");
+    assert_failure(
+        &output,
+        "input: timeout after handshake bytes; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': timed out reading handshake frame\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': timed out reading handshake frame\n"
-        ),
-        "timeout after handshake bytes must report a protocol mismatch"
+        stderr, expected_stderr,
+        "input: timeout after handshake bytes; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "partial timeout handshake cleanup");
 }
 
 #[test]
-fn ctl_rejects_oversized_startup_handshake_frame() {
-    let workspace = Workspace::new();
-    let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
-    let child = spawn_ctl_waiting_for_startup_socket(
-        workspace.command(&project),
-        &project,
-        "oversized handshake frame",
-    );
-    let mut header = vec![SERVER_READY_KIND];
-    header.extend_from_slice(
-        &u32::try_from(MAX_HANDSHAKE_PAYLOAD + 1)
-            .expect("oversized test length should fit in u32")
-            .to_le_bytes(),
-    );
-    workspace.step_handshake(
-        &project,
-        HandshakeReaction::send(header),
-        "oversized frame header",
-    );
-    let output = wait_for_child_output(child, "oversized handshake failure");
+fn ctl_rejects_oversized_startup_handshake_frames() {
+    for (label, kind) in [
+        ("server ready", SERVER_READY_KIND),
+        ("launcher state", LAUNCHER_STATE_KIND),
+    ] {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let container = expected_container_name("project", &project);
+        let context = format!("oversized {label} frame");
+        let child =
+            spawn_ctl_waiting_for_startup_socket(workspace.command(&project), &project, &context);
+        let mut header = vec![kind];
+        header.extend_from_slice(
+            &u32::try_from(MAX_HANDSHAKE_PAYLOAD + 1)
+                .expect("oversized test length should fit in u32")
+                .to_le_bytes(),
+        );
+        workspace.step_handshake(
+            &project,
+            HandshakeReaction::send(header),
+            &format!("{context} header"),
+        );
+        let output = wait_for_child_output(child, &format!("{context} failure"));
 
-    assert_failure(&output, "oversized handshake frame must fail setup");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
+        assert_failure(&output, &format!("input: {context}; expected: failure"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected_stderr = format!(
             "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': frame payload length 4097 exceeds maximum 4096\n"
-        ),
-        "oversized handshake frame must report the bounded payload contract"
-    );
-    assert_startup_socket_removed(&project, "oversized handshake cleanup");
-}
-
-#[test]
-fn ctl_rejects_oversized_launcher_state_frame() {
-    let workspace = Workspace::new();
-    let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
-    let child = spawn_ctl_waiting_for_startup_socket(
-        workspace.command(&project),
-        &project,
-        "oversized launcher state frame",
-    );
-    let mut header = vec![LAUNCHER_STATE_KIND];
-    header.extend_from_slice(
-        &u32::try_from(MAX_HANDSHAKE_PAYLOAD + 1)
-            .expect("oversized test length should fit in u32")
-            .to_le_bytes(),
-    );
-    workspace.step_handshake(
-        &project,
-        HandshakeReaction::send(header),
-        "oversized launcher state frame header",
-    );
-    let output = wait_for_child_output(child, "oversized launcher state failure");
-
-    assert_failure(&output, "oversized launcher state frame must fail setup");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': frame payload length 4097 exceeds maximum 4096\n"
-        ),
-        "oversized launcher state frame must report the bounded payload contract"
-    );
-    assert_startup_socket_removed(&project, "oversized launcher state cleanup");
+        );
+        assert_eq!(
+            stderr, expected_stderr,
+            "input: {label} frame kind 0x{kind:02x} with payload length 4097; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
+        );
+        assert_startup_socket_removed(&project, &format!("{context} cleanup"));
+    }
 }
 
 #[test]
@@ -1571,13 +1759,17 @@ fn ctl_rejects_non_empty_server_ready_frame() {
     );
     let output = wait_for_child_output(child, "non-empty ready frame failure");
 
-    assert_failure(&output, "non-empty ready frame must fail setup");
+    assert_failure(
+        &output,
+        "input: non-empty server ready payload; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': server ready frame has non-empty payload\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': server ready frame has non-empty payload\n"
-        ),
-        "non-empty ready frame must report the payload contract without echoing payload bytes"
+        stderr, expected_stderr,
+        "input: non-empty server ready payload; expected stderr without payload bytes: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "non-empty ready frame cleanup");
 }
@@ -1607,13 +1799,17 @@ fn ctl_rejects_truncated_startup_handshake_payload() {
     );
     let output = wait_for_child_output(child, "truncated payload handshake failure");
 
-    assert_failure(&output, "truncated handshake payload must fail setup");
+    assert_failure(
+        &output,
+        "input: truncated launcher state payload; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': truncated frame payload\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': truncated frame payload\n"
-        ),
-        "truncated handshake payload must report a protocol mismatch"
+        stderr, expected_stderr,
+        "input: truncated launcher state payload; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "truncated handshake payload cleanup");
 }
@@ -1635,13 +1831,17 @@ fn ctl_rejects_empty_launcher_state_frame() {
     );
     let output = wait_for_child_output(child, "empty launcher state failure");
 
-    assert_failure(&output, "empty launcher state frame must fail setup");
+    assert_failure(
+        &output,
+        "input: empty launcher state payload; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload is empty\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload is empty\n"
-        ),
-        "empty launcher state frame must report the non-empty payload contract"
+        stderr, expected_stderr,
+        "input: empty launcher state payload; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "empty launcher state cleanup");
 }
@@ -1663,13 +1863,17 @@ fn ctl_rejects_non_utf8_launcher_state_frame() {
     );
     let output = wait_for_child_output(child, "non-UTF-8 launcher state failure");
 
-    assert_failure(&output, "non-UTF-8 launcher state frame must fail setup");
+    assert_failure(
+        &output,
+        "input: non-UTF-8 launcher state payload; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload is not valid UTF-8\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload is not valid UTF-8\n"
-        ),
-        "non-UTF-8 launcher state frame must report the UTF-8 contract without echoing bytes"
+        stderr, expected_stderr,
+        "input: non-UTF-8 launcher state payload byte 0xff; expected stderr without payload bytes: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "non-UTF-8 launcher state cleanup");
 }
@@ -1693,18 +1897,52 @@ fn ctl_rejects_multiline_launcher_state_frames_without_echoing_bytes() {
         );
         let output = wait_for_child_output(child, &format!("{context} failure"));
 
-        assert_failure(&output, &format!("{context} must fail setup"));
+        assert_failure(&output, &format!("input: {context}; expected: failure"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected_stderr = format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload contains a line break\n"
+        );
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!(
-                "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload contains a line break\n"
-            ),
-            "{context} must report a safe reason without echoing raw or control bytes"
+            stderr, expected_stderr,
+            "input: {context} payload {payload:?}; expected stderr without echoed bytes: {expected_stderr:?}; actual: {stderr:?}"
         );
         assert!(
             !output.stderr.contains(&0x1b),
-            "{context} diagnostic must not echo control bytes; actual: {:?}",
+            "input: {context} payload containing ESC; expected stderr bytes without 0x1b; actual: {:?}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert_startup_socket_removed(&project, &format!("{context} cleanup"));
+    }
+}
+
+#[test]
+fn ctl_rejects_launcher_state_control_characters_without_echoing_bytes() {
+    for (label, payload) in [
+        ("escape", b"bad\x1b[31mred".as_slice()),
+        ("tab", b"bad\tphrase".as_slice()),
+        ("nul", b"bad\0phrase".as_slice()),
+    ] {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let container = expected_container_name("project", &project);
+        let context = format!("launcher state frame with {label} control character");
+        let child =
+            spawn_ctl_waiting_for_startup_socket(workspace.command(&project), &project, &context);
+        workspace.step_handshake(
+            &project,
+            HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, payload)),
+            &format!("{context} payload"),
+        );
+        let output = wait_for_child_output(child, &format!("{context} failure"));
+
+        assert_failure(&output, &format!("input: {context}; expected: failure"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected_stderr = format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload contains control characters\n"
+        );
+        assert_eq!(
+            stderr, expected_stderr,
+            "input: payload {payload:?} labeled {label}; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
         );
         assert_startup_socket_removed(&project, &format!("{context} cleanup"));
     }
@@ -1735,13 +1973,17 @@ fn ctl_rejects_startup_handshake_that_times_out_during_payload() {
     );
     let output = wait_for_child_output(child, "partial payload timeout handshake failure");
 
-    assert_failure(&output, "timeout during handshake payload must fail setup");
+    assert_failure(
+        &output,
+        "input: timeout during handshake payload; expected: failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': timed out reading handshake frame\n"
+    );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': timed out reading handshake frame\n"
-        ),
-        "timeout during handshake payload must report a protocol mismatch"
+        stderr, expected_stderr,
+        "input: timeout during handshake payload; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
     );
     assert_startup_socket_removed(&project, "partial payload timeout handshake cleanup");
 }
@@ -1771,46 +2013,34 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
         HandshakeReaction::send(launcher_state_frame("generating moat devshell cache")),
         "valid launcher state frame",
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let stderr = fs::read_to_string(&stderr_path).expect("captured stderr should be readable");
-        if stderr.ends_with("moat-launcher: generating moat devshell cache\n") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "moat-ctl must relay the launcher state to stderr while waiting; actual stderr: {stderr:?}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_file_ending_with(
+        &stderr_path,
+        "moat-launcher: generating moat devshell cache\n",
+        "first launcher state relay",
+    );
     workspace.step_handshake(
         &project,
         HandshakeReaction::send(launcher_state_frame("publishing moat devshell cache")),
         "second launcher state frame",
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let stderr = fs::read_to_string(&stderr_path).expect("captured stderr should be readable");
-        if stderr.ends_with("moat-launcher: publishing moat devshell cache\n") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "moat-ctl must relay each launcher state to stderr while waiting; actual stderr: {stderr:?}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    let early_status = child
-        .try_wait()
-        .expect("moat-ctl status should be readable");
+    wait_for_file_ending_with(
+        &stderr_path,
+        "moat-launcher: publishing moat devshell cache\n",
+        "second launcher state relay",
+    );
+    let early_status = child.try_wait().unwrap_or_else(|error| {
+        panic!("state then ready: expected moat-ctl status readable; actual error: {error}")
+    });
     assert!(
         early_status.is_none(),
-        "launcher state frames must not satisfy the handshake; actual status: {early_status:?}"
+        "input: two launcher state frames without readiness; expected: moat-ctl still waiting with no status; actual status: {early_status:?}"
     );
-    let stdout_before_ready = fs::read(&stdout_path).expect("captured stdout should be readable");
+    let stdout_before_ready = fs::read(&stdout_path).unwrap_or_else(|error| {
+        panic!("state then ready: expected captured stdout readable; actual error: {error}")
+    });
     assert!(
         stdout_before_ready.is_empty(),
-        "moat-ctl must not print assignments before readiness; actual: {:?}",
+        "input: two launcher state frames without readiness; expected: empty stdout; actual: {:?}",
         String::from_utf8_lossy(&stdout_before_ready)
     );
 
@@ -1822,21 +2052,27 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
     let output = wait_for_child_output(child, "state then ready handshake");
     assert!(
         output.status.success(),
-        "state then ready handshake must exit with status 0; actual status: {:?}, captured stderr: {:?}",
+        "input: state frames then ready; expected: exit status 0; actual status: {:?}, captured stderr: {:?}",
         output.status,
         fs::read_to_string(&stderr_path).ok()
     );
+    let stdout_after_ready = fs::read_to_string(&stdout_path).unwrap_or_else(|error| {
+        panic!("state then ready: expected captured stdout readable; actual error: {error}")
+    });
+    let expected_stdout_text = expected_stdout(&project, &container);
     assert_eq!(
-        fs::read_to_string(&stdout_path).expect("captured stdout should be readable"),
-        expected_stdout(&project, &container),
-        "moat-ctl must print assignments only after readiness"
+        stdout_after_ready, expected_stdout_text,
+        "input: ready frame after launcher states; expected stdout: {expected_stdout_text:?}; actual: {stdout_after_ready:?}"
+    );
+    let stderr_after_ready = fs::read_to_string(&stderr_path).unwrap_or_else(|error| {
+        panic!("state then ready: expected captured stderr readable; actual error: {error}")
+    });
+    let expected_stderr = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-launcher: generating moat devshell cache\nmoat-launcher: publishing moat devshell cache\n"
     );
     assert_eq!(
-        fs::read_to_string(&stderr_path).expect("captured stderr should be readable"),
-        format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-launcher: generating moat devshell cache\nmoat-launcher: publishing moat devshell cache\n"
-        ),
-        "relayed launcher states must follow moat-ctl state messages in order with the moat-launcher prefix"
+        stderr_after_ready, expected_stderr,
+        "input: two relayed launcher states then ready; expected stderr: {expected_stderr:?}; actual: {stderr_after_ready:?}"
     );
     assert_startup_socket_removed(&project, "state then ready handshake");
 }
@@ -1863,19 +2099,15 @@ fn existing_stopped_v1_container_starts_without_waiting() {
     assert_success_with_states(
         &output,
         &[&format!("starting moat container '{container}'")],
-        "v1 stopped container start should succeed without waiting",
+        "input: stopped v1 container; expected: start succeeds without waiting",
     );
     assert!(
         !project.join(".nix-moat").exists(),
-        "v1 stopped containers must not create a startup handshake socket"
+        "input: stopped v1 container; expected: no .nix-moat startup socket directory; actual: path exists"
     );
-    assert!(
-        workspace
-            .podman_calls()
-            .iter()
-            .all(|call| call.first().map(String::as_str) != Some("wait")),
-        "v1 stopped containers must not spawn podman wait; actual calls: {:?}",
-        workspace.podman_calls()
+    assert_no_podman_wait_call(
+        &workspace,
+        "input: stopped v1 container; expected: no podman wait",
     );
 }
 
@@ -1902,19 +2134,15 @@ fn existing_running_v2_container_returns_immediately_without_waiting() {
     assert_success_with_states(
         &output,
         &[],
-        "running v2 container reuse should return immediately",
+        "input: running v2 container; expected: immediate success with no state messages",
     );
     assert!(
         !project.join(".nix-moat").exists(),
-        "running v2 containers must not create a startup handshake socket"
+        "input: running v2 container; expected: no .nix-moat startup socket directory; actual: path exists"
     );
-    assert!(
-        workspace
-            .podman_calls()
-            .iter()
-            .all(|call| call.first().map(String::as_str) != Some("wait")),
-        "running v2 containers must not spawn podman wait; actual calls: {:?}",
-        workspace.podman_calls()
+    assert_no_podman_wait_call(
+        &workspace,
+        "input: running v2 container; expected: no podman wait",
     );
 }
 
@@ -1965,13 +2193,7 @@ fn stale_startup_socket_is_replaced_before_container_creation() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let moat_dir = project.join(".nix-moat");
-    fs::create_dir(&moat_dir).expect(".nix-moat should be creatable");
-    {
-        let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
-            .expect("stale startup listener should bind");
-        drop(listener);
-    }
+    create_stale_startup_socket(&project, "stale socket replacement");
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -2099,19 +2321,15 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
     assert_success_with_states(
         &output,
         &[&format!("starting moat container '{container}'")],
-        "legacy stopped container start should succeed",
+        "input: stopped legacy container; expected: start succeeds without waiting",
     );
     assert!(
         !project.join(".nix-moat").exists(),
-        "legacy stopped containers must not create a startup handshake socket"
+        "input: stopped legacy container; expected: no .nix-moat startup socket directory; actual: path exists"
     );
-    assert!(
-        workspace
-            .podman_calls()
-            .iter()
-            .all(|call| call.first().map(String::as_str) != Some("wait")),
-        "legacy stopped containers must not spawn podman wait; actual calls: {:?}",
-        workspace.podman_calls()
+    assert_no_podman_wait_call(
+        &workspace,
+        "input: stopped legacy container; expected: no podman wait",
     );
 }
 
