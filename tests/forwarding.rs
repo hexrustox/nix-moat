@@ -9,7 +9,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -121,12 +121,34 @@ impl Server {
     }
 
     fn start_with(root: &Path, envs: &[(&str, &str)], stdin: Stdio) -> Self {
-        let mut server = Self::spawn_with(root, envs, stdin);
+        Self::start_configured(root, envs, stdin, |_| {})
+    }
+
+    fn start_ignoring_job_control_signals(root: &Path) -> Self {
+        Self::start_configured(root, &[], Stdio::null(), ignore_job_control_signals)
+    }
+
+    fn start_configured(
+        root: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
+        let mut server = Self::spawn_configured(root, envs, stdin, configure);
         server.wait_until_ready();
         server
     }
 
     fn spawn_with(root: &Path, envs: &[(&str, &str)], stdin: Stdio) -> Self {
+        Self::spawn_configured(root, envs, stdin, |_| {})
+    }
+
+    fn spawn_configured(
+        root: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
         let serial = NEXT_SERVER.fetch_add(1, Ordering::Relaxed);
         let log_dir = root.parent().expect("project root should have a parent");
@@ -146,6 +168,7 @@ impl Server {
         for (key, value) in envs {
             command.env(key, value);
         }
+        configure(&mut command);
         let child = command.spawn().expect("moat-server should spawn");
 
         Self {
@@ -235,8 +258,48 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        signal_test_process(self.child.id(), "TERM");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn ignore_job_control_signals_in_child() -> io::Result<()> {
+    // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
+    // are filled in before `sigaction` is called.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_IGN;
+    action.sa_flags = 0;
+    // SAFETY: `action.sa_mask` is a valid `sigset_t` field and `sigemptyset`
+    // only initializes that field.
+    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
+        // SAFETY: `action` is initialized and remains valid for the call; a
+        // null old-action pointer is permitted.
+        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn ignore_job_control_signals(command: &mut Command) {
+    // SAFETY: the closure runs after fork before exec and only calls
+    // async-signal-safe libc signal-state functions without allocating.
+    unsafe {
+        command.pre_exec(ignore_job_control_signals_in_child);
     }
 }
 
@@ -5989,13 +6052,15 @@ trap 'printf "term\n" >> job.log; exit 0' TERM
 : > ready
 while [ ! -e stop ]; do :; done"#,
     );
-    let _server = Server::start(&root);
+    let _server = Server::start_ignoring_job_control_signals(&root);
     let context = "input: SIGTSTP/SIGTTIN/SIGTTOU then SIGCONT sent to moat client";
+    let _stop_guard = PanicRelease::new(root.join("stop"));
 
     let running = RunningClient::spawn(
         {
             let mut command = client(&root);
             command.current_dir(&root).arg(&script);
+            ignore_job_control_signals(&mut command);
             command
         },
         context,
@@ -6928,6 +6993,7 @@ fn live_client_answers_probes_while_stdout_blocked_and_survives() {
             ": > output.started\n",
             "(sleep 2.5; : > liveness-survived) &\n",
             "cat \"$1\"\n",
+            "wait\n"
         ),
     );
     let _server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
