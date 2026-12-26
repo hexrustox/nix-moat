@@ -1682,7 +1682,7 @@ fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
 }
 
 #[test]
-fn client_without_server_reports_socket_failure_with_moat_devshell_hint_and_exits_one() {
+fn client_without_server_reports_socket_failure_with_host_devshell_hint_and_exits_one() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
@@ -1698,10 +1698,10 @@ fn client_without_server_reports_socket_failure_with_moat_devshell_hint_and_exit
         output.stderr,
         concat!(
             "moat: cannot connect to socket '.nix-moat/server.sock': No such file or directory (os error 2)\n",
-            "moat: hint: start the moat devshell to launch the server\n",
+            "moat: hint: start the host devshell to launch the moat server\n",
         )
         .as_bytes(),
-        "{context}; expected: structured socket diagnostic with moat devshell hint; actual: {:?}",
+        "{context}; expected: structured socket diagnostic with host devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -2505,8 +2505,8 @@ fn client_reports_incompatible_old_server_with_manual_teardown_hint() {
     assert_empty_stdout(&output, context);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("incompatible server"),
-        "{context}; expected incompatible server summary; actual: {stderr:?}"
+        stderr.contains("incompatible moat server"),
+        "{context}; expected incompatible moat server summary; actual: {stderr:?}"
     );
     assert!(
         stderr.contains("manual teardown"),
@@ -2548,7 +2548,7 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
     assert_empty_stdout(&output, context);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("incompatible server") && stderr.contains("version"),
+        stderr.contains("incompatible moat server") && stderr.contains("version"),
         "{context}; expected structured version mismatch diagnostic; actual: {stderr:?}"
     );
     assert!(
@@ -2611,7 +2611,7 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
     );
     assert_contains(
         &output.stderr,
-        "moat: cannot receive exit status from server:",
+        "moat: cannot receive exit status from moat server:",
         &format!("{context}; expected structured connection-loss diagnostic"),
     );
 }
@@ -2659,8 +2659,8 @@ fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
     assert_empty_stdout(&output, context);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let expected_prefixes = [
-        "moat: cannot receive server hello: ",
-        "moat: cannot send client hello: ",
+        "moat: cannot receive moat server hello: ",
+        "moat: cannot send moat client hello: ",
     ];
     assert!(
         expected_prefixes
@@ -2669,15 +2669,16 @@ fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
         "{context}; expected structured transport diagnostic; expected prefix one of {expected_prefixes:?}; actual stderr: {stderr:?}"
     );
     assert!(
-        !stderr.contains("incompatible server"),
-        "{context}; expected no incompatible-server summary for transport failure; actual stderr: {stderr:?}"
+        !stderr.contains("incompatible moat server"),
+        "{context}; expected no incompatible-moat-server summary for transport failure; actual stderr: {stderr:?}"
     );
     assert!(
         !stderr.contains("manual teardown"),
         "{context}; expected no manual teardown hint for transport failure; actual stderr: {stderr:?}"
     );
     assert!(
-        !stderr.contains("server hello: cannot") && !stderr.contains("client hello: cannot"),
+        !stderr.contains("moat server hello: cannot")
+            && !stderr.contains("moat client hello: cannot"),
         "{context}; expected no nested chained cannot cause; actual stderr: {stderr:?}"
     );
 }
@@ -4474,7 +4475,7 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
     assert_exit_code(&output, 1, context);
     assert_contains(
         &output.stderr,
-        "moat: cannot interpret frame from server:",
+        "moat: cannot interpret frame from moat server:",
         &format!("{context}; expected structured protocol diagnostic"),
     );
 }

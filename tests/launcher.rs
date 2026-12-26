@@ -1831,7 +1831,7 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
         concat!(
             "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n",
             "fake nix failure\n",
-            "moat-launcher: hint: ensure flake.lock is present and up to date\n",
+            "moat-launcher: hint: ensure 'flake.lock' is present and up to date\n",
         ),
         "generation failure must render the operation summary, tool status, raw stderr, and hint"
     );
@@ -2141,7 +2141,7 @@ fn external_command_failure_preserves_raw_stderr_between_diagnostic_and_hint() {
         "external command failure must still exit with the launcher runtime status",
     );
     let expected = format!(
-        "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 23\n{raw_stderr}moat-launcher: hint: ensure flake.lock is present and up to date\n"
+        "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 23\n{raw_stderr}moat-launcher: hint: ensure 'flake.lock' is present and up to date\n"
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
@@ -2186,7 +2186,7 @@ fn external_command_failure_omits_empty_stderr_block() {
         String::from_utf8_lossy(&output.stderr),
         concat!(
             "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n",
-            "moat-launcher: hint: ensure flake.lock is present and up to date\n",
+            "moat-launcher: hint: ensure 'flake.lock' is present and up to date\n",
         ),
         "empty captured stderr must not render a blank stderr block"
     );
@@ -3377,7 +3377,7 @@ fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server()
                     concat!(
                         "moat-launcher: cannot create evaluation snapshot: 'nix' exited with status 1\n",
                         "fake nix failure\n",
-                        "moat-launcher: hint: ensure flake.lock is present and up to date\n",
+                        "moat-launcher: hint: ensure 'flake.lock' is present and up to date\n",
                     ),
                     "failed {label} restoration and regeneration must report the failed regeneration, tool status, raw stderr, and hint"
                 );

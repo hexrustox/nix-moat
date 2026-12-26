@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
-            let _ = io::stderr().lock().write_all(rendered.as_bytes());
+            let _ = io::stderr().lock().write_all(&rendered);
             ExitCode::from(failure.exit_code())
         }
     }
@@ -229,7 +229,7 @@ fn export_profile_target(
             "export moat devshell profile",
             quote(profile_target.display()),
         )
-        .cause(Detail::new("nix-store --export produced an empty export")));
+        .cause(Detail::new("'nix-store --export' produced an empty export")));
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 # Quoting in Messages
 
-Quoting marks literal values embedded in message text: paths, command names, option tokens, environment variable values, and other exact strings. Apply these rules to every literal value in error messages, **State messages**, and **moat server** operational logs.
+Quoting marks literal values embedded in message text: paths, command names, option tokens, environment variable values, and other exact strings. Apply these rules only to text that nix-moat writes: error messages, **State messages**, and **moat server** operational logs. Preserve diagnostics from third-party programs and dependencies included as a cause or captured stderr verbatim, including their quotes and backticks.
 
 ## Rules
 

@@ -563,7 +563,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid launcher configuration: moatDevShellName must match [A-Za-z_][A-Za-z0-9_'-]*",
+            "invalid launcher configuration: moatDevShellName must match \"[A-Za-z_][A-Za-z0-9_'-]*\"",
             "direct validation must render a structured launcher configuration failure"
         );
     }
