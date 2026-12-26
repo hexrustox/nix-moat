@@ -57,9 +57,14 @@ pub(crate) fn run() {
     materialize_fixture(&workspace.project, &podman_options);
 
     let evaluation = evaluation::evaluate_base_image_values(&workspace.project);
+    let packages = evaluation::build_base_image_packages(&workspace.project);
 
     evaluation::verify_default_image_unchanged(&evaluation);
-    environment::verify_default_image_environment(&workspace, &evaluation.fixture.image_ref);
+    environment::verify_default_image_environment(
+        &workspace,
+        &evaluation.fixture.image_ref,
+        &packages.image,
+    );
     evaluation::verify_invalid_image_values_fail_evaluation(&workspace.project);
     let (base_tag, alternate_tag) = verify_base_image_tags(&evaluation.base_image_tags);
     evaluation::verify_invalid_base_archives_fail_build(&workspace.project);
@@ -71,11 +76,8 @@ pub(crate) fn run() {
     );
 
     let base_image_ref = format!("nix-moat:{base_tag}");
-    let image_path = build_package_image(
-        &workspace.project,
-        ".#packages.x86_64-linux.image-with-base",
-    );
-    let loaded_ref = load_image_package(&workspace, &base_image_ref, &image_path);
+    let image_path = packages.image_with_base.as_str();
+    let loaded_ref = load_image_package(&workspace, &base_image_ref, image_path);
     environment::verify_image_config_and_tags(
         &workspace,
         &loaded_ref,
@@ -101,19 +103,18 @@ pub(crate) fn run() {
     );
     evaluation::verify_moat_image_build_is_deterministic(
         &workspace,
-        &image_path,
+        image_path,
         ".#packages.x86_64-linux.image-with-base",
     );
-    environment::verify_base_image_env_variants(&workspace, &evaluation.base_image_tags);
+    environment::verify_base_image_env_variants(&workspace, &evaluation.base_image_tags, &packages);
     lifecycle::verify_host_base_shell(&workspace, &base_image_ref, base_tag);
 
     let alternate_image_ref = format!("nix-moat:{alternate_tag}");
-    let alternate_image_path = build_package_image(
-        &workspace.project,
-        ".#packages.x86_64-linux.image-with-alternate-base",
+    let loaded_alternate_ref = load_image_package(
+        &workspace,
+        &alternate_image_ref,
+        &packages.image_with_alternate_base,
     );
-    let loaded_alternate_ref =
-        load_image_package(&workspace, &alternate_image_ref, &alternate_image_path);
     assert!(
         loaded_alternate_ref.ends_with(&alternate_image_ref),
         "alternate-base moat image should load under the nix-moat name and deterministic tag; expected reference ending with {alternate_image_ref:?}; actual reference: {loaded_alternate_ref:?}"
@@ -124,7 +125,7 @@ pub(crate) fn run() {
         &alternate_image_ref,
         &nix_volume,
     );
-    verify_path_base_image(&workspace.project);
+    verify_path_base_image(&workspace.project, &packages.base_image);
 }
 
 fn verify_base_image_tags(tags: &evaluation::BaseImageTags) -> (&str, &str) {
@@ -145,8 +146,8 @@ fn verify_base_image_tags(tags: &evaluation::BaseImageTags) -> (&str, &str) {
     (base_tag, alternate_tag)
 }
 
-fn verify_path_base_image(project: &std::path::Path) {
-    let path_tag = evaluation::materialize_and_evaluate_base_path(project);
+fn verify_path_base_image(project: &std::path::Path, base_image_path: &str) {
+    let path_tag = evaluation::materialize_and_evaluate_base_path(project, base_image_path);
     assert!(
         !path_tag.is_empty(),
         "path base image moat image tag should be non-empty; input: base image archive path; expected: non-empty tag; actual: {path_tag:?}"
