@@ -301,18 +301,7 @@ fn shutdown_commands(registry: &Arc<CommandRegistry>, signal: i32) {
             Ok(()) => {}
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
             Err(error) => {
-                log(
-                    LogLevel::Error,
-                    Some(command.id),
-                    format_args!(
-                        "failed to forward signal {signal} to process group {}: {}",
-                        command.pgid,
-                        log_text(&error.to_string())
-                    ),
-                );
-                if signal == libc::SIGTERM {
-                    command.mark_shutdown_signal_failed();
-                }
+                command.mark_shutdown_signal_failed(error.to_string());
             }
         }
     }
@@ -352,6 +341,7 @@ struct CommandRegistry {
 struct RegistryState {
     next_id: u64,
     commands: HashMap<CommandId, Arc<ActiveCommand>>,
+    reporting_outcomes: HashSet<CommandId>,
     shutting_down: Option<i32>,
 }
 
@@ -359,7 +349,8 @@ struct ActiveCommand {
     id: CommandId,
     pgid: u32,
     cleanup: Mutex<()>,
-    shutdown_signal_failed: AtomicBool,
+    shutdown_signal: AtomicI32,
+    shutdown_signal_failure: Mutex<Option<String>>,
 }
 
 struct SpawnedCommand {
@@ -374,6 +365,7 @@ impl CommandRegistry {
             state: Mutex::new(RegistryState {
                 next_id: 0,
                 commands: HashMap::new(),
+                reporting_outcomes: HashSet::new(),
                 shutting_down: None,
             }),
             empty: Condvar::new(),
@@ -405,7 +397,8 @@ impl CommandRegistry {
             id,
             pgid: child.id(),
             cleanup: Mutex::new(()),
-            shutdown_signal_failed: AtomicBool::new(false),
+            shutdown_signal: AtomicI32::new(0),
+            shutdown_signal_failure: Mutex::new(None),
         });
         state.commands.insert(id, Arc::clone(&active));
         Ok(Some(SpawnedCommand {
@@ -415,10 +408,17 @@ impl CommandRegistry {
         }))
     }
 
-    fn finish(&self, command: &ActiveCommand) {
+    fn finish_cleanup(&self, command: &ActiveCommand) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.commands.remove(&command.id);
-        if state.commands.is_empty() {
+        if state.commands.remove(&command.id).is_some() {
+            state.reporting_outcomes.insert(command.id);
+        }
+    }
+
+    fn finish_reporting(&self, command: &ActiveCommand) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reporting_outcomes.remove(&command.id);
+        if state.commands.is_empty() && state.reporting_outcomes.is_empty() {
             self.empty.notify_all();
         }
     }
@@ -426,12 +426,21 @@ impl CommandRegistry {
     fn begin_shutdown(&self, signal: i32) -> Vec<Arc<ActiveCommand>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.shutting_down.get_or_insert(signal);
-        state.commands.values().map(Arc::clone).collect()
+        let commands: Vec<Arc<ActiveCommand>> = state.commands.values().map(Arc::clone).collect();
+        for command in &commands {
+            let _ = command.shutdown_signal.compare_exchange(
+                0,
+                signal,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        commands
     }
 
     fn wait_until_empty(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !state.commands.is_empty() {
+        while !state.commands.is_empty() || !state.reporting_outcomes.is_empty() {
             state = self
                 .empty
                 .wait(state)
@@ -441,8 +450,26 @@ impl CommandRegistry {
 }
 
 impl ActiveCommand {
-    fn mark_shutdown_signal_failed(&self) {
-        self.shutdown_signal_failed.store(true, Ordering::Release);
+    fn mark_shutdown_signal_failed(&self, cause: String) {
+        let mut failure = self
+            .shutdown_signal_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if failure.is_none() {
+            *failure = Some(cause);
+        }
+    }
+
+    fn take_shutdown_signal_failure(&self) -> Option<String> {
+        self.shutdown_signal_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn shutdown_signal(&self) -> Option<i32> {
+        let signal = self.shutdown_signal.load(Ordering::Acquire);
+        (signal != 0).then_some(signal)
     }
 
     fn terminate(&self) {
@@ -456,13 +483,43 @@ impl ActiveCommand {
 
     fn cleanup_after_shutdown(&self, signal: i32) {
         let mut events = Vec::new();
+        let failure = self.take_shutdown_signal_failure();
         {
             let _guard = self.cleanup.lock().unwrap_or_else(PoisonError::into_inner);
             if signal == libc::SIGTERM {
-                if self.shutdown_signal_failed.load(Ordering::Acquire) {
-                    kill_process_group_after_failed_term(self.pgid, self.id, &mut events);
+                if let Some(cause) = failure {
+                    escalate_after_failed_shutdown_signal(
+                        self.pgid,
+                        self.id,
+                        signal,
+                        &cause,
+                        &mut events,
+                    );
                 } else {
                     escalate_process_group(self.pgid, self.id, &mut events);
+                }
+            } else if let Some(cause) = failure {
+                if wait_for_process_group_exit(self.pgid, FORWARDED_SIGNAL_GRACE) {
+                    events.push(LogEntry::new(
+                        LogLevel::Error,
+                        Some(self.id),
+                        format!(
+                            "failed to forward signal {signal} to process group {}: {}; process group exited",
+                            self.pgid,
+                            log_text(&cause)
+                        ),
+                    ));
+                } else {
+                    events.push(LogEntry::new(
+                        LogLevel::Error,
+                        Some(self.id),
+                        format!(
+                            "failed to forward signal {signal} to process group {}: {}",
+                            self.pgid,
+                            log_text(&cause)
+                        ),
+                    ));
+                    terminate_process_group(self.pgid, self.id, &mut events);
                 }
             } else if !wait_for_process_group_exit(self.pgid, FORWARDED_SIGNAL_GRACE) {
                 terminate_process_group(self.pgid, self.id, &mut events);
@@ -571,7 +628,7 @@ fn reap_children(state: &ReaperState) {
             LogLevel::Error,
             None,
             format_args!(
-                "failed to reap child process: {}",
+                "child reaper stopped after failing to reap child process: {}",
                 log_text(&error.to_string())
             ),
         );
@@ -644,7 +701,7 @@ fn handle_connection(
         Ok(write_stream) => write_stream,
         Err(error) => {
             log(
-                LogLevel::Error,
+                LogLevel::Warning,
                 None,
                 format_args!(
                     "rejected connection: failed to prepare connection: {}",
@@ -1046,18 +1103,23 @@ fn log_accepted_command(command: &CommandFrame, command_id: CommandId) {
     log(LogLevel::Info, Some(command_id), format_args!("{event}"));
 }
 
-fn log_start_failure(command_id: CommandId, detail: &str, reply_error: Option<&ProtocolError>) {
+fn log_start_failure(
+    command_id: CommandId,
+    mut level: LogLevel,
+    detail: &str,
+    reply_error: Option<&ProtocolError>,
+) {
     let mut event = format!("failed to start: {detail}");
-    let level = if let Some(error) = reply_error {
+    if let Some(error) = reply_error {
         let _ = write!(
             event,
             "; failed to send error frame: {}",
             log_text(&safe_protocol_error(error))
         );
-        LogLevel::Warning
-    } else {
-        LogLevel::Info
-    };
+        if level == LogLevel::Info {
+            level = LogLevel::Warning;
+        }
+    }
     log(level, Some(command_id), format_args!("{event}"));
 }
 
@@ -1109,7 +1171,7 @@ fn execute_forwarded_command(
             log_text(&error.to_string())
         );
         let reply_error = send_forward_error(writer, ForwardErrorKind::Chdir, error.to_string());
-        log_start_failure(command_id, &detail, reply_error.as_ref());
+        log_start_failure(command_id, LogLevel::Info, &detail, reply_error.as_ref());
         return;
     }
 
@@ -1126,7 +1188,12 @@ fn execute_forwarded_command(
                 ForwardErrorKind::Runtime,
                 "server is shutting down".to_owned(),
             );
-            log_start_failure(command_id, "server is shutting down", reply_error.as_ref());
+            log_start_failure(
+                command_id,
+                LogLevel::Warning,
+                "server is shutting down",
+                reply_error.as_ref(),
+            );
             return;
         }
         Err(error) => {
@@ -1145,7 +1212,7 @@ fn execute_forwarded_command(
                 )
             };
             let reply_error = send_forward_error(writer, kind, message);
-            log_start_failure(command_id, &detail, reply_error.as_ref());
+            log_start_failure(command_id, LogLevel::Info, &detail, reply_error.as_ref());
             return;
         }
     };
@@ -1214,8 +1281,16 @@ fn execute_forwarded_command(
 
     let reply_error = send_command_result(writer, &outcome);
     input.close_reader(&shutdown_stream);
-    log_command_outcome(command_id, child_pid, &outcome, reply_error.as_ref());
-    registry.finish(&active);
+    let shutdown_signal = active.shutdown_signal();
+    registry.finish_cleanup(&active);
+    log_command_outcome(
+        command_id,
+        child_pid,
+        &outcome,
+        reply_error.as_ref(),
+        shutdown_signal,
+    );
+    registry.finish_reporting(&active);
 }
 
 fn classify_spawn_failure(cwd: &Path, spawn_error: &io::Error) -> (ForwardErrorKind, String) {
@@ -1258,14 +1333,20 @@ fn log_command_outcome(
     child_pid: u32,
     outcome: &CommandOutcome,
     reply_error: Option<&ProtocolError>,
+    shutdown_signal: Option<i32>,
 ) {
     let (mut level, mut event) = match outcome {
-        CommandOutcome::Exited(status) => match exit_status_frame(*status) {
-            ExitStatusFrame::Code(code) => (LogLevel::Info, format!("exited with status {code}")),
-            ExitStatusFrame::Signal(signal) => {
-                (LogLevel::Info, format!("terminated by signal {signal}"))
-            }
-        },
+        CommandOutcome::Exited(status) => {
+            let event = match exit_status_frame(*status) {
+                ExitStatusFrame::Code(code) => format!("exited with status {code}"),
+                ExitStatusFrame::Signal(signal) => format!("terminated by signal {signal}"),
+            };
+            let event = match shutdown_signal {
+                Some(signal) => format!("{event} during shutdown signal {signal}"),
+                None => event,
+            };
+            (LogLevel::Info, event)
+        }
         CommandOutcome::Disconnected { detail } => {
             let event = match detail {
                 Some(detail) => format!(
@@ -1294,7 +1375,7 @@ fn log_command_outcome(
             ),
         ),
         CommandOutcome::ReaperStopped => (
-            LogLevel::Warning,
+            LogLevel::Error,
             "ended without exit status: child reaper stopped".to_owned(),
         ),
     };
@@ -1309,7 +1390,9 @@ fn log_command_outcome(
             "; {operation}: {}",
             log_text(&safe_protocol_error(error))
         );
-        level = LogLevel::Warning;
+        if level == LogLevel::Info {
+            level = LogLevel::Warning;
+        }
     }
     log(level, Some(command_id), format_args!("{event}"));
 }
@@ -1365,38 +1448,11 @@ fn terminate_process_group(pgid: u32, command_id: CommandId, events: &mut Vec<Lo
         Ok(()) => {}
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
         Err(error) => {
-            let term_cause = log_text(&error.to_string());
-            match signal_process_group(pgid, libc::SIGKILL) {
-                Ok(()) => {
-                    events.push(LogEntry::new(
-                        LogLevel::Error,
-                        Some(command_id),
-                        format!(
-                            "failed to signal process group {pgid} with SIGTERM: {term_cause}; sent SIGKILL"
-                        ),
-                    ));
-                    wait_for_killed_process_group(pgid, command_id, events);
-                }
-                Err(kill_error) if kill_error.raw_os_error() == Some(libc::ESRCH) => {
-                    events.push(LogEntry::new(
-                        LogLevel::Error,
-                        Some(command_id),
-                        format!(
-                            "failed to signal process group {pgid} with SIGTERM: {term_cause}; process group exited"
-                        ),
-                    ));
-                }
-                Err(kill_error) => {
-                    events.push(LogEntry::new(
-                        LogLevel::Error,
-                        Some(command_id),
-                        format!(
-                            "failed to signal process group {pgid} with SIGTERM: {term_cause}; failed to signal with SIGKILL: {}",
-                            log_text(&kill_error.to_string())
-                        ),
-                    ));
-                }
-            }
+            let prefix = format!(
+                "failed to signal process group {pgid} with SIGTERM: {}",
+                log_text(&error.to_string())
+            );
+            kill_process_group_after_failed_term(pgid, command_id, &prefix, events);
             return;
         }
     }
@@ -1431,26 +1487,56 @@ fn escalate_process_group(pgid: u32, command_id: CommandId, events: &mut Vec<Log
     wait_for_killed_process_group(pgid, command_id, events);
 }
 
+fn escalate_after_failed_shutdown_signal(
+    pgid: u32,
+    command_id: CommandId,
+    signal: i32,
+    cause: &str,
+    events: &mut Vec<LogEntry>,
+) {
+    let prefix = format!(
+        "failed to forward signal {signal} to process group {pgid}: {}",
+        log_text(cause)
+    );
+    kill_process_group_after_failed_term(pgid, command_id, &prefix, events);
+}
+
 fn kill_process_group_after_failed_term(
     pgid: u32,
     command_id: CommandId,
+    prefix: &str,
     events: &mut Vec<LogEntry>,
 ) {
+    if wait_for_process_group_exit(pgid, GROUP_TERM_GRACE) {
+        events.push(LogEntry::new(
+            LogLevel::Error,
+            Some(command_id),
+            format!("{prefix}; process group exited"),
+        ));
+        return;
+    }
     match signal_process_group(pgid, libc::SIGKILL) {
         Ok(()) => {
             events.push(LogEntry::new(
-                LogLevel::Warning,
+                LogLevel::Error,
                 Some(command_id),
-                format!("sent SIGKILL to process group {pgid} after SIGTERM failed"),
+                format!("{prefix}; sent SIGKILL"),
             ));
         }
-        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+            events.push(LogEntry::new(
+                LogLevel::Error,
+                Some(command_id),
+                format!("{prefix}; process group exited"),
+            ));
+            return;
+        }
         Err(error) => {
             events.push(LogEntry::new(
                 LogLevel::Error,
                 Some(command_id),
                 format!(
-                    "failed to signal process group {pgid} with SIGKILL: {}",
+                    "{prefix}; failed to signal with SIGKILL: {}",
                     log_text(&error.to_string())
                 ),
             ));
@@ -2161,7 +2247,7 @@ fn relay_signal_frame(
                         LogLevel::Error,
                         Some(command_id),
                         format_args!(
-                            "failed to signal process group {child_pid} with {signal}: {}",
+                            "failed to signal process group {child_pid}: {}",
                             log_text(&error.to_string())
                         ),
                     );
