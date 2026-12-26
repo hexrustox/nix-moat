@@ -3,6 +3,7 @@
 //! The waiting `moat-ctl` listens on a project-local Unix socket, and the server
 //! sends a versioned token once its command socket is ready.
 
+use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -38,6 +39,34 @@ pub enum HandshakeOutcome {
     },
 }
 
+/// Failure to receive one startup handshake connection.
+#[derive(Debug)]
+pub enum ReceiveError {
+    /// Configuring the connection's read timeout failed.
+    ConfigureTimeout(io::Error),
+    /// Reading handshake bytes from the connection failed.
+    Read(io::Error),
+}
+
+impl Display for ReceiveError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConfigureTimeout(_) => {
+                formatter.write_str("failed to configure startup handshake read timeout")
+            }
+            Self::Read(_) => formatter.write_str("failed to read startup handshake"),
+        }
+    }
+}
+
+impl std::error::Error for ReceiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ConfigureTimeout(error) | Self::Read(error) => Some(error),
+        }
+    }
+}
+
 /// Reads one accepted startup handshake connection and classifies its message.
 ///
 /// An empty connection or a read timeout before any bytes arrive is ignored as
@@ -46,10 +75,13 @@ pub enum HandshakeOutcome {
 ///
 /// # Errors
 ///
-/// Returns an I/O error when configuring the read timeout or reading from the
-/// connection fails.
-pub fn receive(mut stream: UnixStream) -> io::Result<HandshakeOutcome> {
-    stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT))?;
+/// Returns [`ReceiveError::ConfigureTimeout`] when configuring the read
+/// timeout fails, or [`ReceiveError::Read`] when reading from the connection
+/// fails.
+pub fn receive(mut stream: UnixStream) -> Result<HandshakeOutcome, ReceiveError> {
+    stream
+        .set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT))
+        .map_err(ReceiveError::ConfigureTimeout)?;
     let mut message = Vec::new();
     let mut buffer = [0_u8; 64];
     loop {
@@ -77,7 +109,7 @@ pub fn receive(mut stream: UnixStream) -> io::Result<HandshakeOutcome> {
                 }
                 return Ok(invalid_message(&message));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(ReceiveError::Read(error)),
         }
     }
 }
