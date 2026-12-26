@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_moat");
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_moat-server");
+// Test-owned wire fact, intentionally independent of production handshake
+// constants so production wire drift fails this test.
 const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 
 struct TempWorkspace {
