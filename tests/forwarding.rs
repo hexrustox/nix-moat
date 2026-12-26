@@ -241,6 +241,133 @@ fn client(root: &Path) -> Command {
     command
 }
 
+struct RunningClient {
+    child: Option<Child>,
+    stdout: Option<JoinHandle<Vec<u8>>>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl RunningClient {
+    fn spawn(mut command: Command, context: &str) -> Self {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!("{context}; expected client process to spawn; actual error: {error}")
+            });
+        let stdout = child
+            .stdout
+            .take()
+            .expect("spawned client should have piped stdout");
+        let stderr = child
+            .stderr
+            .take()
+            .expect("spawned client should have piped stderr");
+        let stdout = thread::spawn(move || read_pipe_to_end(stdout));
+        let stderr = thread::spawn(move || read_pipe_to_end(stderr));
+        Self {
+            child: Some(child),
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+        }
+    }
+
+    fn wait(mut self, deadline: Instant, context: &str) -> Output {
+        let status = loop {
+            let child = self
+                .child
+                .as_mut()
+                .expect("running client must still own its child handle");
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        self.child = None;
+                        let stdout = join_pipe_reader(self.stdout.take(), context, "stdout");
+                        let stderr = join_pipe_reader(self.stderr.take(), context, "stderr");
+                        panic!(
+                            "{context}; expected client to finish before deadline; actual: still running; partial stdout: {:?}, stderr: {:?}",
+                            String::from_utf8_lossy(&stdout),
+                            String::from_utf8_lossy(&stderr)
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => {
+                    panic!("{context}; expected readable client status; actual error: {error}")
+                }
+            }
+        };
+        self.child = None;
+        let stdout = join_pipe_reader(self.stdout.take(), context, "stdout");
+        let stderr = join_pipe_reader(self.stderr.take(), context, "stderr");
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl Drop for RunningClient {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_pipe_to_end(mut pipe: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    bytes
+}
+
+fn join_pipe_reader(handle: Option<JoinHandle<Vec<u8>>>, context: &str, stream: &str) -> Vec<u8> {
+    handle
+        .unwrap_or_else(|| panic!("{context}; expected {stream} reader handle"))
+        .join()
+        .unwrap_or_else(|_| panic!("{context}; expected {stream} reader to finish"))
+}
+
+struct PanicRelease {
+    path: PathBuf,
+}
+
+impl PanicRelease {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for PanicRelease {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.path, b"release\n");
+    }
+}
+
+fn wait_for_path(path: &Path, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{context}; expected path {path:?} to appear within 10s"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn shell_path() -> PathBuf {
     if let Some(paths) = env::var_os("PATH") {
         for directory in env::split_paths(&paths) {
@@ -1570,7 +1697,11 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
         stream
             .write_all(&frame(wire::KIND_STDOUT_DATA, b"partial-out"))
             .expect("fake server should send partial stdout");
-        drop(stream);
+        stream
+            .shutdown(Shutdown::Write)
+            .expect("fake server should half-close its write side");
+        let mut discarded = Vec::new();
+        let _ = stream.read_to_end(&mut discarded);
     });
 
     let output = client(&root)
@@ -1705,6 +1836,24 @@ fn wait_for_stderr_contains(server: &Server, needle: &str, context: &str) {
         assert!(
             Instant::now() < deadline,
             "{context}; expected log to contain {needle:?}; actual stderr: {stderr:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_for_stderr_occurrences(server: &Server, needle: &[u8], minimum: usize, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stderr = server.stderr_bytes();
+        let count = count_occurrences(&stderr, needle);
+        if count >= minimum {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}; expected at least {minimum} occurrences of {:?}; actual count: {count}; stderr: {:?}",
+            String::from_utf8_lossy(needle),
+            String::from_utf8_lossy(&stderr)
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -2014,10 +2163,11 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
         "truncated frame",
         "server must log truncated frames",
     );
-    wait_for_stderr_contains(
+    wait_for_stderr_occurrences(
         &server,
-        "oversized frame",
-        "server must log oversized frames",
+        b"oversized frame",
+        2,
+        "server must log both data and command oversized frames",
     );
     let stderr = server.stderr_bytes();
     let oversized_count = count_occurrences(&stderr, b"oversized frame");
@@ -2074,6 +2224,363 @@ fn server_accepts_valid_raw_command_below_one_mebibyte_cap() {
     assert!(
         server.stdout_bytes().is_empty(),
         "raw command output must not be mirrored to server stdout"
+    );
+}
+
+#[test]
+fn server_runs_forwarded_commands_concurrently() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let first_script = write_script(
+        &root,
+        "first-concurrent",
+        ": > first.started\nwhile [ ! -e second.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'first-end\\n'",
+    );
+    let second_script = write_script(
+        &root,
+        "second-concurrent",
+        ": > second.started\nwhile [ ! -e first.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'second-end\\n'",
+    );
+    let server = Server::start(&root);
+
+    // Workflow: start both clients before either can leave its barrier.
+    let mut first_command = client(&root);
+    first_command.current_dir(&root).arg(&first_script);
+    let first = RunningClient::spawn(first_command, "input: first concurrent client");
+    let mut second_command = client(&root);
+    second_command.current_dir(&root).arg(&second_script);
+    let second = RunningClient::spawn(second_command, "input: second concurrent client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    let first_output = first.wait(deadline, "input: first concurrent client");
+    let second_output = second.wait(deadline, "input: second concurrent client");
+
+    let context = "input: two clients waiting on each other's started marker";
+    assert_success(&first_output, &format!("{context}; first client"));
+    assert_success(&second_output, &format!("{context}; second client"));
+    assert_eq!(
+        first_output.stdout, b"first-end\n",
+        "{context}; first client expected its own output"
+    );
+    assert_eq!(
+        second_output.stdout, b"second-end\n",
+        "{context}; second client expected its own output"
+    );
+    assert!(
+        server.stdout_bytes().is_empty(),
+        "{context}; child output must not be mirrored to server stdout"
+    );
+}
+
+#[test]
+fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script_body = |name: &str, peer: &str| {
+        format!(
+            ": > {name}.started\nwhile [ ! -e {peer}.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\ni=0\nwhile [ \"$i\" -lt 50 ]; do\n  printf '{name}-out-%03d\\n' \"$i\"\n  printf '{name}-err-%03d\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nprintf '{name}-tail-out\\n'\nprintf '{name}-tail-err\\n' >&2"
+        )
+    };
+    let first_script = write_script(&root, "first-isolated", &script_body("first", "second"));
+    let second_script = write_script(&root, "second-isolated", &script_body("second", "first"));
+    let server = Server::start(&root);
+
+    // Workflow: run two clients whose output overlaps after a shared barrier.
+    let mut first_command = client(&root);
+    first_command.current_dir(&root).arg(&first_script);
+    let first = RunningClient::spawn(first_command, "input: first isolated client");
+    let mut second_command = client(&root);
+    second_command.current_dir(&root).arg(&second_script);
+    let second = RunningClient::spawn(second_command, "input: second isolated client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_output = first.wait(deadline, "input: first isolated client");
+    let second_output = second.wait(deadline, "input: second isolated client");
+
+    let expected = |name: &str| {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for index in 0..50 {
+            stdout.extend_from_slice(format!("{name}-out-{index:03}\n").as_bytes());
+            stderr.extend_from_slice(format!("{name}-err-{index:03}\n").as_bytes());
+        }
+        stdout.extend_from_slice(format!("{name}-tail-out\n").as_bytes());
+        stderr.extend_from_slice(format!("{name}-tail-err\n").as_bytes());
+        (stdout, stderr)
+    };
+    let (expected_first_stdout, expected_first_stderr) = expected("first");
+    let (expected_second_stdout, expected_second_stderr) = expected("second");
+    let context = "input: two concurrent clients emitting numbered stdout and stderr";
+    assert_success(&first_output, &format!("{context}; first client"));
+    assert_success(&second_output, &format!("{context}; second client"));
+    assert_eq!(
+        first_output.stdout, expected_first_stdout,
+        "{context}; first client stdout must contain only first command output"
+    );
+    assert_eq!(
+        first_output.stderr, expected_first_stderr,
+        "{context}; first client stderr must contain only first command stderr"
+    );
+    assert_eq!(
+        second_output.stdout, expected_second_stdout,
+        "{context}; second client stdout must contain only second command output"
+    );
+    assert_eq!(
+        second_output.stderr, expected_second_stderr,
+        "{context}; second client stderr must contain only second command stderr"
+    );
+    let server_stderr = server.stderr_bytes();
+    for forbidden in [
+        "first-out-000",
+        "first-err-000",
+        "second-out-000",
+        "second-err-000",
+    ] {
+        assert_not_contains(
+            &server_stderr,
+            forbidden.as_bytes(),
+            &format!("{context}; child output must not reach server logs"),
+        );
+    }
+    assert!(
+        server.stdout_bytes().is_empty(),
+        "{context}; child output must not be mirrored to server stdout"
+    );
+}
+
+#[test]
+fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release-first");
+    let _release_guard = PanicRelease::new(release.clone());
+    let first_script = write_script(
+        &root,
+        "first-logged",
+        ": > first.started\nwhile [ ! -e release-first ]; do :; done\nprintf 'first-done\\n'",
+    );
+    let second_script = write_script(&root, "second-logged", "printf 'second-done\\n'");
+    let server = Server::start(&root);
+
+    let mut first_command = client(&root);
+    first_command.current_dir(&root).arg(&first_script);
+    let first = RunningClient::spawn(first_command, "input: gated first logged client");
+    wait_for_path(
+        &root.join("first.started"),
+        "input: first logged command start",
+    );
+    let first_command_line = format!("command: {}", first_script.display());
+    wait_for_stderr_contains(
+        &server,
+        &first_command_line,
+        "server must log the first command while it runs",
+    );
+
+    let mut second_command = client(&root);
+    second_command.current_dir(&root).arg(&second_script);
+    let second = RunningClient::spawn(second_command, "input: second logged client");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let second_output = second.wait(deadline, "input: second logged client");
+    assert_success(
+        &second_output,
+        "second logged client must finish while first is gated",
+    );
+    assert_eq!(
+        second_output.stdout, b"second-done\n",
+        "second logged client must receive its own output before first is released"
+    );
+
+    let second_command_line = format!("command: {}", second_script.display());
+    wait_for_stderr_contains(
+        &server,
+        &second_command_line,
+        "server must log the second command while first is gated",
+    );
+    wait_for_stderr_contains(
+        &server,
+        "child exited: exit status: 0",
+        "server must log the second exit while first is gated",
+    );
+    let lines_before_release: Vec<String> =
+        server.stderr_text().lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines_before_release,
+        vec![
+            first_command_line.clone(),
+            second_command_line.clone(),
+            "child exited: exit status: 0".to_owned(),
+        ],
+        "log lines before releasing first must follow write time, not group by connection"
+    );
+
+    fs::write(&release, b"release\n").expect("test should release the first command gate");
+    let first_output = first.wait(deadline, "input: gated first logged client");
+    assert_success(
+        &first_output,
+        "first logged client must finish after gate release",
+    );
+    assert_eq!(
+        first_output.stdout, b"first-done\n",
+        "first logged client must receive its own output"
+    );
+
+    let final_lines: Vec<String> = server.stderr_text().lines().map(str::to_owned).collect();
+    assert_eq!(
+        final_lines,
+        vec![
+            first_command_line,
+            second_command_line,
+            "child exited: exit status: 0".to_owned(),
+            "child exited: exit status: 0".to_owned(),
+        ],
+        "final log must preserve write-time order with complete serialized lines"
+    );
+}
+
+#[test]
+fn server_serializes_log_lines_from_concurrent_commands() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let client_count = 4_usize;
+    let barrier_condition = (0..client_count)
+        .map(|index| format!("[ ! -e started-{index} ]"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let server = Server::start(&root);
+    let mut clients = Vec::new();
+    let mut expected_command_lines = Vec::new();
+    for index in 0..client_count {
+        let script = write_script(
+            &root,
+            &format!("serialized-{index}"),
+            &format!(
+                ": > started-{index}\nwhile {barrier_condition}; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'client-{index}-done\\n'"
+            ),
+        );
+        let token = format!("{index:02}-{}", "x".repeat(1024));
+        expected_command_lines.push(format!("command: {} {token}", script.display()));
+        let mut command = client(&root);
+        command.current_dir(&root).arg(&script).arg(&token);
+        clients.push(RunningClient::spawn(
+            command,
+            &format!("input: serialized log client {index}"),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (index, client_run) in clients.into_iter().enumerate() {
+        let output = client_run.wait(deadline, &format!("input: serialized log client {index}"));
+        assert_success(&output, &format!("input: serialized log client {index}"));
+        assert_eq!(
+            output.stdout,
+            format!("client-{index}-done\n").as_bytes(),
+            "input: serialized log client {index}; expected isolated client output"
+        );
+    }
+
+    let stderr = server.stderr_bytes();
+    assert!(
+        stderr.ends_with(b"\n"),
+        "input: concurrent log lines; expected trailing newline; actual stderr: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let body = stderr.strip_suffix(b"\n").unwrap_or(&stderr);
+    let actual = if body.is_empty() {
+        Vec::new()
+    } else {
+        body.split(|byte| *byte == b'\n')
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut actual_sorted = actual;
+    actual_sorted.sort();
+    let mut expected = expected_command_lines;
+    expected.extend((0..client_count).map(|_| "child exited: exit status: 0".to_owned()));
+    expected.sort();
+    assert_eq!(
+        actual_sorted,
+        expected,
+        "input: {client_count} concurrent long command lines; expected complete serialized log lines; actual stderr: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
+#[test]
+fn server_serves_other_connections_when_malformed_connection_is_rejected() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release.clone());
+    let active_script = write_script(
+        &root,
+        "active-during-rejection",
+        ": > active.started\nwhile [ ! -e release ]; do :; done\nprintf 'active-done\\n'",
+    );
+    let follow_up_script =
+        write_script(&root, "follow-up-during-rejection", "printf 'follow-up\\n'");
+    let server = Server::start(&root);
+
+    let mut active_command = client(&root);
+    active_command.current_dir(&root).arg(&active_script);
+    let active = RunningClient::spawn(active_command, "input: active command during rejection");
+    wait_for_path(
+        &root.join("active.started"),
+        "input: active command before malformed connection",
+    );
+
+    let mut malformed = connect_with_timeout(&root);
+    malformed
+        .write_all(&frame(wire::KIND_COMMAND, b"not a handshake"))
+        .expect("malformed handshake should be writable");
+    malformed
+        .shutdown(Shutdown::Write)
+        .expect("malformed handshake should half-close");
+    wait_for_stderr_contains(
+        &server,
+        "expected client magic/version frame",
+        "server must reject malformed connection while active command runs",
+    );
+    let mut malformed_response = Vec::new();
+    match malformed.read_to_end(&mut malformed_response) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+        Err(error) => panic!("malformed connection response should be readable: {error}"),
+    }
+    assert!(
+        malformed_response.is_empty(),
+        "malformed connection must be closed without response; actual: {malformed_response:?}"
+    );
+
+    let mut follow_up_command = client(&root);
+    follow_up_command.current_dir(&root).arg(&follow_up_script);
+    let follow_up = RunningClient::spawn(
+        follow_up_command,
+        "input: follow-up command after rejection",
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let follow_up_output = follow_up.wait(deadline, "input: follow-up command after rejection");
+    assert_success(
+        &follow_up_output,
+        "input: follow-up command while malformed connection is rejected",
+    );
+    assert_eq!(
+        follow_up_output.stdout, b"follow-up\n",
+        "valid connection must run while another command is active and malformed connection rejected"
+    );
+
+    fs::write(&release, b"release\n").expect("test should release the active command");
+    let active_output = active.wait(deadline, "input: active command during rejection");
+    assert_success(
+        &active_output,
+        "active command must survive malformed connection",
+    );
+    assert_eq!(
+        active_output.stdout, b"active-done\n",
+        "active command output must be delivered after malformed connection rejection"
     );
 }
 
