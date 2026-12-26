@@ -591,6 +591,14 @@ impl TestWorkspace {
         output
     }
 
+    pub(crate) fn raw_podman_ok(&self, args: &[&str], context: &str) -> Output {
+        // Bypass the workspace logging wrapper for concurrent checks so they
+        // do not perturb lifecycle invocation-count assertions.
+        let output = self.raw_podman(args);
+        assert_success(&output, &format!("{context}; `podman {}`", args.join(" ")));
+        output
+    }
+
     pub(crate) fn reset_podman_log(&self) {
         fs::write(&self.podman_log, "").unwrap_or_else(|error| {
             panic!("failed to reset podman log {:?}: {error}", self.podman_log)
