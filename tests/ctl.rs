@@ -28,7 +28,8 @@ use ctl_support::{
     expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
     expected_options_fingerprint, expected_stdout, handshake_frame, invalid_ctl_config_cases,
     launcher_config_json, launcher_state_frame, project_id, seed_devshell_cache, shell_path,
-    string_args, wait_for_child_output, wait_for_startup_socket, write_script,
+    string_args, wait_for_child_output, wait_for_process_exit, wait_for_startup_socket,
+    write_script,
 };
 
 fn spawn_ctl_waiting_for_startup_socket(
@@ -78,7 +79,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         "fresh entry must realize the pinned image derivation exactly once"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
@@ -138,7 +139,7 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
         "fresh entry with a watch file should succeed",
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
@@ -190,7 +191,7 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
     );
     let expected_config = launcher_config_json_with_devshell_name("my-moat", None, &[]);
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
@@ -250,7 +251,7 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
         "created container environment must pass the configured name, combined fingerprint, and watch files"
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
@@ -311,7 +312,7 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
         "name-triggered recreation must realize the pinned image once"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -398,7 +399,7 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
         workspace.nix_store_calls()
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -446,7 +447,7 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
         "unconditional recreation with a configured moat devshell name must realize the pinned image once"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -509,7 +510,7 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         "fresh entry with multiple watch files should succeed",
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
@@ -581,7 +582,7 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
     let expected_config = launcher_config_json(Some(&expected_fingerprint), &watch_files);
     assert!(
         workspace
-            .podman_calls()
+            .podman_lifecycle_calls()
             .iter()
             .any(|call| call.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}"))),
         "create must pass a valid JSON environment value with escaped special characters"
@@ -627,9 +628,9 @@ fn absolute_and_escaping_watch_paths_fail_before_invoking_tools() {
     }
 
     assert!(
-        workspace.podman_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty(),
         "invalid watch paths must fail before invoking podman; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -835,9 +836,9 @@ fn directory_watch_path_fails_clearly_before_invoking_tools() {
         "directory watch path error must identify the path and directory rejection in standard format"
     );
     assert!(
-        workspace.podman_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty(),
         "directory watch path must fail before invoking podman; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -872,9 +873,9 @@ fn unreadable_watch_path_fails_clearly_before_invoking_tools() {
         "unreadable watch path error should identify the path and read failure; actual: {stderr:?}"
     );
     assert!(
-        workspace.podman_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty(),
         "unreadable watch path must fail before invoking podman; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -910,7 +911,7 @@ fn existing_running_container_is_left_untouched() {
         workspace.nix_store_calls()
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -970,7 +971,7 @@ fn existing_stopped_container_is_started_without_image_work() {
         workspace.nix_store_calls()
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -1000,6 +1001,255 @@ fn existing_stopped_container_is_started_without_image_work() {
         workspace.container_running(&container),
         "started container must be running"
     );
+}
+
+#[test]
+fn container_exit_before_readiness_fails_with_container_status_and_log_hint() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "container exit before readiness must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+        ),
+        "container exit before readiness must report the container, status, and logs hint"
+    );
+    assert_eq!(
+        workspace.podman_calls().last().cloned(),
+        Some(string_args(&["wait", &container])),
+        "moat-ctl must monitor the container with podman wait"
+    );
+    assert_startup_socket_removed(&project, "early container exit cleanup");
+}
+
+#[test]
+fn container_exit_during_recreation_fails_with_container_status_and_cleans_socket() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "23")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "container exit during recreate must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 23 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+        ),
+        "recreate early exit must report the container, status, and logs hint"
+    );
+    assert_eq!(
+        workspace.podman_calls().last().cloned(),
+        Some(string_args(&["wait", &container])),
+        "recreate must monitor the container with podman wait"
+    );
+    assert_startup_socket_removed(&project, "recreate early exit cleanup");
+}
+
+#[test]
+fn container_exit_during_labeled_stopped_start_fails_with_container_status_and_cleans_socket() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
+    workspace.set_container_label_for(
+        &container,
+        STARTUP_HANDSHAKE_LABEL,
+        STARTUP_HANDSHAKE_VERSION,
+    );
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "42")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "container exit during labeled stopped start must fail setup",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: starting moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 42 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+        ),
+        "labeled stopped start early exit must report the container, status, and logs hint"
+    );
+    assert_eq!(
+        workspace.podman_calls().last().cloned(),
+        Some(string_args(&["wait", &container])),
+        "labeled stopped start must monitor the container with podman wait"
+    );
+    assert_startup_socket_removed(&project, "labeled stopped start early exit cleanup");
+}
+
+#[test]
+fn podman_wait_command_failure_reports_command_diagnostic_without_container_status() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let raw_stderr = "Error: wait failed\n";
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_FAIL_WAIT", "1")
+        .env("FAKE_PODMAN_FAIL_STATUS", "125")
+        .env("FAKE_PODMAN_FAIL_STDERR", raw_stderr)
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "podman wait failure must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: 'podman' exited with status 125\n{raw_stderr}"
+        ),
+        "podman wait command failure must report the command status and raw stderr without claiming a container exit status"
+    );
+    assert_eq!(
+        workspace.podman_calls().last().cloned(),
+        Some(string_args(&["wait", &container])),
+        "moat-ctl must invoke podman wait for the container"
+    );
+    assert_startup_socket_removed(&project, "podman wait failure cleanup");
+}
+
+#[test]
+fn podman_wait_spawn_failure_reports_wait_diagnostic_without_container_status() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+
+    let isolated_bin = workspace.isolated_tool_directory();
+    let output = workspace
+        .command(&project)
+        .env("PATH", &isolated_bin)
+        .env("FAKE_PODMAN_REMOVE_AFTER_START", "1")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "podman wait spawn failure must fail setup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: "
+    );
+    assert!(
+        stderr.starts_with(&expected_prefix),
+        "podman wait spawn failure must keep state messages and use the wait summary; expected prefix: {expected_prefix:?}; actual: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("No such file or directory"),
+        "podman wait spawn failure must report the operating-system error; actual: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("before the server-start handshake") && !stderr.contains("hint:"),
+        "podman wait spawn failure must not claim a container exit status or logs hint; actual: {stderr:?}"
+    );
+    assert_startup_socket_removed(&project, "podman wait spawn failure cleanup");
+}
+
+#[test]
+fn readiness_terminates_and_reaps_blocked_wait_process_and_completes_open_peer_handshake() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let mut child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "readiness wait cleanup",
+    );
+    let wait_pid = workspace.wait_for_container_wait(&container, "readiness wait cleanup");
+    let early_status = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        early_status.is_none(),
+        "moat-ctl must stay blocked while the container runs and no readiness arrives; actual status: {early_status:?}"
+    );
+
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send_and_hold(SERVER_READY_FRAME),
+        "open-peer readiness frame",
+    );
+    let output = wait_for_child_output(child, "readiness wait cleanup completion");
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "readiness should complete the handshake even with the peer left open",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "moat-ctl must print assignments after readiness"
+    );
+    assert_eq!(
+        workspace.podman_calls().last().cloned(),
+        Some(string_args(&["wait", &container])),
+        "readiness must follow a podman wait invocation for the container"
+    );
+    wait_for_process_exit(wait_pid, "readiness wait cleanup");
+    assert_startup_socket_removed(&project, "readiness wait cleanup");
+}
+
+#[test]
+fn running_container_without_readiness_is_not_timed_out() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let mut child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "no readiness timeout",
+    );
+    let wait_pid = workspace.wait_for_container_wait(&container, "no readiness timeout");
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let status_while_running = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        status_while_running.is_none(),
+        "a running container without readiness must not time out; actual status: {status_while_running:?}"
+    );
+
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::Ready,
+        "delayed readiness frame",
+    );
+    let output = wait_for_child_output(child, "delayed readiness completion");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "readiness after a long wait should still complete the handshake",
+    );
+    wait_for_process_exit(wait_pid, "delayed readiness wait cleanup");
+    assert_startup_socket_removed(&project, "delayed readiness wait cleanup");
 }
 
 #[test]
@@ -1119,6 +1369,7 @@ fn ctl_rejects_unknown_startup_handshake_frame_kind() {
         &project,
         "unknown handshake kind",
     );
+    let wait_pid = workspace.wait_for_container_wait(&container, "unknown handshake kind");
     workspace.step_handshake(
         &project,
         HandshakeReaction::send(vec![0x03]),
@@ -1134,6 +1385,7 @@ fn ctl_rejects_unknown_startup_handshake_frame_kind() {
         ),
         "unknown handshake frame kind must report the preceding state messages and protocol mismatch"
     );
+    wait_for_process_exit(wait_pid, "failed handshake wait cleanup");
     assert_startup_socket_removed(&project, "failed handshake cleanup");
 }
 
@@ -1617,6 +1869,14 @@ fn existing_stopped_v1_container_starts_without_waiting() {
         !project.join(".nix-moat").exists(),
         "v1 stopped containers must not create a startup handshake socket"
     );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("wait")),
+        "v1 stopped containers must not spawn podman wait; actual calls: {:?}",
+        workspace.podman_calls()
+    );
 }
 
 #[test]
@@ -1648,6 +1908,14 @@ fn existing_running_v2_container_returns_immediately_without_waiting() {
         !project.join(".nix-moat").exists(),
         "running v2 containers must not create a startup handshake socket"
     );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("wait")),
+        "running v2 containers must not spawn podman wait; actual calls: {:?}",
+        workspace.podman_calls()
+    );
 }
 
 #[test]
@@ -1675,10 +1943,10 @@ fn active_startup_listener_fails_before_container_actions() {
     );
     let container = expected_container_name("project", &project);
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![string_args(&["container", "exists", &container])],
         "active startup listener must fail before mutating the container; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -1753,10 +2021,10 @@ fn non_socket_startup_path_fails_without_removing_it() {
     );
     let container = expected_container_name("project", &project);
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![string_args(&["container", "exists", &container])],
         "non-socket startup path must fail before mutating the container; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -1837,6 +2105,14 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
         !project.join(".nix-moat").exists(),
         "legacy stopped containers must not create a startup handshake socket"
     );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("wait")),
+        "legacy stopped containers must not spawn podman wait; actual calls: {:?}",
+        workspace.podman_calls()
+    );
 }
 
 #[test]
@@ -1875,7 +2151,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         string_args(&["start", &container]),
     ];
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         expected_podman_calls,
         "empty watchFiles must stop, remove, recreate, and start without comparing labels"
     );
@@ -1909,7 +2185,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         "second unconditional recreation must realize the pinned image once"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         expected_podman_calls,
         "empty watchFiles must keep recreating label-less containers without inspecting labels"
     );
@@ -1959,7 +2235,7 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
         workspace.nix_store_calls()
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2010,7 +2286,7 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
         "recreation must realize the pinned image once"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2134,7 +2410,7 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
         "recreation of a stale stopped container must realize the image once"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2211,7 +2487,7 @@ fn changed_watch_file_content_recreates_running_container() {
         "changed watch file content should trigger recreation",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2274,7 +2550,7 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
         "stop failure must keep the recreating state message and name the container, tool status, and raw stderr"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2319,7 +2595,7 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
         "removal failure must keep the recreating state message and name the container, tool status, and raw stderr"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2375,7 +2651,7 @@ fn project_root_is_nearest_ancestor_flake_after_canonicalizing_symlinks() {
         "project root must be the canonical nearest ancestor containing flake.nix"
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh project must create a container");
@@ -2451,9 +2727,9 @@ fn missing_flake_nix_fails_clearly_without_invoking_tools() {
         "missing flake error must identify the searched directory in standard format"
     );
     assert!(
-        workspace.podman_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty(),
         "missing flake must fail before invoking podman; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -2596,7 +2872,7 @@ fn missing_nix_store_reports_clear_error_and_fails() {
         "missing nix-store error must keep the creating state message and report running nix-store with the operating-system cause; expected prefix: {expected_prefix:?}; actual: {stderr:?}"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![string_args(&["container", "exists", &container])],
         "missing nix-store must abort before loading or creating the container"
     );
@@ -2627,7 +2903,7 @@ fn nix_store_realize_failure_reports_error_and_aborts_before_image_load() {
         "realization failure must keep the creating state message and identify the image, tool status, and raw stderr"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![string_args(&["container", "exists", &container])],
         "realization failure must abort before loading or creating the container"
     );
@@ -2658,7 +2934,7 @@ fn image_load_failure_reports_error_and_aborts_before_create() {
         "load failure must keep the creating state message and identify the image, tool status, and raw stderr"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
@@ -2695,7 +2971,7 @@ fn container_exists_failure_status_reports_error_without_other_tool_calls() {
         "exists failure must mention the check and Podman exit status and omit empty stderr"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![string_args(&["container", "exists", &container])],
         "exists failure must not continue lifecycle"
     );
@@ -2801,7 +3077,7 @@ fn inspect_failure_reports_error_and_leaves_existing_container_untouched() {
         "inspection error must name the failed operation, container, tool status, and raw stderr"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2840,11 +3116,11 @@ fn create_failure_reports_error_and_does_not_start_container() {
     );
     assert!(
         workspace
-            .podman_calls()
+            .podman_lifecycle_calls()
             .iter()
             .all(|call| call.first().is_some_and(|arg| arg != "start")),
         "creation failure must not attempt to start the container; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         !workspace.container_exists(&container),
@@ -2916,7 +3192,7 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
         "existing container start failure must not realize the image"
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -2981,9 +3257,9 @@ fn forbidden_podman_create_options_fail_before_invoking_tools() {
     }
 
     assert!(
-        workspace.podman_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty(),
         "forbidden podman create options must fail before invoking podman; actual: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -3024,7 +3300,7 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         "allowed podman create options should be forwarded",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
@@ -3094,7 +3370,7 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
         "reordered podman create options should recreate the container",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -3158,7 +3434,7 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
         "missing options-fingerprint label should trigger recreation",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -3228,7 +3504,7 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
         "mismatching options-fingerprint label should trigger recreation",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -3294,11 +3570,11 @@ fn old_style_container_name_is_left_untouched() {
     );
     assert!(
         workspace
-            .podman_calls()
+            .podman_lifecycle_calls()
             .iter()
             .all(|call| !call.iter().any(|argument| argument == &old_container)),
         "moat-ctl must never inspect, stop, remove, or otherwise touch old-name containers; actual calls: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
@@ -3411,7 +3687,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         "entry after manual teardown should create a fresh container",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
@@ -3469,7 +3745,7 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         "changed image arguments should leave a matching container untouched",
     );
     assert_eq!(
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
@@ -3521,7 +3797,7 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         "fresh container must realize the changed image derivation"
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|argument| argument == "create"))
         .expect("fresh container creation must be recorded");
@@ -3563,9 +3839,9 @@ fn missing_ctl_config_fails_even_with_command_line_arguments() {
         "missing configuration error must name the environment variable and include the host-devshell hint"
     );
     assert!(
-        workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
         "missing configuration must fail before invoking podman or nix-store; podman: {:?}, nix-store: {:?}",
-        workspace.podman_calls(),
+        workspace.podman_lifecycle_calls(),
         workspace.nix_store_calls()
     );
     assert!(
@@ -3597,9 +3873,9 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
             "{label} error must include the host-devshell hint; actual: {stderr:?}"
         );
         assert!(
-            workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+            workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
             "{label} must fail before invoking podman or nix-store; podman: {:?}, nix-store: {:?}",
-            workspace.podman_calls(),
+            workspace.podman_lifecycle_calls(),
             workspace.nix_store_calls()
         );
         assert!(
@@ -3636,7 +3912,7 @@ fn invalid_ctl_config_preserves_existing_cache() {
     );
     cache.assert_intact("malformed configuration failure");
     assert!(
-        workspace.podman_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
         "malformed configuration must not invoke podman or nix-store"
     );
 }
@@ -3679,7 +3955,7 @@ fn moat_ctl_ignores_command_line_arguments() {
         "ignored arguments must not replace the configured image derivation"
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
@@ -3783,7 +4059,7 @@ fi
         "exported NIX_MOAT_CTL_CONFIG must survive moat-ctl invocations and be refreshed by re-exporting",
     );
     let create_count = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .filter(|call| call.first().is_some_and(|arg| arg == "create"))
         .count();
@@ -3791,7 +4067,7 @@ fi
         create_count,
         2,
         "re-exporting refreshed configuration with a new watch file must recreate the container; calls: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     assert_eq!(
         workspace.container_label(&container),
@@ -3870,14 +4146,14 @@ fn ctl_config_serializes_special_characters_safely() {
     );
     assert!(
         workspace
-            .podman_calls()
+            .podman_lifecycle_calls()
             .iter()
             .any(|call| call == &string_args(&["load", "-i", image_path])),
         "image path with JSON-special characters must be passed verbatim to podman load; calls: {:?}",
-        workspace.podman_calls()
+        workspace.podman_lifecycle_calls()
     );
     let create = workspace
-        .podman_calls()
+        .podman_lifecycle_calls()
         .into_iter()
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");

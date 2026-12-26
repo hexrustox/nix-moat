@@ -259,6 +259,56 @@ impl Workspace {
         parse_calls(&fs::read(&self.podman_log).expect("podman log should be readable"))
     }
 
+    /// Returns Podman calls in order, excluding concurrent `podman wait`
+    /// monitoring. Lifecycle assertions that do not exercise wait behavior use
+    /// this so an immediately-completed readiness race cannot make the wait
+    /// child's log line timing-dependent.
+    pub(crate) fn podman_lifecycle_calls(&self) -> Vec<Vec<String>> {
+        self.podman_calls()
+            .into_iter()
+            .filter(|call| call.first().map(String::as_str) != Some("wait"))
+            .collect()
+    }
+
+    pub(crate) fn container_wait_pid(&self, name: &str) -> Option<u32> {
+        fs::read_to_string(self.state_dir.join(name).join("wait.pid"))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
+    pub(crate) fn wait_for_container_wait(&self, name: &str, context: &str) -> u32 {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            if let Some(pid) = self.container_wait_pid(name) {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{context}: expected fake podman wait for container {name} to record its pid"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Returns a directory containing only the fake tools plus the basic
+    /// utilities those scripts invoke, with no fallback host `podman`.
+    pub(crate) fn isolated_tool_directory(&self) -> PathBuf {
+        let isolated = self.root.join("isolated-bin");
+        if isolated.is_dir() {
+            return isolated;
+        }
+        fs::create_dir(&isolated).expect("isolated tool directory should be creatable");
+        write_script(&isolated, "podman", FAKE_PODMAN_SCRIPT);
+        write_script(&isolated, "nix-store", fake_nix_store_script());
+        for tool in ["cat", "mkdir", "rm", "sleep"] {
+            let source = find_on_path(tool)
+                .unwrap_or_else(|| panic!("test environment should provide {tool} on PATH"));
+            std::os::unix::fs::symlink(source, isolated.join(tool))
+                .unwrap_or_else(|error| panic!("failed to link {tool} into {isolated:?}: {error}"));
+        }
+        isolated
+    }
+
     pub(crate) fn nix_store_calls(&self) -> Vec<Vec<String>> {
         parse_calls(&fs::read(&self.nix_store_log).expect("nix-store log should be readable"))
     }
@@ -624,19 +674,22 @@ pub(crate) fn hold_connection(stream: UnixStream, held_connections: &Mutex<Vec<U
         .push(stream);
 }
 
-pub(crate) fn shell_path() -> PathBuf {
-    if let Some(paths) = env::var_os("PATH") {
-        for directory in env::split_paths(&paths) {
-            let candidate = directory.join("sh");
-            if let Ok(metadata) = fs::metadata(&candidate)
-                && metadata.is_file()
-                && metadata.permissions().mode() & 0o111 != 0
-            {
-                return fs::canonicalize(&candidate).unwrap_or(candidate);
-            }
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    for directory in env::split_paths(&paths) {
+        let candidate = directory.join(program);
+        if let Ok(metadata) = fs::metadata(&candidate)
+            && metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
+        {
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
         }
     }
-    PathBuf::from("/bin/sh")
+    None
+}
+
+pub(crate) fn shell_path() -> PathBuf {
+    find_on_path("sh").unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
 pub(crate) fn write_script(directory: &Path, name: &str, body: &str) {
@@ -780,6 +833,24 @@ case "$subcommand" in
       fail "no such container: $name"
     fi
     printf 'true\n' > "$FAKE_PODMAN_STATE/$name/running"
+    if [ "${FAKE_PODMAN_REMOVE_AFTER_START:-0}" = "1" ]; then
+      rm -f -- "$0"
+    fi
+    ;;
+  wait)
+    if [ "${FAKE_PODMAN_FAIL_WAIT:-0}" = "1" ]; then
+      fail "fake podman wait failure"
+    fi
+    name=$1
+    if [ ! -d "$FAKE_PODMAN_STATE/$name" ]; then
+      fail "no such container: $name"
+    fi
+    printf '%s\n' "$$" > "$FAKE_PODMAN_STATE/$name/wait.pid"
+    if [ -n "${FAKE_PODMAN_WAIT_CONTAINER_STATUS:-}" ]; then
+      printf '%s\n' "$FAKE_PODMAN_WAIT_CONTAINER_STATUS"
+      exit 0
+    fi
+    exec sleep 2147483647
     ;;
   stop)
     if [ "${FAKE_PODMAN_FAIL_STOP:-0}" = "1" ]; then
@@ -868,6 +939,18 @@ pub(crate) fn wait_for_startup_socket(project: &Path, context: &str) {
         assert!(
             Instant::now() < deadline,
             "{context}: expected startup handshake socket {socket:?} to appear"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(crate) fn wait_for_process_exit(pid: u32, context: &str) {
+    let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proc_entry.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{context}: expected process {pid} to be terminated and reaped"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -989,7 +1072,7 @@ pub(crate) fn assert_startup_socket_removed(project: &Path, context: &str) {
     );
     assert!(
         !project.join(STARTUP_SOCKET_PATH).exists(),
-        "{context}: expected startup handshake socket to be removed after success"
+        "{context}: expected startup handshake socket to be removed after moat-ctl exits"
     );
     let gitignore = fs::read_to_string(moat_dir.join(".gitignore"))
         .unwrap_or_else(|error| panic!("{context}: expected .nix-moat/.gitignore: {error}"));
