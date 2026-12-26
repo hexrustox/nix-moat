@@ -5,10 +5,11 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -19,6 +20,10 @@ use nix_moat::protocol::{
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
+
+const RAW_SIGNAL_POLL_TIMEOUT_MS: libc::c_int = 25;
+
+static RAW_SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -216,14 +221,15 @@ fn forward(
         .map_err(|error| incompatible_server(format!("cannot send client hello: {error}")))?;
     perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
 
-    let signals = create_signal_watcher()?;
-    writer
-        .send(protocol::KIND_COMMAND, &command_payload)
-        .map_err(|error| Failure::cannot("send", "command frame").cause(error))?;
+    let signal_watchers = install_signal_watchers()?;
+    if let Err(error) = writer.send(protocol::KIND_COMMAND, &command_payload) {
+        signal_watchers.deactivate();
+        return Err(Failure::cannot("send", "command frame").cause(error));
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let mut signal_forwarding =
-        spawn_signal_forwarding(signals, Arc::clone(&writer), Arc::clone(&stop))?;
+        spawn_signal_forwarding(signal_watchers, Arc::clone(&writer), Arc::clone(&stop))?;
     let session = SessionState {
         writer,
         input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
@@ -329,12 +335,22 @@ struct OutputWriterContext {
 struct SignalForwarding {
     handle: SignalHandle,
     thread: Option<JoinHandle<()>>,
+    raw_thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    raw_read_shutdown: UnixStream,
+    _raw_write: UnixStream,
 }
 
 impl SignalForwarding {
     fn close(&mut self) {
+        self.stop.store(true, Ordering::Release);
         self.handle.close();
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+        let _ = self.raw_read_shutdown.shutdown(Shutdown::Both);
+        if let Some(thread) = self.raw_thread.take() {
             let _ = thread.join();
         }
     }
@@ -346,14 +362,97 @@ impl Drop for SignalForwarding {
     }
 }
 
+struct SignalWatchers {
+    signals: Signals,
+    raw_read: UnixStream,
+    raw_read_shutdown: UnixStream,
+    raw_write: UnixStream,
+}
+
+impl SignalWatchers {
+    fn deactivate(&self) {
+        RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+        let _ = self.raw_read_shutdown.shutdown(Shutdown::Both);
+    }
+}
+
+extern "C" fn handle_raw_signal(signal: libc::c_int) {
+    let fd = RAW_SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    if fd < 0 {
+        return;
+    }
+    let Ok(byte) = u8::try_from(signal) else {
+        return;
+    };
+    let bytes = [byte];
+    // SAFETY: `write` targets the open nonblocking self-pipe descriptor with
+    // a valid one-byte buffer; it is async-signal-safe and its result is unused.
+    let _ = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+}
+
+#[expect(
+    clippy::as_conversions,
+    reason = "libc exposes signal handler addresses as the integer sighandler_t type"
+)]
+fn raw_signal_handler() -> libc::sighandler_t {
+    handle_raw_signal as *const () as libc::sighandler_t
+}
+
+fn install_signal_watchers() -> Result<SignalWatchers, Failure> {
+    let signals = create_signal_watcher()?;
+    let (raw_read, raw_write) = UnixStream::pair()
+        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
+    raw_read
+        .set_nonblocking(true)
+        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
+    raw_write
+        .set_nonblocking(true)
+        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
+    let raw_read_shutdown = raw_read
+        .try_clone()
+        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
+    RAW_SIGNAL_WAKE_FD.store(raw_write.as_raw_fd(), Ordering::SeqCst);
+    if let Err(error) = install_raw_signal_actions() {
+        RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+        return Err(Failure::cannot("start", "signal forwarding").cause(error));
+    }
+    Ok(SignalWatchers {
+        signals,
+        raw_read,
+        raw_read_shutdown,
+        raw_write,
+    })
+}
+
+fn install_raw_signal_actions() -> io::Result<()> {
+    // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
+    // are filled in before `sigaction` is called.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = raw_signal_handler();
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: `sa_mask` is a valid `sigset_t` field and `sigemptyset` only
+    // initializes that field.
+    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for signal in [libc::SIGILL, libc::SIGFPE, libc::SIGSEGV] {
+        // SAFETY: `action` is initialized and remains valid for the call;
+        // passing a null old-action pointer is permitted.
+        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn create_signal_watcher() -> Result<Signals, Failure> {
     let excluded = [
         libc::SIGKILL,
         libc::SIGSTOP,
         libc::SIGCHLD,
         libc::SIGPIPE,
-        // signal-hook refuses to replace handlers for these synchronous
-        // fatal signals.
+        // Installed directly through libc below because signal-hook refuses
+        // these synchronous fatal signals.
         libc::SIGILL,
         libc::SIGFPE,
         libc::SIGSEGV,
@@ -369,19 +468,97 @@ fn create_signal_watcher() -> Result<Signals, Failure> {
 }
 
 fn spawn_signal_forwarding(
-    mut signals: Signals,
+    watchers: SignalWatchers,
     writer: Arc<FrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
 ) -> Result<SignalForwarding, Failure> {
+    let SignalWatchers {
+        mut signals,
+        raw_read,
+        raw_read_shutdown,
+        raw_write,
+    } = watchers;
     let handle = signals.handle();
+    let signal_writer = Arc::clone(&writer);
+    let signal_stop = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("moat-signals".to_owned())
-        .spawn(move || run_signal_forwarding(&mut signals, &writer, &stop))
-        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
+        .spawn(move || run_signal_forwarding(&mut signals, &signal_writer, &signal_stop))
+        .map_err(|error| {
+            RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+            Failure::cannot("start", "signal forwarding").cause(error)
+        })?;
+    let raw_stop = Arc::clone(&stop);
+    let raw_thread = match thread::Builder::new()
+        .name("moat-fatal-signals".to_owned())
+        .spawn(move || {
+            let mut raw_read = raw_read;
+            run_raw_signal_forwarding(&mut raw_read, &writer, &raw_stop);
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            handle.close();
+            let _ = thread.join();
+            RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
+            return Err(Failure::cannot("start", "signal forwarding").cause(error));
+        }
+    };
     Ok(SignalForwarding {
         handle,
         thread: Some(thread),
+        raw_thread: Some(raw_thread),
+        stop,
+        raw_read_shutdown,
+        _raw_write: raw_write,
     })
+}
+
+fn run_raw_signal_forwarding(
+    read: &mut UnixStream,
+    writer: &FrameWriter<UnixStream>,
+    stop: &AtomicBool,
+) {
+    let mut buffer = [0_u8; 64];
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        match read.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(bytes_read) => {
+                for &byte in &buffer[..bytes_read] {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let signal = i32::from(byte);
+                    if writer
+                        .send(protocol::KIND_SIGNAL, &protocol::encode_signal(signal))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut poll_fd = libc::pollfd {
+                    fd: read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poll` reads and writes the single valid `pollfd`
+                // entry `poll_fd` for the duration of the call.
+                let result = unsafe { libc::poll(&raw mut poll_fd, 1, RAW_SIGNAL_POLL_TIMEOUT_MS) };
+                if result < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 fn run_signal_forwarding(
