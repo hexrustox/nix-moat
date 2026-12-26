@@ -756,6 +756,53 @@ fn send_tracked(
     result
 }
 
+const JOB_CONTROL_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT];
+
+fn reset_job_control_signals() -> io::Result<()> {
+    // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
+    // are filled in before `sigaction` is called.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    action.sa_flags = 0;
+    // SAFETY: `action.sa_mask` is a valid `sigset_t` field and `sigemptyset`
+    // only initializes that field.
+    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for signal in JOB_CONTROL_SIGNALS {
+        // SAFETY: `action` is initialized and remains valid for the call;
+        // passing a null old-action pointer is permitted.
+        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    // SAFETY: an all-zero `sigset_t` is a valid starting point whose fields
+    // are filled in before `sigprocmask` is called.
+    let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `blocked` is a valid `sigset_t` and `sigemptyset` only
+    // initializes it.
+    if unsafe { libc::sigemptyset(&raw mut blocked) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for signal in JOB_CONTROL_SIGNALS {
+        // SAFETY: `blocked` is a valid `sigset_t` and `signal` is a valid
+        // signal number.
+        if unsafe { libc::sigaddset(&raw mut blocked, signal) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: `blocked` is an initialized signal set and `sigprocmask` only
+    // updates the calling thread's signal mask.
+    if unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &raw const blocked, std::ptr::null_mut()) }
+        != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn build_child_command(command: &CommandFrame, cwd: &Path) -> Command {
     let mut child_command = Command::new(OsStr::from_bytes(&command.argv[0]));
     for argument in &command.argv[1..] {
@@ -767,6 +814,11 @@ fn build_child_command(command: &CommandFrame, cwd: &Path) -> Command {
             OsStr::from_bytes(&entry.key),
             OsStr::from_bytes(&entry.value),
         );
+    }
+    // SAFETY: the pre-exec closure runs between fork and exec and only calls
+    // async-signal-safe libc signal-state functions without allocating.
+    unsafe {
+        child_command.pre_exec(reset_job_control_signals);
     }
     child_command
         .stdin(Stdio::piped())
