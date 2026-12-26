@@ -9,8 +9,9 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -33,6 +34,7 @@ use nix_moat::{
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
 const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
+const CONTAINER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 struct Config {
     reference: OsString,
@@ -368,14 +370,12 @@ impl StartTransaction<'_> {
         let Some(startup) = startup else {
             return Ok(());
         };
-        Self::wait_for_server(&startup)
+        self.wait_for_server(&startup)
     }
 
-    fn wait_for_server(startup: &StartupSocket) -> Result<(), Failure> {
+    fn wait_for_server(&self, startup: &StartupSocket) -> Result<(), Failure> {
         print_state_message("waiting for moat server");
-        // TODO: detect the container exiting while waiting so launcher or server
-        // failure does not require interrupting `moat-ctl`.
-        startup.wait_for_server_ready()
+        startup.wait_for_server_ready(self.container)
     }
 
     fn create(&self) -> Result<(), Failure> {
@@ -557,11 +557,22 @@ impl StartupSocket {
         }
     }
 
-    fn wait_for_server_ready(&self) -> Result<(), Failure> {
+    fn wait_for_server_ready(&self, container: &str) -> Result<(), Failure> {
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|error| startup_socket_failure("configure").cause(error))?;
+        let mut container_wait = ContainerWait::spawn(container)?;
         loop {
+            if let Some(exit_status) = container_wait.try_container_exit()? {
+                return Err(container_exit_failure(container, exit_status));
+            }
             let (stream, _) = match self.listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(CONTAINER_WAIT_POLL_INTERVAL);
+                    continue;
+                }
                 Err(error) => {
                     return Err(startup_socket_failure("accept").cause(error));
                 }
@@ -575,13 +586,97 @@ impl StartupSocket {
             match outcome {
                 // TODO(#87): relay launcher state phrases to stderr.
                 HandshakeOutcome::Ignored | HandshakeOutcome::State { .. } => {}
-                HandshakeOutcome::Ready => return Ok(()),
+                HandshakeOutcome::Ready => {
+                    container_wait.terminate()?;
+                    return Ok(());
+                }
                 HandshakeOutcome::Invalid { reason } => {
                     return Err(handshake_failure("verify").cause(Detail::new(reason)));
                 }
             }
         }
     }
+}
+
+struct ContainerWait {
+    child: Option<Child>,
+}
+
+impl ContainerWait {
+    fn spawn(container: &str) -> Result<Self, Failure> {
+        let child = Command::new("podman")
+            .args([OsStr::new("wait"), OsStr::new(container)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| Failure::cannot("wait", "for moat server").cause(error))?;
+        Ok(Self { child: Some(child) })
+    }
+
+    fn try_container_exit(&mut self) -> Result<Option<i32>, Failure> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        match child.try_wait() {
+            Ok(None) => return Ok(None),
+            Ok(Some(_)) => {}
+            Err(error) => {
+                return Err(Failure::cannot("wait", "for moat server").cause(error));
+            }
+        }
+        let Some(child) = self.child.take() else {
+            return Ok(None);
+        };
+        let output = child
+            .wait_with_output()
+            .map_err(|error| Failure::cannot("wait", "for moat server").cause(error))?;
+        if !output.status.success() {
+            return Err(
+                Failure::cannot("wait", "for moat server").command_failure("podman", &output)
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let status_text = stdout.trim();
+        let exit_status = status_text.parse::<i32>().map_err(|_| {
+            Failure::cannot("wait", "for moat server").cause(Detail::new(format!(
+                "'podman' reported invalid container exit status {}",
+                quote(status_text)
+            )))
+        })?;
+        Ok(Some(exit_status))
+    }
+
+    fn terminate(&mut self) -> Result<(), Failure> {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            child
+                .wait()
+                .map_err(|error| Failure::cannot("wait", "for moat server").cause(error))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ContainerWait {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn container_exit_failure(container: &str, exit_status: i32) -> Failure {
+    Failure::cannot("wait", "for moat server")
+        .cause(Detail::new(format!(
+            "container {} exited with status {exit_status} before the server-start handshake",
+            quote(container)
+        )))
+        .hint(format!(
+            "inspect container logs with {}",
+            quote(format!("podman logs {container}"))
+        ))
 }
 
 impl Drop for StartupSocket {
