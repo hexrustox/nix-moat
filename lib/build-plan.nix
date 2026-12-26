@@ -62,7 +62,6 @@ let
           (src + "/Cargo.lock")
           (src + "/Cargo.toml")
           (src + "/src")
-          (src + "/tests")
         ];
       };
 
