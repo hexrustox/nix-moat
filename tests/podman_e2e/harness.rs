@@ -731,13 +731,19 @@ impl TestWorkspace {
     fn cleanup_tracked(
         tracked: &Mutex<Vec<String>>,
         phase_prefix: &str,
-        mut remove: impl FnMut(&str),
+        remove: impl Fn(&str) + Sync,
     ) {
         let items = std::mem::take(&mut *lock_ignoring_poison(tracked));
+        let remove = &remove;
+        let mut tasks = BoundedTasks::<()>::new();
         for item in items {
-            let _phase = Phase::new(format!("{phase_prefix}/{item}"));
-            remove(&item);
+            let phase = format!("{phase_prefix}/{item}");
+            tasks.push(move || {
+                let _phase = Phase::new(phase);
+                remove(item.as_str());
+            });
         }
+        tasks.run();
     }
 
     pub(crate) fn cleanup_tracked_containers(&self) {
