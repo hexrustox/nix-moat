@@ -1,14 +1,13 @@
-//! Server-start handshake between `moat-server` and a waiting `moat-ctl`.
+//! Server-start handshake between `moat-launcher`, `moat-server`, and a waiting `moat-ctl`.
 //!
-//! The waiting `moat-ctl` listens on a project-local Unix socket, and the server
-//! sends a versioned token once its command socket is ready.
+//! The waiting `moat-ctl` listens on a project-local Unix socket, and a peer
+//! sends one framed message per connection. A frame is a one-byte message kind,
+//! a little-endian 32-bit payload length, and the payload bytes.
 
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
-
-use crate::quote;
 
 /// Project-relative path of the startup handshake socket owned by `moat-ctl`.
 pub const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
@@ -17,10 +16,19 @@ pub const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
 pub const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
 
 /// Label value and protocol version for the server-start handshake.
-pub const STARTUP_HANDSHAKE_VERSION: &str = "v1";
+pub const STARTUP_HANDSHAKE_VERSION: &str = "v2";
 
-/// Exact message sent by `moat-server` after binding its command socket.
-const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
+/// Message kind for a launcher state notification.
+pub const LAUNCHER_STATE_KIND: u8 = 0x01;
+
+/// Message kind for the server-ready notification.
+pub const SERVER_READY_KIND: u8 = 0x02;
+
+/// Maximum payload length in bytes for a startup handshake frame.
+pub const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
+
+/// Length of the fixed handshake frame header: kind byte plus little-endian length.
+const FRAME_HEADER_LENGTH: usize = 5;
 
 /// How long a connection may wait for handshake bytes before it is abandoned.
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(250);
@@ -30,9 +38,14 @@ const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(250);
 pub enum HandshakeOutcome {
     /// The connection ended or timed out before sending any handshake bytes.
     Ignored,
+    /// The connection delivered a validated launcher state message.
+    State {
+        /// Single-line phrase reported by the launcher.
+        phrase: String,
+    },
     /// The connection delivered the server-ready handshake.
     Ready,
-    /// The connection delivered malformed or unexpected handshake bytes.
+    /// The connection delivered a malformed or unexpected handshake frame.
     Invalid {
         /// A safe printable description of why the handshake was rejected.
         reason: String,
@@ -67,11 +80,22 @@ impl std::error::Error for ReceiveError {
     }
 }
 
+/// Encodes one framed launcher state notification.
+///
+/// Returns `None` when `phrase` is empty, exceeds [`MAX_HANDSHAKE_PAYLOAD`],
+/// or contains a line break.
+#[must_use]
+pub fn encode_launcher_state_frame(phrase: &str) -> Option<Vec<u8>> {
+    let payload = phrase.as_bytes();
+    validate_launcher_state_payload(payload).ok()?;
+    Some(encode_frame(LAUNCHER_STATE_KIND, payload))
+}
+
 /// Reads one accepted startup handshake connection and classifies its message.
 ///
 /// An empty connection or a read timeout before any bytes arrive is ignored as
-/// a probe. Once bytes arrive, truncation, a timeout, or unexpected content is
-/// invalid.
+/// a probe. Once any frame byte arrives, truncation, a timeout, an unknown
+/// kind, an oversized frame, or an invalid payload is rejected.
 ///
 /// # Errors
 ///
@@ -82,36 +106,48 @@ pub fn receive(mut stream: UnixStream) -> Result<HandshakeOutcome, ReceiveError>
     stream
         .set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT))
         .map_err(ReceiveError::ConfigureTimeout)?;
-    let mut message = Vec::new();
-    let mut buffer = [0_u8; 64];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) if message.is_empty() => return Ok(HandshakeOutcome::Ignored),
-            Ok(0) => return Ok(invalid_message(&message)),
-            Ok(bytes_read) => {
-                message.extend_from_slice(&buffer[..bytes_read]);
-                if message == SERVER_READY_TOKEN {
-                    return Ok(HandshakeOutcome::Ready);
-                }
-                if !SERVER_READY_TOKEN.starts_with(&message) {
-                    return Ok(invalid_message(&message));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if message.is_empty() {
-                    return Ok(HandshakeOutcome::Ignored);
-                }
-                return Ok(invalid_message(&message));
-            }
-            Err(error) => return Err(ReceiveError::Read(error)),
-        }
+
+    let Some(kind) = read_frame_start(&mut stream)? else {
+        return Ok(HandshakeOutcome::Ignored);
+    };
+    if kind != LAUNCHER_STATE_KIND && kind != SERVER_READY_KIND {
+        return Ok(invalid(format!("unknown frame kind 0x{kind:02x}")));
     }
+
+    let mut length_bytes = [0_u8; 4];
+    match read_exact_frame_part(&mut stream, &mut length_bytes)? {
+        FramePart::Complete => {}
+        FramePart::Truncated => return Ok(invalid("truncated frame header")),
+        FramePart::TimedOut => return Ok(invalid("timed out reading handshake frame")),
+    }
+    let payload_length = usize::try_from(u32::from_le_bytes(length_bytes)).unwrap_or(usize::MAX);
+    if payload_length > MAX_HANDSHAKE_PAYLOAD {
+        return Ok(invalid(format!(
+            "frame payload length {payload_length} exceeds maximum {MAX_HANDSHAKE_PAYLOAD}"
+        )));
+    }
+
+    if kind == SERVER_READY_KIND && payload_length != 0 {
+        return Ok(invalid("server ready frame has non-empty payload"));
+    }
+    if kind == LAUNCHER_STATE_KIND && payload_length == 0 {
+        return Ok(invalid("launcher state frame payload is empty"));
+    }
+    if payload_length == 0 {
+        return Ok(HandshakeOutcome::Ready);
+    }
+
+    let mut payload = vec![0_u8; payload_length];
+    match read_exact_frame_part(&mut stream, &mut payload)? {
+        FramePart::Complete => {}
+        FramePart::Truncated => return Ok(invalid("truncated frame payload")),
+        FramePart::TimedOut => return Ok(invalid("timed out reading handshake frame")),
+    }
+
+    validate_launcher_state_payload(&payload).map_or_else(
+        |reason| Ok(invalid(reason)),
+        |phrase| Ok(HandshakeOutcome::State { phrase }),
+    )
 }
 
 /// Notifies a waiting `moat-ctl` that this server is listening.
@@ -119,24 +155,92 @@ pub fn receive(mut stream: UnixStream) -> Result<HandshakeOutcome, ReceiveError>
 /// The notification is best-effort so that starting the container outside a
 /// **host devshell** still runs the server when no listener exists.
 pub fn notify_server_ready() {
+    let frame = encode_frame(SERVER_READY_KIND, &[]);
     let Ok(mut stream) = UnixStream::connect(STARTUP_SOCKET_PATH) else {
         return;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.write_all(SERVER_READY_TOKEN);
+    let _ = stream.write_all(&frame);
     let _ = stream.flush();
 }
 
-fn invalid_message(message: &[u8]) -> HandshakeOutcome {
-    let mut printable = String::new();
-    for character in String::from_utf8_lossy(message).chars() {
-        if character.is_control() {
-            printable.extend(character.escape_default());
-        } else {
-            printable.push(character);
+fn encode_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LENGTH.saturating_add(payload.len()));
+    frame.push(kind);
+    frame.extend_from_slice(&length.to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn read_frame_start(stream: &mut UnixStream) -> Result<Option<u8>, ReceiveError> {
+    let mut byte = [0_u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(ReceiveError::Read(error)),
         }
     }
+}
+
+enum FramePart {
+    Complete,
+    Truncated,
+    TimedOut,
+}
+
+fn read_exact_frame_part(
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+) -> Result<FramePart, ReceiveError> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Ok(FramePart::Truncated),
+            Ok(bytes_read) => filled += bytes_read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(FramePart::TimedOut);
+            }
+            Err(error) => return Err(ReceiveError::Read(error)),
+        }
+    }
+    Ok(FramePart::Complete)
+}
+
+fn validate_launcher_state_payload(payload: &[u8]) -> Result<String, &'static str> {
+    if payload.is_empty() {
+        return Err("launcher state frame payload is empty");
+    }
+    if payload.len() > MAX_HANDSHAKE_PAYLOAD {
+        return Err("launcher state frame payload exceeds maximum size");
+    }
+    let Ok(phrase) = std::str::from_utf8(payload) else {
+        return Err("launcher state frame payload is not valid UTF-8");
+    };
+    if phrase.contains(['\n', '\r']) {
+        return Err("launcher state frame payload contains a line break");
+    }
+    Ok(phrase.to_owned())
+}
+
+fn invalid(reason: impl Into<String>) -> HandshakeOutcome {
     HandshakeOutcome::Invalid {
-        reason: format!("unexpected message {}", quote(printable)),
+        reason: reason.into(),
     }
 }
