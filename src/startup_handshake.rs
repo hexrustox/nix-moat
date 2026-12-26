@@ -19,19 +19,21 @@ pub const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
 pub const STARTUP_HANDSHAKE_VERSION: &str = "v2";
 
 /// Message kind for a launcher state notification.
-pub const LAUNCHER_STATE_KIND: u8 = 0x01;
+const LAUNCHER_STATE_KIND: u8 = 0x01;
 
 /// Message kind for the server-ready notification.
-pub const SERVER_READY_KIND: u8 = 0x02;
+const SERVER_READY_KIND: u8 = 0x02;
 
 /// Maximum payload length in bytes for a startup handshake frame.
-pub const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
+const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
 
 /// Length of the fixed handshake frame header: kind byte plus little-endian length.
 const FRAME_HEADER_LENGTH: usize = 5;
 
 /// How long a connection may wait for handshake bytes before it is abandoned.
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(250);
+
+const HANDSHAKE_TIMEOUT_REASON: &str = "timed out reading handshake frame";
 
 /// Semantic outcome of reading one connection from the startup handshake socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +85,15 @@ impl std::error::Error for ReceiveError {
 /// Encodes one framed launcher state notification.
 ///
 /// Returns `None` when `phrase` is empty, exceeds [`MAX_HANDSHAKE_PAYLOAD`],
-/// or contains a line break.
-#[must_use]
-pub fn encode_launcher_state_frame(phrase: &str) -> Option<Vec<u8>> {
+/// or contains a line break or other control character.
+fn encode_launcher_state_frame(phrase: &str) -> Option<Vec<u8>> {
     let payload = phrase.as_bytes();
-    validate_launcher_state_payload(payload).ok()?;
+    if payload.is_empty()
+        || payload.len() > MAX_HANDSHAKE_PAYLOAD
+        || validate_launcher_state_text(phrase).is_err()
+    {
+        return None;
+    }
     Some(encode_frame(LAUNCHER_STATE_KIND, payload))
 }
 
@@ -115,10 +121,9 @@ pub fn receive(mut stream: UnixStream) -> Result<HandshakeOutcome, ReceiveError>
     }
 
     let mut length_bytes = [0_u8; 4];
-    match read_exact_frame_part(&mut stream, &mut length_bytes)? {
-        FramePart::Complete => {}
-        FramePart::Truncated => return Ok(invalid("truncated frame header")),
-        FramePart::TimedOut => return Ok(invalid("timed out reading handshake frame")),
+    if let Some(reason) = read_frame_part(&mut stream, &mut length_bytes, "truncated frame header")?
+    {
+        return Ok(invalid(reason));
     }
     let payload_length = usize::try_from(u32::from_le_bytes(length_bytes)).unwrap_or(usize::MAX);
     if payload_length > MAX_HANDSHAKE_PAYLOAD {
@@ -127,26 +132,28 @@ pub fn receive(mut stream: UnixStream) -> Result<HandshakeOutcome, ReceiveError>
         )));
     }
 
-    if kind == SERVER_READY_KIND && payload_length != 0 {
-        return Ok(invalid("server ready frame has non-empty payload"));
-    }
-    if kind == LAUNCHER_STATE_KIND && payload_length == 0 {
-        return Ok(invalid("launcher state frame payload is empty"));
+    if kind == SERVER_READY_KIND {
+        if payload_length != 0 {
+            return Ok(invalid("server ready frame has non-empty payload"));
+        }
+        return Ok(HandshakeOutcome::Ready);
     }
     if payload_length == 0 {
-        return Ok(HandshakeOutcome::Ready);
+        return Ok(invalid("launcher state frame payload is empty"));
     }
 
     let mut payload = vec![0_u8; payload_length];
-    match read_exact_frame_part(&mut stream, &mut payload)? {
-        FramePart::Complete => {}
-        FramePart::Truncated => return Ok(invalid("truncated frame payload")),
-        FramePart::TimedOut => return Ok(invalid("timed out reading handshake frame")),
+    if let Some(reason) = read_frame_part(&mut stream, &mut payload, "truncated frame payload")? {
+        return Ok(invalid(reason));
     }
 
-    validate_launcher_state_payload(&payload).map_or_else(
+    decode_launcher_state_payload(&payload).map_or_else(
         |reason| Ok(invalid(reason)),
-        |phrase| Ok(HandshakeOutcome::State { phrase }),
+        |phrase| {
+            Ok(HandshakeOutcome::State {
+                phrase: phrase.to_owned(),
+            })
+        },
     )
 }
 
@@ -208,20 +215,15 @@ fn read_frame_start(stream: &mut UnixStream) -> Result<Option<u8>, ReceiveError>
     }
 }
 
-enum FramePart {
-    Complete,
-    Truncated,
-    TimedOut,
-}
-
-fn read_exact_frame_part(
+fn read_frame_part(
     stream: &mut UnixStream,
     buffer: &mut [u8],
-) -> Result<FramePart, ReceiveError> {
+    truncated_reason: &'static str,
+) -> Result<Option<&'static str>, ReceiveError> {
     let mut filled = 0;
     while filled < buffer.len() {
         match stream.read(&mut buffer[filled..]) {
-            Ok(0) => return Ok(FramePart::Truncated),
+            Ok(0) => return Ok(Some(truncated_reason)),
             Ok(bytes_read) => filled += bytes_read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error)
@@ -230,28 +232,30 @@ fn read_exact_frame_part(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return Ok(FramePart::TimedOut);
+                return Ok(Some(HANDSHAKE_TIMEOUT_REASON));
             }
             Err(error) => return Err(ReceiveError::Read(error)),
         }
     }
-    Ok(FramePart::Complete)
+    Ok(None)
 }
 
-fn validate_launcher_state_payload(payload: &[u8]) -> Result<String, &'static str> {
-    if payload.is_empty() {
-        return Err("launcher state frame payload is empty");
-    }
-    if payload.len() > MAX_HANDSHAKE_PAYLOAD {
-        return Err("launcher state frame payload exceeds maximum size");
-    }
+fn decode_launcher_state_payload(payload: &[u8]) -> Result<&str, &'static str> {
     let Ok(phrase) = std::str::from_utf8(payload) else {
         return Err("launcher state frame payload is not valid UTF-8");
     };
+    validate_launcher_state_text(phrase)?;
+    Ok(phrase)
+}
+
+fn validate_launcher_state_text(phrase: &str) -> Result<(), &'static str> {
     if phrase.contains(['\n', '\r']) {
         return Err("launcher state frame payload contains a line break");
     }
-    Ok(phrase.to_owned())
+    if phrase.chars().any(char::is_control) {
+        return Err("launcher state frame payload contains control characters");
+    }
+    Ok(())
 }
 
 fn invalid(reason: impl Into<String>) -> HandshakeOutcome {
