@@ -41,11 +41,11 @@ An immutable Nix store copy of the project's evaluation source created on a **mo
 _Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:
-The `moat` executable in the **host devshell**. It is a pure forwarder of command arguments to the **moat server**; it forwards no input, output, TTY state, or child exit status.
+The `moat` executable in the **host devshell**. It parses client options before the command—repeatable `--env`/`-e` environment overrides and `--cwd`—and sends one **forwarded command** to the **moat server** over a versioned bidirectional Unix-socket connection, forwarding stdin and child stdout and stderr as raw bytes, answering server liveness probes with pong, forwarding catchable signals (including job-control stop and continue handling), and mirroring the child's exit code or terminating signal, while a broken stdout or stderr pipe closes the connection and terminates it with `SIGPIPE`; executable spawn failures exit 127 for `ENOENT` and 126 for other spawn errors. It forwards no TTY or terminal state, and an incompatible or old server requires **manual teardown**.
 _Avoid_: CLI, wrapper, proxy
 
 **Moat server**:
-The foreground process running inside the **moat container** from the **moat image**. It binds its command socket, sends the **server-start handshake**, and receives commands from the **moat client** to execute them sequentially in the **project root** with the **moat devshell**'s environment.
+The foreground process running inside the **moat container** from the **moat image**. It binds its command socket, sends the **server-start handshake**, and accepts concurrent **forwarded commands** from the **moat client**, one thread per connection with blocking I/O and no cross-connection ordering or queueing. It executes each command directly without a shell with the **moat devshell** environment overlaid by raw-byte `--env` overrides, streams stdin, stdout, and stderr with flow-control credits while keeping child output out of container logs, relays client signals to the child's process group, reports exit status and terminating signals, and serializes its operational logs. Each child runs in its own process group while the server is a child subreaper; the server terminates leftover group members and reaps direct and reparented descendants after the direct child exits, the client disconnects, a probe times out, or the server shuts down, and on `SIGINT` or `SIGTERM` it forwards the signal to active commands, removes its socket, and exits 0. Liveness probing is server-only, driven by `NIX_MOAT_PROBE_TIMEOUT` as a non-negative integer number of seconds (default 10, `0` disables), with a separate fixed 10-second initial handshake and command read timeout; it speaks only the versioned bidirectional protocol, so an old **moat server** in an existing **moat container** requires **manual teardown**.
 _Avoid_: Daemon, agent, runner
 
 **Server-start handshake**:
@@ -65,7 +65,7 @@ A single-line phase notification formatted `<tool>: <present-participle phrase>`
 _Avoid_: Progress bar, status line, log message
 
 **Forwarded command**:
-A command sent by the **moat client** to the **moat server**, which executes it directly without a shell in the **moat container**. Its input is closed, and its output and exit status remain in the container rather than returning to the **host**.
+A command sent by the **moat client** to the **moat server**, which executes it directly without a shell in the **moat container** using literal argv, an absolute working directory (the client's original host working directory by default, or an absolute `--cwd` or relative `--cwd` resolved lexically against it), and the **moat devshell** environment overlaid with `--env`/`-e` overrides. Its stdin, stdout, and stderr travel over the versioned bidirectional connection as raw bytes with flow-control credits and no PTY or TTY state; its exit code or terminating signal returns to the client only after output drains and cleanup completes, with executable spawn failures reported as structured diagnostics exiting 127 for `ENOENT` and 126 otherwise. It runs in its own process group, which the **moat server** terminates and reaps after the direct child exits, the client disconnects, a liveness probe goes unanswered, or the server shuts down; child output is never mirrored into container logs.
 _Avoid_: Request, job, task
 
 ### Project identity
