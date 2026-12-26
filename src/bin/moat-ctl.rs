@@ -23,7 +23,9 @@ use nix_moat::{
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, server_start_wait, spawn_failure,
-    startup_handshake::{STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH},
+    startup_handshake::{
+        STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
+    },
     watch_files::WatchFiles,
 };
 
@@ -578,13 +580,6 @@ impl Drop for StartupSocket {
             let _ = fs::remove_file(temp_path);
         }
     }
-}
-
-fn startup_socket_failure(action: &str) -> Failure {
-    Failure::cannot(
-        action,
-        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
-    )
 }
 
 fn concurrent_ctl_failure() -> Failure {
