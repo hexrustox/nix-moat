@@ -52,6 +52,10 @@ _Avoid_: Daemon, agent, runner
 The framed notification protocol over the **startup handshake socket** by which a **moat launcher** reports **State messages** and a **moat server** reports readiness to waiting `moat-ctl` after binding and securing its command socket. Each connection carries one bounded frame with a one-byte message kind, a little-endian 32-bit payload length, and a payload: the **State message** uses kind `0x01` with a non-empty single-line UTF-8 payload containing no control characters, and server ready uses kind `0x02` with an empty payload. `moat-ctl` relays each **State message** from the **moat launcher** to the **host devshell**'s stderr as `moat-launcher: <phrase>` and keeps waiting for readiness. New **moat containers** advertise protocol `v2`; `moat-ctl` waits only for `v2` containers, keeps a running current container non-blocking, treats `v1` and unlabeled stopped containers as legacy starts without waiting, and manual container starts continue when no `moat-ctl` is listening.
 _Avoid_: Health check, readiness probe
 
+**Server-start wait**:
+The host-side wait in `moat-ctl` for the **server-start handshake** after starting a **moat container**, while also watching for container exit. It relays **State messages** from the **moat launcher**; readiness observed first succeeds, while an observed exit before readiness fails with the container's exit status.
+_Avoid_: Readiness probe, startup timeout
+
 **Startup handshake socket**:
 The project-local Unix socket `.nix-moat/startup.sock` owned by `moat-ctl` while waiting for a **server-start handshake**. It carries one framed handshake message per connection, ignores clean EOF or read timeouts before any frame byte as probes, and is independent of the **moat devshell cache** and the **moat server**'s command socket.
 _Avoid_: Ready socket, lock socket
