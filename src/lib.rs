@@ -1,6 +1,7 @@
 //! Shared protocol, runtime constants, and runtime helpers for nix-moat.
 //!
-//! The binaries communicate with framed argv over a project-local Unix domain socket.
+//! The binaries communicate with a versioned, bidirectional framed protocol over
+//! a project-local Unix domain socket.
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
@@ -96,6 +97,7 @@ pub mod devshell_name;
 pub mod evaluation_snapshot;
 pub mod failure;
 pub mod fingerprint;
+pub mod forwarding;
 pub mod launcher_config;
 pub mod moat_dev_shell_fingerprint;
 pub mod protocol;

@@ -41,11 +41,11 @@ An immutable Nix store copy of the project's evaluation source created on a **mo
 _Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:
-The `moat` executable in the **host devshell**. It is a pure forwarder of command arguments to the **moat server**; it forwards no input, output, TTY state, or child exit status.
+The `moat` executable in the **host devshell** that sends one **forwarded command** to the **moat server** and connects its standard streams, signals, job control, and exit outcome to the invoking process, answering server liveness probes even while streams are blocked. It accepts working-directory and raw environment override options, reports structured failures with shell-compatible spawn exit statuses, and requires **manual teardown** when the **moat server** is incompatible.
 _Avoid_: CLI, wrapper, proxy
 
 **Moat server**:
-The foreground process running inside the **moat container** from the **moat image**. It binds its command socket, sends the **server-start handshake**, and receives commands from the **moat client** to execute them sequentially in the **project root** with the **moat devshell**'s environment.
+The foreground process in the **moat container** that accepts concurrent **forwarded commands** over its command socket, runs each in its own process group with the **moat devshell** environment, and forwards streams and signals while keeping child output out of container logs. It applies flow control, cleans up and reaps command process groups and escaped descendants after exit, disconnect, probe timeout, or shutdown, probes idle clients, and shuts down cleanly on termination signals.
 _Avoid_: Daemon, agent, runner
 
 **Server-start handshake**:
@@ -65,7 +65,7 @@ A single-line phase notification formatted `<tool>: <present-participle phrase>`
 _Avoid_: Progress bar, status line, log message
 
 **Forwarded command**:
-A command sent by the **moat client** to the **moat server**, which executes it directly without a shell in the **moat container**. Its input is closed, and its output and exit status remain in the container rather than returning to the **host**.
+A command sent by a **moat client** to the **moat server** and run directly without a shell in the **moat container** in an absolute working directory with the **moat devshell** environment overlaid by raw-byte overrides. Its standard streams are forwarded bidirectionally with flow control and no PTY, its signals and exit outcome are mirrored to the client, and its process group is cleaned up and reaped before the outcome returns while child output stays out of container logs.
 _Avoid_: Request, job, task
 
 ### Project identity
