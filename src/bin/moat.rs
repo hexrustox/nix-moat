@@ -1,7 +1,7 @@
 //! `moat` forwards a command to the project's moat server and streams its session.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use nix_moat::protocol::{
-    self, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameWriter, ProtocolError,
+    self, CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameWriter,
+    ProtocolError,
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 
@@ -24,6 +25,15 @@ use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
     about = "Forward commands to the project's moat server"
 )]
 struct Cli {
+    /// Set or copy environment variables for the forwarded command
+    #[arg(
+        short = 'e',
+        long = "env",
+        value_name = "ENV",
+        action = clap::ArgAction::Append
+    )]
+    env: Vec<OsString>,
+
     /// Working directory for the forwarded command (defaults to the current directory)
     #[arg(long, value_name = "PATH")]
     cwd: Option<PathBuf>,
@@ -38,9 +48,27 @@ struct Cli {
     command: Vec<OsString>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvSpec {
+    Assignment { key: Vec<u8>, value: Vec<u8> },
+    Copy { key: Vec<u8> },
+    Prefix { prefix: Vec<u8> },
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match forward(&cli.command, cli.cwd.as_deref()) {
+    let env_specs = parse_env_specs(&cli.env);
+    let env_specs = match env_specs {
+        Ok(specs) => specs,
+        Err(message) => {
+            let mut command = Cli::command();
+            command
+                .error(clap::error::ErrorKind::ValueValidation, message)
+                .exit();
+        }
+    };
+    let env = resolve_env(&env_specs);
+    match forward(&cli.command, cli.cwd.as_deref(), env) {
         Ok(status) => finish_with_status(status),
         Err(failure) => {
             let _ = io::stderr()
@@ -51,7 +79,97 @@ fn main() -> ExitCode {
     }
 }
 
-fn forward(command: &[OsString], requested_cwd: Option<&Path>) -> Result<ExitStatusFrame, Failure> {
+fn parse_env_specs(values: &[OsString]) -> Result<Vec<EnvSpec>, String> {
+    values.iter().map(parse_env_spec).collect()
+}
+
+fn parse_env_spec(value: &OsString) -> Result<EnvSpec, String> {
+    let bytes = value.as_bytes();
+    let invalid = |reason: &str| {
+        format!(
+            "invalid value '{}' for '--env <ENV>': {reason}",
+            String::from_utf8_lossy(bytes)
+        )
+    };
+    if bytes.is_empty() {
+        return Err(invalid("environment key is empty"));
+    }
+    if let Some(equal) = bytes.iter().position(|byte| *byte == b'=') {
+        let key = &bytes[..equal];
+        if key.is_empty() {
+            return Err(invalid("environment key is empty"));
+        }
+        let env_value = &bytes[equal + 1..];
+        if key.contains(&0) || env_value.contains(&0) {
+            return Err(invalid("environment entry contains NUL byte"));
+        }
+        return Ok(EnvSpec::Assignment {
+            key: key.to_vec(),
+            value: env_value.to_vec(),
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(invalid("environment entry contains NUL byte"));
+    }
+    if bytes == b"*" {
+        return Ok(EnvSpec::Prefix { prefix: Vec::new() });
+    }
+    if let Some(prefix) = bytes.strip_suffix(b"*") {
+        return Ok(EnvSpec::Prefix {
+            prefix: prefix.to_vec(),
+        });
+    }
+    Ok(EnvSpec::Copy {
+        key: bytes.to_vec(),
+    })
+}
+
+fn resolve_env(specs: &[EnvSpec]) -> Vec<EnvOverride> {
+    let mut overrides: Vec<EnvOverride> = Vec::new();
+    for spec in specs {
+        match spec {
+            EnvSpec::Assignment { key, value } => {
+                set_env_override(&mut overrides, key.clone(), value.clone());
+            }
+            EnvSpec::Copy { key } => {
+                if let Some(value) = env::var_os(OsStr::from_bytes(key)) {
+                    set_env_override(&mut overrides, key.clone(), value.as_bytes().to_vec());
+                }
+            }
+            EnvSpec::Prefix { prefix } => {
+                let mut matches: Vec<(Vec<u8>, Vec<u8>)> = env::vars_os()
+                    .filter_map(|(name, value)| {
+                        let name = name.as_bytes();
+                        if prefix.is_empty() || name.starts_with(prefix) {
+                            Some((name.to_vec(), value.as_bytes().to_vec()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                matches.sort_by(|left, right| left.0.cmp(&right.0));
+                for (key, value) in matches {
+                    set_env_override(&mut overrides, key, value);
+                }
+            }
+        }
+    }
+    overrides
+}
+
+fn set_env_override(overrides: &mut Vec<EnvOverride>, key: Vec<u8>, value: Vec<u8>) {
+    if let Some(existing) = overrides.iter_mut().find(|entry| entry.key == key) {
+        existing.value = value;
+    } else {
+        overrides.push(EnvOverride { key, value });
+    }
+}
+
+fn forward(
+    command: &[OsString],
+    requested_cwd: Option<&Path>,
+    env: Vec<EnvOverride>,
+) -> Result<ExitStatusFrame, Failure> {
     let host_cwd = env::current_dir()
         .map_err(|error| Failure::cannot("read", "current working directory").cause(error))?;
     let command_cwd = resolve_command_cwd(&host_cwd, requested_cwd);
@@ -66,7 +184,7 @@ fn forward(command: &[OsString], requested_cwd: Option<&Path>) -> Result<ExitSta
             .map(|argument| argument.as_bytes().to_vec())
             .collect(),
         cwd: command_cwd.as_os_str().as_bytes().to_vec(),
-        env: Vec::new(),
+        env,
     };
     let command_payload = command_frame
         .encode()
