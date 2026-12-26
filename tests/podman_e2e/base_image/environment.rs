@@ -118,6 +118,47 @@ pub(super) fn verify_container_environment(
     );
 }
 
+struct ImageInspection {
+    image_ref: String,
+    document: Value,
+}
+
+impl ImageInspection {
+    fn inspect(workspace: &TestWorkspace, image_ref: &str, context: &str) -> Self {
+        let output = workspace.raw_podman_ok(
+            &["image", "inspect", "--format", "{{json .}}", image_ref],
+            context,
+        );
+        let stdout = output_text(&output.stdout);
+        let document: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+            panic!(
+                "resulting moat image inspection should be valid JSON; input: image '{image_ref}'; expected: valid JSON image inspection; actual stdout: {stdout:?}; error: {error}"
+            )
+        });
+        Self {
+            image_ref: image_ref.to_owned(),
+            document,
+        }
+    }
+
+    fn config(&self) -> &serde_json::Map<String, Value> {
+        let config = self.document.get("Config").unwrap_or(&Value::Null);
+        config.as_object().unwrap_or_else(|| {
+            panic!(
+                "resulting moat image config should be a JSON object; input: image '{}'; expected: JSON object; actual: {config:?}",
+                self.image_ref
+            )
+        })
+    }
+
+    fn config_field(&self, field: &str) -> &Value {
+        self.document
+            .get("Config")
+            .and_then(|config| config.get(field))
+            .unwrap_or(&Value::Null)
+    }
+}
+
 fn verify_image_env_config(
     workspace: &TestWorkspace,
     image_ref: &str,
@@ -125,23 +166,17 @@ fn verify_image_env_config(
     context: &str,
 ) {
     let _phase = Phase::new(format!("verify_image_env_config/{image_ref}"));
-    let output = workspace.raw_podman_ok(
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .Config.Env}}",
-            image_ref,
-        ],
+    let inspection = ImageInspection::inspect(
+        workspace,
+        image_ref,
         "image environment should be inspectable",
     );
-    let env: Vec<String> =
-        serde_json::from_str(output_text(&output.stdout).trim()).unwrap_or_else(|error| {
-            panic!(
-                "image Env should be valid JSON; input: image '{image_ref}'; expected: valid JSON Env array; actual stdout: {:?}; error: {error}",
-                output_text(&output.stdout)
-            )
-        });
+    let env_json = inspection.config_field("Env").to_string();
+    let env: Vec<String> = serde_json::from_str(&env_json).unwrap_or_else(|error| {
+        panic!(
+            "image Env should be valid JSON; input: image '{image_ref}'; expected: valid JSON Env array; actual stdout: {env_json:?}; error: {error}"
+        )
+    });
     let actual: Vec<&str> = env.iter().map(String::as_str).collect();
     assert_eq!(
         actual, expected,
@@ -156,39 +191,22 @@ pub(super) fn verify_image_config_and_tags(
     expected_env: &[&str],
     context: &str,
 ) {
-    verify_image_config_fields(workspace, image_ref, expected_env, context);
-    verify_image_tags(workspace, image_ref, image_tag, context);
+    let inspection = {
+        let _phase = Phase::new("verify_image_inspect");
+        ImageInspection::inspect(
+            workspace,
+            image_ref,
+            "resulting moat image config and tags should be inspectable",
+        )
+    };
+    verify_image_config_fields(&inspection, expected_env, context);
+    verify_image_tags(&inspection, image_tag, context);
 }
 
-fn verify_image_config_fields(
-    workspace: &TestWorkspace,
-    image_ref: &str,
-    expected_env: &[&str],
-    context: &str,
-) {
+fn verify_image_config_fields(inspection: &ImageInspection, expected_env: &[&str], context: &str) {
     let _phase = Phase::new("verify_image_config");
-    let config_output = workspace.raw_podman_ok(
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .Config}}",
-            image_ref,
-        ],
-        "resulting moat image config should be inspectable",
-    );
-    let config: Value = serde_json::from_str(output_text(&config_output.stdout).trim())
-        .unwrap_or_else(|error| {
-            panic!(
-                "resulting moat image config should be valid JSON; input: image '{image_ref}'; expected: valid JSON config; actual stdout: {:?}; error: {error}",
-                output_text(&config_output.stdout)
-            )
-        });
-    let config = config.as_object().unwrap_or_else(|| {
-        panic!(
-            "resulting moat image config should be a JSON object; input: image '{image_ref}'; expected: JSON object; actual: {config:?}"
-        )
-    });
+    let image_ref = inspection.image_ref.as_str();
+    let config = inspection.config();
     let expected_cmd = serde_json::json!(["/bin/moat-launcher"]);
     assert_eq!(
         config.get("Cmd"),
@@ -242,25 +260,19 @@ fn verify_image_config_fields(
     }
 }
 
-fn verify_image_tags(workspace: &TestWorkspace, image_ref: &str, image_tag: &str, context: &str) {
+fn verify_image_tags(inspection: &ImageInspection, image_tag: &str, context: &str) {
     let _phase = Phase::new("verify_image_tags");
-    let tags_output = workspace.raw_podman_ok(
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .RepoTags}}",
-            image_ref,
-        ],
-        "resulting moat image tags should be inspectable",
-    );
-    let tags: Vec<String> = serde_json::from_str(output_text(&tags_output.stdout).trim())
-        .unwrap_or_else(|error| {
-            panic!(
-                "resulting moat image tags should be valid JSON; input: image '{image_ref}'; expected: JSON string array; actual stdout: {:?}; error: {error}",
-                output_text(&tags_output.stdout)
-            )
-        });
+    let image_ref = inspection.image_ref.as_str();
+    let tags_json = inspection
+        .document
+        .get("RepoTags")
+        .unwrap_or(&Value::Null)
+        .to_string();
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_else(|error| {
+        panic!(
+            "resulting moat image tags should be valid JSON; input: image '{image_ref}'; expected: JSON string array; actual stdout: {tags_json:?}; error: {error}"
+        )
+    });
     assert!(
         !tags.is_empty(),
         "resulting moat image should have a loaded tag; input: image '{image_ref}'; expected: non-empty tags; actual tags: {tags:?}"
