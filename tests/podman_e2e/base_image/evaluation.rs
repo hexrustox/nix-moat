@@ -7,8 +7,8 @@ use std::process::Output;
 use serde_json::Value;
 
 use crate::fixture::{
-    EvaluatedFixture, fixture_batch_expression_fields, nix_attribute_expression,
-    parse_fixture_batch_fields, run_git, run_nix,
+    EvaluatedFixture, fixture_batch_expression_fields, flake_evaluation_expression,
+    nix_attribute_expression, parse_fixture_batch_fields, run_git, run_nix,
 };
 use crate::harness::{BoundedTasks, Phase, assert_success, output_text, sha256_hex};
 
@@ -126,8 +126,8 @@ pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation 
 }
 
 fn base_image_evaluation_expression() -> String {
-    format!(
-        "let f = builtins.getFlake (toString ./.); in {{ {} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; mkPackagesImage = {}; mkPackagesImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {}; }}",
+    flake_evaluation_expression(&format!(
+        "{} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; mkPackagesImage = {}; mkPackagesImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {};",
         fixture_batch_expression_fields(true),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImage"),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImageDrv"),
@@ -141,7 +141,7 @@ fn base_image_evaluation_expression() -> String {
         nix_attribute_expression(".#baseImageTags.x86_64-linux.withEmptyEnvValues"),
         nix_attribute_expression(".#baseImageTags.x86_64-linux.withLiteralPath"),
         nix_attribute_expression(".#managedStoreCollision.x86_64-linux"),
-    )
+    ))
 }
 
 fn parse_default_image_paths(object: &mut serde_json::Map<String, Value>) -> DefaultImagePaths {

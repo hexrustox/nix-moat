@@ -212,10 +212,11 @@ pub(crate) fn fixture_batch_expression_fields(include_image_tag: bool) -> String
 }
 
 fn batch_evaluation_expression(include_image_tag: bool) -> String {
-    format!(
-        "let f = builtins.getFlake (toString ./.); in {{ {} }}",
-        fixture_batch_expression_fields(include_image_tag)
-    )
+    flake_evaluation_expression(&fixture_batch_expression_fields(include_image_tag))
+}
+
+pub(crate) fn flake_evaluation_expression(fields: &str) -> String {
+    format!("let f = builtins.getFlake (toString ./.); in {{ {fields} }}")
 }
 
 pub(crate) fn nix_attribute_expression(attribute: &str) -> String {
