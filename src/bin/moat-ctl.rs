@@ -68,7 +68,15 @@ fn main() -> ExitCode {
 }
 
 fn print_state_message(phrase: &str) {
-    let rendered = format!("{}: {phrase}\n", env!("CARGO_BIN_NAME"));
+    print_message(env!("CARGO_BIN_NAME"), phrase);
+}
+
+fn print_relayed_launcher_state(phrase: &str) {
+    print_message("moat-launcher", phrase);
+}
+
+fn print_message(tool: &str, phrase: &str) {
+    let rendered = format!("{tool}: {phrase}\n");
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
@@ -584,8 +592,8 @@ impl StartupSocket {
                 ReceiveError::Read(error) => handshake_failure("read").cause(error),
             })?;
             match outcome {
-                // TODO(#87): relay launcher state phrases to stderr.
-                HandshakeOutcome::Ignored | HandshakeOutcome::State { .. } => {}
+                HandshakeOutcome::Ignored => {}
+                HandshakeOutcome::State { phrase } => print_relayed_launcher_state(&phrase),
                 HandshakeOutcome::Ready => {
                     container_wait.terminate()?;
                     return Ok(());

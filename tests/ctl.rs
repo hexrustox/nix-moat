@@ -11,6 +11,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 mod common;
 mod ctl_support;
@@ -1519,6 +1521,40 @@ fn ctl_rejects_oversized_startup_handshake_frame() {
 }
 
 #[test]
+fn ctl_rejects_oversized_launcher_state_frame() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "oversized launcher state frame",
+    );
+    let mut header = vec![LAUNCHER_STATE_KIND];
+    header.extend_from_slice(
+        &u32::try_from(MAX_HANDSHAKE_PAYLOAD + 1)
+            .expect("oversized test length should fit in u32")
+            .to_le_bytes(),
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(header),
+        "oversized launcher state frame header",
+    );
+    let output = wait_for_child_output(child, "oversized launcher state failure");
+
+    assert_failure(&output, "oversized launcher state frame must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': frame payload length 4097 exceeds maximum 4096\n"
+        ),
+        "oversized launcher state frame must report the bounded payload contract"
+    );
+    assert_startup_socket_removed(&project, "oversized launcher state cleanup");
+}
+
+#[test]
 fn ctl_rejects_non_empty_server_ready_frame() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
@@ -1715,22 +1751,67 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let mut child = spawn_ctl_waiting_for_startup_socket(
-        workspace.command(&project),
-        &project,
-        "valid launcher state frame",
-    );
+    let stdout_path = workspace.root.join("state-relay.stdout");
+    let stderr_path = workspace.root.join("state-relay.stderr");
+    let mut command = workspace.command(&project);
+    command
+        .stdout(Stdio::from(
+            fs::File::create(&stdout_path).expect("stdout capture file should be creatable"),
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(&stderr_path).expect("stderr capture file should be creatable"),
+        ));
+    let mut child = command
+        .spawn()
+        .expect("moat-ctl should spawn for launcher state frame");
+    wait_for_startup_socket(&project, "valid launcher state frame");
+
     workspace.step_handshake(
         &project,
         HandshakeReaction::send(launcher_state_frame("generating moat devshell cache")),
         "valid launcher state frame",
     );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stderr = fs::read_to_string(&stderr_path).expect("captured stderr should be readable");
+        if stderr.ends_with("moat-launcher: generating moat devshell cache\n") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "moat-ctl must relay the launcher state to stderr while waiting; actual stderr: {stderr:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(launcher_state_frame("publishing moat devshell cache")),
+        "second launcher state frame",
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let stderr = fs::read_to_string(&stderr_path).expect("captured stderr should be readable");
+        if stderr.ends_with("moat-launcher: publishing moat devshell cache\n") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "moat-ctl must relay each launcher state to stderr while waiting; actual stderr: {stderr:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     let early_status = child
         .try_wait()
         .expect("moat-ctl status should be readable");
     assert!(
         early_status.is_none(),
         "launcher state frames must not satisfy the handshake; actual status: {early_status:?}"
+    );
+    let stdout_before_ready = fs::read(&stdout_path).expect("captured stdout should be readable");
+    assert!(
+        stdout_before_ready.is_empty(),
+        "moat-ctl must not print assignments before readiness; actual: {:?}",
+        String::from_utf8_lossy(&stdout_before_ready)
     );
 
     workspace.step_handshake(
@@ -1739,13 +1820,23 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
         "ready frame after launcher state",
     );
     let output = wait_for_child_output(child, "state then ready handshake");
-    assert_success_with_states(
-        &output,
-        &[
-            &format!("creating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "launcher state frame must be accepted and followed by readiness",
+    assert!(
+        output.status.success(),
+        "state then ready handshake must exit with status 0; actual status: {:?}, captured stderr: {:?}",
+        output.status,
+        fs::read_to_string(&stderr_path).ok()
+    );
+    assert_eq!(
+        fs::read_to_string(&stdout_path).expect("captured stdout should be readable"),
+        expected_stdout(&project, &container),
+        "moat-ctl must print assignments only after readiness"
+    );
+    assert_eq!(
+        fs::read_to_string(&stderr_path).expect("captured stderr should be readable"),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-launcher: generating moat devshell cache\nmoat-launcher: publishing moat devshell cache\n"
+        ),
+        "relayed launcher states must follow moat-ctl state messages in order with the moat-launcher prefix"
     );
     assert_startup_socket_removed(&project, "state then ready handshake");
 }
