@@ -10,10 +10,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use clap::{CommandFactory, Parser};
+use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
 use nix_moat::protocol::{
     self, CommandFrame, CreditAllowance, CreditWindow, EnvOverride, ErrorFrame, ExitStatusFrame,
     ForwardErrorKind, FrameWriter, ProtocolError,
@@ -100,8 +101,8 @@ fn parse_env_spec(value: &OsString) -> Result<EnvSpec, String> {
     let bytes = value.as_bytes();
     let invalid = |reason: &str| {
         format!(
-            "invalid value '{}' for '--env <ENV>': {reason}",
-            String::from_utf8_lossy(bytes)
+            "invalid value {} for '--env <ENV>': {reason}",
+            quote(String::from_utf8_lossy(bytes))
         )
     };
     if bytes.is_empty() {
@@ -218,13 +219,13 @@ fn forward(
             protocol::KIND_CLIENT_HELLO,
             &protocol::encode_client_hello(protocol::PROTOCOL_VERSION),
         )
-        .map_err(|error| incompatible_server(format!("cannot send client hello: {error}")))?;
+        .map_err(|error| protocol_failure("send", "client hello", error))?;
     perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
 
     let signal_watchers = install_signal_watchers()?;
     if let Err(error) = writer.send(protocol::KIND_COMMAND, &command_payload) {
         signal_watchers.deactivate();
-        return Err(Failure::cannot("send", "command frame").cause(error));
+        return Err(protocol_failure("send", "command frame", error));
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -234,17 +235,21 @@ fn forward(
         writer,
         input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
         output_allowance: Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES)),
-        stdout_queue: Arc::new(OutputQueue::new()),
-        stderr_queue: Arc::new(OutputQueue::new()),
+        stdout_queue: Arc::new(ByteQueue::new()),
+        stderr_queue: Arc::new(ByteQueue::new()),
         stop,
         broken_pipe: Arc::new(AtomicBool::new(false)),
+        stdin_failure: Arc::new(Mutex::new(None)),
     };
     let stdout_shutdown = stream
         .try_clone()
-        .map_err(|error| Failure::cannot("prepare", "stdout forwarding").cause(error))?;
+        .map_err(|error| Failure::cannot("prepare", "'stdout' forwarding").cause(error))?;
     let stderr_shutdown = stream
         .try_clone()
-        .map_err(|error| Failure::cannot("prepare", "stderr forwarding").cause(error))?;
+        .map_err(|error| Failure::cannot("prepare", "'stderr' forwarding").cause(error))?;
+    let stdin_shutdown = stream
+        .try_clone()
+        .map_err(|error| Failure::cannot("prepare", "'stdin' forwarding").cause(error))?;
     let stdout_thread = spawn_output_writer(
         "stdout",
         io::stdout,
@@ -261,6 +266,8 @@ fn forward(
         Arc::clone(&session.writer),
         Arc::clone(&session.input_credits),
         Arc::clone(&session.stop),
+        Arc::clone(&session.stdin_failure),
+        stdin_shutdown,
     )?;
 
     let result = read_session(&mut stream, &session, &command_frame.argv, &command_cwd);
@@ -306,14 +313,15 @@ struct SessionState {
     writer: Arc<FrameWriter<UnixStream>>,
     input_credits: Arc<CreditWindow>,
     output_allowance: Arc<CreditAllowance>,
-    stdout_queue: Arc<OutputQueue>,
-    stderr_queue: Arc<OutputQueue>,
+    stdout_queue: Arc<ByteQueue>,
+    stderr_queue: Arc<ByteQueue>,
     stop: Arc<AtomicBool>,
     broken_pipe: Arc<AtomicBool>,
+    stdin_failure: Arc<Mutex<Option<io::Error>>>,
 }
 
 impl SessionState {
-    fn output_writer_context(&self, queue: Arc<OutputQueue>) -> OutputWriterContext {
+    fn output_writer_context(&self, queue: Arc<ByteQueue>) -> OutputWriterContext {
         OutputWriterContext {
             queue,
             allowance: Arc::clone(&self.output_allowance),
@@ -322,10 +330,20 @@ impl SessionState {
             broken_pipe: Arc::clone(&self.broken_pipe),
         }
     }
+
+    fn take_stdin_failure(&self) -> Option<Failure> {
+        let mut failure = self
+            .stdin_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        failure
+            .take()
+            .map(|error| Failure::cannot("read", quote("stdin")).cause(error))
+    }
 }
 
 struct OutputWriterContext {
-    queue: Arc<OutputQueue>,
+    queue: Arc<ByteQueue>,
     allowance: Arc<CreditAllowance>,
     writer: Arc<FrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
@@ -377,42 +395,26 @@ impl SignalWatchers {
 }
 
 extern "C" fn handle_raw_signal(signal: libc::c_int) {
-    let fd = RAW_SIGNAL_WAKE_FD.load(Ordering::SeqCst);
-    if fd < 0 {
-        return;
-    }
     let Ok(byte) = u8::try_from(signal) else {
         return;
     };
-    let bytes = [byte];
-    // SAFETY: `write` targets the open nonblocking self-pipe descriptor with
-    // a valid one-byte buffer; it is async-signal-safe and its result is unused.
-    let _ = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-}
-
-#[expect(
-    clippy::as_conversions,
-    reason = "libc exposes signal handler addresses as the integer sighandler_t type"
-)]
-fn raw_signal_handler() -> libc::sighandler_t {
-    handle_raw_signal as *const () as libc::sighandler_t
+    let fd = RAW_SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    forwarding::notify_signal_pipe(fd, byte);
 }
 
 fn install_signal_watchers() -> Result<SignalWatchers, Failure> {
     let signals = create_signal_watcher()?;
-    let (raw_read, raw_write) = UnixStream::pair()
-        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
-    raw_read
-        .set_nonblocking(true)
-        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
-    raw_write
-        .set_nonblocking(true)
+    let (raw_read, raw_write) = forwarding::signal_pipe_pair()
         .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
     let raw_read_shutdown = raw_read
         .try_clone()
         .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
     RAW_SIGNAL_WAKE_FD.store(raw_write.as_raw_fd(), Ordering::SeqCst);
-    if let Err(error) = install_raw_signal_actions() {
+    if let Err(error) = forwarding::install_signal_actions(
+        &[libc::SIGILL, libc::SIGFPE, libc::SIGSEGV],
+        handle_raw_signal,
+        libc::SA_RESTART,
+    ) {
         RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
         return Err(Failure::cannot("start", "signal forwarding").cause(error));
     }
@@ -422,27 +424,6 @@ fn install_signal_watchers() -> Result<SignalWatchers, Failure> {
         raw_read_shutdown,
         raw_write,
     })
-}
-
-fn install_raw_signal_actions() -> io::Result<()> {
-    // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
-    // are filled in before `sigaction` is called.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = raw_signal_handler();
-    action.sa_flags = libc::SA_RESTART;
-    // SAFETY: `sa_mask` is a valid `sigset_t` field and `sigemptyset` only
-    // initializes that field.
-    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for signal in [libc::SIGILL, libc::SIGFPE, libc::SIGSEGV] {
-        // SAFETY: `action` is initialized and remains valid for the call;
-        // passing a null old-action pointer is permitted.
-        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }
 
 fn create_signal_watcher() -> Result<Signals, Failure> {
@@ -540,19 +521,10 @@ fn run_raw_signal_forwarding(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let mut poll_fd = libc::pollfd {
-                    fd: read.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `poll` reads and writes the single valid `pollfd`
-                // entry `poll_fd` for the duration of the call.
-                let result = unsafe { libc::poll(&raw mut poll_fd, 1, RAW_SIGNAL_POLL_TIMEOUT_MS) };
-                if result < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return;
-                    }
+                if forwarding::poll_fd(read.as_raw_fd(), libc::POLLIN, RAW_SIGNAL_POLL_TIMEOUT_MS)
+                    .is_err()
+                {
+                    return;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -588,59 +560,6 @@ fn run_signal_forwarding(
             if result != 0 {
                 break;
             }
-        }
-    }
-}
-
-struct OutputQueue {
-    state: Mutex<OutputQueueState>,
-    changed: Condvar,
-}
-
-struct OutputQueueState {
-    pending: Vec<u8>,
-    closed: bool,
-}
-
-impl OutputQueue {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(OutputQueueState {
-                pending: Vec::new(),
-                closed: false,
-            }),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn push(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed {
-            return;
-        }
-        state.pending.extend_from_slice(bytes);
-        self.changed.notify_one();
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
-        self.changed.notify_all();
-    }
-
-    fn take(&self) -> Option<Vec<u8>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if !state.pending.is_empty() {
-                return Some(std::mem::take(&mut state.pending));
-            }
-            if state.closed {
-                return None;
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -685,14 +604,15 @@ fn is_broken_pipe(error: &io::Error) -> bool {
 
 fn run_output_writer<W: Write>(
     stream: &mut W,
-    queue: &OutputQueue,
+    queue: &ByteQueue,
     allowance: &CreditAllowance,
     writer: &FrameWriter<UnixStream>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     loop {
-        let Some(chunk) = queue.take() else {
-            return Ok(());
+        let chunk = match queue.take() {
+            Some(ByteQueueItem::Data(chunk)) => chunk,
+            Some(ByteQueueItem::Eof) | None => return Ok(()),
         };
         stream.write_all(&chunk)?;
         stream.flush()?;
@@ -708,11 +628,9 @@ fn run_output_writer<W: Write>(
 fn join_output_writer(result: thread::Result<io::Result<()>>, name: &str) -> Result<(), Failure> {
     match result {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(Failure::cannot("write", name).cause(error)),
-        Err(_) => {
-            Err(Failure::cannot("write", name)
-                .cause(Detail::new("output writer stopped unexpectedly")))
-        }
+        Ok(Err(error)) => Err(Failure::cannot("write", quote(name)).cause(error)),
+        Err(_) => Err(Failure::cannot("write", quote(name))
+            .cause(Detail::new("output writer stopped unexpectedly"))),
     }
 }
 
@@ -746,20 +664,20 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
             ));
         }
         Err(ProtocolError::Io(error)) => {
-            return Err(incompatible_server(format!(
-                "cannot read server hello: {error}"
-            )));
+            return Err(Failure::cannot("receive", "server hello").cause(error));
         }
         Err(error) => {
             return Err(incompatible_server(format!(
-                "invalid server hello: {error}"
+                "server protocol hello is invalid: {error}"
             )));
         }
     };
     match frame.kind {
         protocol::KIND_SERVER_HELLO => {
-            let server_version = protocol::decode_server_hello(&frame.payload)
-                .map_err(|error| incompatible_server(format!("invalid server hello: {error}")))?;
+            let server_version =
+                protocol::decode_server_hello(&frame.payload).map_err(|error| {
+                    incompatible_server(format!("server protocol hello is invalid: {error}"))
+                })?;
             if server_version != client_version {
                 return Err(incompatible_server(format!(
                     "server protocol version {server_version} does not match client version {client_version}"
@@ -769,7 +687,7 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
         }
         protocol::KIND_ERROR => {
             let error = ErrorFrame::decode(&frame.payload).map_err(|error| {
-                incompatible_server(format!("invalid server handshake error: {error}"))
+                incompatible_server(format!("server handshake error is invalid: {error}"))
             })?;
             Err(incompatible_server(format!(
                 "server rejected handshake: {}",
@@ -791,10 +709,20 @@ fn incompatible_server(cause: String) -> Failure {
     .hint("perform manual teardown to update the moat server")
 }
 
+fn protocol_failure(action: &str, object: impl Into<String>, error: ProtocolError) -> Failure {
+    let failure = Failure::cannot(action, object);
+    match error {
+        ProtocolError::Io(error) => failure.cause(error),
+        error => failure.cause(error),
+    }
+}
+
 fn spawn_stdin_forwarder(
     writer: Arc<FrameWriter<UnixStream>>,
     credits: Arc<CreditWindow>,
     stop: Arc<AtomicBool>,
+    failure: Arc<Mutex<Option<io::Error>>>,
+    shutdown: UnixStream,
 ) -> Result<(), Failure> {
     thread::Builder::new()
         .name("moat-stdin".to_owned())
@@ -833,7 +761,16 @@ fn spawn_stdin_forwarder(
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return,
+                    Err(error) => {
+                        let _ = writer.send(protocol::KIND_STDIN_EOF, &[]);
+                        let mut slot = failure.lock().unwrap_or_else(PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(error);
+                        }
+                        drop(slot);
+                        let _ = shutdown.shutdown(Shutdown::Both);
+                        return;
+                    }
                 }
             }
         })
@@ -852,11 +789,17 @@ fn read_session(
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 session.stop.store(true, Ordering::Release);
+                if let Some(failure) = session.take_stdin_failure() {
+                    return Err(failure);
+                }
                 return Err(Failure::cannot("receive", "exit status from server")
                     .cause(Detail::new("connection closed before exit status")));
             }
             Err(ProtocolError::Io(error)) => {
                 session.stop.store(true, Ordering::Release);
+                if let Some(failure) = session.take_stdin_failure() {
+                    return Err(failure);
+                }
                 return Err(Failure::cannot("receive", "response from server").cause(error));
             }
             Err(error) => {
@@ -920,7 +863,7 @@ fn read_session(
 fn receive_output(
     payload: &[u8],
     allowance: &CreditAllowance,
-    queue: &OutputQueue,
+    queue: &ByteQueue,
 ) -> Result<(), Failure> {
     if payload.is_empty() {
         return Ok(());
@@ -938,20 +881,39 @@ fn failure_from_server(error: ErrorFrame, argv: &[Vec<u8>], requested_cwd: &Path
     });
     match error.kind {
         ForwardErrorKind::Runtime => {
-            Failure::cannot("run", quote(program)).cause(Detail::new(error.message))
+            attach_remote_cause(Failure::cannot("run", quote(program)), error.message)
         }
-        ForwardErrorKind::Chdir => Failure::cannot(
-            "change working directory to",
-            quote(requested_cwd.display()),
-        )
-        .cause(Detail::new(error.message)),
-        ForwardErrorKind::SpawnNotFound => Failure::cannot("run", quote(program))
-            .cause(Detail::new(error.message))
-            .with_exit_code(127),
-        ForwardErrorKind::SpawnOther => Failure::cannot("run", quote(program))
-            .cause(Detail::new(error.message))
-            .with_exit_code(126),
+        ForwardErrorKind::Chdir => attach_remote_cause(
+            Failure::cannot(
+                "change working directory to",
+                quote(requested_cwd.display()),
+            ),
+            error.message,
+        ),
+        ForwardErrorKind::SpawnNotFound => {
+            attach_remote_cause(Failure::cannot("run", quote(program)), error.message)
+                .with_exit_code(127)
+        }
+        ForwardErrorKind::SpawnOther => {
+            attach_remote_cause(Failure::cannot("run", quote(program)), error.message)
+                .with_exit_code(126)
+        }
     }
+}
+
+fn attach_remote_cause(failure: Failure, message: String) -> Failure {
+    if let Some(errno) = parse_os_error_number(&message) {
+        failure.cause(io::Error::from_raw_os_error(errno))
+    } else {
+        failure.cause(Detail::new(message))
+    }
+}
+
+fn parse_os_error_number(message: &str) -> Option<i32> {
+    let without_paren = message.strip_suffix(')')?;
+    let (_, number) = without_paren.rsplit_once("(os error ")?;
+    let errno = number.parse::<i32>().ok()?;
+    (errno > 0).then_some(errno)
 }
 
 fn finish_with_status(status: ExitStatusFrame) -> ExitCode {

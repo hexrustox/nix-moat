@@ -177,7 +177,11 @@ impl CreditWindow {
     /// Waits until credit is available and reserves up to `max_bytes`.
     ///
     /// Returns the reserved nonzero byte count, or `None` once the window is
-    /// closed. A caller must not pass zero for `max_bytes`.
+    /// closed.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic when `max_bytes` is zero.
     pub fn acquire(&self, max_bytes: usize) -> Option<usize> {
         debug_assert!(max_bytes > 0, "credit request must be nonzero");
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -261,16 +265,21 @@ impl CreditAllowance {
         Ok(())
     }
 
-    /// Records bytes delivered to the destination and returns credit to grant
-    /// once the replenishment threshold is reached.
+    /// Records bytes delivered to the destination and returns replacement
+    /// credit to grant once the replenishment threshold is reached.
+    ///
+    /// Credit becomes available to the peer again only when this method
+    /// returns a grant for the caller to send.
     pub fn consume(&self, bytes: usize) -> Option<u32> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.available = state.available.saturating_add(bytes);
         let consumed = u32::try_from(bytes).unwrap_or(u32::MAX);
         state.consumed_since_grant = state.consumed_since_grant.saturating_add(consumed);
         if state.consumed_since_grant >= CREDIT_REPLENISH_BYTES {
             let grant = state.consumed_since_grant;
             state.consumed_since_grant = 0;
+            state.available = state
+                .available
+                .saturating_add(usize::try_from(grant).unwrap_or(usize::MAX));
             Some(grant)
         } else {
             None
@@ -345,30 +354,34 @@ pub fn write_frame<W: Write>(
 
 fn read_header<R: Read>(reader: &mut R) -> Result<Option<[u8; FRAME_HEADER_BYTES]>, ProtocolError> {
     let mut header = [0_u8; FRAME_HEADER_BYTES];
-    let mut filled = 0_usize;
-    while filled < header.len() {
-        match reader.read(&mut header[filled..]) {
-            Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => return Err(ProtocolError::Truncated),
-            Ok(bytes_read) => filled += bytes_read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(ProtocolError::Io(error)),
-        }
+    if read_into(reader, &mut header, true)? {
+        Ok(Some(header))
+    } else {
+        Ok(None)
     }
-    Ok(Some(header))
 }
 
 fn read_exact_frame<R: Read>(reader: &mut R, buffer: &mut [u8]) -> Result<(), ProtocolError> {
+    read_into(reader, buffer, false)?;
+    Ok(())
+}
+
+fn read_into<R: Read>(
+    reader: &mut R,
+    buffer: &mut [u8],
+    allow_clean_eof: bool,
+) -> Result<bool, ProtocolError> {
     let mut filled = 0_usize;
     while filled < buffer.len() {
         match reader.read(&mut buffer[filled..]) {
+            Ok(0) if filled == 0 && allow_clean_eof => return Ok(false),
             Ok(0) => return Err(ProtocolError::Truncated),
             Ok(bytes_read) => filled += bytes_read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(ProtocolError::Io(error)),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Encodes the client magic/version hello payload.
@@ -399,13 +412,7 @@ pub fn decode_client_hello(payload: &[u8]) -> Result<u32, ProtocolError> {
             "client hello magic does not match".to_owned(),
         ));
     }
-    let bytes = [
-        payload[PROTOCOL_MAGIC.len()],
-        payload[PROTOCOL_MAGIC.len() + 1],
-        payload[PROTOCOL_MAGIC.len() + 2],
-        payload[PROTOCOL_MAGIC.len() + 3],
-    ];
-    Ok(u32::from_le_bytes(bytes))
+    decode_u32_payload(&payload[PROTOCOL_MAGIC.len()..], "client hello version")
 }
 
 /// Encodes the server version/hello payload.
@@ -421,13 +428,20 @@ pub fn encode_server_hello(version: u32) -> Vec<u8> {
 /// Returns [`ProtocolError::Malformed`] when the payload is not exactly one
 /// little-endian 32-bit version.
 pub fn decode_server_hello(payload: &[u8]) -> Result<u32, ProtocolError> {
-    let bytes: [u8; 4] = payload.try_into().map_err(|_| {
+    decode_u32_payload(payload, "server hello")
+}
+
+fn decode_four_bytes(payload: &[u8], name: &str) -> Result<[u8; 4], ProtocolError> {
+    payload.try_into().map_err(|_| {
         ProtocolError::Malformed(format!(
-            "server hello payload length {} is invalid",
+            "{name} payload length {} is invalid",
             payload.len()
         ))
-    })?;
-    Ok(u32::from_le_bytes(bytes))
+    })
+}
+
+fn decode_u32_payload(payload: &[u8], name: &str) -> Result<u32, ProtocolError> {
+    Ok(u32::from_le_bytes(decode_four_bytes(payload, name)?))
 }
 
 /// One raw-byte environment override in a command frame.
@@ -610,7 +624,20 @@ pub enum ForwardErrorKind {
 }
 
 impl ForwardErrorKind {
-    fn from_byte(byte: u8) -> Result<Self, ProtocolError> {
+    fn as_byte(self) -> u8 {
+        match self {
+            Self::Runtime => 0,
+            Self::Chdir => 1,
+            Self::SpawnNotFound => 2,
+            Self::SpawnOther => 3,
+        }
+    }
+}
+
+impl TryFrom<u8> for ForwardErrorKind {
+    type Error = ProtocolError;
+
+    fn try_from(byte: u8) -> Result<Self, Self::Error> {
         match byte {
             0 => Ok(Self::Runtime),
             1 => Ok(Self::Chdir),
@@ -620,6 +647,12 @@ impl ForwardErrorKind {
                 "unknown error frame kind 0x{byte:02x}"
             ))),
         }
+    }
+}
+
+impl From<ForwardErrorKind> for u8 {
+    fn from(kind: ForwardErrorKind) -> Self {
+        kind.as_byte()
     }
 }
 
@@ -636,14 +669,8 @@ impl ErrorFrame {
     /// Encodes the error payload as a kind byte followed by UTF-8 message bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let kind = match self.kind {
-            ForwardErrorKind::Runtime => 0_u8,
-            ForwardErrorKind::Chdir => 1_u8,
-            ForwardErrorKind::SpawnNotFound => 2_u8,
-            ForwardErrorKind::SpawnOther => 3_u8,
-        };
         let mut payload = Vec::with_capacity(1 + self.message.len());
-        payload.push(kind);
+        payload.push(u8::from(self.kind));
         payload.extend_from_slice(self.message.as_bytes());
         payload
     }
@@ -660,7 +687,7 @@ impl ErrorFrame {
                 "error frame payload is empty".to_owned(),
             ));
         };
-        let kind = ForwardErrorKind::from_byte(kind_byte)?;
+        let kind = ForwardErrorKind::try_from(kind_byte)?;
         let message = std::str::from_utf8(message_bytes)
             .map_err(|_| ProtocolError::Malformed("error frame message is not UTF-8".to_owned()))?
             .to_owned();
@@ -681,13 +708,7 @@ pub fn encode_signal(signal: i32) -> Vec<u8> {
 /// Returns [`ProtocolError::Malformed`] when the payload length or signal
 /// number is invalid.
 pub fn decode_signal(payload: &[u8]) -> Result<i32, ProtocolError> {
-    let bytes: [u8; 4] = payload.try_into().map_err(|_| {
-        ProtocolError::Malformed(format!(
-            "signal payload length {} is invalid",
-            payload.len()
-        ))
-    })?;
-    let signal = i32::from_le_bytes(bytes);
+    let signal = i32::from_le_bytes(decode_four_bytes(payload, "signal")?);
     if signal <= 0 {
         return Err(ProtocolError::Malformed(format!(
             "invalid signal number {signal}"
@@ -709,13 +730,7 @@ pub fn encode_credit(bytes: u32) -> Vec<u8> {
 /// Returns [`ProtocolError::Malformed`] when the payload is not exactly one
 /// little-endian 32-bit byte count.
 pub fn decode_credit(payload: &[u8]) -> Result<u32, ProtocolError> {
-    let bytes: [u8; 4] = payload.try_into().map_err(|_| {
-        ProtocolError::Malformed(format!(
-            "credit payload length {} is invalid",
-            payload.len()
-        ))
-    })?;
-    Ok(u32::from_le_bytes(bytes))
+    decode_u32_payload(payload, "credit")
 }
 
 fn validate_cwd(cwd: &[u8]) -> Result<(), ProtocolError> {
@@ -850,11 +865,11 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame, ForwardErrorKind, Frame,
-        KIND_STDIN_DATA, MAX_COMMAND_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES, ProtocolError,
-        decode_client_hello, decode_credit, decode_server_hello, decode_signal,
-        encode_client_hello, encode_credit, encode_server_hello, encode_signal, read_frame,
-        write_frame,
+        CREDIT_REPLENISH_BYTES, CommandFrame, CreditAllowance, EnvOverride, ErrorFrame,
+        ExitStatusFrame, ForwardErrorKind, Frame, KIND_STDIN_DATA, MAX_COMMAND_PAYLOAD_BYTES,
+        MAX_FRAME_PAYLOAD_BYTES, ProtocolError, decode_client_hello, decode_credit,
+        decode_server_hello, decode_signal, encode_client_hello, encode_credit,
+        encode_server_hello, encode_signal, read_frame, write_frame,
     };
 
     #[test]
@@ -865,14 +880,14 @@ mod tests {
         let frame = read_frame(&mut Cursor::new(bytes))
             .expect("frame read")
             .expect("frame must be present");
+        let expected = Frame {
+            kind: KIND_STDIN_DATA,
+            payload: b"raw\xffbytes".to_vec(),
+        };
 
         assert_eq!(
-            frame,
-            Frame {
-                kind: KIND_STDIN_DATA,
-                payload: b"raw\xffbytes".to_vec(),
-            },
-            "input: raw stdin frame; expected identical frame"
+            frame, expected,
+            "input: raw stdin frame; expected: {expected:?}; actual: {frame:?}"
         );
     }
 
@@ -885,7 +900,7 @@ mod tests {
 
         assert!(
             matches!(error, ProtocolError::Oversized { .. }),
-            "input: payload length {}; expected oversized error; actual: {error}",
+            "input: payload length {}; expected: oversized error; actual: {error}",
             payload.len()
         );
     }
@@ -906,7 +921,7 @@ mod tests {
 
         assert_eq!(
             decoded, command,
-            "input: raw command frame; expected round-trip equality"
+            "input: raw argv, cwd, and env command frame; expected: {command:?}; actual: {decoded:?}"
         );
     }
 
@@ -925,16 +940,17 @@ mod tests {
 
         assert!(
             matches!(error, ProtocolError::Malformed(_)),
-            "input: relative cwd; expected malformed error; actual: {error}"
+            "input: relative cwd payload; expected: malformed decode error; actual: {error}"
         );
         let relative = CommandFrame {
             argv: vec![b"/bin/true".to_vec()],
             cwd: b"relative".to_vec(),
             env: Vec::new(),
         };
+        let encoded = relative.encode();
         assert!(
-            matches!(relative.encode(), Err(ProtocolError::Malformed(_))),
-            "encoding relative cwd must also be rejected"
+            matches!(encoded, Err(ProtocolError::Malformed(_))),
+            "input: relative cwd command encode; expected: malformed encode error; actual: {encoded:?}"
         );
     }
 
@@ -952,62 +968,98 @@ mod tests {
             encoded
                 .as_ref()
                 .is_err_and(|error| matches!(error, ProtocolError::Oversized { .. })),
-            "input: command payload over cap; expected oversized error; actual: {encoded:?}"
+            "input: command payload over 1 MiB cap; expected: oversized error; actual: {encoded:?}"
         );
     }
 
     #[test]
     fn handshake_payloads_round_trip_and_validate_magic() {
         let hello = encode_client_hello(7);
+        let decoded_version = decode_client_hello(&hello).expect("client hello should decode");
         assert_eq!(
-            decode_client_hello(&hello).expect("client hello should decode"),
-            7,
-            "client hello version must round-trip"
+            decoded_version, 7,
+            "input: encoded client hello version 7; expected: 7; actual: {decoded_version}"
         );
         let mut wrong_magic = hello;
         wrong_magic[0] ^= 0xff;
+        let magic_result = decode_client_hello(&wrong_magic);
         assert!(
-            matches!(
-                decode_client_hello(&wrong_magic),
-                Err(ProtocolError::Malformed(_))
-            ),
-            "client hello with wrong magic must be rejected"
+            matches!(magic_result, Err(ProtocolError::Malformed(_))),
+            "input: client hello with corrupted magic; expected: malformed error; actual: {magic_result:?}"
         );
         let server = encode_server_hello(3);
+        let server_version = decode_server_hello(&server).expect("server hello should decode");
         assert_eq!(
-            decode_server_hello(&server).expect("server hello should decode"),
-            3,
-            "server hello version must round-trip"
+            server_version, 3,
+            "input: encoded server hello version 3; expected: 3; actual: {server_version}"
         );
     }
 
     #[test]
     fn exit_error_signal_and_credit_frames_validate_payloads() {
         for status in [ExitStatusFrame::Code(42), ExitStatusFrame::Signal(9)] {
+            let decoded =
+                ExitStatusFrame::decode(&status.encode()).expect("exit status should decode");
             assert_eq!(
-                ExitStatusFrame::decode(&status.encode()).expect("exit status should decode"),
-                status,
-                "exit status frame must round-trip"
+                decoded, status,
+                "input: exit status frame {status:?}; expected: {status:?}; actual: {decoded:?}"
             );
         }
         let error = ErrorFrame {
             kind: ForwardErrorKind::SpawnNotFound,
             message: "No such file or directory".to_owned(),
         };
+        let decoded_error = ErrorFrame::decode(&error.encode()).expect("error frame should decode");
         assert_eq!(
-            ErrorFrame::decode(&error.encode()).expect("error frame should decode"),
-            error,
-            "error frame must round-trip"
+            decoded_error, error,
+            "input: spawn-not-found error frame; expected: {error:?}; actual: {decoded_error:?}"
         );
+        let signal = decode_signal(&encode_signal(15)).expect("signal should decode");
         assert_eq!(
-            decode_signal(&encode_signal(15)).expect("signal should decode"),
-            15,
-            "signal frame must round-trip"
+            signal, 15,
+            "input: encoded signal 15; expected: 15; actual: {signal}"
         );
+        let credit = decode_credit(&encode_credit(1024)).expect("credit should decode");
         assert_eq!(
-            decode_credit(&encode_credit(1024)).expect("credit should decode"),
-            1024,
-            "credit frame must round-trip"
+            credit, 1024,
+            "input: encoded credit 1024; expected: 1024; actual: {credit}"
+        );
+    }
+
+    #[test]
+    fn credit_allowance_rejects_overrun_before_replacement_credit_is_granted() {
+        let allowance = CreditAllowance::new(CREDIT_REPLENISH_BYTES);
+        allowance
+            .receive(usize::try_from(CREDIT_REPLENISH_BYTES).expect("credit fits in usize"))
+            .expect("initial credit should cover one full window");
+
+        let first_consumed =
+            usize::try_from(CREDIT_REPLENISH_BYTES / 2).expect("half credit fits in usize");
+        let grant = allowance.consume(first_consumed);
+        assert_eq!(
+            grant, None,
+            "input: consumed {first_consumed} of {CREDIT_REPLENISH_BYTES} credit bytes; expected: no replacement grant yet; actual: {grant:?}"
+        );
+        let overrun = allowance.receive(1);
+        assert!(
+            overrun.is_err(),
+            "input: 1 data byte after consuming only half the replenishment threshold; expected: malformed overrun error; actual: {overrun:?}"
+        );
+
+        let grant = allowance.consume(first_consumed);
+        let expected_grant = CREDIT_REPLENISH_BYTES;
+        assert_eq!(
+            grant,
+            Some(expected_grant),
+            "input: consumed {CREDIT_REPLENISH_BYTES} credit bytes; expected: replacement grant {expected_grant}; actual: {grant:?}"
+        );
+        allowance
+            .receive(usize::try_from(expected_grant).expect("grant fits in usize"))
+            .expect("replacement credit should allow another full window");
+        let overrun = allowance.receive(1);
+        assert!(
+            overrun.is_err(),
+            "input: 1 data byte beyond granted replacement credit; expected: malformed overrun error; actual: {overrun:?}"
         );
     }
 }

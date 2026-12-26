@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -201,7 +202,7 @@ impl Server {
 
             assert!(
                 Instant::now() < deadline,
-                "moat-server did not become ready at {:?}; stderr: {:?}",
+                "input: moat-server socket {:?}; expected: ready within timeout; actual: not ready; stderr: {:?}",
                 self.socket,
                 self.stderr_text()
             );
@@ -390,7 +391,8 @@ fn wait_for_path_within(path: &Path, timeout: Duration, context: &str) {
     while !path.exists() {
         assert!(
             Instant::now() < deadline,
-            "{context}; expected path {path:?} to appear within {timeout:?}"
+            "{context}; expected path {path:?} to appear within {timeout:?}; actual: path exists = {}",
+            path.exists()
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -542,6 +544,38 @@ fn read_pid_file(path: &Path, context: &str) -> u32 {
     })
 }
 
+fn default_pipe_capacity(context: &str) -> usize {
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` points to two valid integer slots for `pipe` to write.
+    let result = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    assert_eq!(
+        result,
+        0,
+        "{context}; expected default pipe creation result 0; actual: {result}, error: {:?}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `fds[0]` is an open pipe read descriptor and `F_GETPIPE_SZ` reads
+    // its capacity without further arguments.
+    let capacity = unsafe { libc::fcntl(fds[0], libc::F_GETPIPE_SZ) };
+    // SAFETY: `fds[0]` is an open descriptor returned by `pipe` above.
+    let closed_read = unsafe { libc::close(fds[0]) };
+    // SAFETY: `fds[1]` is an open descriptor returned by `pipe` above.
+    let closed_write = unsafe { libc::close(fds[1]) };
+    assert_eq!(
+        closed_read, 0,
+        "{context}; expected default pipe read end close result 0; actual: {closed_read}"
+    );
+    assert_eq!(
+        closed_write, 0,
+        "{context}; expected default pipe write end close result 0; actual: {closed_write}"
+    );
+    assert!(
+        capacity > 0,
+        "{context}; expected positive default pipe capacity; actual: {capacity}"
+    );
+    usize::try_from(capacity).unwrap_or(0)
+}
+
 fn signal_test_process(pid: u32, signal: &str) {
     let _ = Command::new(shell_path())
         .arg("-c")
@@ -611,8 +645,17 @@ fn wait_for_server_exit(server: &mut Server, timeout: Duration, context: &str) -
 }
 
 fn run_client_with_timeout(command: &mut Command, timeout: Duration, context: &str) -> Output {
+    run_client_with_stdin_timeout(command, Stdio::null(), timeout, context)
+}
+
+fn run_client_with_stdin_timeout(
+    command: &mut Command,
+    stdin: Stdio,
+    timeout: Duration,
+    context: &str,
+) -> Output {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -896,7 +939,7 @@ fn command_cwd(payload: &[u8]) -> Vec<u8> {
             .expect("argument length should fit in usize");
         assert!(
             cursor.len() >= length,
-            "command payload argument length {length} exceeds remaining {} bytes",
+            "input: command payload argument length {length}; expected: remaining bytes >= {length}; actual remaining bytes: {}",
             cursor.len()
         );
         cursor = &cursor[length..];
@@ -905,7 +948,7 @@ fn command_cwd(payload: &[u8]) -> Vec<u8> {
         .expect("cwd length should fit in usize");
     assert!(
         cursor.len() >= length,
-        "command payload cwd length {length} exceeds remaining {} bytes",
+        "input: command payload cwd length {length}; expected: remaining bytes >= {length}; actual remaining bytes: {}",
         cursor.len()
     );
     cursor[..length].to_vec()
@@ -951,11 +994,11 @@ fn connect_with_timeout(root: &Path) -> UnixStream {
     stream
 }
 
-fn raw_request(root: &Path, request: &[u8]) -> Vec<u8> {
+fn raw_exchange(root: &Path, bytes: &[u8]) -> Vec<u8> {
     let mut stream = connect_with_timeout(root);
     stream
-        .write_all(request)
-        .unwrap_or_else(|error| panic!("failed to write raw request {request:?}: {error}"));
+        .write_all(bytes)
+        .unwrap_or_else(|error| panic!("failed to write raw bytes {bytes:?}: {error}"));
     stream
         .shutdown(Shutdown::Write)
         .unwrap_or_else(|error| panic!("failed to half-close raw connection: {error}"));
@@ -1018,6 +1061,43 @@ fn spawn_stalled_command_close(root: &Path, context: &str) -> JoinHandle<Duratio
     })
 }
 
+fn spawn_slow_drip_request_close(root: &Path, context: &str) -> JoinHandle<Duration> {
+    let root = root.to_path_buf();
+    let context = context.to_owned();
+    thread::spawn(move || {
+        let mut stream = connect_with_timeout(&root);
+        let started = Instant::now();
+        let hello = frame(
+            wire::KIND_CLIENT_HELLO,
+            &client_hello_payload(wire::VERSION),
+        );
+        for byte in &hello {
+            if stream.write_all(&[*byte]).is_err() {
+                return started.elapsed();
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let response = read_test_frame(&mut stream)
+            .expect("slow-drip client should read server hello")
+            .expect("server must send hello after a complete slow-drip handshake");
+        assert_eq!(
+            response.0,
+            wire::KIND_SERVER_HELLO,
+            "{context}; input: slow-drip handshake; expected: server hello kind 0x{:02x}; actual kind: 0x{:02x}",
+            wire::KIND_SERVER_HELLO,
+            response.0
+        );
+        let command = frame(wire::KIND_COMMAND, &[0_u8; 64]);
+        for byte in &command {
+            if stream.write_all(&[*byte]).is_err() {
+                return started.elapsed();
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        started.elapsed()
+    })
+}
+
 fn wait_for_stream_close(stream: &mut UnixStream, context: &str) {
     let mut buffer = [0_u8; 64];
     loop {
@@ -1044,7 +1124,7 @@ fn raw_session(root: &Path, frames: &[Vec<u8>]) -> Vec<(u8, Vec<u8>)> {
     assert_eq!(
         hello_payload,
         server_hello_payload(wire::VERSION),
-        "test handshake expected matching server version"
+        "test handshake expected matching server version; actual: {hello_payload:?}"
     );
     for outbound in frames {
         stream
@@ -1086,31 +1166,33 @@ fn raw_exit_code(frames: &[(u8, Vec<u8>)]) -> Option<u32> {
     assert_eq!(
         payload.len(),
         5,
-        "test exit status payload should be five bytes"
+        "test exit status payload should be five bytes; actual: {:?}",
+        payload.len()
     );
     assert_eq!(
         payload[0], 0,
-        "test exit status should encode a normal exit code"
+        "test exit status should encode a normal exit code; actual: {:?}",
+        payload[0]
     );
     Some(u32::from_le_bytes([
         payload[1], payload[2], payload[3], payload[4],
     ]))
 }
 
-fn encode_old_request(arguments: &[&[u8]]) -> Vec<u8> {
-    let mut request = u32::try_from(arguments.len())
-        .expect("old request count should fit in u32")
+fn encode_old_argv_payload(arguments: &[&[u8]]) -> Vec<u8> {
+    let mut payload = u32::try_from(arguments.len())
+        .expect("old argv count should fit in u32")
         .to_le_bytes()
         .to_vec();
     for argument in arguments {
-        request.extend_from_slice(
+        payload.extend_from_slice(
             &u32::try_from(argument.len())
                 .expect("old argument length should fit in u32")
                 .to_le_bytes(),
         );
-        request.extend_from_slice(argument);
+        payload.extend_from_slice(argument);
     }
-    request
+    payload
 }
 
 fn bind_fake_server(
@@ -1140,12 +1222,12 @@ fn server_handshake_on_stream(stream: &mut UnixStream) {
     assert_eq!(
         kind,
         wire::KIND_CLIENT_HELLO,
-        "fake server expected client magic/version frame kind"
+        "fake server expected client magic/version frame kind; actual: {kind:?}"
     );
     assert_eq!(
         payload,
         client_hello_payload(wire::VERSION),
-        "fake server expected matching client hello payload"
+        "fake server expected matching client hello payload; actual: {payload:?}"
     );
     stream
         .write_all(&frame(
@@ -1162,7 +1244,7 @@ fn read_command_on_stream(stream: &mut UnixStream) {
     assert_eq!(
         kind,
         wire::KIND_COMMAND,
-        "fake server expected command frame kind"
+        "fake server expected command frame kind; actual: {kind:?}"
     );
 }
 
@@ -1179,9 +1261,10 @@ fn server_creates_private_moat_directory_gitignore_and_socket() {
     let moat_dir = root.join(".nix-moat");
     let metadata = fs::symlink_metadata(&moat_dir)
         .unwrap_or_else(|error| panic!("expected .nix-moat at {moat_dir:?}: {error}"));
+    let is_directory = metadata.is_dir();
     assert!(
-        metadata.is_dir(),
-        "expected .nix-moat to be a directory; path: {moat_dir:?}"
+        is_directory,
+        "input: .nix-moat path {moat_dir:?}; expected: directory; actual is_dir: {is_directory}"
     );
     assert_mode(&moat_dir, 0o700, "moat directory must be private");
 
@@ -1316,8 +1399,11 @@ fn server_starts_when_startup_handshake_connect_is_undeliverable() {
             format!("input: {label} startup handshake connect; expected: server starts and serves");
         assert_success(&output, &context);
         assert_eq!(
-            output.stdout, b"served\n",
-            "{context}; expected child stdout on client stdout"
+            output.stdout,
+            b"served\n",
+            "{context}; expected child stdout on client stdout: {:?}; actual: {:?}",
+            String::from_utf8_lossy(b"served\n"),
+            String::from_utf8_lossy(&output.stdout)
         );
         assert!(
             server.stdout_bytes().is_empty(),
@@ -1577,12 +1663,18 @@ fn client_forwards_stdout_stderr_and_exit_status_without_mirroring_to_server_log
     let context = "input: child prints stdout and stderr then exits 7";
     assert_exit_code(&output, 7, context);
     assert_eq!(
-        output.stdout, b"child-out\n",
-        "{context}; expected child stdout on client stdout"
+        output.stdout,
+        b"child-out\n",
+        "{context}; expected stdout: {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"child-out\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(
-        output.stderr, b"child-err\n",
-        "{context}; expected child stderr on client stderr without diagnostics"
+        output.stderr,
+        b"child-err\n",
+        "{context}; expected stderr: {:?}; actual stderr: {:?}",
+        String::from_utf8_lossy(b"child-err\n"),
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
         server.stdout_bytes().is_empty(),
@@ -1646,7 +1738,8 @@ fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
     assert_eq!(
         output.stdout,
         expected.as_bytes(),
-        "{context}; expected forwarded args on client stdout: {expected:?}"
+        "{context}; expected forwarded args on client stdout: {expected:?}; actual: {:?}",
+        output.stdout
     );
     assert!(
         output.stderr.is_empty(),
@@ -1687,8 +1780,11 @@ fn client_accepts_double_dash_before_command_starting_with_hyphen() {
     let context = "input: -- -dash-command --help";
     assert_success(&output, context);
     assert_eq!(
-        output.stdout, b"dash-ran\n",
-        "{context}; expected forwarded command output on client stdout"
+        output.stdout,
+        b"dash-ran\n",
+        "{context}; expected stdout: {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"dash-ran\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
     assert!(
         output.stderr.is_empty(),
@@ -1740,7 +1836,8 @@ fn server_passes_arguments_directly_without_shell_and_preserves_non_utf8_bytes()
     }
     assert_eq!(
         output.stdout, expected,
-        "{context}; client stdout must preserve literal raw argument bytes"
+        "{context}; client stdout must preserve literal raw argument bytes; actual: {:?}",
+        output.stdout
     );
     let server_stderr = server.stderr_bytes();
     assert_contains(
@@ -1786,7 +1883,9 @@ fn client_defaults_cwd_to_original_host_cwd_and_inherits_server_environment() {
     assert_eq!(
         output.stdout,
         expected.as_bytes(),
-        "{context}; child must run in captured host cwd with server environment"
+        "{context}; expected stdout for captured cwd: {:?}; actual stdout: {:?}",
+        expected,
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -1962,7 +2061,7 @@ fn client_sends_resolved_absolute_cwd_in_command_frame_for_relative_option() {
         assert_eq!(
             kind,
             wire::KIND_COMMAND,
-            "fake server expected command frame kind"
+            "fake server expected command frame kind; actual: {kind:?}"
         );
         cwd_sender
             .send(command_cwd(&payload))
@@ -2017,7 +2116,7 @@ fn client_sends_absolute_cwd_option_bytes_unchanged_in_command_frame() {
         assert_eq!(
             kind,
             wire::KIND_COMMAND,
-            "fake server expected command frame kind"
+            "fake server expected command frame kind; actual: {kind:?}"
         );
         cwd_sender
             .send(command_cwd(&payload))
@@ -2138,7 +2237,8 @@ fn client_forwards_stdin_raw_bytes_until_eof_and_closes_child_stdin() {
     assert_success(&output, context);
     assert_eq!(
         output.stdout, payload,
-        "{context}; child stdin must receive raw bytes and forward cat output back"
+        "{context}; child stdin must receive raw bytes and forward cat output back; actual: {:?}",
+        output.stdout
     );
     assert!(
         output.stderr.is_empty(),
@@ -2147,7 +2247,8 @@ fn client_forwards_stdin_raw_bytes_until_eof_and_closes_child_stdin() {
     );
     assert!(
         server.stdout_bytes().is_empty(),
-        "{context}; child output must not be mirrored to server stdout"
+        "{context}; expected: empty server stdout; actual: {:?}",
+        String::from_utf8_lossy(&server.stdout_bytes())
     );
 }
 
@@ -2180,11 +2281,13 @@ fn client_preserves_per_stream_byte_order_and_drains_output_before_exit() {
     expected_stderr.extend_from_slice(b"\xfeerr-tail\n");
     assert_eq!(
         output.stdout, expected_stdout,
-        "{context}; stdout bytes must preserve per-stream order and raw bytes"
+        "{context}; stdout bytes must preserve per-stream order and raw bytes; actual: {:?}",
+        output.stdout
     );
     assert_eq!(
         output.stderr, expected_stderr,
-        "{context}; stderr bytes must preserve per-stream order and raw bytes"
+        "{context}; stderr bytes must preserve per-stream order and raw bytes; actual: {:?}",
+        output.stderr
     );
     let server_stderr = server.stderr_bytes();
     assert_not_contains(
@@ -2220,7 +2323,8 @@ fn client_mirrors_child_signal_termination() {
     assert_terminated_by_signal(&output, 15, context);
     assert_eq!(
         output.stdout, b"before-signal\n",
-        "{context}; pre-signal output must be delivered before mirroring signal"
+        "{context}; pre-signal output must be delivered before mirroring signal; actual: {:?}",
+        output.stdout
     );
     assert!(
         output.stderr.is_empty(),
@@ -2273,7 +2377,8 @@ fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
     );
     assert_eq!(
         after_output.stdout, b"after\n",
-        "later command must run after spawn failure"
+        "later command must run after spawn failure; actual: {:?}",
+        after_output.stdout
     );
     let server_stderr = server.stderr_bytes();
     assert_contains(
@@ -2320,7 +2425,10 @@ fn client_reports_other_spawn_failure_as_126() {
 fn client_reports_incompatible_old_server_with_manual_teardown_hint() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
-    let fake = bind_fake_server(&root, drop);
+    let fake = bind_fake_server(&root, |mut stream| {
+        let _ = read_test_frame(&mut stream);
+        let _ = stream.shutdown(Shutdown::Write);
+    });
 
     let output = client(&root)
         .current_dir(&root)
@@ -2354,7 +2462,7 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
         assert_eq!(
             kind,
             wire::KIND_CLIENT_HELLO,
-            "fake server expected client hello frame kind"
+            "fake server expected client hello frame kind; actual: {kind:?}"
         );
         stream
             .write_all(&frame(
@@ -2397,7 +2505,7 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
         assert_eq!(
             kind,
             wire::KIND_CLIENT_HELLO,
-            "fake server expected client hello frame kind"
+            "fake server expected client hello frame kind; actual: {kind:?}"
         );
         stream
             .write_all(&frame(
@@ -2411,7 +2519,7 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
         assert_eq!(
             kind,
             wire::KIND_COMMAND,
-            "fake server expected command frame kind"
+            "fake server expected command frame kind; actual: {kind:?}"
         );
         stream
             .write_all(&frame(wire::KIND_STDOUT_DATA, b"partial-out"))
@@ -2435,12 +2543,138 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
     assert_exit_code(&output, 1, context);
     assert_eq!(
         output.stdout, b"partial-out",
-        "{context}; already-delivered partial output must reach client stdout"
+        "{context}; already-delivered partial output must reach client stdout; actual: {:?}",
+        output.stdout
     );
     assert_contains(
         &output.stderr,
         "moat: cannot receive exit status from server:",
         &format!("{context}; expected structured connection-loss diagnostic"),
+    );
+}
+
+#[test]
+fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let fake = bind_fake_server(&root, |stream| {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let length = libc::socklen_t::try_from(std::mem::size_of::<libc::linger>())
+            .expect("linger option size should fit socklen_t");
+        // SAFETY: `stream` is an open Unix socket and `linger` is a valid
+        // option value of the stated length.
+        let result = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                std::ptr::from_ref(&linger).cast(),
+                length,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "input: fake server Unix stream; expected SO_LINGER reset setup result 0; actual: {result}, error: {:?}",
+            io::Error::last_os_error()
+        );
+        drop(stream);
+    });
+
+    let output = client(&root)
+        .current_dir(&root)
+        .arg("/bin/true")
+        .output()
+        .expect("moat client should run");
+    fake.join().expect("fake reset server should finish");
+
+    let context = "input: server drops connection abruptly during client hello";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefixes = [
+        "moat: cannot receive server hello: ",
+        "moat: cannot send client hello: ",
+    ];
+    assert!(
+        expected_prefixes
+            .iter()
+            .any(|prefix| stderr.starts_with(prefix)),
+        "{context}; expected structured transport diagnostic; expected prefix one of {expected_prefixes:?}; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("incompatible server"),
+        "{context}; expected no incompatible-server summary for transport failure; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("manual teardown"),
+        "{context}; expected no manual teardown hint for transport failure; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("server hello: cannot") && !stderr.contains("client hello: cannot"),
+        "{context}; expected no nested chained cannot cause; actual stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn client_reports_stdin_read_error_as_structured_exit_one_and_sends_eof() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let (eof_tx, eof_rx) = mpsc::channel();
+    let fake = bind_fake_server(&root, move |mut stream| {
+        server_handshake_on_stream(&mut stream);
+        read_command_on_stream(&mut stream);
+        loop {
+            match read_test_frame(&mut stream) {
+                Ok(Some((kind, payload))) if kind == wire::KIND_STDIN_EOF => {
+                    let _ = eof_tx.send(payload.is_empty());
+                    let mut discarded = Vec::new();
+                    let _ = stream.read_to_end(&mut discarded);
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    let _ = eof_tx.send(false);
+                    return;
+                }
+            }
+        }
+    });
+    let stdin_directory = root.join("stdin-directory");
+    fs::create_dir(&stdin_directory).expect("test stdin directory should be creatable");
+    let directory_stdin = File::open(&stdin_directory).expect("test stdin directory should open");
+    let context = "input: client stdin is a directory descriptor";
+
+    let output = run_client_with_stdin_timeout(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        Stdio::from(directory_stdin),
+        Duration::from_secs(5),
+        context,
+    );
+    fake.join().expect("fake stdin-error server should finish");
+
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("moat: cannot read 'stdin': "),
+        "{context}; expected structured stdin read diagnostic; actual stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("Is a directory"),
+        "{context}; expected directory-read OS error cause; actual stderr: {stderr:?}"
+    );
+    let sent_empty_eof = eof_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|error| {
+            panic!("{context}; expected client to send stdin EOF frame; actual wait error: {error}")
+        });
+    assert!(
+        sent_empty_eof,
+        "{context}; expected empty STDIN_EOF frame before closing; actual sent_empty_eof: {sent_empty_eof}"
     );
 }
 
@@ -2508,12 +2742,12 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
             wire::KIND_SERVER_HELLO,
             &server_hello_payload(wire::VERSION)
         ),
-        "server must advertise its version to a mismatched client"
+        "server must advertise its version to a mismatched client; actual: {response:?}"
     );
 
     let mut wrong_magic = client_hello_payload(wire::VERSION);
     wrong_magic[0] ^= 0xff;
-    let response = raw_request(&root, &frame(wire::KIND_CLIENT_HELLO, &wrong_magic));
+    let response = raw_exchange(&root, &frame(wire::KIND_CLIENT_HELLO, &wrong_magic));
     assert!(
         response.is_empty(),
         "server must close without executing on bad magic; actual: {response:?}"
@@ -2541,7 +2775,8 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
     );
     assert_eq!(
         output.stdout, b"served\n",
-        "valid command must run after handshake rejections"
+        "valid command must run after handshake rejections; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -2579,20 +2814,20 @@ fn wait_for_stderr_occurrences(server: &Server, needle: &[u8], minimum: usize, c
 }
 
 #[test]
-fn server_rejects_old_argv_only_request_without_executing() {
+fn server_rejects_old_argv_only_payload_without_executing() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
-    let marker = root.join("old-request-marker");
+    let marker = root.join("old-argv-marker");
     let marker_value = marker.to_string_lossy().into_owned();
     let script = write_script(
         &root,
-        "old-request-command",
+        "old-argv-command",
         &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
     );
     let server = Server::start(&root);
-    let old_request = encode_old_request(&[script.as_os_str().as_bytes()]);
+    let old_payload = encode_old_argv_payload(&[script.as_os_str().as_bytes()]);
 
-    let response = raw_request(&root, &old_request);
+    let response = raw_exchange(&root, &old_payload);
 
     assert!(
         response.is_empty(),
@@ -2601,13 +2836,13 @@ fn server_rejects_old_argv_only_request_without_executing() {
     let marker_exists = marker.exists();
     assert!(
         !marker_exists,
-        "old argv-only request must not execute command; marker {marker:?} exists: {marker_exists}"
+        "input: old argv-only bytes; expected marker {marker:?} absent; actual marker_exists: {marker_exists}"
     );
     let stderr = server.stderr_text();
     assert!(
-        stderr.contains("rejected request")
+        stderr.contains("rejected connection")
             && (stderr.contains("oversized") || stderr.contains("malformed")),
-        "new server must log old request rejection; actual stderr: {stderr:?}"
+        "new server must log old connection rejection; actual stderr: {stderr:?}"
     );
 }
 
@@ -2637,7 +2872,7 @@ fn server_rejects_relative_cwd_with_log_and_keeps_serving() {
     let marker_exists = marker.exists();
     assert!(
         !marker_exists,
-        "relative cwd command must not execute; marker {marker:?} exists: {marker_exists}"
+        "input: relative cwd command; expected marker {marker:?} absent; actual marker_exists: {marker_exists}"
     );
     wait_for_stderr_contains(
         &server,
@@ -2654,7 +2889,102 @@ fn server_rejects_relative_cwd_with_log_and_keeps_serving() {
     assert_success(&output, "server must serve after relative cwd rejection");
     assert_eq!(
         output.stdout, b"ok\n",
-        "valid command must run after relative cwd rejection"
+        "valid command must run after relative cwd rejection; actual: {:?}",
+        output.stdout
+    );
+}
+
+#[test]
+fn server_rejects_stdin_data_beyond_granted_credit_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release-overrun");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "credit-overrun-command",
+        r#"printf '%s\n' "$$" > child.pid
+: > started
+while [ ! -e release-overrun ]; do
+  sleep 0.02
+done"#,
+    );
+    let follow_up = write_script(&root, "after-overrun", "printf 'after-overrun\\n'");
+    let server = Server::start(&root);
+    let context = "input: raw client sends stdin data beyond actually granted credit";
+
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "{context}; expected server hello kind 0x{:02x}; actual kind: 0x{hello_kind:02x}",
+        wire::KIND_SERVER_HELLO
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    wait_for_path(&root.join("started"), context);
+    let child_pid = read_pid_file(&root.join("child.pid"), context);
+    let _child_guard = ProcessGuard::new(child_pid);
+
+    let pipe_capacity = default_pipe_capacity(context);
+    let replenish = 64 * 1024_usize;
+    let max_granted = wire::INITIAL_CREDIT + (pipe_capacity / replenish) * replenish;
+    let frames_to_send = max_granted / wire::MAX_PAYLOAD + 2;
+    let payload = vec![b'c'; wire::MAX_PAYLOAD];
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("credit-overrun stream should accept write timeout");
+    for index in 0..frames_to_send {
+        let frame = frame(wire::KIND_STDIN_DATA, &payload);
+        if let Err(error) = stream.write_all(&frame) {
+            assert!(
+                index > 0,
+                "{context}; expected server to accept stdin frames until credit overrun; actual write error on frame {index}: {error}"
+            );
+            break;
+        }
+    }
+
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        &format!("{context}; overrun must terminate command group"),
+    );
+    wait_for_stderr_contains(
+        &server,
+        "malformed frame: peer sent",
+        &format!("{context}; server must reject overrun as malformed"),
+    );
+    wait_for_stderr_contains(
+        &server,
+        "credit bytes available",
+        &format!("{context}; server overrun rejection must report available credit"),
+    );
+    drop(stream);
+
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after credit overrun");
+    assert_success(
+        &output,
+        "input: follow-up command after credit overrun; expected server still serving",
+    );
+    assert_eq!(
+        output.stdout,
+        b"after-overrun\n",
+        "input: follow-up command after credit overrun; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"after-overrun\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -2681,7 +3011,8 @@ fn server_reports_chdir_failure_as_structured_error_frame() {
     assert_eq!(
         error_payload.first(),
         Some(&wire::ERROR_CHDIR),
-        "chdir failure error frame must carry chdir classification"
+        "chdir failure error frame must carry chdir classification; actual: {:?}",
+        error_payload.first()
     );
     let message = String::from_utf8_lossy(&error_payload[1..]);
     assert!(
@@ -2690,7 +3021,8 @@ fn server_reports_chdir_failure_as_structured_error_frame() {
     );
     assert!(
         find_frame(&responses, wire::KIND_EXIT_STATUS).is_none(),
-        "chdir failure must not send an exit status frame"
+        "input: chdir failure; expected: no exit status frame; actual exit status payload: {:?}",
+        find_frame(&responses, wire::KIND_EXIT_STATUS)
     );
     wait_for_stderr_contains(
         &server,
@@ -2724,7 +3056,8 @@ fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
     assert_eq!(
         raw_exit_code(&responses),
         Some(0),
-        "command with env overrides must exit 0"
+        "command with env overrides must exit 0; actual: {:?}",
+        raw_exit_code(&responses)
     );
     let stdout = collect_data(&responses, wire::KIND_STDOUT_DATA);
     let position = find_subslice(&stdout, &expected_pair).unwrap_or_else(|| {
@@ -2735,7 +3068,8 @@ fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
     });
     assert!(
         position < stdout.len(),
-        "raw env pair must be found in child environment output"
+        "input: raw env override pair; expected: found in child env output; actual position: {position}, stdout length: {}",
+        stdout.len()
     );
     assert_contains(
         &stdout,
@@ -2767,7 +3101,8 @@ fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
     assert_success(&output, "server must serve after env override command");
     assert_eq!(
         output.stdout, b"server-value\n",
-        "env overrides must apply only to the overridden forwarded command"
+        "env overrides must apply only to the overridden forwarded command; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -2790,7 +3125,7 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
             &[],
         ),
     );
-    let wrong_kind_response = raw_request(&root, &malformed);
+    let wrong_kind_response = raw_exchange(&root, &malformed);
     assert!(
         wrong_kind_response.is_empty(),
         "unexpected frame kind must close connection without response; actual: {wrong_kind_response:?}"
@@ -2816,7 +3151,8 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
     assert_eq!(
         hello.0,
         wire::KIND_SERVER_HELLO,
-        "truncated test expected server hello kind"
+        "truncated test expected server hello kind; actual: {:?}",
+        hello.0
     );
     let mut partial_command = frame_header(wire::KIND_COMMAND, 10);
     partial_command.extend_from_slice(b"ab");
@@ -2842,7 +3178,8 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
     assert_eq!(
         hello.0,
         wire::KIND_SERVER_HELLO,
-        "oversized data test expected server hello kind"
+        "oversized data test expected server hello kind; actual: {:?}",
+        hello.0
     );
     oversized_data
         .write_all(&oversized_data_header)
@@ -2865,7 +3202,8 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
     assert_eq!(
         hello.0,
         wire::KIND_SERVER_HELLO,
-        "oversized command test expected server hello kind"
+        "oversized command test expected server hello kind; actual: {:?}",
+        hello.0
     );
     oversized_command
         .write_all(&oversized_command_header)
@@ -2904,7 +3242,8 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
     assert_success(&output, "server must keep serving after malformed frames");
     assert_eq!(
         output.stdout, b"after-bad\n",
-        "valid command must run after malformed frames"
+        "valid command must run after malformed frames; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -2930,19 +3269,24 @@ fn server_accepts_valid_raw_command_below_one_mebibyte_cap() {
 
     let responses = raw_session(&root, &[frame(wire::KIND_COMMAND, &payload)]);
 
+    let exit_code = raw_exit_code(&responses);
     assert_eq!(
-        raw_exit_code(&responses),
+        exit_code,
         Some(0),
-        "server must execute a raw valid command below the cap"
+        "input: raw valid command below 1 MiB cap; expected exit code 0; actual: {exit_code:?}"
     );
+    let actual_stdout = collect_data(&responses, wire::KIND_STDOUT_DATA);
     assert_eq!(
-        collect_data(&responses, wire::KIND_STDOUT_DATA),
+        actual_stdout,
         b"100",
-        "server must pass all 100 arguments to the command"
+        "input: 100 forwarded arguments; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"100"),
+        String::from_utf8_lossy(&actual_stdout)
     );
     assert!(
         server.stdout_bytes().is_empty(),
-        "raw command output must not be mirrored to server stdout"
+        "input: raw valid command output; expected: empty server stdout; actual: {:?}",
+        String::from_utf8_lossy(&server.stdout_bytes())
     );
 }
 
@@ -2981,15 +3325,18 @@ fn server_runs_forwarded_commands_concurrently() {
     assert_success(&second_output, &format!("{context}; second client"));
     assert_eq!(
         first_output.stdout, b"first-end\n",
-        "{context}; first client expected its own output"
+        "{context}; first client expected its own output; actual: {:?}",
+        first_output.stdout
     );
     assert_eq!(
         second_output.stdout, b"second-end\n",
-        "{context}; second client expected its own output"
+        "{context}; second client expected its own output; actual: {:?}",
+        second_output.stdout
     );
     assert!(
         server.stdout_bytes().is_empty(),
-        "{context}; child output must not be mirrored to server stdout"
+        "{context}; expected: empty server stdout; actual: {:?}",
+        String::from_utf8_lossy(&server.stdout_bytes())
     );
 }
 
@@ -3037,19 +3384,23 @@ fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
     assert_success(&second_output, &format!("{context}; second client"));
     assert_eq!(
         first_output.stdout, expected_first_stdout,
-        "{context}; first client stdout must contain only first command output"
+        "{context}; first client stdout must contain only first command output; actual: {:?}",
+        first_output.stdout
     );
     assert_eq!(
         first_output.stderr, expected_first_stderr,
-        "{context}; first client stderr must contain only first command stderr"
+        "{context}; first client stderr must contain only first command stderr; actual: {:?}",
+        first_output.stderr
     );
     assert_eq!(
         second_output.stdout, expected_second_stdout,
-        "{context}; second client stdout must contain only second command output"
+        "{context}; second client stdout must contain only second command output; actual: {:?}",
+        second_output.stdout
     );
     assert_eq!(
         second_output.stderr, expected_second_stderr,
-        "{context}; second client stderr must contain only second command stderr"
+        "{context}; second client stderr must contain only second command stderr; actual: {:?}",
+        second_output.stderr
     );
     let server_stderr = server.stderr_bytes();
     for forbidden in [
@@ -3066,7 +3417,8 @@ fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
     }
     assert!(
         server.stdout_bytes().is_empty(),
-        "{context}; child output must not be mirrored to server stdout"
+        "{context}; expected: empty server stdout; actual: {:?}",
+        String::from_utf8_lossy(&server.stdout_bytes())
     );
 }
 
@@ -3109,7 +3461,8 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
     );
     assert_eq!(
         second_output.stdout, b"second-done\n",
-        "second logged client must receive its own output before first is released"
+        "second logged client must receive its own output before first is released; actual: {:?}",
+        second_output.stdout
     );
 
     let second_command_line = format!("command: {}", second_script.display());
@@ -3132,7 +3485,7 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
             second_command_line.clone(),
             "child exited: exit status: 0".to_owned(),
         ],
-        "log lines before releasing first must follow write time, not group by connection"
+        "log lines before releasing first must follow write time, not group by connection; actual: {lines_before_release:?}"
     );
 
     fs::write(&release, b"release\n").expect("test should release the first command gate");
@@ -3143,7 +3496,8 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
     );
     assert_eq!(
         first_output.stdout, b"first-done\n",
-        "first logged client must receive its own output"
+        "first logged client must receive its own output; actual: {:?}",
+        first_output.stdout
     );
 
     let final_lines: Vec<String> = server.stderr_text().lines().map(str::to_owned).collect();
@@ -3155,7 +3509,7 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
             "child exited: exit status: 0".to_owned(),
             "child exited: exit status: 0".to_owned(),
         ],
-        "final log must preserve write-time order with complete serialized lines"
+        "final log must preserve write-time order with complete serialized lines; actual: {final_lines:?}"
     );
 }
 
@@ -3164,12 +3518,8 @@ fn server_serializes_log_lines_from_concurrent_commands() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
     let release = root.join("release");
-    let _release_guard = PanicRelease::new(release);
+    let _release_guard = PanicRelease::new(release.clone());
     let client_count = 4_usize;
-    let barrier_condition = (0..client_count)
-        .map(|index| format!("[ ! -e started-{index} ]"))
-        .collect::<Vec<_>>()
-        .join(" || ");
     let server = Server::start(&root);
     let mut clients = Vec::new();
     let mut expected_command_lines = Vec::new();
@@ -3178,7 +3528,7 @@ fn server_serializes_log_lines_from_concurrent_commands() {
             &root,
             &format!("serialized-{index}"),
             &format!(
-                ": > started-{index}\nwhile {barrier_condition}; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'client-{index}-done\\n'"
+                ": > started-{index}\nwhile [ ! -e release ]; do\n  sleep 0.01\ndone\nprintf 'client-{index}-done\\n'"
             ),
         );
         let token = format!("{index:02}-{}", "x".repeat(1024));
@@ -3190,14 +3540,23 @@ fn server_serializes_log_lines_from_concurrent_commands() {
             &format!("input: serialized log client {index}"),
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    for index in 0..client_count {
+        wait_for_path(
+            &root.join(format!("started-{index}")),
+            &format!("input: serialized log client {index} started marker"),
+        );
+    }
+    fs::write(&release, b"release\n").expect("test should release all serialized log clients");
     for (index, client_run) in clients.into_iter().enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let output = client_run.wait(deadline, &format!("input: serialized log client {index}"));
         assert_success(&output, &format!("input: serialized log client {index}"));
+        let expected_stdout = format!("client-{index}-done\n");
         assert_eq!(
             output.stdout,
-            format!("client-{index}-done\n").as_bytes(),
-            "input: serialized log client {index}; expected isolated client output"
+            expected_stdout.as_bytes(),
+            "input: serialized log client {index}; expected stdout {expected_stdout:?}; actual stdout: {:?}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 
@@ -3288,7 +3647,8 @@ fn server_serves_other_connections_when_malformed_connection_is_rejected() {
     );
     assert_eq!(
         follow_up_output.stdout, b"follow-up\n",
-        "valid connection must run while another command is active and malformed connection rejected"
+        "valid connection must run while another command is active and malformed connection rejected; actual: {:?}",
+        follow_up_output.stdout
     );
 
     fs::write(&release, b"release\n").expect("test should release the active command");
@@ -3299,7 +3659,8 @@ fn server_serves_other_connections_when_malformed_connection_is_rejected() {
     );
     assert_eq!(
         active_output.stdout, b"active-done\n",
-        "active command output must be delivered after malformed connection rejection"
+        "active command output must be delivered after malformed connection rejection; actual: {:?}",
+        active_output.stdout
     );
 }
 
@@ -3339,8 +3700,11 @@ fn server_replaces_stale_socket_and_preserves_existing_gitignore_content() {
         &format!("input: script {script:?}; server must replace the stale socket and serve"),
     );
     assert_eq!(
-        output.stdout, b"stale-replaced\n",
-        "command output must reach client stdout after stale socket replacement"
+        output.stdout,
+        b"stale-replaced\n",
+        "input: command after stale socket replacement; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"stale-replaced\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
     assert_mode(&server.socket, 0o600, "replacement socket must be private");
 
@@ -3389,11 +3753,13 @@ fn server_and_client_use_relative_socket_for_long_project_root_paths() {
     );
     assert_eq!(
         output.stdout, b"long-ok\n",
-        "command must execute under long project root and return output to client"
+        "command must execute under long project root and return output to client; actual: {:?}",
+        output.stdout
     );
     assert!(
         server.stdout_bytes().is_empty(),
-        "child output must not be mirrored to server stdout"
+        "input: mirrored child output check; expected: empty server stdout; actual: {:?}",
+        String::from_utf8_lossy(&server.stdout_bytes())
     );
 }
 
@@ -3404,7 +3770,7 @@ fn server_handles_empty_connections_harmlessly() {
     let script = write_script(&root, "after-empty", "printf 'after-empty\\n'");
     let server = Server::start(&root);
 
-    let empty_response = raw_request(&root, b"");
+    let empty_response = raw_exchange(&root, b"");
     assert!(
         empty_response.is_empty(),
         "input: empty EOF connection; expected: no response bytes; actual: {empty_response:?}"
@@ -3429,8 +3795,11 @@ fn server_handles_empty_connections_harmlessly() {
         "input: valid command; server must serve after empty connections",
     );
     assert_eq!(
-        output.stdout, b"after-empty\n",
-        "valid command output must reach client stdout after empty connections"
+        output.stdout,
+        b"after-empty\n",
+        "input: valid command after empty connections; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"after-empty\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -3480,28 +3849,32 @@ fn project_roots_are_isolated_from_each_other() {
     assert_eq!(
         output_a.stdout,
         expected_a.as_bytes(),
-        "input: root A {root_a:?}; expected client A stdout: {expected_a:?}"
+        "input: root A {root_a:?}; expected client A stdout: {expected_a:?}; actual: {:?}",
+        output_a.stdout
     );
     assert_eq!(
         output_b.stdout,
         expected_b.as_bytes(),
-        "input: root B {root_b:?}; expected client B stdout: {expected_b:?}"
+        "input: root B {root_b:?}; expected client B stdout: {expected_b:?}; actual: {:?}",
+        output_b.stdout
     );
     assert!(
         server_a.stdout_bytes().is_empty() && server_b.stdout_bytes().is_empty(),
-        "child output must not be mirrored to either server stdout"
+        "input: both project roots; expected: empty server stdout for both; actual server A stdout={:?}, server B stdout={:?}",
+        String::from_utf8_lossy(&server_a.stdout_bytes()),
+        String::from_utf8_lossy(&server_b.stdout_bytes())
     );
     let a_marker_in_a = root_a.join("marker-a").exists();
     let a_marker_in_b = root_b.join("marker-a").exists();
     assert!(
         a_marker_in_a && !a_marker_in_b,
-        "input: root A command; expected marker-a only in root A ({a_marker_in_a}) and absent from root B ({a_marker_in_b})"
+        "input: root A command; expected marker-a only in root A (true) and absent from root B (false); actual in root A: {a_marker_in_a}, in root B: {a_marker_in_b}"
     );
     let b_marker_in_b = root_b.join("marker-b").exists();
     let b_marker_in_a = root_a.join("marker-b").exists();
     assert!(
         b_marker_in_b && !b_marker_in_a,
-        "input: root B command; expected marker-b only in root B ({b_marker_in_b}) and absent from root A ({b_marker_in_a})"
+        "input: root B command; expected marker-b only in root B (true) and absent from root A (false); actual in root B: {b_marker_in_b}, in root A: {b_marker_in_a}"
     );
 }
 
@@ -3530,6 +3903,10 @@ fn client_rejects_command_frame_over_one_mebibyte_before_connecting() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "wire workflow checks initial window, blocking, replenishment, and exit"
+)]
 fn server_bounds_output_to_initial_credit_until_client_grants_more() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
@@ -3548,7 +3925,7 @@ fn server_bounds_output_to_initial_credit_until_client_grants_more() {
     assert_eq!(
         hello_payload,
         server_hello_payload(wire::VERSION),
-        "test handshake expected matching server version"
+        "test handshake expected matching server version; actual: {hello_payload:?}"
     );
     stream
         .write_all(&frame(
@@ -3623,7 +4000,10 @@ fn server_bounds_output_to_initial_credit_until_client_grants_more() {
             other => panic!("unexpected frame kind 0x{other:02x} after credit grant"),
         }
     }
-    assert_eq!(exit_code, 0, "child producing credited output must exit 0");
+    assert_eq!(
+        exit_code, 0,
+        "input: child producing credited output; expected exit code 0; actual: {exit_code}"
+    );
     assert_eq!(
         received.len(),
         wire::OUTPUT_BYTES_OVER_WINDOW,
@@ -3632,7 +4012,9 @@ fn server_bounds_output_to_initial_credit_until_client_grants_more() {
     );
     assert!(
         received.iter().all(|byte| *byte == 0),
-        "server must preserve raw stdout bytes across credit replenishment"
+        "input: {} credited stdout bytes; expected: all zero bytes; actual nonzero byte count: {}",
+        received.len(),
+        received.iter().filter(|byte| **byte != 0).count()
     );
 }
 
@@ -3949,19 +4331,28 @@ fn slow_stdout_consumer_backpressures_without_losing_bytes() {
         .spawn()
         .expect("moat client should spawn");
     wait_for_path(&started, "child should start writing output");
-    thread::sleep(Duration::from_millis(300));
-    assert!(
-        !done.exists(),
-        "input: {} byte child output with unconsumed stdout pipe; expected: child blocked before done marker",
-        payload.len()
-    );
-    assert!(
-        child
-            .try_wait()
-            .expect("client status should be readable")
-            .is_none(),
-        "client must remain alive while stdout consumer is blocked"
-    );
+    let observation_started = Instant::now();
+    let observation_deadline = observation_started + Duration::from_millis(300);
+    loop {
+        let done_exists = done.exists();
+        assert!(
+            !done_exists,
+            "input: {} byte child output with unconsumed stdout pipe; expected: done marker {done:?} absent while blocked; actual: marker exists after {:?}",
+            payload.len(),
+            observation_started.elapsed()
+        );
+        let client_status = child.try_wait().expect("client status should be readable");
+        assert!(
+            client_status.is_none(),
+            "input: {} byte child output with unconsumed stdout pipe; expected: client still running; actual status: {client_status:?} after {:?}",
+            payload.len(),
+            observation_started.elapsed()
+        );
+        if Instant::now() >= observation_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 
     let mut stdout = child.stdout.take().expect("client stdout should be piped");
     let mut actual = Vec::new();
@@ -3984,12 +4375,15 @@ fn slow_stdout_consumer_backpressures_without_losing_bytes() {
     assert_eq!(
         actual,
         payload,
-        "input: {} patterned stdout bytes; expected identical forwarded order",
-        payload.len()
+        "input: {} patterned stdout bytes; expected identical forwarded order; actual length: {}",
+        payload.len(),
+        actual.len()
     );
+    let done_exists = done.exists();
     assert!(
-        done.exists(),
-        "child must create done marker once blocked output is consumed"
+        done_exists,
+        "input: drained {} byte stdout; expected done marker {done:?} after child resumes; actual exists: {done_exists}",
+        payload.len()
     );
 }
 
@@ -4019,6 +4413,99 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
         &output.stderr,
         "moat: cannot interpret frame from server:",
         &format!("{context}; expected structured protocol diagnostic"),
+    );
+}
+
+#[test]
+fn server_closes_connection_after_exit_frame_when_client_keeps_write_open() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "exit-and-close", "printf 'bye\\n'");
+    let follow_up = write_script(&root, "after-close", "printf 'followed\\n'");
+    let _server = Server::start(&root);
+    let context = "input: raw client keeps its write side open after command exit";
+
+    let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "{context}; expected server hello kind 0x{:02x}; actual: 0x{hello_kind:02x}",
+        wire::KIND_SERVER_HELLO
+    );
+    assert_eq!(
+        hello_payload,
+        server_hello_payload(wire::VERSION),
+        "{context}; expected server hello payload {:?}; actual: {hello_payload:?}",
+        server_hello_payload(wire::VERSION)
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+
+    let mut saw_stdout = Vec::new();
+    loop {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("raw client should read frames after command exit")
+            .expect("server must send output and exit status before closing");
+        match kind {
+            wire::KIND_STDOUT_DATA => saw_stdout.extend_from_slice(&payload),
+            wire::KIND_EXIT_STATUS => {
+                assert_eq!(
+                    decode_exit_status_payload(&payload),
+                    (0, 0),
+                    "{context}; expected exit status (0, 0); actual payload: {payload:?}"
+                );
+                break;
+            }
+            other => panic!(
+                "{context}; expected stdout or exit status frame; actual kind: 0x{other:02x}"
+            ),
+        }
+    }
+    assert_eq!(
+        saw_stdout,
+        b"bye\n",
+        "{context}; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"bye\n"),
+        String::from_utf8_lossy(&saw_stdout)
+    );
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("raw stream should accept close-read timeout");
+    let mut byte = [0_u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => {}
+        Ok(bytes_read) => panic!(
+            "{context}; expected server to close connection after exit frame; actual: read {bytes_read} byte(s): {byte:?}"
+        ),
+        Err(error) => panic!(
+            "{context}; expected server to close connection after exit frame; actual read error: {error}"
+        ),
+    }
+
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after server closed exited connection");
+    assert_success(
+        &output,
+        "input: follow-up command after exited connection closed; expected server still serving",
+    );
+    assert_eq!(
+        output.stdout,
+        b"followed\n",
+        "input: follow-up command after exited connection closed; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"followed\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -4111,7 +4598,8 @@ printf 'parent-done\n'"#,
     let _guard = ProcessGuard::new(background_pid);
     assert_eq!(
         output.stdout, b"parent-done\nlate-background\n",
-        "{context}; expected background output to be drained before the exit frame reaches the client"
+        "{context}; expected background output to be drained before the exit frame reaches the client; actual: {:?}",
+        output.stdout
     );
     assert!(
         output.stderr.is_empty(),
@@ -4206,11 +4694,13 @@ printf 'parent-done\n'"#,
     let _guard = ProcessGuard::new(daemon_pid);
     assert_eq!(
         output.stdout, b"parent-done\n",
-        "{context}; expected command exit without waiting for escaped daemon output pipe"
+        "{context}; expected command exit without waiting for escaped daemon output pipe; actual: {:?}",
+        output.stdout
     );
     assert!(
         process_exists(daemon_pid),
-        "{context}; expected escaped setsid daemon {daemon_pid} to survive per-command containment"
+        "{context}; expected escaped setsid daemon {daemon_pid} alive; actual process_exists: {process_exists_daemon}",
+        process_exists_daemon = process_exists(daemon_pid)
     );
     let stat = process_stat(daemon_pid).unwrap_or_else(|| {
         panic!("{context}; expected /proc/{daemon_pid}/stat for escaped daemon")
@@ -4239,6 +4729,184 @@ printf 'parent-done\n'"#,
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
         server.child.id()
+    );
+}
+
+#[test]
+fn server_completes_and_shuts_down_when_escaped_daemon_holds_full_stdin_pipe() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "escaped-setsid-stdin-holder",
+        r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
+i=0
+while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
+  sleep 0.01
+  i=$((i+1))
+done
+: > child-ready
+while [ ! -e exit-child ]; do
+  sleep 0.01
+done
+sleep 0.2
+printf 'done\n'"#,
+    );
+    let mut server = Server::start(&root);
+    let context =
+        "input: escaped setsid daemon holds full child stdin pipe while client sends 256 KiB stdin";
+
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "{context}; expected server hello kind 0x{:02x}; actual: 0x{hello_kind:02x}",
+        wire::KIND_SERVER_HELLO
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    wait_for_path(&root.join("daemon.pid"), context);
+    wait_for_path(&root.join("child-ready"), context);
+
+    let input = vec![b'i'; wire::INITIAL_CREDIT];
+    for chunk in input.chunks(wire::MAX_PAYLOAD) {
+        stream
+            .write_all(&frame(wire::KIND_STDIN_DATA, chunk))
+            .expect("stdin data frames should be writable up to initial credit");
+    }
+    fs::write(root.join("exit-child"), b"go\n").expect("test should release direct child exit");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("command completion stream should accept timeout");
+    let mut stdout = Vec::new();
+    loop {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("raw client should read frames while command completes")
+            .expect("server must send exit status instead of hanging on blocked stdin");
+        match kind {
+            wire::KIND_STDOUT_DATA => stdout.extend_from_slice(&payload),
+            wire::KIND_CREDIT => {}
+            wire::KIND_EXIT_STATUS => {
+                assert_eq!(
+                    decode_exit_status_payload(&payload),
+                    (0, 0),
+                    "{context}; expected exit status (0, 0); actual payload: {payload:?}"
+                );
+                break;
+            }
+            other => panic!(
+                "{context}; expected stdout, credit, or exit status frame; actual kind: 0x{other:02x}"
+            ),
+        }
+    }
+    assert_eq!(
+        stdout,
+        b"done\n",
+        "{context}; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"done\n"),
+        String::from_utf8_lossy(&stdout)
+    );
+    let daemon_pid = read_pid_file(&root.join("daemon.pid"), context);
+    let _daemon_guard = ProcessGuard::new(daemon_pid);
+    assert!(
+        process_exists(daemon_pid),
+        "{context}; expected escaped daemon {daemon_pid} alive until server shutdown; actual /proc/{daemon_pid}/stat: {:?}",
+        fs::read_to_string(format!("/proc/{daemon_pid}/stat")).ok()
+    );
+
+    signal_test_process(server.child.id(), "TERM");
+    let status = wait_for_server_exit(&mut server, Duration::from_secs(6), context);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{context}; expected server shutdown exit 0; actual status: {status:?}; stderr: {:?}",
+        server.stderr_text()
+    );
+    wait_until_process_gone(
+        daemon_pid,
+        Duration::from_secs(5),
+        &format!("{context}; server shutdown must clean up escaped stdin holder"),
+    );
+}
+
+#[test]
+fn server_rejects_non_empty_pong_during_command_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release-pong");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "pong-command",
+        r#"printf '%s\n' "$$" > child.pid
+: > started
+while [ ! -e release-pong ]; do
+  sleep 0.02
+done"#,
+    );
+    let follow_up = write_script(&root, "after-pong", "printf 'after-pong\\n'");
+    let server = Server::start(&root);
+    let context = "input: client sends non-empty pong payload during command";
+
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "{context}; expected server hello kind 0x{:02x}; actual: 0x{hello_kind:02x}",
+        wire::KIND_SERVER_HELLO
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    wait_for_path(&root.join("started"), context);
+    let child_pid = read_pid_file(&root.join("child.pid"), context);
+    let _child_guard = ProcessGuard::new(child_pid);
+    stream
+        .write_all(&frame(wire::KIND_PONG, b"unexpected"))
+        .expect("non-empty pong frame should be writable");
+
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        &format!("{context}; malformed pong must terminate child group"),
+    );
+    wait_for_stderr_contains(
+        &server,
+        "malformed frame: pong payload is not empty",
+        &format!("{context}; server must log rejected non-empty pong"),
+    );
+    drop(stream);
+
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after malformed pong");
+    assert_success(
+        &output,
+        "input: follow-up command after malformed pong; expected server still serving",
+    );
+    assert_eq!(
+        output.stdout,
+        b"after-pong\n",
+        "input: follow-up command after malformed pong; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"after-pong\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -4305,28 +4973,33 @@ while :; do sleep 0.05; done"#,
     assert_success(&second_result, &format!("{context}; second command client"));
     assert_eq!(
         first_result.stdout, b"term-cleanup-first\n",
-        "{context}; first command trap output must be drained before server exit"
+        "{context}; first command trap output must be drained before server exit; actual: {:?}",
+        first_result.stdout
     );
     assert_eq!(
         second_result.stdout, b"term-cleanup-second\n",
-        "{context}; second command trap output must be drained before server exit"
+        "{context}; second command trap output must be drained before server exit; actual: {:?}",
+        second_result.stdout
     );
     assert_eq!(
         fs::read(root.join("first.received")).ok().as_deref(),
         Some(b"".as_slice()),
-        "{context}; first command must receive SIGTERM"
+        "{context}; first command must receive SIGTERM; actual: {:?}",
+        fs::read(root.join("first.received")).ok().as_deref()
     );
     assert_eq!(
         fs::read(root.join("second.received")).ok().as_deref(),
         Some(b"".as_slice()),
-        "{context}; second command must receive SIGTERM"
+        "{context}; second command must receive SIGTERM; actual: {:?}",
+        fs::read(root.join("second.received")).ok().as_deref()
     );
     assert_process_gone(first_pid, &format!("{context}; first command process"));
     assert_process_gone(second_pid, &format!("{context}; second command process"));
     assert!(
         !server.socket.exists(),
-        "{context}; expected command socket {:?} to be removed",
-        server.socket
+        "{context}; expected command socket {:?} removed; actual exists: {}",
+        server.socket,
+        server.socket.exists()
     );
     let server_stderr = server.stderr_text();
     assert_contains(
@@ -4357,6 +5030,10 @@ while :; do sleep 0.05; done"#,
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow starts two long-lived commands and verifies complete server shutdown"
+)]
 fn server_shuts_down_on_sigint_relaying_signal_cleaning_up_and_removing_socket() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
@@ -4412,28 +5089,33 @@ while :; do sleep 0.05; done"#,
     assert_success(&second_result, &format!("{context}; second command client"));
     assert_eq!(
         first_result.stdout, b"int-cleanup-first\n",
-        "{context}; first command trap output must be drained before server exit"
+        "{context}; first command trap output must be drained before server exit; actual: {:?}",
+        first_result.stdout
     );
     assert_eq!(
         second_result.stdout, b"int-cleanup-second\n",
-        "{context}; second command trap output must be drained before server exit"
+        "{context}; second command trap output must be drained before server exit; actual: {:?}",
+        second_result.stdout
     );
     assert_eq!(
         fs::read(root.join("first.received")).ok().as_deref(),
         Some(b"".as_slice()),
-        "{context}; first command must receive SIGINT"
+        "{context}; first command must receive SIGINT; actual: {:?}",
+        fs::read(root.join("first.received")).ok().as_deref()
     );
     assert_eq!(
         fs::read(root.join("second.received")).ok().as_deref(),
         Some(b"".as_slice()),
-        "{context}; second command must receive SIGINT"
+        "{context}; second command must receive SIGINT; actual: {:?}",
+        fs::read(root.join("second.received")).ok().as_deref()
     );
     assert_process_gone(first_pid, &format!("{context}; first command process"));
     assert_process_gone(second_pid, &format!("{context}; second command process"));
     assert!(
         !server.socket.exists(),
-        "{context}; expected command socket {:?} to be removed",
-        server.socket
+        "{context}; expected command socket {:?} removed; actual exists: {}",
+        server.socket,
+        server.socket.exists()
     );
     let server_stderr = server.stderr_text();
     assert_contains(
@@ -4552,14 +5234,16 @@ while :; do sleep 1; done"#,
     let _ = running.wait(Instant::now() + Duration::from_secs(5), context);
     assert!(
         zombie_children_of(server.child.id()).is_empty(),
-        "{context}; expected no zombie children of server pid {}; stderr: {:?}",
+        "{context}; expected no zombie children of server pid {}; actual zombies: {:?}; stderr: {:?}",
         server.child.id(),
+        zombie_children_of(server.child.id()),
         server.stderr_text()
     );
     assert!(
         !server.socket.exists(),
-        "{context}; expected command socket {:?} to be removed",
-        server.socket
+        "{context}; expected command socket {:?} removed; actual exists: {}",
+        server.socket,
+        server.socket.exists()
     );
 }
 
@@ -4589,7 +5273,8 @@ printf 'parent-done\n'"#,
     assert_success(&output, context);
     assert_eq!(
         output.stdout, b"parent-done\n",
-        "{context}; expected parent command output before shutdown"
+        "{context}; expected parent command output before shutdown; actual: {:?}",
+        output.stdout
     );
     let daemon_pid = read_pid_file(&root.join("daemon.pid"), context);
     let _guard = ProcessGuard::new(daemon_pid);
@@ -4619,14 +5304,16 @@ printf 'parent-done\n'"#,
     );
     assert!(
         zombie_children_of(server.child.id()).is_empty(),
-        "{context}; expected no zombie children of server pid {}; stderr: {:?}",
+        "{context}; expected no zombie children of server pid {}; actual zombies: {:?}; stderr: {:?}",
         server.child.id(),
+        zombie_children_of(server.child.id()),
         server.stderr_text()
     );
     assert!(
         !server.socket.exists(),
-        "{context}; expected command socket {:?} to be removed",
-        server.socket
+        "{context}; expected command socket {:?} removed; actual exists: {}",
+        server.socket,
+        server.socket.exists()
     );
 }
 
@@ -4652,7 +5339,7 @@ while [ ! -e release ]; do sleep 0.05; done"#,
     assert_eq!(
         hello_kind,
         wire::KIND_SERVER_HELLO,
-        "input: credit-blocked output disconnect; expected server hello frame"
+        "input: credit-blocked output disconnect; expected server hello frame; actual: {hello_kind:?}"
     );
     stream
         .write_all(&frame(
@@ -4713,7 +5400,8 @@ while [ ! -e release ]; do sleep 0.05; done"#,
     );
     assert_eq!(
         output.stdout, b"after-credit\n",
-        "input: follow-up command after credit-blocked disconnect; expected stdout"
+        "input: follow-up command after credit-blocked disconnect; expected stdout; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -4809,8 +5497,11 @@ done"#,
         "input: follow-up command after client disconnect; expected server still serving",
     );
     assert_eq!(
-        output.stdout, b"still-serving\n",
-        "input: follow-up command after client disconnect; expected its stdout on client stdout"
+        output.stdout,
+        b"still-serving\n",
+        "input: follow-up command after client disconnect; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"still-serving\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -4864,7 +5555,8 @@ done"#,
     );
     assert!(
         process_exists(daemon_pid),
-        "input: escaped setsid daemon {daemon_pid}; expected it to survive per-command containment"
+        "input: escaped setsid daemon {daemon_pid}; expected: alive after disconnect; actual process_exists: {}",
+        process_exists(daemon_pid)
     );
     wait_for_stderr_contains(
         &server,
@@ -4884,7 +5576,8 @@ done"#,
     );
     assert_eq!(
         output.stdout, b"served\n",
-        "input: follow-up command after disconnect with escaped pipe holder; expected stdout"
+        "input: follow-up command after disconnect with escaped pipe holder; expected stdout; actual: {:?}",
+        output.stdout
     );
 
     let zombies = zombie_children_of(server.child.id());
@@ -4921,7 +5614,7 @@ done"#,
     assert_eq!(
         hello_kind,
         wire::KIND_SERVER_HELLO,
-        "input: truncated command frame; expected server hello frame"
+        "input: truncated command frame; expected server hello frame; actual: {hello_kind:?}"
     );
     stream
         .write_all(&frame(
@@ -4981,7 +5674,8 @@ done"#,
     );
     assert_eq!(
         output.stdout, b"after-truncated\n",
-        "input: follow-up command after truncated frame during command; expected stdout"
+        "input: follow-up command after truncated frame during command; expected stdout; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -5023,7 +5717,8 @@ fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
     assert_success(&output, context);
     assert_eq!(
         output.stdout, b"kept=server-kept\ncopied=host-copied\nabsent=unset\n",
-        "{context}; expected unset host copy to add nothing while set host copy overrides server"
+        "{context}; expected unset host copy to add nothing while set host copy overrides server; actual: {:?}",
+        output.stdout
     );
     assert!(
         output.stderr.is_empty(),
@@ -5034,12 +5729,12 @@ fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
     assert_not_contains(
         &server_stderr,
         b"host-copied",
-        "{context}; server logs must not contain copied host env values",
+        "{context}; forbidden value host-copied must not appear in server logs",
     );
     assert_not_contains(
         &server_stderr,
         b"server-kept",
-        "{context}; server logs must not contain inherited env values",
+        "{context}; forbidden inherited value server-kept must not appear in server logs",
     );
 }
 
@@ -5081,8 +5776,11 @@ fn client_prefix_env_copies_only_matching_host_variables() {
     let context = "input: --env MOAT_109_PREFIX_* with matching and non-matching host vars";
     assert_success(&output, context);
     assert_eq!(
-        output.stdout, b"host-one|host-two|server-outside|server-missing\n",
-        "{context}; expected only prefix-matching host variables copied"
+        output.stdout,
+        b"host-one|host-two|server-outside|server-missing\n",
+        "{context}; expected stdout {:?}; actual stdout: {:?}",
+        String::from_utf8_lossy(b"host-one|host-two|server-outside|server-missing\n"),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -5111,7 +5809,8 @@ fn client_bare_star_env_copies_all_host_variables() {
     assert_success(&output, context);
     assert_eq!(
         output.stdout, b"host-bare|host-only\n",
-        "{context}; expected bare '*' to copy all host variables"
+        "{context}; expected bare '*' to copy all host variables; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -5157,7 +5856,8 @@ fn client_applies_repeated_env_entries_in_command_line_order() {
     assert_success(&output, context);
     assert_eq!(
         output.stdout, b"third|host-order|literal-reverse\n",
-        "{context}; expected later entries to override earlier entries in command-line order"
+        "{context}; expected later entries to override earlier entries in command-line order; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -5326,7 +6026,7 @@ while [ ! -e stop ]; do :; done"#,
             .state;
         assert_eq!(
             still_stopped, "T",
-            "{round_context}; client must remain stopped after forwarding {signal} until SIGCONT"
+            "{round_context}; client must remain stopped after forwarding {signal} until SIGCONT; actual: {still_stopped:?}"
         );
 
         signal_test_process(client_pid, "CONT");
@@ -5392,7 +6092,8 @@ while :; do :; done"#,
     let log = wait_for_file_contains(&excluded_log, "usr1", context);
     assert_eq!(
         log, "usr1\n",
-        "{context}; expected only forwarded SIGUSR1 in child log and neither SIGCHLD nor SIGPIPE"
+        "{context}; expected child log {:?}; actual child log: {log:?}",
+        "usr1\n"
     );
 }
 
@@ -5544,7 +6245,7 @@ fn client_interleaves_signal_frames_between_stdin_chunks_preserving_stdin_order(
         );
         assert!(
             saw_stdin_after_signal,
-            "input: SIGUSR1 during stdin; expected stdin data frames after the signal frame"
+            "input: SIGUSR1 during stdin; expected: stdin data frames after signal frame (true); actual saw_stdin_after_signal: {saw_stdin_after_signal}"
         );
     });
 
@@ -5685,7 +6386,8 @@ while :; do printf 'flood\n'; done"#,
     assert_success(&after, context);
     assert_eq!(
         after.stdout, b"served\n",
-        "{context}; server must keep serving after broken stdout cleanup"
+        "{context}; server must keep serving after broken stdout cleanup; actual: {:?}",
+        after.stdout
     );
 }
 
@@ -5765,7 +6467,8 @@ while :; do printf 'flood\n' >&2; done"#,
     assert_success(&after, context);
     assert_eq!(
         after.stdout, b"served\n",
-        "{context}; server must keep serving after broken stderr cleanup"
+        "{context}; server must keep serving after broken stderr cleanup; actual: {:?}",
+        after.stdout
     );
 }
 
@@ -5858,9 +6561,30 @@ fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_com
         let marker_exists = marker.exists();
         assert!(
             !marker_exists,
-            "{context}; malformed env must fail before running command; marker {marker:?} exists: {marker_exists}"
+            "{context}; expected marker {marker:?} absent before running command; actual marker_exists: {marker_exists}"
         );
     }
+
+    let quoted_output = client(&root)
+        .current_dir(&root)
+        .arg("--env")
+        .arg("='quoted")
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+    let quoted_context = "input: malformed --env value containing a single quote";
+    assert_exit_code(&quoted_output, 2, quoted_context);
+    assert_empty_stdout(&quoted_output, quoted_context);
+    assert_contains(
+        &quoted_output.stderr,
+        "error: invalid value \"='quoted\" for '--env <ENV>': environment key is empty",
+        &format!("{quoted_context}; expected double-quoted invalid value with clap usage error"),
+    );
+    assert!(
+        !marker.exists(),
+        "{quoted_context}; expected marker {marker:?} absent before running command; actual marker exists: {}",
+        marker.exists()
+    );
 }
 
 #[test]
@@ -5915,7 +6639,7 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
             }
             assert!(
                 Instant::now() < deadline,
-                "{context}; expected server to fail startup within 5s; stderr: {:?}",
+                "{context}; expected server to fail startup within 5s; actual still running; stderr: {:?}",
                 server.stderr_text()
             );
             thread::sleep(Duration::from_millis(5));
@@ -5932,8 +6656,9 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
         );
         assert!(
             !server.socket.exists(),
-            "{context}; invalid probe timeout must fail before binding socket {:?}",
-            server.socket
+            "{context}; expected socket {:?} absent after invalid probe timeout; actual socket exists: {}",
+            server.socket,
+            server.socket.exists()
         );
     }
 }
@@ -5948,12 +6673,12 @@ fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
     assert_eq!(
         hello_kind,
         wire::KIND_SERVER_HELLO,
-        "input: raw handshake; expected server hello kind"
+        "input: raw handshake; expected server hello kind; actual: {hello_kind:?}"
     );
     assert_eq!(
         hello_payload,
         server_hello_payload(wire::VERSION),
-        "input: raw handshake; expected matching server hello payload"
+        "input: raw handshake; expected matching server hello payload; actual: {hello_payload:?}"
     );
     let started = Instant::now();
     stream
@@ -6020,7 +6745,7 @@ fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
     };
     assert_eq!(
         exit_code, 0,
-        "input: idle cat terminated by stdin EOF; expected exit code 0"
+        "input: idle cat terminated by stdin EOF; expected exit code 0; actual: {exit_code:?}"
     );
 }
 
@@ -6087,7 +6812,7 @@ fn server_terminates_process_group_when_client_misses_probe() {
     let elapsed = after_probe.elapsed();
     assert!(
         closed,
-        "input: missing pong after probe; expected closed connection"
+        "input: missing pong after probe; expected: closed connection (true); actual closed: {closed}"
     );
     assert!(
         elapsed >= Duration::from_millis(800),
@@ -6182,7 +6907,8 @@ fn server_cleans_up_command_immediately_on_client_socket_eof() {
     assert_success(&output, "server must keep serving after client EOF cleanup");
     assert_eq!(
         output.stdout, b"served\n",
-        "follow-up command must run after client EOF cleanup"
+        "follow-up command must run after client EOF cleanup; actual: {:?}",
+        output.stdout
     );
 }
 
@@ -6273,7 +6999,7 @@ fn client_answers_probe_while_stdin_credit_blocked() {
         assert_eq!(
             received,
             wire::INITIAL_CREDIT,
-            "client must stop stdin data at initial credit before probe"
+            "client must stop stdin data at initial credit before probe; actual: {received:?}"
         );
         stream
             .write_all(&frame(wire::KIND_PROBE, &[]))
@@ -6390,6 +7116,17 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         &enabled_root,
         "input: probe timeout 1s incomplete command frame",
     );
+    let slow_drip_workspace = TempWorkspace::new();
+    let slow_drip_root = slow_drip_workspace.project_root();
+    let slow_drip_server = Server::start_with(
+        &slow_drip_root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "0")],
+        Stdio::null(),
+    );
+    let slow_drip = spawn_slow_drip_request_close(
+        &slow_drip_root,
+        "input: probe disabled slow-drip handshake and command frame",
+    );
 
     let idle_script = write_script(&disabled_root, "no-probe-cat", "exec cat");
     let (mut idle_stream, _) = raw_handshake(&disabled_root, wire::VERSION);
@@ -6444,7 +7181,8 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
                 assert_eq!(
                     decode_exit_status_payload(&payload),
                     (0, 0),
-                    "input: idle cat with probing disabled; expected exit status 0"
+                    "input: idle cat with probing disabled; expected exit status 0; actual: {:?}",
+                    decode_exit_status_payload(&payload)
                 );
                 break;
             }
@@ -6464,19 +7202,28 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         (disabled_command, "probe disabled incomplete command frame"),
         (enabled_handshake, "probe timeout 1s incomplete handshake"),
         (enabled_command, "probe timeout 1s incomplete command frame"),
+        (
+            slow_drip,
+            "probe disabled slow-drip handshake and command frame",
+        ),
     ] {
         let elapsed = handle
             .join()
             .unwrap_or_else(|_| panic!("input: {label}; stalled-connection watcher panicked"));
         assert!(
             elapsed >= Duration::from_secs(8),
-            "input: {label}; expected fixed 10s read timeout not shortened by probe config; actual elapsed: {elapsed:?}"
+            "input: {label}; expected fixed 10s total deadline not shortened by probe config; actual elapsed: {elapsed:?}"
         );
         assert!(
             elapsed < Duration::from_secs(14),
-            "input: {label}; expected fixed 10s read timeout to close connection promptly; actual elapsed: {elapsed:?}"
+            "input: {label}; expected fixed 10s total deadline to close connection promptly; actual elapsed: {elapsed:?}"
         );
     }
+    wait_for_stderr_contains(
+        &slow_drip_server,
+        "read timed out waiting for command frame",
+        "input: probe disabled slow-drip handshake and command frame; expected deadline timeout log",
+    );
 
     for (server, label) in [
         (&disabled_server, "probe disabled server"),
@@ -6491,7 +7238,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         let stderr = server.stderr_text();
         let rejected: Vec<&str> = stderr
             .lines()
-            .filter(|line| line.starts_with("rejected request:"))
+            .filter(|line| line.starts_with("rejected connection:"))
             .collect();
         assert_eq!(
             rejected.len(),
@@ -6501,7 +7248,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         assert!(
             rejected
                 .iter()
-                .all(|line| line.starts_with("rejected request: read timed out waiting for")),
+                .all(|line| line.starts_with("rejected connection: read timed out waiting for")),
             "input: {label}; expected timeout rejections only; actual stderr: {stderr:?}"
         );
     }
@@ -6539,7 +7286,8 @@ fn client_forwards_literal_env_override_and_short_alias() {
     assert_success(&output, context);
     assert_eq!(
         output.stdout, b"client-literal|a=b=c\n",
-        "{context}; expected later --env and -e overrides applied and split only at first '='"
+        "{context}; expected later --env and -e overrides applied and split only at first '='; actual: {:?}",
+        output.stdout
     );
     assert!(
         output.stderr.is_empty(),
@@ -6574,6 +7322,7 @@ fn client_forwards_literal_env_override_and_short_alias() {
     );
     assert_eq!(
         after.stdout, b"server-literal|server-pair\n",
-        "env overrides must apply only to the forwarded command they were passed to"
+        "env overrides must apply only to the forwarded command they were passed to; actual: {:?}",
+        after.stdout
     );
 }
