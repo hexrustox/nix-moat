@@ -2988,6 +2988,21 @@ fn assert_log_line_format(line: &str) {
     );
 }
 
+fn assert_log_lines_timestamp_order(stderr: &str) {
+    let mut previous: Option<&str> = None;
+    for line in stderr.lines() {
+        assert_log_line_format(line);
+        let timestamp = &line[..24];
+        if let Some(previous) = previous {
+            assert!(
+                previous <= timestamp,
+                "log timestamps must agree with serialized line order; previous: {previous}, current: {timestamp}, line: {line:?}"
+            );
+        }
+        previous = Some(timestamp);
+    }
+}
+
 fn wait_for_stderr_contains(server: &Server, needle: &str, context: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -3631,6 +3646,10 @@ fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow verifies write-time ordering and timestamp agreement for interleaved command logs"
+)]
 fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
@@ -3692,8 +3711,9 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
         "command 1: exited with status 0",
         "server must log the second exit while first is gated",
     );
-    let events_before_release: Vec<String> = server
-        .stderr_text()
+    let stderr_before_release = server.stderr_text();
+    assert_log_lines_timestamp_order(&stderr_before_release);
+    let events_before_release: Vec<String> = stderr_before_release
         .lines()
         .map(|line| log_event(line).to_owned())
         .collect();
@@ -3720,8 +3740,9 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
         first_output.stdout
     );
 
-    let final_events: Vec<String> = server
-        .stderr_text()
+    let final_stderr = server.stderr_text();
+    assert_log_lines_timestamp_order(&final_stderr);
+    let final_events: Vec<String> = final_stderr
         .lines()
         .map(|line| log_event(line).to_owned())
         .collect();
@@ -3795,10 +3816,9 @@ fn server_serializes_log_lines_from_concurrent_commands() {
         "input: concurrent log lines; expected trailing newline; actual stderr: {:?}",
         String::from_utf8_lossy(&stderr)
     );
-    let lines: Vec<&str> = std::str::from_utf8(&stderr)
-        .expect("server log output must be UTF-8")
-        .lines()
-        .collect();
+    let stderr_text = std::str::from_utf8(&stderr).expect("server log output must be UTF-8");
+    assert_log_lines_timestamp_order(stderr_text);
+    let lines: Vec<&str> = stderr_text.lines().collect();
     assert_eq!(
         lines.len(),
         1 + client_count * 2,
@@ -4962,6 +4982,17 @@ while [ ! -e bg.ready ]; do sleep 0.01; done"#,
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
         server.child.id()
     );
+    wait_for_stderr_contains(
+        &server,
+        "did not exit after SIGTERM; sent SIGKILL",
+        &format!("{context}; expected SIGKILL escalation cleanup log"),
+    );
+    let stderr = server.stderr_text();
+    assert!(
+        stderr.contains("WARNING moat-server: command 0: process group"),
+        "{context}; expected command-scoped escalation warning; actual stderr: {stderr:?}"
+    );
+    assert_log_lines_timestamp_order(&stderr);
 }
 
 #[test]
@@ -5306,10 +5337,16 @@ while :; do sleep 0.05; done"#,
         "shutting down on signal 15",
         &format!("{context}; server must log shutdown signal"),
     );
+    assert_contains(
+        server_stderr.as_bytes(),
+        "during shutdown signal 15",
+        &format!("{context}; server must record shutdown termination in command outcomes"),
+    );
     assert!(
         !server_stderr.contains("shutdown complete"),
         "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
+    assert_log_lines_timestamp_order(&server_stderr);
     let follow_up = client(&root)
         .current_dir(&root)
         .arg("/bin/true")
@@ -5421,6 +5458,11 @@ while :; do sleep 0.05; done"#,
         "shutting down on signal 2",
         &format!("{context}; server must log shutdown signal"),
     );
+    assert_contains(
+        server_stderr.as_bytes(),
+        "during shutdown signal 2",
+        &format!("{context}; server must record shutdown termination in command outcomes"),
+    );
     assert!(
         !server_stderr.contains("shutdown complete"),
         "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
@@ -5443,6 +5485,10 @@ while :; do sleep 0.05; done"#,
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow verifies shutdown signal escalation, cleanup logs, and process reaping"
+)]
 fn server_shutdown_escalates_remaining_process_group_to_sigkill() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
@@ -5511,6 +5557,16 @@ while :; do sleep 1; done"#,
         server_stderr.as_bytes(),
         b"shutting down on signal 2",
         &format!("{context}; later signal must not replace the first recorded signal"),
+    );
+    assert_contains(
+        server_stderr.as_bytes(),
+        "did not exit after SIGTERM; sent SIGKILL",
+        &format!("{context}; expected SIGKILL escalation cleanup log"),
+    );
+    assert_contains(
+        server_stderr.as_bytes(),
+        "during shutdown signal 15",
+        &format!("{context}; expected shutdown termination in command outcome"),
     );
     assert!(
         elapsed >= Duration::from_millis(1_500),
@@ -5612,6 +5668,13 @@ printf 'parent-done\n'"#,
         server.socket,
         server.socket.exists()
     );
+    let stderr = server.stderr_text();
+    assert_contains(
+        stderr.as_bytes(),
+        "escaped descendant processes required server cleanup:",
+        &format!("{context}; expected escaped-descendant cleanup intervention log"),
+    );
+    assert_log_lines_timestamp_order(&stderr);
 }
 
 #[test]
@@ -6949,13 +7012,24 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
             server.stderr_text()
         );
         let stderr = server.stderr_text();
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "{context}; expected one startup failure line; actual stderr: {stderr:?}"
+        );
+        assert_log_line_format(lines[0]);
         assert!(
-            stderr.contains("ERROR moat-server: failed to start moat server:")
-                && stderr.contains("invalid probe timeout"),
+            lines[0].contains("ERROR moat-server: failed to start moat server:")
+                && lines[0].contains("invalid probe timeout"),
             "{context}; expected operational startup failure log; actual stderr: {stderr:?}"
         );
         assert!(
-            !stderr.contains("NIX_MOAT_PROBE_TIMEOUT") && !stderr.contains(&format!("\"{value}\"")),
+            !stderr.contains("NIX_MOAT_PROBE_TIMEOUT")
+                && (value.is_empty()
+                    || (!stderr.contains(&format!(" {value}"))
+                        && !stderr.contains(&format!("'{value}'"))
+                        && !stderr.contains(&format!("\"{value}\"")))),
             "{context}; startup log must not include environment names or values; actual stderr: {stderr:?}"
         );
         assert!(
