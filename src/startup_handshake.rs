@@ -150,17 +150,32 @@ pub fn receive(mut stream: UnixStream) -> Result<HandshakeOutcome, ReceiveError>
     )
 }
 
+/// Notifies a waiting `moat-ctl` of the phase the launcher is entering.
+///
+/// The notification is best-effort so that starting the container outside a
+/// **host devshell** still runs the launcher when no listener exists or the
+/// send fails. Invalid phrases are ignored.
+pub fn notify_launcher_state(phrase: &str) {
+    let Some(frame) = encode_launcher_state_frame(phrase) else {
+        return;
+    };
+    notify(&frame);
+}
+
 /// Notifies a waiting `moat-ctl` that this server is listening.
 ///
 /// The notification is best-effort so that starting the container outside a
 /// **host devshell** still runs the server when no listener exists.
 pub fn notify_server_ready() {
-    let frame = encode_frame(SERVER_READY_KIND, &[]);
+    notify(&encode_frame(SERVER_READY_KIND, &[]));
+}
+
+fn notify(frame: &[u8]) {
     let Ok(mut stream) = UnixStream::connect(STARTUP_SOCKET_PATH) else {
         return;
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.write_all(&frame);
+    let _ = stream.write_all(frame);
     let _ = stream.flush();
 }
 

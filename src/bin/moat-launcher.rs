@@ -17,11 +17,13 @@ use nix_moat::{
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
+    startup_handshake::notify_launcher_state,
     watch_files::WatchFiles,
 };
 
 const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
 const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
+const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
 
 struct Config {
     moat_dev_shell_fingerprint: MoatDevShellFingerprint,
@@ -59,6 +61,7 @@ fn run() -> Result<(), Failure> {
         return exec_server(usable.env_script_path(), &server_path);
     }
 
+    notify_launcher_state(GENERATING_CACHE_STATE);
     let staged = cache.stage()?;
     let snapshot = EvaluationSnapshot::create(
         &root,

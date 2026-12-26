@@ -22,7 +22,7 @@ A successful run may write state messages to stderr. State messages alone are no
 
 ## When to Print
 
-Print one message immediately before entering a phase that can block noticeably or changes durable state. The phase must be the one actually happening; determine that a cache miss requires generation before announcing generation.
+Print one message immediately before entering a phase that can block noticeably or changes durable state. The phase must be the one actually happening; determine that a cache miss requires generation before announcing generation. The **moat launcher** sends `generating moat devshell cache` once after determining a **moat devshell cache** miss and before creating the **evaluation snapshot**; a cache hit stays silent.
 
 Stay silent for parsing, validation, inspection, quick checks, and no-ops. Do not print a completion or success message when a phase ends. The next state message, a diagnostic, or the program's exit ends a phase.
 
@@ -36,15 +36,12 @@ A failure does not retract the preceding state message and does not produce a `f
 
 ## Scope
 
-This convention covers state output from `moat-ctl` and `moat-launcher`. `moat-ctl` writes to the **host devshell**'s stderr; `moat-launcher` writes to the **moat container**'s stderr and does not appear on the host while `moat-ctl` waits.
+This convention covers state output from `moat-ctl` and `moat-launcher`. `moat-ctl` writes its own state messages to the **host devshell**'s stderr and relays each **moat launcher** state message received over the **startup handshake socket** to the **host devshell**'s stderr with the `moat-launcher:` prefix. The **moat launcher** sends its state message over that socket instead of writing it to its own stderr, so the **moat container**'s stderr remains owned by the **moat server** and launcher failure diagnostics on stderr stay in container logs. Delivery is best-effort: a missing listener or failed connect or write never fails the launcher or prevents the **moat server** from starting.
 
 For example:
 
 ```text
 moat-ctl: creating moat container 'nix-moat-app-0123456789ab'
 moat-ctl: waiting for moat server
-```
-
-```text
 moat-launcher: generating moat devshell cache
 ```
