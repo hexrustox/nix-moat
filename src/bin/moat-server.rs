@@ -1,6 +1,6 @@
 //! `moat-server` owns the socket under `.nix-moat/` in the project root and runs forwarded commands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -14,8 +14,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 const GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 const GROUP_KILL_WAIT: Duration = Duration::from_secs(5);
 const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const FORWARDED_SIGNAL_GRACE: Duration = Duration::from_millis(500);
 const OUTPUT_POLL_TIMEOUT: libc::c_int = 25;
 const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +40,9 @@ use nix_moat::{
     startup_handshake::notify_server_ready,
 };
 
+static SHUTDOWN_SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static RECEIVED_SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -53,6 +57,7 @@ fn run() -> io::Result<()> {
     let probe_timeout = probe_timeout_from_env()?;
     become_child_subreaper()?;
     let reaper = Arc::new(ProcessReaper::start()?);
+    let mut signals = ShutdownSignals::install()?;
 
     let moat_dir = Path::new(MOAT_DIR);
     ensure_moat_dir(moat_dir)?;
@@ -66,9 +71,17 @@ fn run() -> io::Result<()> {
     }
 
     let listener = UnixListener::bind(socket_path)?;
+    listener.set_nonblocking(true)?;
     fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
     notify_server_ready();
-    serve(&listener, &reaper, probe_timeout)
+    let registry = Arc::new(CommandRegistry::new());
+    let signal = serve(&listener, &reaper, &registry, &mut signals, probe_timeout)?;
+    log(format_args!("shutting down on signal {signal}"));
+    drop(listener);
+    remove_command_socket(socket_path);
+    shutdown_commands(&registry, signal);
+    log(format_args!("shutdown complete"));
+    Ok(())
 }
 
 fn probe_timeout_from_env() -> io::Result<Option<Duration>> {
@@ -97,21 +110,298 @@ fn probe_timeout_from_env() -> io::Result<Option<Duration>> {
     }
 }
 
+extern "C" fn handle_shutdown_signal(signal: libc::c_int) {
+    let _ =
+        RECEIVED_SHUTDOWN_SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+    let fd = SHUTDOWN_SIGNAL_WAKE_FD.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1_u8];
+        // SAFETY: `write` targets the open nonblocking self-pipe descriptor with
+        // a valid one-byte buffer; it is async-signal-safe and its result is unused.
+        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
+    }
+}
+
+struct ShutdownSignals {
+    read_end: UnixStream,
+    _write_end: UnixStream,
+}
+
+impl ShutdownSignals {
+    fn install() -> io::Result<Self> {
+        let (read_end, write_end) = UnixStream::pair()?;
+        read_end.set_nonblocking(true)?;
+        write_end.set_nonblocking(true)?;
+        SHUTDOWN_SIGNAL_WAKE_FD.store(write_end.as_raw_fd(), Ordering::SeqCst);
+
+        // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
+        // are filled in before `sigaction` is called.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = shutdown_signal_handler();
+        action.sa_flags = 0;
+        // SAFETY: `sa_mask` is a valid `sigset_t` field and `sigemptyset` only
+        // initializes that field.
+        let empty_mask = unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
+        if empty_mask != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: `action` is initialized and remains valid for the call;
+            // passing a null old-action pointer is permitted.
+            let result =
+                unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            read_end,
+            _write_end: write_end,
+        })
+    }
+
+    fn poll_fd(&self) -> libc::c_int {
+        self.read_end.as_raw_fd()
+    }
+
+    fn drain(&mut self) {
+        let mut buffer = [0_u8; 64];
+        loop {
+            match self.read_end.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::as_conversions,
+    reason = "libc exposes signal handler addresses as the integer sighandler_t type"
+)]
+fn shutdown_signal_handler() -> libc::sighandler_t {
+    handle_shutdown_signal as *const () as libc::sighandler_t
+}
+
+fn received_shutdown_signal() -> Option<i32> {
+    let signal = RECEIVED_SHUTDOWN_SIGNAL.load(Ordering::SeqCst);
+    (signal != 0).then_some(signal)
+}
+
 fn serve(
     listener: &UnixListener,
     reaper: &Arc<ProcessReaper>,
+    registry: &Arc<CommandRegistry>,
+    signals: &mut ShutdownSignals,
     probe_timeout: Option<Duration>,
-) -> io::Result<()> {
+) -> io::Result<i32> {
+    let listener_fd = listener.as_raw_fd();
+    let signal_fd = signals.poll_fd();
     loop {
-        match listener.accept() {
-            Ok((stream, _address)) => {
-                if let Err(error) = spawn_connection(stream, Arc::clone(reaper), probe_timeout) {
-                    log(format_args!("failed to start connection handler: {error}"));
+        if let Some(signal) = received_shutdown_signal() {
+            return Ok(signal);
+        }
+        let mut poll_fds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: signal_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `poll` accesses the two valid `pollfd` entries in `poll_fds`
+        // for the duration of the call and does not retain pointers.
+        let result = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll_fds[1].revents != 0 {
+            signals.drain();
+            if let Some(signal) = received_shutdown_signal() {
+                return Ok(signal);
+            }
+        }
+        if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            loop {
+                if let Some(signal) = received_shutdown_signal() {
+                    return Ok(signal);
+                }
+                match listener.accept() {
+                    Ok((stream, _address)) => {
+                        if let Err(error) = spawn_connection(
+                            stream,
+                            Arc::clone(reaper),
+                            Arc::clone(registry),
+                            probe_timeout,
+                        ) {
+                            log(format_args!("failed to start connection handler: {error}"));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
         }
+    }
+}
+
+fn remove_command_socket(socket_path: &Path) {
+    match fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => log(format_args!(
+            "failed to remove command socket '{}': {error}",
+            socket_path.display()
+        )),
+    }
+}
+
+fn shutdown_commands(registry: &Arc<CommandRegistry>, signal: i32) {
+    let commands = registry.begin_shutdown(signal);
+    for command in &commands {
+        if let Err(error) = signal_process_group(command.pgid, signal)
+            && error.raw_os_error() != Some(libc::ESRCH)
+        {
+            log(format_args!(
+                "failed to forward signal {signal} to process group {}: {error}",
+                command.pgid
+            ));
+        }
+    }
+    let mut cleanup_handles = Vec::new();
+    for command in &commands {
+        let worker_command = Arc::clone(command);
+        match thread::Builder::new()
+            .name("moat-shutdown".to_owned())
+            .spawn(move || worker_command.cleanup_after_shutdown(signal))
+        {
+            Ok(handle) => cleanup_handles.push(handle),
+            Err(error) => {
+                log(format_args!("failed to start shutdown cleanup: {error}"));
+                command.cleanup_after_shutdown(signal);
+            }
+        }
+    }
+    registry.wait_until_empty();
+    for handle in cleanup_handles {
+        let _ = handle.join();
+    }
+    cleanup_escaped_descendants();
+}
+
+struct CommandRegistry {
+    state: Mutex<RegistryState>,
+    empty: Condvar,
+}
+
+struct RegistryState {
+    next_id: u64,
+    commands: HashMap<u64, Arc<ActiveCommand>>,
+    shutting_down: Option<i32>,
+}
+
+struct ActiveCommand {
+    id: u64,
+    pgid: u32,
+    cleanup: Mutex<()>,
+}
+
+struct SpawnedCommand {
+    child: Child,
+    status_receiver: Receiver<ExitStatus>,
+    active: Arc<ActiveCommand>,
+}
+
+impl CommandRegistry {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RegistryState {
+                next_id: 0,
+                commands: HashMap::new(),
+                shutting_down: None,
+            }),
+            empty: Condvar::new(),
+        }
+    }
+
+    fn spawn(
+        &self,
+        reaper: &ProcessReaper,
+        command: &mut Command,
+    ) -> io::Result<Option<SpawnedCommand>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.shutting_down.is_some() {
+            return Ok(None);
+        }
+        let (child, status_receiver) = reaper.spawn(command)?;
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let active = Arc::new(ActiveCommand {
+            id,
+            pgid: child.id(),
+            cleanup: Mutex::new(()),
+        });
+        state.commands.insert(id, Arc::clone(&active));
+        Ok(Some(SpawnedCommand {
+            child,
+            status_receiver,
+            active,
+        }))
+    }
+
+    fn finish(&self, command: &ActiveCommand) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.commands.remove(&command.id);
+        if state.commands.is_empty() {
+            self.empty.notify_all();
+        }
+    }
+
+    fn begin_shutdown(&self, signal: i32) -> Vec<Arc<ActiveCommand>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.shutting_down.get_or_insert(signal);
+        state.commands.values().map(Arc::clone).collect()
+    }
+
+    fn wait_until_empty(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.commands.is_empty() {
+            state = self
+                .empty
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl ActiveCommand {
+    fn terminate(&self) {
+        let _guard = self.cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+        terminate_process_group(self.pgid);
+    }
+
+    fn cleanup_after_shutdown(&self, signal: i32) {
+        let _guard = self.cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+        if signal == libc::SIGTERM {
+            escalate_process_group(self.pgid);
+            return;
+        }
+        if wait_for_process_group_exit(self.pgid, FORWARDED_SIGNAL_GRACE) {
+            return;
+        }
+        terminate_process_group(self.pgid);
     }
 }
 
@@ -218,17 +508,19 @@ fn reap_children(state: &ReaperState) {
 fn spawn_connection(
     stream: UnixStream,
     reaper: Arc<ProcessReaper>,
+    registry: Arc<CommandRegistry>,
     probe_timeout: Option<Duration>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("moat-connection".to_owned())
-        .spawn(move || handle_connection(stream, &reaper, probe_timeout))
+        .spawn(move || handle_connection(stream, &reaper, &registry, probe_timeout))
         .map(|_handle| ())
 }
 
 fn handle_connection(
     mut stream: UnixStream,
     reaper: &ProcessReaper,
+    registry: &CommandRegistry,
     probe_timeout: Option<Duration>,
 ) {
     if let Err(error) = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT)) {
@@ -283,7 +575,7 @@ fn handle_connection(
         ));
         return;
     }
-    execute_forwarded_command(stream, &writer, &command, reaper, probe_timeout);
+    execute_forwarded_command(stream, &writer, &command, reaper, registry, probe_timeout);
 }
 
 fn is_read_timeout(error: &ProtocolError) -> bool {
@@ -403,10 +695,11 @@ impl ConnectionState {
     }
 }
 
-enum SessionEnd {
-    Exited(Result<ExitStatus, mpsc::RecvError>),
-    ClientDisconnected,
+enum CommandOutcome {
+    Exited(ExitStatus),
+    Disconnected,
     LivenessTimeout,
+    ReaperStopped,
 }
 
 fn wait_for_session_end(
@@ -414,10 +707,10 @@ fn wait_for_session_end(
     writer: &FrameWriter<UnixStream>,
     connection: &ConnectionState,
     probe_timeout: Option<Duration>,
-) -> SessionEnd {
+) -> CommandOutcome {
     loop {
         if connection.is_disconnected() {
-            return SessionEnd::ClientDisconnected;
+            return CommandOutcome::Disconnected;
         }
         if let Some(timeout) = probe_timeout {
             match connection.probe_action(timeout, Instant::now()) {
@@ -425,25 +718,16 @@ fn wait_for_session_end(
                 ProbeAction::SendProbe => {
                     if let Err(error) = writer.send(protocol::KIND_PROBE, &[]) {
                         log(format_args!("failed to send liveness probe: {error}"));
-                        return SessionEnd::LivenessTimeout;
+                        return CommandOutcome::LivenessTimeout;
                     }
                 }
-                ProbeAction::Vanish => return SessionEnd::LivenessTimeout,
+                ProbeAction::Vanish => return CommandOutcome::LivenessTimeout,
             }
-        }
-        match status_receiver.try_recv() {
-            Ok(status) => return SessionEnd::Exited(Ok(status)),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return SessionEnd::Exited(status_receiver.recv());
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
         }
         match status_receiver.recv_timeout(SESSION_POLL_INTERVAL) {
-            Ok(status) => return SessionEnd::Exited(Ok(status)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return SessionEnd::Exited(status_receiver.recv());
-            }
+            Ok(status) => return CommandOutcome::Exited(status),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return CommandOutcome::ReaperStopped,
         }
     }
 }
@@ -459,54 +743,6 @@ fn send_tracked(
         connection.record_frame();
     }
     result
-}
-
-struct SessionResources {
-    child_pid: u32,
-    stop: Arc<AtomicBool>,
-    output_credits: Arc<CreditWindow>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
-    input: InputForwarding,
-}
-
-impl SessionResources {
-    fn close_output(mut self) {
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
-        self.output_credits.close();
-        self.input.close();
-    }
-
-    fn abandon(self, shutdown_stream: &UnixStream) {
-        self.stop.store(true, Ordering::Release);
-        terminate_process_group(self.child_pid);
-        let _ = shutdown_stream.shutdown(Shutdown::Both);
-        self.close_output();
-    }
-}
-
-fn report_child_status(
-    writer: &FrameWriter<UnixStream>,
-    status: Result<ExitStatus, mpsc::RecvError>,
-) {
-    match status {
-        Ok(status) => {
-            log(format_args!("child exited: {status}"));
-            let exit_frame = exit_status_frame(status);
-            if let Err(error) = writer.send(protocol::KIND_EXIT_STATUS, &exit_frame.encode()) {
-                log(format_args!("failed to send exit status: {error}"));
-            }
-        }
-        Err(error) => {
-            log(format_args!("failed to wait for child: {error}"));
-            send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
-        }
-    }
 }
 
 fn build_child_command(command: &CommandFrame, cwd: &Path) -> Command {
@@ -529,11 +765,16 @@ fn build_child_command(command: &CommandFrame, cwd: &Path) -> Command {
     child_command
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "command execution validates cwd, spawns, forwards streams, probes liveness, cleans up, and reports outcome"
+)]
 fn execute_forwarded_command(
     stream: UnixStream,
     writer: &Arc<FrameWriter<UnixStream>>,
     command: &CommandFrame,
     reaper: &ProcessReaper,
+    registry: &CommandRegistry,
     probe_timeout: Option<Duration>,
 ) {
     let shutdown_stream = match stream.try_clone() {
@@ -557,8 +798,21 @@ fn execute_forwarded_command(
     }
 
     let mut child_command = build_child_command(command, cwd);
-    let (mut child, status_receiver) = match reaper.spawn(&mut child_command) {
-        Ok(spawned) => spawned,
+    let SpawnedCommand {
+        mut child,
+        status_receiver,
+        active,
+    } = match registry.spawn(reaper, &mut child_command) {
+        Ok(Some(spawned)) => spawned,
+        Ok(None) => {
+            log(format_args!("rejected request: server is shutting down"));
+            send_forward_error(
+                writer,
+                ForwardErrorKind::Runtime,
+                "server is shutting down".to_owned(),
+            );
+            return;
+        }
         Err(error) => {
             let kind = if error.kind() == io::ErrorKind::NotFound {
                 ForwardErrorKind::SpawnNotFound
@@ -570,8 +824,8 @@ fn execute_forwarded_command(
             return;
         }
     };
-    let child_pid = child.id();
 
+    let child_pid = active.pgid;
     let stop = Arc::new(AtomicBool::new(false));
     let connection = Arc::new(ConnectionState::new());
     let output_credits = Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES));
@@ -600,42 +854,71 @@ fn execute_forwarded_command(
         stream,
         child.stdin.take(),
         writer,
-        Arc::clone(&connection),
+        &connection,
         Arc::clone(&stop),
         input_allowance,
         Arc::clone(&output_credits),
     );
     drop(child);
-    let resources = SessionResources {
-        child_pid,
-        stop,
-        output_credits,
-        stdout_thread,
-        stderr_thread,
-        input,
-    };
 
     let outcome = wait_for_session_end(&status_receiver, writer, &connection, probe_timeout);
+    active.terminate();
+    stop.store(true, Ordering::Release);
+    if !matches!(&outcome, CommandOutcome::Exited(_)) {
+        output_credits.close();
+        let _ = shutdown_stream.shutdown(Shutdown::Both);
+    }
+    if let Some(handle) = stdout_thread {
+        let _ = handle.join();
+    }
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
+    }
+    output_credits.close();
+    input.close();
+    if matches!(
+        &outcome,
+        CommandOutcome::Disconnected | CommandOutcome::LivenessTimeout
+    ) {
+        let _ = status_receiver.recv();
+    }
+
+    report_command_outcome(writer, child_pid, &outcome);
+    registry.finish(&active);
+}
+
+fn report_command_outcome(
+    writer: &FrameWriter<UnixStream>,
+    child_pid: u32,
+    outcome: &CommandOutcome,
+) {
     match outcome {
-        SessionEnd::Exited(status) => {
-            terminate_process_group(resources.child_pid);
-            resources.stop.store(true, Ordering::Release);
-            resources.close_output();
-            report_child_status(writer, status);
+        CommandOutcome::Exited(status) => {
+            log(format_args!("child exited: {status}"));
+            let exit_frame = exit_status_frame(*status);
+            if let Err(error) = writer.send(protocol::KIND_EXIT_STATUS, &exit_frame.encode()) {
+                log(format_args!("failed to send exit status: {error}"));
+            }
         }
-        SessionEnd::ClientDisconnected => {
+        CommandOutcome::Disconnected => {
             log(format_args!(
-                "client disconnected: terminating process group {child_pid}"
+                "client disconnected; terminated process group {child_pid}"
             ));
-            resources.abandon(&shutdown_stream);
-            let _ = status_receiver.recv();
         }
-        SessionEnd::LivenessTimeout => {
+        CommandOutcome::LivenessTimeout => {
             log(format_args!(
-                "liveness timeout: client did not answer probe; terminating process group {child_pid}"
+                "liveness timeout: client did not answer probe; terminated process group {child_pid}"
             ));
-            resources.abandon(&shutdown_stream);
-            let _ = status_receiver.recv();
+        }
+        CommandOutcome::ReaperStopped => {
+            log(format_args!(
+                "failed to wait for child: process reaper stopped"
+            ));
+            send_forward_error(
+                writer,
+                ForwardErrorKind::Runtime,
+                "process reaper stopped".to_owned(),
+            );
         }
     }
 }
@@ -696,6 +979,10 @@ fn terminate_process_group(pgid: u32) {
             ));
         }
     }
+    escalate_process_group(pgid);
+}
+
+fn escalate_process_group(pgid: u32) {
     if wait_for_process_group_exit(pgid, GROUP_TERM_GRACE) {
         return;
     }
@@ -715,6 +1002,119 @@ fn terminate_process_group(pgid: u32) {
             "process group {pgid} did not exit after SIGKILL"
         ));
     }
+}
+
+fn signal_process(pid: u32, signal: i32) -> io::Result<()> {
+    let Ok(pid) = i32::try_from(pid) else {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    if pid <= 1 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: `pid` is a positive process id discovered as a child of this
+    // server process, and the signal is a valid signal number.
+    let result = unsafe { libc::kill(pid, signal) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn cleanup_escaped_descendants() {
+    let server_pid = std::process::id();
+    let mut term_signaled = HashSet::new();
+    let term_deadline = Instant::now() + GROUP_TERM_GRACE;
+    loop {
+        let children = direct_child_processes(server_pid);
+        if children.is_empty() {
+            return;
+        }
+        for pid in &children {
+            if term_signaled.insert(*pid)
+                && let Err(error) = signal_process(*pid, libc::SIGTERM)
+                && error.raw_os_error() != Some(libc::ESRCH)
+            {
+                log(format_args!(
+                    "failed to signal escaped descendant process {pid}: {error}"
+                ));
+            }
+        }
+        if Instant::now() >= term_deadline {
+            break;
+        }
+        thread::sleep(GROUP_POLL_INTERVAL);
+    }
+    log(format_args!(
+        "escaped descendant processes did not exit after SIGTERM; sending SIGKILL"
+    ));
+    let kill_deadline = Instant::now() + GROUP_KILL_WAIT;
+    loop {
+        let children = direct_child_processes(server_pid);
+        if children.is_empty() {
+            return;
+        }
+        for pid in &children {
+            if let Err(error) = signal_process(*pid, libc::SIGKILL)
+                && error.raw_os_error() != Some(libc::ESRCH)
+            {
+                log(format_args!(
+                    "failed to kill escaped descendant process {pid}: {error}"
+                ));
+            }
+        }
+        if Instant::now() >= kill_deadline {
+            log(format_args!(
+                "escaped descendant processes did not exit after SIGKILL"
+            ));
+            return;
+        }
+        thread::sleep(GROUP_POLL_INTERVAL);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn direct_child_processes(parent_pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(contents) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(after_name) = contents
+            .rfind(')')
+            .and_then(|index| contents.get(index + 1..))
+        else {
+            continue;
+        };
+        let mut fields = after_name.split_whitespace();
+        if fields.next().is_none() {
+            continue;
+        }
+        let Some(parent_process_id) = fields.next().and_then(|field| field.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if parent_process_id == parent_pid {
+            children.push(pid);
+        }
+    }
+    children.sort_unstable();
+    children
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_child_processes(_parent_pid: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 fn check_cwd(path: &Path) -> io::Result<()> {
@@ -914,7 +1314,7 @@ fn spawn_input_forwarding(
     stream: UnixStream,
     stdin: Option<ChildStdin>,
     writer: &Arc<FrameWriter<UnixStream>>,
-    connection: Arc<ConnectionState>,
+    connection: &Arc<ConnectionState>,
     stop: Arc<AtomicBool>,
     input_allowance: Arc<CreditAllowance>,
     output_credits: Arc<CreditWindow>,
@@ -924,7 +1324,7 @@ fn spawn_input_forwarding(
     let writer_handle = {
         let queue = Arc::clone(&queue);
         let writer = Arc::clone(writer);
-        let connection = Arc::clone(&connection);
+        let connection = Arc::clone(connection);
         let stop = Arc::clone(&stop);
         let input_allowance = Arc::clone(&input_allowance);
         thread::Builder::new()
@@ -938,6 +1338,7 @@ fn spawn_input_forwarding(
             .ok()
     };
 
+    let reader_connection = Arc::clone(connection);
     let reader_result = {
         let queue = Arc::clone(&queue);
         thread::Builder::new()
@@ -949,13 +1350,14 @@ fn spawn_input_forwarding(
                     &queue,
                     &input_allowance,
                     &output_credits,
-                    &connection,
+                    &reader_connection,
                     &stop,
                 );
             })
     };
     if let Err(error) = reader_result {
         log(format_args!("failed to start stdin reader: {error}"));
+        connection.mark_disconnected();
     }
 
     InputForwarding {
@@ -1038,16 +1440,33 @@ fn run_input_reader(
         let frame = match protocol::read_frame(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                if !stop.load(Ordering::Acquire) {
+                if peer_closed_socket(stream) {
                     connection.mark_disconnected();
+                    output_credits.close();
+                } else if !stop.load(Ordering::Acquire) {
+                    queue.finish();
                 }
+                return;
+            }
+            Err(protocol::ProtocolError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                connection.mark_disconnected();
+                output_credits.close();
                 return;
             }
             Err(error) => {
                 if !stop.load(Ordering::Acquire) {
                     log(format_args!("rejected frame during command: {error}"));
-                    connection.mark_disconnected();
                 }
+                connection.mark_disconnected();
+                output_credits.close();
                 return;
             }
         };
@@ -1069,6 +1488,8 @@ fn run_input_reader(
                 }
                 if let Err(error) = input_allowance.receive(frame.payload.len()) {
                     log(format_args!("rejected frame during command: {error}"));
+                    connection.mark_disconnected();
+                    output_credits.close();
                     return;
                 }
                 queue.push(&frame.payload);
@@ -1081,12 +1502,16 @@ fn run_input_reader(
                     log(format_args!(
                         "rejected frame during command: malformed frame: stdin EOF payload is not empty"
                     ));
+                    connection.mark_disconnected();
+                    output_credits.close();
                     return;
                 }
             }
             protocol::KIND_SIGNAL => {
                 if let Err(error) = protocol::decode_signal(&frame.payload) {
                     log(format_args!("rejected frame during command: {error}"));
+                    connection.mark_disconnected();
+                    output_credits.close();
                     return;
                 }
             }
@@ -1095,6 +1520,8 @@ fn run_input_reader(
                 Ok(credit) => output_credits.grant(credit),
                 Err(error) => {
                     log(format_args!("rejected frame during command: {error}"));
+                    connection.mark_disconnected();
+                    output_credits.close();
                     return;
                 }
             },
@@ -1102,8 +1529,33 @@ fn run_input_reader(
                 log(format_args!(
                     "rejected frame during command: malformed frame: unexpected frame kind 0x{kind:02x}"
                 ));
+                connection.mark_disconnected();
+                output_credits.close();
                 return;
             }
+        }
+    }
+}
+
+fn peer_closed_socket(stream: &UnixStream) -> bool {
+    // EOF on a half-closed write side is a normal end of client frames while
+    // the client is still reading output. A full close sets POLLHUP, which
+    // means the connection has ended and its command must be cleaned up.
+    let mut poll_fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` reads and writes the single valid `pollfd` entry
+        // `poll_fd` for the duration of the call.
+        let result = unsafe { libc::poll(&raw mut poll_fd, 1, 0) };
+        if result >= 0 {
+            return poll_fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return true;
         }
     }
 }

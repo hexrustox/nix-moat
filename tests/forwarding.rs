@@ -10,7 +10,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -278,6 +278,19 @@ impl RunningClient {
         }
     }
 
+    fn kill(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn wait(mut self, deadline: Instant, context: &str) -> Output {
         let status = loop {
             let child = self
@@ -504,6 +517,29 @@ fn assert_process_gone(pid: u32, context: &str) {
     if process_exists(pid) {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
         panic!("{context}; expected process {pid} to be gone; actual /proc/{pid}/stat: {stat:?}");
+    }
+}
+
+fn wait_for_server_exit(server: &mut Server, timeout: Duration, context: &str) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match server.child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = server.child.kill();
+                    let status = server.child.wait();
+                    panic!(
+                        "{context}; expected server exit within {timeout:?}; actual still running; after kill status: {status:?}; stderr: {:?}",
+                        server.stderr_text()
+                    );
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                panic!("{context}; expected readable server status; actual error: {error}")
+            }
+        }
     }
 }
 
@@ -948,16 +984,13 @@ fn raw_session(root: &Path, frames: &[Vec<u8>]) -> Vec<(u8, Vec<u8>)> {
             .write_all(outbound)
             .expect("raw session frame should be writable");
     }
+    stream
+        .shutdown(Shutdown::Write)
+        .expect("raw session write half should shut down");
     let mut responses = Vec::new();
     loop {
         match read_test_frame(&mut stream) {
-            Ok(Some(response)) => {
-                let kind = response.0;
-                responses.push(response);
-                if kind == wire::KIND_EXIT_STATUS || kind == wire::KIND_ERROR {
-                    return responses;
-                }
-            }
+            Ok(Some(response)) => responses.push(response),
             Ok(None) => return responses,
             Err(error) => panic!("failed to read raw session frame: {error}"),
         }
@@ -4139,6 +4172,749 @@ printf 'parent-done\n'"#,
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
         server.child.id()
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow starts two long-lived commands and verifies complete server shutdown"
+)]
+fn server_shuts_down_on_sigterm_relaying_signal_cleaning_up_and_removing_socket() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let first_script = write_script(
+        &root,
+        "sigterm-first",
+        r#"trap 'printf "term-cleanup-first\n"; : > first.received; exit 0' TERM
+printf '%s\n' "$$" > first.pid
+: > first.started
+while :; do sleep 0.05; done"#,
+    );
+    let second_script = write_script(
+        &root,
+        "sigterm-second",
+        r#"trap 'printf "term-cleanup-second\n"; : > second.received; exit 0' TERM
+printf '%s\n' "$$" > second.pid
+: > second.started
+while :; do sleep 0.05; done"#,
+    );
+    let mut server = Server::start(&root);
+
+    // Workflow: start two long-lived commands, then ask the server to shut down.
+    let mut first_command = client(&root);
+    first_command.current_dir(&root).arg(&first_script);
+    let first = RunningClient::spawn(first_command, "input: first SIGTERM command");
+    let mut second_command = client(&root);
+    second_command.current_dir(&root).arg(&second_script);
+    let second = RunningClient::spawn(second_command, "input: second SIGTERM command");
+    wait_for_path(&root.join("first.started"), "input: first SIGTERM started");
+    wait_for_path(
+        &root.join("second.started"),
+        "input: second SIGTERM started",
+    );
+    let first_pid = read_pid_file(&root.join("first.pid"), "input: first SIGTERM pid");
+    let second_pid = read_pid_file(&root.join("second.pid"), "input: second SIGTERM pid");
+    let _first_guard = ProcessGuard::new(first_pid);
+    let _second_guard = ProcessGuard::new(second_pid);
+
+    signal_test_process(server.child.id(), "TERM");
+    let status = wait_for_server_exit(
+        &mut server,
+        Duration::from_secs(5),
+        "input: SIGTERM server shutdown",
+    );
+    let context = "input: SIGTERM server shutdown";
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{context}; expected exit status 0; actual status: {status:?}; stderr: {:?}",
+        server.stderr_text()
+    );
+    let first_result = first.wait(Instant::now() + Duration::from_secs(5), context);
+    let second_result = second.wait(Instant::now() + Duration::from_secs(5), context);
+    assert_success(&first_result, &format!("{context}; first command client"));
+    assert_success(&second_result, &format!("{context}; second command client"));
+    assert_eq!(
+        first_result.stdout, b"term-cleanup-first\n",
+        "{context}; first command trap output must be drained before server exit"
+    );
+    assert_eq!(
+        second_result.stdout, b"term-cleanup-second\n",
+        "{context}; second command trap output must be drained before server exit"
+    );
+    assert_eq!(
+        fs::read(root.join("first.received")).ok().as_deref(),
+        Some(b"".as_slice()),
+        "{context}; first command must receive SIGTERM"
+    );
+    assert_eq!(
+        fs::read(root.join("second.received")).ok().as_deref(),
+        Some(b"".as_slice()),
+        "{context}; second command must receive SIGTERM"
+    );
+    assert_process_gone(first_pid, &format!("{context}; first command process"));
+    assert_process_gone(second_pid, &format!("{context}; second command process"));
+    assert!(
+        !server.socket.exists(),
+        "{context}; expected command socket {:?} to be removed",
+        server.socket
+    );
+    let server_stderr = server.stderr_text();
+    assert_contains(
+        server_stderr.as_bytes(),
+        "shutting down on signal 15",
+        &format!("{context}; server must log shutdown signal"),
+    );
+    assert_contains(
+        server_stderr.as_bytes(),
+        "shutdown complete",
+        &format!("{context}; server must log completed cleanup"),
+    );
+    let follow_up = client(&root)
+        .current_dir(&root)
+        .arg("/bin/true")
+        .output()
+        .expect("follow-up client should run and fail to connect");
+    assert_exit_code(
+        &follow_up,
+        1,
+        &format!("{context}; connection after server exit must not be served"),
+    );
+    assert_contains(
+        &follow_up.stderr,
+        "cannot connect to socket",
+        &format!("{context}; connection after server exit must be refused"),
+    );
+}
+
+#[test]
+fn server_shuts_down_on_sigint_relaying_signal_cleaning_up_and_removing_socket() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let first_script = write_script(
+        &root,
+        "sigint-first",
+        r#"trap 'printf "int-cleanup-first\n"; : > first.received; exit 0' INT
+printf '%s\n' "$$" > first.pid
+: > first.started
+while :; do sleep 0.05; done"#,
+    );
+    let second_script = write_script(
+        &root,
+        "sigint-second",
+        r#"trap 'printf "int-cleanup-second\n"; : > second.received; exit 0' INT
+printf '%s\n' "$$" > second.pid
+: > second.started
+while :; do sleep 0.05; done"#,
+    );
+    let mut server = Server::start(&root);
+
+    // Workflow: start two long-lived commands, then ask the server to shut down.
+    let mut first_command = client(&root);
+    first_command.current_dir(&root).arg(&first_script);
+    let first = RunningClient::spawn(first_command, "input: first SIGINT command");
+    let mut second_command = client(&root);
+    second_command.current_dir(&root).arg(&second_script);
+    let second = RunningClient::spawn(second_command, "input: second SIGINT command");
+    wait_for_path(&root.join("first.started"), "input: first SIGINT started");
+    wait_for_path(&root.join("second.started"), "input: second SIGINT started");
+    let first_pid = read_pid_file(&root.join("first.pid"), "input: first SIGINT pid");
+    let second_pid = read_pid_file(&root.join("second.pid"), "input: second SIGINT pid");
+    let _first_guard = ProcessGuard::new(first_pid);
+    let _second_guard = ProcessGuard::new(second_pid);
+
+    signal_test_process(server.child.id(), "INT");
+    let status = wait_for_server_exit(
+        &mut server,
+        Duration::from_secs(5),
+        "input: SIGINT server shutdown",
+    );
+    let context = "input: SIGINT server shutdown";
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{context}; expected exit status 0; actual status: {status:?}; stderr: {:?}",
+        server.stderr_text()
+    );
+    let first_result = first.wait(Instant::now() + Duration::from_secs(5), context);
+    let second_result = second.wait(Instant::now() + Duration::from_secs(5), context);
+    assert_success(&first_result, &format!("{context}; first command client"));
+    assert_success(&second_result, &format!("{context}; second command client"));
+    assert_eq!(
+        first_result.stdout, b"int-cleanup-first\n",
+        "{context}; first command trap output must be drained before server exit"
+    );
+    assert_eq!(
+        second_result.stdout, b"int-cleanup-second\n",
+        "{context}; second command trap output must be drained before server exit"
+    );
+    assert_eq!(
+        fs::read(root.join("first.received")).ok().as_deref(),
+        Some(b"".as_slice()),
+        "{context}; first command must receive SIGINT"
+    );
+    assert_eq!(
+        fs::read(root.join("second.received")).ok().as_deref(),
+        Some(b"".as_slice()),
+        "{context}; second command must receive SIGINT"
+    );
+    assert_process_gone(first_pid, &format!("{context}; first command process"));
+    assert_process_gone(second_pid, &format!("{context}; second command process"));
+    assert!(
+        !server.socket.exists(),
+        "{context}; expected command socket {:?} to be removed",
+        server.socket
+    );
+    let server_stderr = server.stderr_text();
+    assert_contains(
+        server_stderr.as_bytes(),
+        "shutting down on signal 2",
+        &format!("{context}; server must log shutdown signal"),
+    );
+    assert_contains(
+        server_stderr.as_bytes(),
+        "shutdown complete",
+        &format!("{context}; server must log completed cleanup"),
+    );
+    let follow_up = client(&root)
+        .current_dir(&root)
+        .arg("/bin/true")
+        .output()
+        .expect("follow-up client should run and fail to connect");
+    assert_exit_code(
+        &follow_up,
+        1,
+        &format!("{context}; connection after server exit must not be served"),
+    );
+    assert_contains(
+        &follow_up.stderr,
+        "cannot connect to socket",
+        &format!("{context}; connection after server exit must be refused"),
+    );
+}
+
+#[test]
+fn server_shutdown_escalates_remaining_process_group_to_sigkill() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "shutdown-ignore-term",
+        r#"trap "" TERM
+: > started
+printf '%s\n' "$$" > command.pid
+sh -c 'trap "" TERM; echo $$ > background.pid; while :; do sleep 1; done' >/dev/null 2>&1 &
+while :; do sleep 1; done"#,
+    );
+    let mut server = Server::start(&root);
+    let mut command = client(&root);
+    command.current_dir(&root).arg(&script);
+    let running = RunningClient::spawn(command, "input: command ignoring SIGTERM");
+    wait_for_path(
+        &root.join("started"),
+        "input: command ignoring SIGTERM started",
+    );
+    wait_for_path(
+        &root.join("command.pid"),
+        "input: command ignoring SIGTERM pid",
+    );
+    wait_for_path(
+        &root.join("background.pid"),
+        "input: command ignoring SIGTERM background pid",
+    );
+    let command_pid = read_pid_file(&root.join("command.pid"), "input: ignoring SIGTERM pid");
+    let background_pid = read_pid_file(
+        &root.join("background.pid"),
+        "input: ignoring SIGTERM background pid",
+    );
+    let _command_guard = ProcessGuard::new(command_pid);
+    let _background_guard = ProcessGuard::new(background_pid);
+
+    let started = Instant::now();
+    signal_test_process(server.child.id(), "TERM");
+    signal_test_process(server.child.id(), "INT");
+    let status = wait_for_server_exit(
+        &mut server,
+        Duration::from_secs(8),
+        "input: SIGTERM escalation shutdown",
+    );
+    let elapsed = started.elapsed();
+    let context = "input: SIGTERM escalation shutdown";
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{context}; expected exit status 0; actual status: {status:?}; stderr: {:?}",
+        server.stderr_text()
+    );
+    let server_stderr = server.stderr_text();
+    assert_eq!(
+        count_occurrences(server_stderr.as_bytes(), b"shutting down on signal 15"),
+        1,
+        "{context}; repeated signal must not trigger duplicate shutdown; actual stderr: {server_stderr:?}"
+    );
+    assert_eq!(
+        count_occurrences(server_stderr.as_bytes(), b"shutdown complete"),
+        1,
+        "{context}; shutdown must complete exactly once; actual stderr: {server_stderr:?}"
+    );
+    assert_not_contains(
+        server_stderr.as_bytes(),
+        b"shutting down on signal 2",
+        &format!("{context}; later signal must not replace the first recorded signal"),
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1_500),
+        "{context}; expected shutdown cleanup to wait about 2s after SIGTERM before SIGKILL; actual elapsed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "{context}; expected shutdown cleanup to finish promptly after SIGKILL; actual elapsed: {elapsed:?}"
+    );
+    assert_process_gone(
+        command_pid,
+        &format!("{context}; command process ignoring SIGTERM must be killed and reaped"),
+    );
+    assert_process_gone(
+        background_pid,
+        &format!("{context}; background group member ignoring SIGTERM must be killed and reaped"),
+    );
+    let _ = running.wait(Instant::now() + Duration::from_secs(5), context);
+    assert!(
+        zombie_children_of(server.child.id()).is_empty(),
+        "{context}; expected no zombie children of server pid {}; stderr: {:?}",
+        server.child.id(),
+        server.stderr_text()
+    );
+    assert!(
+        !server.socket.exists(),
+        "{context}; expected command socket {:?} to be removed",
+        server.socket
+    );
+}
+
+#[test]
+fn server_shutdown_cleans_up_escaped_reparented_descendants() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "shutdown-escaped-daemon",
+        r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
+i=0
+while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
+  sleep 0.01
+  i=$((i+1))
+done
+printf 'parent-done\n'"#,
+    );
+    let mut server = Server::start(&root);
+    let context = "input: escaped setsid daemon during server shutdown";
+
+    let output = run_client_with_timeout(
+        client(&root).current_dir(&root).arg(&script),
+        Duration::from_secs(5),
+        context,
+    );
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"parent-done\n",
+        "{context}; expected parent command output before shutdown"
+    );
+    let daemon_pid = read_pid_file(&root.join("daemon.pid"), context);
+    let _guard = ProcessGuard::new(daemon_pid);
+    let stat = process_stat(daemon_pid).unwrap_or_else(|| {
+        panic!("{context}; expected /proc/{daemon_pid}/stat for escaped daemon")
+    });
+    assert_eq!(
+        stat.ppid,
+        server.child.id(),
+        "{context}; expected escaped daemon to be reparented to server pid {}; actual ppid: {}",
+        server.child.id(),
+        stat.ppid
+    );
+
+    signal_test_process(server.child.id(), "TERM");
+    let status = wait_for_server_exit(&mut server, Duration::from_secs(8), context);
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{context}; expected exit status 0; actual status: {status:?}; stderr: {:?}",
+        server.stderr_text()
+    );
+    assert_process_gone(
+        daemon_pid,
+        &format!("{context}; escaped descendant must be cleaned up during server shutdown"),
+    );
+    assert!(
+        zombie_children_of(server.child.id()).is_empty(),
+        "{context}; expected no zombie children of server pid {}; stderr: {:?}",
+        server.child.id(),
+        server.stderr_text()
+    );
+    assert!(
+        !server.socket.exists(),
+        "{context}; expected command socket {:?} to be removed",
+        server.socket
+    );
+}
+
+#[test]
+fn server_disconnect_during_credit_blocked_output_terminates_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "credit-blocked-output",
+        &format!(
+            r#"printf '%s\n' "$$" > child.pid
+: > started
+head -c {} /dev/zero
+while [ ! -e release ]; do sleep 0.05; done"#,
+            wire::OUTPUT_BYTES_OVER_WINDOW
+        ),
+    );
+    let server = Server::start(&root);
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "input: credit-blocked output disconnect; expected server hello frame"
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("credit-blocked output test should write command");
+    wait_for_path(
+        &root.join("started"),
+        "input: credit-blocked output command before disconnect",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let mut received = 0_usize;
+    while received < wire::INITIAL_CREDIT {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("credit-blocked output test should read initial stdout")
+            .expect("server must send stdout up to the initial credit window");
+        assert_eq!(
+            kind,
+            wire::KIND_STDOUT_DATA,
+            "input: credit-blocked output; expected stdout data frame; actual kind: 0x{kind:02x}"
+        );
+        received += payload.len();
+    }
+
+    drop(stream);
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: client disconnect while output is credit-blocked; expected child group to be terminated and reaped promptly",
+    );
+    wait_for_stderr_contains(
+        &server,
+        "client disconnected; terminated process group",
+        "input: client disconnect while output is credit-blocked; expected cleanup not to hang on credit backpressure",
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: credit-blocked output disconnect; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+
+    let follow_up = write_script(&root, "after-credit-blocked", "printf 'after-credit\\n'");
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after credit-blocked disconnect");
+    assert_success(
+        &output,
+        "input: follow-up command after credit-blocked disconnect",
+    );
+    assert_eq!(
+        output.stdout, b"after-credit\n",
+        "input: follow-up command after credit-blocked disconnect; expected stdout"
+    );
+}
+
+#[test]
+fn server_disconnect_terminates_process_group_promptly_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "wait-for-disconnect",
+        r#"printf '%s\n' "$$" > child.pid
+sh -c 'exec sleep 30' &
+printf '%s\n' "$!" > bg.pid
+: > started
+while [ ! -e release ]; do
+  sleep 0.05
+done"#,
+    );
+    let server = Server::start(&root);
+    let mut client_command = client(&root);
+    client_command.current_dir(&root).arg(&script);
+    let running_client = RunningClient::spawn(
+        client_command,
+        "input: long-running command before disconnect",
+    );
+
+    wait_for_path(
+        &root.join("started"),
+        "input: command before client disconnect",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let background_pid = read_pid_file(&root.join("bg.pid"), "input: background process pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _background_guard = ProcessGuard::new(background_pid);
+    let child_stat = process_stat(child_pid).unwrap_or_else(|| {
+        panic!("input: command before disconnect; expected /proc/{child_pid}/stat to exist")
+    });
+    assert_eq!(
+        child_stat.pgrp, child_pid,
+        "input: command process {child_pid}; expected it to lead its own process group; actual pgid: {}",
+        child_stat.pgrp
+    );
+    let background_stat = process_stat(background_pid).unwrap_or_else(|| {
+        panic!(
+            "input: background process {background_pid}; expected /proc/{background_pid}/stat to exist"
+        )
+    });
+    assert_eq!(
+        background_stat.pgrp, child_pid,
+        "input: background process {background_pid}; expected it to share command process group {child_pid}; actual pgid: {}",
+        background_stat.pgrp
+    );
+
+    let disconnect_started = Instant::now();
+    running_client.kill();
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: client disconnect; command process must be terminated and reaped promptly",
+    );
+    wait_until_process_gone(
+        background_pid,
+        Duration::from_secs(4),
+        "input: client disconnect; background process must be terminated and reaped promptly",
+    );
+    assert!(
+        disconnect_started.elapsed() < Duration::from_secs(4),
+        "input: client disconnect; expected cleanup to finish well before probe timeout; actual elapsed: {:?}",
+        disconnect_started.elapsed()
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: client disconnect; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+    let stderr = server.stderr_text();
+    assert!(
+        !stderr.contains("rejected") && !stderr.contains("failed") && !stderr.contains("error"),
+        "input: clean client disconnect; expected no spurious error logs; actual stderr: {stderr:?}"
+    );
+
+    let follow_up = write_script(&root, "after-disconnect", "printf 'still-serving\\n'");
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after disconnect");
+    assert_success(
+        &output,
+        "input: follow-up command after client disconnect; expected server still serving",
+    );
+    assert_eq!(
+        output.stdout, b"still-serving\n",
+        "input: follow-up command after client disconnect; expected its stdout on client stdout"
+    );
+}
+
+#[test]
+fn server_disconnect_cleanup_does_not_hang_on_escaped_pipe_holder() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "disconnect-with-pipe-holder",
+        r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
+printf '%s\n' "$$" > child.pid
+: > started
+while [ ! -e release ]; do
+  sleep 0.05
+done"#,
+    );
+    let server = Server::start(&root);
+    let mut client_command = client(&root);
+    client_command.current_dir(&root).arg(&script);
+    let running_client =
+        RunningClient::spawn(client_command, "input: command with escaped pipe holder");
+    wait_for_path(
+        &root.join("started"),
+        "input: command with escaped pipe holder before disconnect",
+    );
+    wait_for_path(
+        &root.join("daemon.pid"),
+        "input: escaped daemon before client disconnect",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let daemon_pid = read_pid_file(&root.join("daemon.pid"), "input: escaped daemon pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _daemon_guard = ProcessGuard::new(daemon_pid);
+    let daemon_stat = process_stat(daemon_pid).unwrap_or_else(|| {
+        panic!("input: escaped daemon {daemon_pid}; expected /proc/{daemon_pid}/stat to exist")
+    });
+    assert_eq!(
+        daemon_stat.pgrp, daemon_pid,
+        "input: escaped daemon {daemon_pid}; expected it to lead its own process group; actual pgid: {}",
+        daemon_stat.pgrp
+    );
+
+    running_client.kill();
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: client disconnect with escaped pipe holder; command group must be terminated promptly",
+    );
+    assert!(
+        process_exists(daemon_pid),
+        "input: escaped setsid daemon {daemon_pid}; expected it to survive per-command containment"
+    );
+    wait_for_stderr_contains(
+        &server,
+        "client disconnected; terminated process group",
+        "input: disconnect cleanup with escaped pipe holder; expected connection cleanup to finish without hanging on inherited output pipes",
+    );
+
+    let follow_up = write_script(&root, "after-pipe-holder", "printf 'served\\n'");
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after disconnected pipe holder");
+    assert_success(
+        &output,
+        "input: follow-up command after disconnect with escaped pipe holder",
+    );
+    assert_eq!(
+        output.stdout, b"served\n",
+        "input: follow-up command after disconnect with escaped pipe holder; expected stdout"
+    );
+
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: disconnect cleanup with escaped pipe holder; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+    signal_test_process(daemon_pid, "TERM");
+    wait_until_process_gone(
+        daemon_pid,
+        Duration::from_secs(4),
+        "input: escaped daemon after test; expected server to reap reparented descendant",
+    );
+}
+
+#[test]
+fn server_truncated_frame_during_command_terminates_group_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "truncated-frame-command",
+        r#"printf '%s\n' "$$" > child.pid
+: > started
+while [ ! -e release ]; do
+  sleep 0.05
+done"#,
+    );
+    let server = Server::start(&root);
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "input: truncated command frame; expected server hello frame"
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("truncated command frame test should write command");
+    wait_for_path(
+        &root.join("started"),
+        "input: command running before truncated frame",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+
+    stream
+        .write_all(&frame_header(wire::KIND_STDIN_DATA, 10))
+        .expect("truncated frame header should be writable");
+    stream
+        .write_all(b"ab")
+        .expect("partial frame payload should be writable");
+    drop(stream);
+
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: truncated frame during command; expected child group to be terminated and reaped promptly",
+    );
+    wait_for_stderr_contains(
+        &server,
+        "rejected frame during command: truncated frame",
+        "input: truncated frame during command; expected protocol rejection log",
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: truncated frame during command; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+
+    let follow_up = write_script(
+        &root,
+        "after-truncated-frame",
+        "printf 'after-truncated\\n'",
+    );
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after truncated command frame");
+    assert_success(
+        &output,
+        "input: follow-up command after truncated frame during command",
+    );
+    assert_eq!(
+        output.stdout, b"after-truncated\n",
+        "input: follow-up command after truncated frame during command; expected stdout"
     );
 }
 
