@@ -1,18 +1,28 @@
 //! `moat-server` owns the socket under `.nix-moat/` in the project root and runs forwarded commands.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{ChildStdin, Command, ExitCode, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
+const GROUP_KILL_WAIT: Duration = Duration::from_secs(5);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const OUTPUT_POLL_TIMEOUT: libc::c_int = 25;
+const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 use nix_moat::protocol::{
     self, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameWriter,
@@ -33,6 +43,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> io::Result<()> {
+    become_child_subreaper()?;
+    let reaper = Arc::new(ProcessReaper::start()?);
+
     let moat_dir = Path::new(MOAT_DIR);
     ensure_moat_dir(moat_dir)?;
     ensure_gitignore(&moat_dir.join(".gitignore"))?;
@@ -50,14 +63,114 @@ fn run() -> io::Result<()> {
 
     loop {
         match listener.accept() {
-            Ok((stream, _address)) => handle_connection(stream),
+            Ok((stream, _address)) => handle_connection(stream, &reaper),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
 }
 
-fn handle_connection(mut stream: UnixStream) {
+#[cfg(target_os = "linux")]
+fn become_child_subreaper() -> io::Result<()> {
+    // SAFETY: `prctl` with `PR_SET_CHILD_SUBREAPER` takes one integer option
+    // value and does not dereference pointers or access process memory.
+    let result = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn become_child_subreaper() -> io::Result<()> {
+    Ok(())
+}
+
+struct ProcessReaper {
+    state: Arc<ReaperState>,
+}
+
+struct ReaperState {
+    children: Mutex<HashMap<i32, Sender<ExitStatus>>>,
+    child_added: Condvar,
+}
+
+impl ProcessReaper {
+    fn start() -> io::Result<Self> {
+        let state = Arc::new(ReaperState {
+            children: Mutex::new(HashMap::new()),
+            child_added: Condvar::new(),
+        });
+        let worker_state = Arc::clone(&state);
+        thread::Builder::new()
+            .name("moat-reaper".to_owned())
+            .spawn(move || reap_children(&worker_state))?;
+        Ok(Self { state })
+    }
+
+    fn spawn(&self, command: &mut Command) -> io::Result<(Child, Receiver<ExitStatus>)> {
+        let mut children = self
+            .state
+            .children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let child = command.spawn()?;
+        let pid = i32::try_from(child.id()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "child process id does not fit in pid_t",
+            )
+        })?;
+        let (sender, receiver) = mpsc::channel();
+        children.insert(pid, sender);
+        drop(children);
+        self.state.child_added.notify_all();
+        Ok((child, receiver))
+    }
+}
+
+fn reap_children(state: &ReaperState) {
+    loop {
+        let mut raw_status: libc::c_int = 0;
+        // SAFETY: `waitpid` with `-1` waits for any child of this process and
+        // writes the raw status into the valid stack slot `raw_status`.
+        let pid = unsafe { libc::waitpid(-1, &raw mut raw_status, 0) };
+        if pid > 0 {
+            let status = ExitStatus::from_raw(raw_status);
+            let sender = state
+                .children
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&pid);
+            if let Some(sender) = sender {
+                let _ = sender.send(status);
+            }
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            let mut children = state
+                .children
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while children.is_empty() {
+                children = state
+                    .child_added
+                    .wait(children)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            continue;
+        }
+        log(format_args!("failed to reap child process: {error}"));
+        return;
+    }
+}
+
+fn handle_connection(mut stream: UnixStream, reaper: &ProcessReaper) {
     let write_stream = match stream.try_clone() {
         Ok(write_stream) => write_stream,
         Err(error) => {
@@ -92,7 +205,7 @@ fn handle_connection(mut stream: UnixStream) {
             return;
         }
     };
-    execute_forwarded_command(stream, &writer, &command);
+    execute_forwarded_command(stream, &writer, &command, reaper);
 }
 
 fn perform_handshake(stream: &mut UnixStream, writer: &FrameWriter<UnixStream>) -> bool {
@@ -143,6 +256,7 @@ fn execute_forwarded_command(
     stream: UnixStream,
     writer: &Arc<FrameWriter<UnixStream>>,
     command: &CommandFrame,
+    reaper: &ProcessReaper,
 ) {
     log_command(&command.argv);
     let program = OsStr::from_bytes(&command.argv[0]);
@@ -170,10 +284,11 @@ fn execute_forwarded_command(
     child_command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
 
-    let mut child = match child_command.spawn() {
-        Ok(child) => child,
+    let (mut child, status_receiver) = match reaper.spawn(&mut child_command) {
+        Ok(spawned) => spawned,
         Err(error) => {
             let kind = if error.kind() == io::ErrorKind::NotFound {
                 ForwardErrorKind::SpawnNotFound
@@ -185,6 +300,7 @@ fn execute_forwarded_command(
             return;
         }
     };
+    let child_pid = child.id();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stdout_thread = child.stdout.take().and_then(|stdout| {
@@ -204,18 +320,18 @@ fn execute_forwarded_command(
         )
     });
     spawn_input_reader(stream, child.stdin.take(), Arc::clone(&stop));
+    drop(child);
 
-    let status = child.wait();
-    if let Some(handle) = stdout_thread {
-        let _ = handle.join();
-    }
-    if let Some(handle) = stderr_thread {
-        let _ = handle.join();
-    }
-    stop.store(true, Ordering::Release);
-
-    match status {
+    match status_receiver.recv() {
         Ok(status) => {
+            terminate_process_group(child_pid);
+            stop.store(true, Ordering::Release);
+            if let Some(handle) = stdout_thread {
+                let _ = handle.join();
+            }
+            if let Some(handle) = stderr_thread {
+                let _ = handle.join();
+            }
             log(format_args!("child exited: {status}"));
             let exit_frame = exit_status_frame(status);
             if let Err(error) = writer.send(protocol::KIND_EXIT_STATUS, &exit_frame.encode()) {
@@ -223,9 +339,94 @@ fn execute_forwarded_command(
             }
         }
         Err(error) => {
+            terminate_process_group(child_pid);
+            stop.store(true, Ordering::Release);
+            if let Some(handle) = stdout_thread {
+                let _ = handle.join();
+            }
+            if let Some(handle) = stderr_thread {
+                let _ = handle.join();
+            }
             log(format_args!("failed to wait for child: {error}"));
             send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
         }
+    }
+}
+
+fn wait_for_process_group_exit(pgid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !process_group_exists(pgid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(GROUP_POLL_INTERVAL);
+    }
+}
+
+fn process_group_exists(pgid: u32) -> bool {
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return false;
+    };
+    if pgid <= 1 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes whether the process group exists, and the
+    // negated positive `pgid` targets exactly that child process group.
+    let result = unsafe { libc::kill(-pgid, 0) };
+    if result == 0 {
+        return true;
+    }
+    let error = io::Error::last_os_error();
+    error.raw_os_error() != Some(libc::ESRCH)
+}
+
+fn signal_process_group(pgid: u32, signal: i32) -> io::Result<()> {
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    };
+    if pgid <= 1 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    // SAFETY: the negated positive `pgid` targets only the child process group.
+    let result = unsafe { libc::kill(-pgid, signal) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn terminate_process_group(pgid: u32) {
+    match signal_process_group(pgid, libc::SIGTERM) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
+        Err(error) => {
+            log(format_args!(
+                "failed to signal process group {pgid}: {error}"
+            ));
+        }
+    }
+    if wait_for_process_group_exit(pgid, GROUP_TERM_GRACE) {
+        return;
+    }
+    log(format_args!(
+        "process group {pgid} did not exit after SIGTERM; sending SIGKILL"
+    ));
+    match signal_process_group(pgid, libc::SIGKILL) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return,
+        Err(error) => {
+            log(format_args!("failed to kill process group {pgid}: {error}"));
+            return;
+        }
+    }
+    if !wait_for_process_group_exit(pgid, GROUP_KILL_WAIT) {
+        log(format_args!(
+            "process group {pgid} did not exit after SIGKILL"
+        ));
     }
 }
 
@@ -262,7 +463,7 @@ fn exit_status_frame(status: ExitStatus) -> ExitStatusFrame {
     }
 }
 
-fn spawn_pipe_forwarder<R: Read + Send + 'static>(
+fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
     mut pipe: R,
     kind: u8,
     writer: Arc<FrameWriter<UnixStream>>,
@@ -273,18 +474,36 @@ fn spawn_pipe_forwarder<R: Read + Send + 'static>(
         .spawn(move || {
             let mut buffer = vec![0_u8; protocol::MAX_FRAME_PAYLOAD_BYTES];
             let mut connected = true;
+            let mut stop_deadline: Option<Instant> = None;
             loop {
-                match pipe.read(&mut buffer) {
-                    Ok(0) => return,
-                    Ok(bytes_read) => {
-                        if stop.load(Ordering::Acquire) {
-                            continue;
+                let stop_requested = stop.load(Ordering::Acquire);
+                if stop_requested && stop_deadline.is_none() {
+                    stop_deadline = Some(Instant::now() + POST_STOP_DRAIN_TIMEOUT);
+                }
+                if stop_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return;
+                }
+                let timeout = if stop_requested {
+                    0
+                } else {
+                    OUTPUT_POLL_TIMEOUT
+                };
+                match wait_for_pipe_readable(&pipe, timeout) {
+                    Ok(true) => match pipe.read(&mut buffer) {
+                        Ok(0) => return,
+                        Ok(bytes_read) => {
+                            if connected && writer.send(kind, &buffer[..bytes_read]).is_err() {
+                                connected = false;
+                            }
                         }
-                        if connected && writer.send(kind, &buffer[..bytes_read]).is_err() {
-                            connected = false;
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return,
+                    },
+                    Ok(false) => {
+                        if stop_requested {
+                            return;
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => return,
                 }
             }
@@ -294,6 +513,26 @@ fn spawn_pipe_forwarder<R: Read + Send + 'static>(
         Err(error) => {
             log(format_args!("failed to start output forwarding: {error}"));
             None
+        }
+    }
+}
+
+fn wait_for_pipe_readable<R: AsRawFd>(pipe: &R, timeout: libc::c_int) -> io::Result<bool> {
+    let mut poll_fd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` reads and writes the single valid `pollfd` entry
+        // `poll_fd` for the duration of the call.
+        let result = unsafe { libc::poll(&raw mut poll_fd, 1, timeout) };
+        if result >= 0 {
+            return Ok(result > 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
