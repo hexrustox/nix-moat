@@ -701,11 +701,12 @@ mod tests {
 
     #[test]
     fn command_failure_preserves_non_utf8_stderr_bytes() {
-        let failure = Failure::cannot("start", quote("app")).command_failure(
+        let failure = Failure::cannot("start moat container", quote("app")).command_failure(
             "podman",
             &output(ExitStatus::from_raw(1 << 8), b"bad \xff\n"),
         );
-        let expected = b"moat: cannot start 'app': 'podman' exited with status 1\nbad \xff\n";
+        let expected =
+            b"moat: cannot start moat container 'app': 'podman' exited with status 1\nbad \xff\n";
         let rendered = failure.render_cli("moat");
 
         assert_eq!(

@@ -1051,18 +1051,18 @@ mod tests {
     #[test]
     fn exit_termination_failure_on_readiness_fails_with_wait_diagnostic() {
         let mut source = ScriptedEventSource::new([Event::Ready]).with_stop_failure(
-            AdapterFailure::WaitTermination(io::Error::other("could not reap podman wait")),
+            AdapterFailure::WaitTermination(io::Error::other("could not reap 'podman wait'")),
         );
 
         let failure = assert_scripted_failure(
             &mut source,
             "termination failure after readiness",
-            "cannot wait for moat server: could not reap podman wait",
+            "cannot wait for moat server: could not reap 'podman wait'",
             None,
         );
         assert_eq!(
             failure.to_string(),
-            "cannot wait for moat server: could not reap podman wait",
+            "cannot wait for moat server: could not reap 'podman wait'",
             "input: termination failure after readiness; expected wait diagnostic; actual: {failure}"
         );
     }
@@ -1469,7 +1469,7 @@ mod tests {
     fn observed_failure_is_preserved_when_exit_termination_also_fails() {
         let mut source = ScriptedEventSource::new([Event::ContainerExited { status: 17 }])
             .with_stop_failure(AdapterFailure::WaitTermination(io::Error::other(
-                "could not reap podman wait",
+                "could not reap 'podman wait'",
             )));
 
         assert_scripted_failure(
