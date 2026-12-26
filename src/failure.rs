@@ -188,6 +188,7 @@ pub struct Failure {
     stderr: Option<String>,
     hint: Option<Hint>,
     kind: ExitKind,
+    exit_code_override: Option<u8>,
 }
 
 impl Failure {
@@ -198,6 +199,7 @@ impl Failure {
             stderr: None,
             hint: None,
             kind: ExitKind::Runtime,
+            exit_code_override: None,
         }
     }
 
@@ -269,10 +271,18 @@ impl Failure {
         self.kind
     }
 
+    /// Overrides the process exit status for failures with a shell-compatible
+    /// status such as executable spawn failures (126 or 127).
+    #[must_use]
+    pub fn with_exit_code(mut self, exit_code: u8) -> Self {
+        self.exit_code_override = Some(exit_code);
+        self
+    }
+
     /// Returns the process exit status for this failure.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
-        self.kind.exit_code()
+        self.exit_code_override.unwrap_or(self.kind.exit_code())
     }
 
     /// Renders this failure for a CLI boundary as a complete diagnostic line
