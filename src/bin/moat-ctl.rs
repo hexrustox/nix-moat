@@ -24,7 +24,7 @@ use nix_moat::{
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
     startup_handshake::{
-        self, HandshakeOutcome, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION,
+        self, HandshakeOutcome, ReceiveError, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION,
         STARTUP_SOCKET_PATH,
     },
     watch_files::WatchFiles,
@@ -379,13 +379,72 @@ impl StartTransaction<'_> {
     }
 
     fn create(&self) -> Result<(), Failure> {
-        create_container(
-            self.config,
-            self.root,
-            self.container,
-            self.fingerprints,
-            self.launcher_config,
-        )
+        realize_image(self.config)?;
+        load_image(self.config)?;
+
+        let volume = format!("{}:{}:rw", self.root.display(), self.root.display());
+        let moat_dev_shell_fingerprint_label = match &self.fingerprints.moat_dev_shell_fingerprint {
+            MoatDevShellFingerprint::Active(fingerprint) => {
+                Some(format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"))
+            }
+            MoatDevShellFingerprint::Empty => None,
+        };
+        let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", self.fingerprints.options);
+        let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
+        let launcher_environment =
+            format!("{LAUNCHER_CONFIG_ENV}={}", self.launcher_config.to_json()?);
+        let mut arguments = vec![
+            OsStr::new("create"),
+            OsStr::new("--name"),
+            OsStr::new(self.container),
+            OsStr::new("--init"),
+            OsStr::new("--workdir"),
+            self.root.as_os_str(),
+            OsStr::new("--volume"),
+            OsStr::new(&volume),
+        ];
+        arguments.extend(
+            self.config
+                .podman_create_options
+                .iter()
+                .map(OsString::as_os_str),
+        );
+        if let Some(label) = &moat_dev_shell_fingerprint_label {
+            arguments.push(OsStr::new("--label"));
+            arguments.push(OsStr::new(label));
+        }
+        arguments.extend([
+            OsStr::new("--label"),
+            OsStr::new(&options_label),
+            OsStr::new("--label"),
+            OsStr::new(&handshake_label),
+            OsStr::new("--env"),
+            OsStr::new(&launcher_environment),
+            self.config.reference.as_os_str(),
+            OsStr::new(LAUNCHER_PATH),
+        ]);
+        let create = podman(&arguments)?;
+        if !create.status.success() {
+            return Err(Failure::cannot(
+                "create",
+                format!(
+                    "container {} from image {}",
+                    quote(self.container),
+                    quote(self.config.image_ref())
+                ),
+            )
+            .command_failure("podman", &create));
+        }
+
+        let start = podman(&[OsStr::new("start"), OsStr::new(self.container)])?;
+        if !start.status.success() {
+            return Err(Failure::cannot(
+                "start",
+                format!("newly created container {}", quote(self.container)),
+            )
+            .command_failure("podman", &start));
+        }
+        Ok(())
     }
 
     fn recreate(&self, running: bool) -> Result<(), Failure> {
@@ -507,9 +566,13 @@ impl StartupSocket {
                     return Err(startup_socket_failure("accept").cause(error));
                 }
             };
-            match startup_handshake::receive(stream)
-                .map_err(|error| handshake_failure("read").cause(error))?
-            {
+            let outcome = startup_handshake::receive(stream).map_err(|error| match error {
+                ReceiveError::ConfigureTimeout(error) => {
+                    startup_socket_failure("prepare").cause(error)
+                }
+                ReceiveError::Read(error) => handshake_failure("read").cause(error),
+            })?;
+            match outcome {
                 HandshakeOutcome::Ignored => {}
                 HandshakeOutcome::Ready => return Ok(()),
                 HandshakeOutcome::Invalid { reason } => {
@@ -626,75 +689,6 @@ fn remove_container(container: &str) -> Result<(), Failure> {
             Failure::cannot("remove", format!("outdated container {}", quote(container)))
                 .command_failure("podman", &remove),
         );
-    }
-    Ok(())
-}
-
-fn create_container(
-    config: &Config,
-    root: &Path,
-    container: &str,
-    fingerprints: &Fingerprints,
-    launcher_config: &LauncherConfig,
-) -> Result<(), Failure> {
-    realize_image(config)?;
-    load_image(config)?;
-
-    let volume = format!("{}:{}:rw", root.display(), root.display());
-    let moat_dev_shell_fingerprint_label = match &fingerprints.moat_dev_shell_fingerprint {
-        MoatDevShellFingerprint::Active(fingerprint) => {
-            Some(format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"))
-        }
-        MoatDevShellFingerprint::Empty => None,
-    };
-    let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", fingerprints.options);
-    let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
-    let launcher_environment = format!("{LAUNCHER_CONFIG_ENV}={}", launcher_config.to_json()?);
-    let mut arguments = vec![
-        OsStr::new("create"),
-        OsStr::new("--name"),
-        OsStr::new(container),
-        OsStr::new("--init"),
-        OsStr::new("--workdir"),
-        root.as_os_str(),
-        OsStr::new("--volume"),
-        OsStr::new(&volume),
-    ];
-    arguments.extend(config.podman_create_options.iter().map(OsString::as_os_str));
-    if let Some(label) = &moat_dev_shell_fingerprint_label {
-        arguments.push(OsStr::new("--label"));
-        arguments.push(OsStr::new(label));
-    }
-    arguments.extend([
-        OsStr::new("--label"),
-        OsStr::new(&options_label),
-        OsStr::new("--label"),
-        OsStr::new(&handshake_label),
-        OsStr::new("--env"),
-        OsStr::new(&launcher_environment),
-        config.reference.as_os_str(),
-        OsStr::new(LAUNCHER_PATH),
-    ]);
-    let create = podman(&arguments)?;
-    if !create.status.success() {
-        return Err(Failure::cannot(
-            "create",
-            format!(
-                "container {} from image {}",
-                quote(container),
-                quote(config.image_ref())
-            ),
-        )
-        .command_failure("podman", &create));
-    }
-
-    let start = podman(&[OsStr::new("start"), OsStr::new(container)])?;
-    if !start.status.success() {
-        return Err(Failure::cannot(
-            "start",
-            format!("newly created container {}", quote(container)),
-        )
-        .command_failure("podman", &start));
     }
     Ok(())
 }
