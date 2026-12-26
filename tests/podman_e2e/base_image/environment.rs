@@ -6,17 +6,20 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::harness::{Phase, TestWorkspace, output_text, shell_quote};
-use crate::layers::{build_package_image, load_image_package};
+use crate::layers::load_image_package;
 
 use super::{
     BASE_IMAGE_MARKER, BASE_STORE_SENTINEL, DEFAULT_IMAGE_ENV, MOAT_SSL_CERT_FILE,
-    evaluation::BaseImageTags,
+    evaluation::{BaseImagePackages, BaseImageTags},
 };
 
-pub(super) fn verify_default_image_environment(workspace: &TestWorkspace, image_ref: &str) {
+pub(super) fn verify_default_image_environment(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    image_path: &str,
+) {
     let _phase = Phase::new("verify_default_image_environment");
-    let image_path = build_package_image(&workspace.project, ".#packages.x86_64-linux.image");
-    let loaded_ref = load_image_package(workspace, image_ref, &image_path);
+    let loaded_ref = load_image_package(workspace, image_ref, image_path);
     verify_image_env_config(
         workspace,
         &loaded_ref,
@@ -35,13 +38,17 @@ pub(super) fn verify_default_image_environment(workspace: &TestWorkspace, image_
     );
 }
 
-pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &BaseImageTags) {
+pub(super) fn verify_base_image_env_variants(
+    workspace: &TestWorkspace,
+    tags: &BaseImageTags,
+    packages: &BaseImagePackages,
+) {
     let _phase = Phase::new("verify_base_image_env_variants");
-    for (label, tag, package_attr, expected) in [
+    for (label, tag, image_path, expected) in [
         (
             "missing-env-key",
             tags.missing_env_key.as_str(),
-            ".#packages.x86_64-linux.image-with-base-missing-env-key",
+            packages.image_with_base_missing_env_key.as_str(),
             &[
                 ("HOME", "/root"),
                 ("PATH", "/bin"),
@@ -51,7 +58,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &B
         (
             "missing-env-keys",
             tags.missing_env_keys.as_str(),
-            ".#packages.x86_64-linux.image-with-base-missing-env-keys",
+            packages.image_with_base_missing_env_keys.as_str(),
             &[
                 ("BASE_ONLY", "missing-env-keys"),
                 ("HOME", "/root"),
@@ -62,7 +69,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &B
         (
             "empty-env",
             tags.empty_env.as_str(),
-            ".#packages.x86_64-linux.image-with-base-empty-env",
+            packages.image_with_base_empty_env.as_str(),
             &[
                 ("HOME", "/root"),
                 ("PATH", "/bin"),
@@ -72,7 +79,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &B
         (
             "empty-env-values",
             tags.empty_env_values.as_str(),
-            ".#packages.x86_64-linux.image-with-base-empty-env-values",
+            packages.image_with_base_empty_env_values.as_str(),
             &[
                 ("BASE_ONLY", "empty-env-values"),
                 ("HOME", "/root"),
@@ -83,7 +90,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &B
         (
             "literal-path",
             tags.literal_path.as_str(),
-            ".#packages.x86_64-linux.image-with-base-literal-path",
+            packages.image_with_base_literal_path.as_str(),
             &[
                 ("BASE_ONLY", "literal-path"),
                 ("HOME", "/literal-home"),
@@ -92,9 +99,8 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &B
             ][..],
         ),
     ] {
-        let image_path = build_package_image(&workspace.project, package_attr);
         let image_ref = format!("nix-moat:{tag}");
-        let loaded_ref = load_image_package(workspace, &image_ref, &image_path);
+        let loaded_ref = load_image_package(workspace, &image_ref, image_path);
         verify_container_environment(workspace, &loaded_ref, label, expected);
         if label == "missing-env-key" {
             verify_image_config_and_tags(

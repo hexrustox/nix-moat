@@ -1180,6 +1180,55 @@ pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
     path
 }
 
+pub(crate) fn build_package_images<const N: usize>(
+    project: &Path,
+    attributes: [&str; N],
+) -> [String; N] {
+    let _phase = Phase::new("build_packages");
+    let attribute_list = attributes
+        .iter()
+        .map(|attribute| format!("'{attribute}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut command = Command::new("nix");
+    command.current_dir(project).args([
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "--no-write-lock-file",
+    ]);
+    command.args(attributes);
+    let output = run_ok(
+        &mut command,
+        &format!(
+            "packages {attribute_list} should build; a cold build requires network access or configured substituters"
+        ),
+    );
+    let stdout = output_text(&output.stdout);
+    let paths = stdout
+        .lines()
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths.len(),
+        N,
+        "multi-attribute package build should print one output path per package; input: packages {attribute_list}; expected: {N} output paths in installable order; actual stdout: {stdout:?}"
+    );
+    let paths: [String; N] = paths.try_into().unwrap_or_else(|actual: Vec<String>| {
+        panic!(
+            "multi-attribute package build should map one output path per package; expected: {N} output paths in installable order; actual paths: {actual:?}"
+        )
+    });
+    for (attribute, path) in attributes.iter().zip(&paths) {
+        assert!(
+            PathBuf::from(path).is_file(),
+            "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
+        );
+    }
+    paths
+}
+
 pub(crate) fn load_image_package(
     workspace: &TestWorkspace,
     canonical_ref: &str,
