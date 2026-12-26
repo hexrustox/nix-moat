@@ -56,14 +56,15 @@ pub(crate) fn run() {
     let podman_options = vec!["--volume".to_owned(), format!("{nix_volume}:/nix:rw")];
     materialize_fixture(&workspace.project, &podman_options);
 
-    evaluation::verify_default_image_unchanged(&workspace.project);
-    environment::verify_default_image_environment(&workspace);
+    let evaluation = evaluation::evaluate_base_image_values(&workspace.project);
+
+    evaluation::verify_default_image_unchanged(&evaluation);
+    environment::verify_default_image_environment(&workspace, &evaluation.fixture.image_ref);
     evaluation::verify_invalid_image_values_fail_evaluation(&workspace.project);
-    let (base_tag, alternate_tag) = verify_base_image_tags(&workspace.project);
+    let (base_tag, alternate_tag) = verify_base_image_tags(&evaluation.base_image_tags);
     evaluation::verify_invalid_base_archives_fail_build(&workspace.project);
 
-    let managed_store_collision =
-        eval_raw(&workspace.project, ".#managedStoreCollision.x86_64-linux");
+    let managed_store_collision = evaluation.managed_store_collision.as_str();
     assert!(
         managed_store_collision.starts_with("/nix/store/"),
         "fixture managed store collision should be a Nix store path; input: fixture output; expected: '/nix/store/' prefix; actual: {managed_store_collision:?}"
@@ -78,14 +79,14 @@ pub(crate) fn run() {
     environment::verify_image_config_and_tags(
         &workspace,
         &loaded_ref,
-        &base_tag,
+        base_tag,
         &BASE_IMAGE_ENV,
         "resulting base-backed moat image should inherit sanitized base Env with nix-moat's managed SSL_CERT_FILE and ignore base configuration",
     );
     environment::verify_image_filesystem_and_store(
         &workspace,
         &loaded_ref,
-        &managed_store_collision,
+        managed_store_collision,
     );
     environment::verify_container_environment(
         &workspace,
@@ -103,8 +104,8 @@ pub(crate) fn run() {
         &image_path,
         ".#packages.x86_64-linux.image-with-base",
     );
-    environment::verify_base_image_env_variants(&workspace);
-    lifecycle::verify_host_base_shell(&workspace, &base_image_ref, &base_tag);
+    environment::verify_base_image_env_variants(&workspace, &evaluation.base_image_tags);
+    lifecycle::verify_host_base_shell(&workspace, &base_image_ref, base_tag);
 
     let alternate_image_ref = format!("nix-moat:{alternate_tag}");
     let alternate_image_path = build_package_image(
@@ -126,12 +127,9 @@ pub(crate) fn run() {
     verify_path_base_image(&workspace.project);
 }
 
-fn verify_base_image_tags(project: &std::path::Path) -> (String, String) {
-    let base_tag = eval_raw(project, ".#baseImageTags.x86_64-linux.withDerivation");
-    let alternate_tag = eval_raw(
-        project,
-        ".#baseImageTags.x86_64-linux.withAlternateDerivation",
-    );
+fn verify_base_image_tags(tags: &evaluation::BaseImageTags) -> (&str, &str) {
+    let base_tag = tags.derivation.as_str();
+    let alternate_tag = tags.alternate_derivation.as_str();
     assert!(
         !base_tag.is_empty(),
         "base image moat image tag should be non-empty; input: fixture base image; expected: non-empty tag; actual: {base_tag:?}"
