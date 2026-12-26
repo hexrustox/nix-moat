@@ -1,7 +1,7 @@
 //! Integration tests for the compiled `moat` client and `moat-server` over Unix sockets.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -3194,5 +3194,400 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
         &output.stderr,
         "moat: cannot interpret frame from server:",
         &format!("{context}; expected structured protocol diagnostic"),
+    );
+}
+
+#[test]
+fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "show-copied-env",
+        concat!(
+            "printf 'kept=%s\\n' \"${MOAT_109_KEEP-unset}\"\n",
+            "printf 'copied=%s\\n' \"${MOAT_109_COPY-unset}\"\n",
+            "if [ -n \"${MOAT_109_ABSENT+x}\" ]; then\n",
+            "  printf 'absent=set:%s\\n' \"$MOAT_109_ABSENT\"\n",
+            "else\n",
+            "  printf 'absent=unset\\n'\n",
+            "fi",
+        ),
+    );
+    let server = Server::start_with(&root, &[("MOAT_109_KEEP", "server-kept")], Stdio::null());
+
+    let output = client(&root)
+        .current_dir(&root)
+        .env_remove("MOAT_109_KEEP")
+        .env_remove("MOAT_109_ABSENT")
+        .env("MOAT_109_COPY", "host-copied")
+        .arg("--env")
+        .arg("MOAT_109_KEEP")
+        .arg("--env")
+        .arg("MOAT_109_COPY")
+        .arg("--env")
+        .arg("MOAT_109_ABSENT")
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: --env KEY for unset, server-inherited, and host-set keys";
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"kept=server-kept\ncopied=host-copied\nabsent=unset\n",
+        "{context}; expected unset host copy to add nothing while set host copy overrides server"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let server_stderr = server.stderr_bytes();
+    assert_not_contains(
+        &server_stderr,
+        b"host-copied",
+        "{context}; server logs must not contain copied host env values",
+    );
+    assert_not_contains(
+        &server_stderr,
+        b"server-kept",
+        "{context}; server logs must not contain inherited env values",
+    );
+}
+
+#[test]
+fn client_prefix_env_copies_only_matching_host_variables() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "show-prefix-env",
+        concat!(
+            "printf '%s|%s|%s|%s\\n' ",
+            "\"${MOAT_109_PREFIX_ONE-unset}\" ",
+            "\"${MOAT_109_PREFIX_TWO-unset}\" ",
+            "\"${MOAT_109_OUTSIDE-unset}\" ",
+            "\"${MOAT_109_PREFIX_MISSING-unset}\"",
+        ),
+    );
+    let _server = Server::start_with(
+        &root,
+        &[
+            ("MOAT_109_OUTSIDE", "server-outside"),
+            ("MOAT_109_PREFIX_MISSING", "server-missing"),
+        ],
+        Stdio::null(),
+    );
+
+    let output = client(&root)
+        .current_dir(&root)
+        .env("MOAT_109_PREFIX_ONE", "host-one")
+        .env("MOAT_109_PREFIX_TWO", "host-two")
+        .env("MOAT_109_OUTSIDE", "host-outside")
+        .arg("--env")
+        .arg("MOAT_109_PREFIX_*")
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: --env MOAT_109_PREFIX_* with matching and non-matching host vars";
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"host-one|host-two|server-outside|server-missing\n",
+        "{context}; expected only prefix-matching host variables copied"
+    );
+}
+
+#[test]
+fn client_bare_star_env_copies_all_host_variables() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "show-all-env",
+        "printf '%s|%s\\n' \"${MOAT_109_BARE-unset}\" \"${MOAT_109_HOST_ONLY-unset}\"",
+    );
+    let _server = Server::start_with(&root, &[("MOAT_109_BARE", "server-bare")], Stdio::null());
+
+    let output = client(&root)
+        .current_dir(&root)
+        .env("MOAT_109_BARE", "host-bare")
+        .env("MOAT_109_HOST_ONLY", "host-only")
+        .arg("--env")
+        .arg("*")
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: --env * with host variables";
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"host-bare|host-only\n",
+        "{context}; expected bare '*' to copy all host variables"
+    );
+}
+
+#[test]
+fn client_applies_repeated_env_entries_in_command_line_order() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "show-env-order",
+        concat!(
+            "printf '%s|%s|%s\\n' ",
+            "\"${MOAT_109_REPEAT-unset}\" ",
+            "\"${MOAT_109_ORDER_ONE-unset}\" ",
+            "\"${MOAT_109_REVERSE-unset}\"",
+        ),
+    );
+    let _server = Server::start(&root);
+
+    let output = client(&root)
+        .current_dir(&root)
+        .env("MOAT_109_ORDER_ONE", "host-order")
+        .env("MOAT_109_REVERSE", "host-reverse")
+        .arg("-e")
+        .arg("MOAT_109_REPEAT=first")
+        .arg("--env")
+        .arg("MOAT_109_REPEAT=second")
+        .arg("-e")
+        .arg("MOAT_109_REPEAT=third")
+        .arg("--env")
+        .arg("MOAT_109_ORDER_ONE=literal-order")
+        .arg("--env")
+        .arg("MOAT_109_ORDER_*")
+        .arg("-e")
+        .arg("MOAT_109_REVERSE*")
+        .arg("--env")
+        .arg("MOAT_109_REVERSE=literal-reverse")
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: repeated -e/--env with wildcard and literal overrides";
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"third|host-order|literal-reverse\n",
+        "{context}; expected later entries to override earlier entries in command-line order"
+    );
+}
+
+#[test]
+fn client_preserves_raw_non_utf8_env_names_and_values() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "dump-raw-env", "exec env");
+    let server = Server::start(&root);
+
+    let literal_key = b"MOAT_109_RAW_LITERAL_\xff\xfe";
+    let literal_value = b"literal-\xfd=tail";
+    let mut literal_arg = literal_key.to_vec();
+    literal_arg.push(b'=');
+    literal_arg.extend_from_slice(literal_value);
+
+    let copy_key = b"MOAT_109_RAW_COPY_\xfc";
+    let copy_value = b"host-\xfb";
+
+    let prefix_key = b"MOAT_109_RAW_PREFIX_\xfa";
+    let prefix_value = b"prefix-\xf9";
+    let prefix_arg = b"MOAT_109_RAW_PREFIX_\xfa*".to_vec();
+
+    let output = client(&root)
+        .current_dir(&root)
+        .env(OsStr::from_bytes(copy_key), OsStr::from_bytes(copy_value))
+        .env(
+            OsStr::from_bytes(prefix_key),
+            OsStr::from_bytes(prefix_value),
+        )
+        .arg("--env")
+        .arg(OsString::from_vec(literal_arg))
+        .arg("-e")
+        .arg(OsStr::from_bytes(copy_key))
+        .arg("--env")
+        .arg(OsString::from_vec(prefix_arg))
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: non-UTF-8 env literal, copy, and prefix";
+    assert_success(&output, context);
+    for (label, key, value) in [
+        ("literal", &literal_key[..], &literal_value[..]),
+        ("copy", &copy_key[..], &copy_value[..]),
+        ("prefix", &prefix_key[..], &prefix_value[..]),
+    ] {
+        let mut expected = key.to_vec();
+        expected.push(b'=');
+        expected.extend_from_slice(value);
+        assert!(
+            find_subslice(&output.stdout, &expected).is_some(),
+            "{context}; expected raw {label} pair {expected:?} in child env; actual stdout: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_not_contains(
+            &server.stderr_bytes(),
+            value,
+            &format!("{context}; server logs must not contain raw {label} env value"),
+        );
+    }
+}
+
+#[test]
+fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_command() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let marker = root.join("malformed-env-marker");
+    let marker_value = marker.to_string_lossy().into_owned();
+    let script = write_script(
+        &root,
+        "must-not-run-malformed-env",
+        &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
+    );
+    let cases: [(&str, &[&str]); 4] = [
+        ("empty --env value", &["--env", ""]),
+        ("empty --env key", &["--env", "=value"]),
+        ("empty -e value", &["-e", ""]),
+        ("empty -e key", &["-e", "=value"]),
+    ];
+
+    for (label, args) in cases {
+        let output = client(&root)
+            .current_dir(&root)
+            .args(args)
+            .arg(&script)
+            .output()
+            .expect("moat client should run");
+        let context = format!("input: {label} before command");
+        assert_exit_code(&output, 2, &context);
+        assert_empty_stdout(&output, &context);
+        assert_contains(
+            &output.stderr,
+            "error: invalid value",
+            &format!("{context}; expected clap invalid-value prefix"),
+        );
+        assert_contains(
+            &output.stderr,
+            "for '--env <ENV>': environment key is empty",
+            &format!("{context}; expected clap value validation for --env"),
+        );
+        assert_contains(
+            &output.stderr,
+            "Usage: moat",
+            &format!("{context}; expected clap usage line"),
+        );
+        assert_contains(
+            &output.stderr,
+            "For more information, try '--help'.",
+            &format!("{context}; expected clap help hint"),
+        );
+        assert_not_contains(
+            &output.stderr,
+            b"moat: ",
+            &format!("{context}; expected no structured runtime diagnostic"),
+        );
+        let marker_exists = marker.exists();
+        assert!(
+            !marker_exists,
+            "{context}; malformed env must fail before running command; marker {marker:?} exists: {marker_exists}"
+        );
+    }
+}
+
+#[test]
+fn client_rejects_env_overrides_over_command_frame_limit_before_connecting() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+
+    let mut command = client(&root);
+    command.current_dir(&root);
+    for index in 0..11 {
+        command
+            .arg("--env")
+            .arg(format!("MOAT_109_BIG_{index}={}", "x".repeat(100_000)));
+    }
+    let output = command
+        .arg("must-not-run-oversized-env")
+        .output()
+        .expect("moat client should run and reject oversized env");
+
+    let context = "input: env overrides exceed 1 MiB command frame cap";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_contains(
+        &output.stderr,
+        "moat: cannot encode command frame: oversized frame",
+        &format!("{context}; expected structured command frame limit diagnostic"),
+    );
+}
+
+#[test]
+fn client_forwards_literal_env_override_and_short_alias() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "show-literal-env",
+        "printf '%s|%s\\n' \"$MOAT_LITERAL\" \"$MOAT_PAIR\"",
+    );
+    let server = Server::start_with(
+        &root,
+        &[
+            ("MOAT_LITERAL", "server-literal"),
+            ("MOAT_PAIR", "server-pair"),
+        ],
+        Stdio::null(),
+    );
+
+    let output = client(&root)
+        .current_dir(&root)
+        .arg("--env")
+        .arg("MOAT_LITERAL=client-literal")
+        .arg("-e")
+        .arg("MOAT_PAIR=a=b=c")
+        .arg(&script)
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: --env literal and -e value containing '='";
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"client-literal|a=b=c\n",
+        "{context}; expected later --env and -e overrides applied and split only at first '='"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let server_stderr = server.stderr_bytes();
+    assert_not_contains(
+        &server_stderr,
+        b"client-literal",
+        "{context}; server logs must never contain env override values",
+    );
+    assert_not_contains(
+        &server_stderr,
+        b"a=b=c",
+        "{context}; server logs must never contain env override values with '='",
+    );
+
+    let follow_up = write_script(
+        &root,
+        "show-server-env-after-override",
+        "printf '%s|%s\\n' \"$MOAT_LITERAL\" \"$MOAT_PAIR\"",
+    );
+    let after = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run");
+    assert_success(
+        &after,
+        "follow-up command without env overrides should succeed",
+    );
+    assert_eq!(
+        after.stdout, b"server-literal|server-pair\n",
+        "env overrides must apply only to the forwarded command they were passed to"
     );
 }
