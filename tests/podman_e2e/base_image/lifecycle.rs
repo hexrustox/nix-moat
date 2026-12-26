@@ -7,11 +7,11 @@ use crate::harness::{
     FIXTURE_MOAT_TOOL, Phase, SERVER_READY_TIMEOUT, TestWorkspace, container_name, output_text,
 };
 use crate::lifecycle::{
-    MoatDevshellCacheSnapshot, MoatInvocation, assert_fixture_moat_invocations_logged,
-    assert_moat_devshell_cache_restored, run_host_entry_with_moat_command,
-    snapshot_moat_devshell_cache, verify_manual_teardown_recreates_container_in_shell,
-    verify_running_container_reuse_in_shell, verify_stopped_container_restart_in_shell,
-    wait_for_server_ready,
+    MoatDevshellCacheSnapshot, MoatInvocation, assert_fixture_moat_invocation_succeeded,
+    assert_fixture_moat_invocations_logged, assert_moat_devshell_cache_restored,
+    run_host_entry_with_moat_command, snapshot_moat_devshell_cache,
+    verify_manual_teardown_recreates_container_in_shell, verify_running_container_reuse_in_shell,
+    verify_stopped_container_restart_in_shell, wait_for_server_ready,
 };
 
 use super::{ALTERNATE_BASE_IMAGE_MARKER, BASE_IMAGE_MARKER};
@@ -86,13 +86,11 @@ pub(super) fn verify_host_base_shell(
         "moat container from a base image should expose non-managed base file contents; input: base image marker; expected: {BASE_IMAGE_MARKER:?}; actual: {actual_marker:?}"
     );
 
-    assert_eq!(
-        invocation.status,
-        0,
-        "moat client should forward a command to the image-owned moat server above the base image; input: shell 'host-base', command '{FIXTURE_MOAT_TOOL}'; expected status: 0; actual status: {}; stdout: {:?}; stderr: {:?}",
-        invocation.status,
-        output_text(&invocation.stdout),
-        output_text(&invocation.stderr)
+    assert_fixture_moat_invocation_succeeded(
+        &invocation,
+        &format!(
+            "moat client should forward a command to the image-owned moat server above the base image; input: shell 'host-base', command '{FIXTURE_MOAT_TOOL}'"
+        ),
     );
     assert_fixture_moat_invocations_logged(
         workspace,
@@ -275,13 +273,11 @@ fn verify_recreated_base_content_and_forwarding(
         actual_marker, ALTERNATE_BASE_IMAGE_MARKER,
         "the new moat container from the updated moat image should expose the updated non-managed base file; input: alternate base image marker; expected: {ALTERNATE_BASE_IMAGE_MARKER:?}; actual: {actual_marker:?}"
     );
-    assert_eq!(
-        invocation.status,
-        0,
-        "moat client should forward a command to the image-owned moat server in a container recreated from the updated moat image; input: shell 'host-base-alternate', command '{FIXTURE_MOAT_TOOL}'; expected status: 0; actual status: {}; stdout: {:?}; stderr: {:?}",
-        invocation.status,
-        output_text(&invocation.stdout),
-        output_text(&invocation.stderr)
+    assert_fixture_moat_invocation_succeeded(
+        invocation,
+        &format!(
+            "moat client should forward a command to the image-owned moat server in a container recreated from the updated moat image; input: shell 'host-base-alternate', command '{FIXTURE_MOAT_TOOL}'"
+        ),
     );
     assert_fixture_moat_invocations_logged(
         workspace,
