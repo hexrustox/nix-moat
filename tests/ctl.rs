@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix_moat::startup_handshake::{
-    SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+    STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
 };
 
 mod common;
@@ -29,6 +29,7 @@ use common::{
     expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name, sha256_hex,
 };
 
+const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 const IMAGE_REF: &str = "nix-moat:test-image";
 const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
@@ -1931,6 +1932,143 @@ fn ctl_rejects_unexpected_startup_handshake_message() {
         "unexpected handshake must report the preceding state messages and protocol mismatch"
     );
     assert_startup_socket_removed(&project, "failed handshake cleanup");
+}
+
+#[test]
+fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let mut child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "silent connection timeout");
+    let _silent_peer = connect_startup_socket(&project.join(STARTUP_SOCKET_PATH))
+        .expect("silent peer should connect to startup socket");
+    thread::sleep(Duration::from_millis(400));
+    let early_status = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        early_status.is_none(),
+        "a connection timing out before sending bytes must be ignored; actual status: {early_status:?}"
+    );
+
+    send_startup_message(&project, SERVER_READY_TOKEN, "token after silent timeout");
+    let output = wait_for_child_output(child, "silent timeout then handshake completion");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "timeout before handshake bytes should be ignored",
+    );
+    assert_startup_socket_removed(&project, "silent timeout handshake");
+}
+
+#[test]
+fn ctl_rejects_truncated_startup_handshake() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "truncated handshake");
+    send_startup_message(
+        &project,
+        b"nix-moat:server-ready:v1",
+        "truncated server ready token",
+    );
+    let output = wait_for_child_output(child, "truncated handshake failure");
+
+    assert_failure(&output, "truncated handshake must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nix-moat:server-ready:v1'\n"
+        ),
+        "truncated handshake must report a protocol mismatch"
+    );
+    assert_startup_socket_removed(&project, "truncated handshake cleanup");
+}
+
+#[test]
+fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "partial timeout handshake");
+    let partial_message = b"nix-moat:server-ready";
+    let mut stream = connect_startup_socket(&project.join(STARTUP_SOCKET_PATH))
+        .expect("server-side peer should connect to startup socket");
+    stream
+        .write_all(partial_message)
+        .expect("server-side peer should send partial handshake");
+
+    // Keep the peer open so the read times out after handshake bytes have arrived.
+    let output = wait_for_child_output(child, "partial timeout handshake failure");
+
+    assert_failure(&output, "timeout after handshake bytes must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nix-moat:server-ready'\n"
+        ),
+        "timeout after handshake bytes must report a protocol mismatch"
+    );
+    assert_startup_socket_removed(&project, "partial timeout handshake cleanup");
+    drop(stream);
+}
+
+#[test]
+fn ctl_rejects_startup_handshake_with_control_bytes_using_safe_reason() {
+    let workspace = Workspace::new();
+    workspace.disable_auto_handshake();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = workspace
+        .command(&project)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+
+    wait_for_startup_socket(&project, "control-byte handshake");
+    send_startup_message(&project, b"bad\x1b\nnext", "control-byte token");
+    let output = wait_for_child_output(child, "control-byte handshake failure");
+
+    assert_failure(
+        &output,
+        "invalid handshake with control bytes must fail setup safely",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'bad\\u{{1b}}\\nnext'\n"
+        ),
+        "invalid handshake must escape control bytes in its diagnostic reason"
+    );
+    assert_startup_socket_removed(&project, "control-byte handshake cleanup");
 }
 
 #[test]
