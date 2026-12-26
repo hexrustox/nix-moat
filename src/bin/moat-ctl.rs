@@ -238,6 +238,20 @@ fn sanitized_basename(root: &Path) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LifecycleDecision {
+    Create,
+    Recreate { running: bool },
+    Start { handshake: HandshakeMode },
+    NoAction,
+}
+
+#[derive(Clone, Copy)]
+enum HandshakeMode {
+    Required,
+    None,
+}
+
 fn ensure_container(
     config: &Config,
     root: &Path,
@@ -245,13 +259,28 @@ fn ensure_container(
     fingerprints: &Fingerprints,
     launcher_config: &LauncherConfig,
 ) -> Result<(), Failure> {
+    let decision = decide_lifecycle(container, fingerprints)?;
+    StartTransaction {
+        config,
+        root,
+        container,
+        fingerprints,
+        launcher_config,
+    }
+    .run(decision)
+}
+
+fn decide_lifecycle(
+    container: &str,
+    fingerprints: &Fingerprints,
+) -> Result<LifecycleDecision, Failure> {
     let exists = podman(&[
         OsStr::new("container"),
         OsStr::new("exists"),
         OsStr::new(container),
     ])?;
     if exists.status.success() {
-        return ensure_existing_container(config, root, container, fingerprints, launcher_config);
+        return decide_existing_container(container, fingerprints);
     }
     if exists.status.code() != Some(1) {
         return Err(Failure::cannot(
@@ -260,11 +289,124 @@ fn ensure_container(
         )
         .command_failure("podman", &exists));
     }
+    Ok(LifecycleDecision::Create)
+}
 
-    let startup = StartupSocket::acquire(root)?;
-    print_state_message(&format!("creating moat container {}", quote(container)));
-    create_container(config, root, container, fingerprints, launcher_config)?;
-    startup.wait_for_server_ready()
+fn decide_existing_container(
+    container: &str,
+    fingerprints: &Fingerprints,
+) -> Result<LifecycleDecision, Failure> {
+    let running = inspect_running(container)?;
+    let current = match &fingerprints.moat_dev_shell_fingerprint {
+        MoatDevShellFingerprint::Empty => false,
+        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
+            let current_moat_dev_shell_fingerprint =
+                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
+            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
+            current_moat_dev_shell_fingerprint == *moat_dev_shell_fingerprint
+                && current_options == fingerprints.options
+        }
+    };
+    if !current {
+        return Ok(LifecycleDecision::Recreate { running });
+    }
+    if running {
+        return Ok(LifecycleDecision::NoAction);
+    }
+    let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
+    let handshake = if handshake_version == STARTUP_HANDSHAKE_VERSION {
+        HandshakeMode::Required
+    } else {
+        HandshakeMode::None
+    };
+    Ok(LifecycleDecision::Start { handshake })
+}
+
+struct StartTransaction<'a> {
+    config: &'a Config,
+    root: &'a Path,
+    container: &'a str,
+    fingerprints: &'a Fingerprints,
+    launcher_config: &'a LauncherConfig,
+}
+
+impl StartTransaction<'_> {
+    fn run(&self, decision: LifecycleDecision) -> Result<(), Failure> {
+        match decision {
+            LifecycleDecision::NoAction => Ok(()),
+            LifecycleDecision::Create => self.start_and_wait(
+                &format!("creating moat container {}", quote(self.container)),
+                HandshakeMode::Required,
+                || self.create(),
+            ),
+            LifecycleDecision::Recreate { running } => self.start_and_wait(
+                &format!("recreating moat container {}", quote(self.container)),
+                HandshakeMode::Required,
+                || self.recreate(running),
+            ),
+            LifecycleDecision::Start { handshake } => self.start_and_wait(
+                &format!("starting moat container {}", quote(self.container)),
+                handshake,
+                || self.start_existing(),
+            ),
+        }
+    }
+
+    fn start_and_wait(
+        &self,
+        state_message: &str,
+        handshake: HandshakeMode,
+        mutate: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let startup = match handshake {
+            HandshakeMode::Required => Some(StartupSocket::acquire(self.root)?),
+            HandshakeMode::None => None,
+        };
+        print_state_message(state_message);
+        mutate()?;
+
+        let Some(startup) = startup else {
+            return Ok(());
+        };
+        Self::wait_for_server(&startup)
+    }
+
+    fn wait_for_server(startup: &StartupSocket) -> Result<(), Failure> {
+        print_state_message("waiting for moat server");
+        // TODO: detect the container exiting while waiting so launcher or server
+        // failure does not require interrupting `moat-ctl`.
+        startup.wait_for_server_ready()
+    }
+
+    fn create(&self) -> Result<(), Failure> {
+        create_container(
+            self.config,
+            self.root,
+            self.container,
+            self.fingerprints,
+            self.launcher_config,
+        )
+    }
+
+    fn recreate(&self, running: bool) -> Result<(), Failure> {
+        if running {
+            stop_container(self.container)?;
+        }
+        remove_container(self.container)?;
+        self.create()
+    }
+
+    fn start_existing(&self) -> Result<(), Failure> {
+        let start = podman(&[OsStr::new("start"), OsStr::new(self.container)])?;
+        if !start.status.success() {
+            return Err(Failure::cannot(
+                "start",
+                format!("existing container {}", quote(self.container)),
+            )
+            .command_failure("podman", &start));
+        }
+        Ok(())
+    }
 }
 
 struct StartupSocket {
@@ -357,9 +499,6 @@ impl StartupSocket {
     }
 
     fn wait_for_server_ready(&self) -> Result<(), Failure> {
-        print_state_message("waiting for moat server");
-        // TODO: detect the container exiting while waiting so launcher or server
-        // failure does not require interrupting `moat-ctl`.
         loop {
             let (stream, _) = match self.listener.accept() {
                 Ok(connection) => connection,
@@ -440,59 +579,6 @@ fn probe_existing_socket(socket_path: &Path) -> Result<ExistingSocket, Failure> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ExistingSocket::Absent),
         Err(error) => Err(startup_socket_failure("probe").cause(error)),
     }
-}
-
-fn ensure_existing_container(
-    config: &Config,
-    root: &Path,
-    container: &str,
-    fingerprints: &Fingerprints,
-    launcher_config: &LauncherConfig,
-) -> Result<(), Failure> {
-    let running = inspect_running(container)?;
-    let current = match &fingerprints.moat_dev_shell_fingerprint {
-        MoatDevShellFingerprint::Empty => false,
-        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
-            let current_moat_dev_shell_fingerprint =
-                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
-            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-            current_moat_dev_shell_fingerprint == *moat_dev_shell_fingerprint
-                && current_options == fingerprints.options
-        }
-    };
-    if !current {
-        let startup = StartupSocket::acquire(root)?;
-        print_state_message(&format!("recreating moat container {}", quote(container)));
-        if running {
-            stop_container(container)?;
-        }
-        remove_container(container)?;
-        create_container(config, root, container, fingerprints, launcher_config)?;
-        return startup.wait_for_server_ready();
-    }
-
-    if running {
-        return Ok(());
-    }
-
-    let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
-    let startup = if handshake_version == STARTUP_HANDSHAKE_VERSION {
-        Some(StartupSocket::acquire(root)?)
-    } else {
-        None
-    };
-    print_state_message(&format!("starting moat container {}", quote(container)));
-    let start = podman(&[OsStr::new("start"), OsStr::new(container)])?;
-    if !start.status.success() {
-        return Err(
-            Failure::cannot("start", format!("existing container {}", quote(container)))
-                .command_failure("podman", &start),
-        );
-    }
-    if let Some(startup) = startup {
-        startup.wait_for_server_ready()?;
-    }
-    Ok(())
 }
 
 fn inspect_running(container: &str) -> Result<bool, Failure> {
