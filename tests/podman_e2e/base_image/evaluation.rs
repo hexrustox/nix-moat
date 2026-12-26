@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Output;
 
 use serde_json::Value;
 
@@ -9,7 +10,7 @@ use crate::fixture::{
     EvaluatedFixture, fixture_batch_expression_fields, nix_attribute_expression,
     parse_fixture_batch_fields, run_git, run_nix,
 };
-use crate::harness::{Phase, assert_success, output_text, sha256_hex};
+use crate::harness::{BoundedTasks, Phase, assert_success, output_text, sha256_hex};
 
 use super::eval_raw;
 
@@ -159,7 +160,7 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
 
 pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
     let _phase = Phase::new("verify_invalid_image_values_fail_evaluation");
-    for (label, attribute) in [
+    let cases = [
         (
             "registry reference string",
             ".#invalidImages.x86_64-linux.registryReference",
@@ -167,8 +168,15 @@ pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
         ("list", ".#invalidImages.x86_64-linux.list"),
         ("number", ".#invalidImages.x86_64-linux.number"),
         ("attrset", ".#invalidImages.x86_64-linux.attrset"),
-    ] {
-        let output = run_nix(project, &["eval", "--raw", attribute]);
+    ];
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_image_value/{label}"));
+            run_nix(project, &["eval", "--raw", attribute])
+        });
+    }
+    for (&(label, _attribute), output) in cases.iter().zip(tasks.run()) {
         assert!(
             !output.status.success(),
             "invalid image value ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
@@ -188,7 +196,7 @@ pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
 
 pub(super) fn verify_invalid_base_archives_fail_build(project: &Path) {
     let _phase = Phase::new("verify_invalid_base_archives_fail_build");
-    for (label, attribute, expected_cause) in [
+    let cases = [
         (
             "malformed",
             ".#packages.x86_64-linux.invalid-base-malformed",
@@ -214,11 +222,18 @@ pub(super) fn verify_invalid_base_archives_fail_build(project: &Path) {
             ".#packages.x86_64-linux.invalid-base-missing-layer",
             "missing image layer",
         ),
-    ] {
-        let output = run_nix(
-            project,
-            &["build", "--no-link", "--no-write-lock-file", attribute],
-        );
+    ];
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute, _expected_cause) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_base_archive/{label}"));
+            run_nix(
+                project,
+                &["build", "--no-link", "--no-write-lock-file", attribute],
+            )
+        });
+    }
+    for (&(label, _attribute, expected_cause), output) in cases.iter().zip(tasks.run()) {
         assert!(
             !output.status.success(),
             "{label} base archive should fail building the moat image; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
