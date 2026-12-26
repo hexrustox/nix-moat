@@ -529,6 +529,7 @@ fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
                 if !connected {
                     continue;
                 }
+                let forwarding_started = Instant::now();
                 let mut remaining = &buffer[..bytes_read];
                 while !remaining.is_empty() {
                     let Some(credit) = credits.acquire(remaining.len()) else {
@@ -542,6 +543,9 @@ fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
                         break;
                     }
                     remaining = rest;
+                }
+                if let Some(deadline) = stop_deadline.as_mut() {
+                    *deadline += forwarding_started.elapsed();
                 }
             }
         });
