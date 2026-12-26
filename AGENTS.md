@@ -20,9 +20,12 @@ See `docs/agents/podman-e2e.md`.
 
 When writing Rust code, load the `rust-best-practices` skill.
 
-## Error messages
+## Messages
 
-When adding or changing user-facing error messages, follow `docs/agents/error-message.md`.
+- When adding or changing a user-facing error message, follow `docs/agents/error-message.md`.
+- When adding or changing a **State message**, follow `docs/agents/state-message.md`.
+- When adding or changing a **moat server** log message, follow `docs/agents/log-message.md`.
+- When quoting a literal value in a message, follow `docs/agents/quoting-in-messages.md`.
 
 ## Nix
 

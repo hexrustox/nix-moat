@@ -1,17 +1,19 @@
-# Quotes in Messages
+# Quoting in Messages
 
-Quote literal values interpolated into an error message: paths, command names, option tokens, environment variable values, and other exact user-facing strings.
+Quoting marks literal values embedded in message text: paths, command names, option tokens, environment variable values, and other exact strings. Apply these rules to every literal value in error messages, **State messages**, and **moat server** operational logs.
 
-- Use single quotes by default: `'src/foo.rs'`, `'podman'`, `'--name=foo'`.
-- Use double quotes when the value contains a single quote: `"it's here"`.
+## Rules
+
+- Wrap literal values in single quotes by default: `'<value>'`.
+- Wrap a literal value in double quotes when it contains a single quote: `"<value>"`.
 - Leave action phrases, environment variable names, and conceptual nouns unquoted.
-- Treat the quotes as visual delimiters, not shell escaping; do not escape their contents for a shell.
-- Use no backticks in message text: they are Markdown formatting and shell command substitution, not diagnostic punctuation.
+- Treat quotes as visual delimiters, not shell syntax. Do not escape a value's contents for a shell.
+- Do not use backticks in message text.
 
-For example:
+## Examples
 
 ```text
-moat: cannot read watch file 'src/foo.rs': Permission denied
-moat: cannot run 'podman': No such file or directory
-moat: invalid watch file "it's here"
+tool: cannot read file '/path/to/input': Permission denied
+tool: cannot run 'runner': No such file or directory
+tool: invalid name "name's-value"
 ```
