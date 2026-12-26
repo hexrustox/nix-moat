@@ -16,35 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::common::{launcher_config_json_with_devshell_name, sha256_hex};
-
-/// Test-owned startup handshake wire facts. Tests deliberately do not import
-/// these from production code, so production wire drift fails tests.
-pub(crate) const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
-pub(crate) const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
-pub(crate) const STARTUP_HANDSHAKE_VERSION: &str = "v2";
-pub(crate) const LAUNCHER_STATE_KIND: u8 = 0x01;
-pub(crate) const SERVER_READY_KIND: u8 = 0x02;
-pub(crate) const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
-pub(crate) const SERVER_READY_FRAME: &[u8] = &[SERVER_READY_KIND, 0x00, 0x00, 0x00, 0x00];
-
-/// Builds a startup handshake frame from the test-owned wire layout: one-byte
-/// kind, little-endian 32-bit payload length, and payload bytes.
-pub(crate) fn handshake_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(kind);
-    frame.extend_from_slice(
-        &u32::try_from(payload.len())
-            .expect("test frame payload length should fit in u32")
-            .to_le_bytes(),
-    );
-    frame.extend_from_slice(payload);
-    frame
-}
-
-pub(crate) fn launcher_state_frame(phrase: &str) -> Vec<u8> {
-    handshake_frame(LAUNCHER_STATE_KIND, phrase.as_bytes())
-}
+use crate::common::{
+    SERVER_READY_FRAME, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+    launcher_config_json_with_devshell_name, sha256_hex,
+};
 
 /// Maximum time a handshake test waits for a socket, connection, or child.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -284,7 +259,7 @@ impl Workspace {
             }
             assert!(
                 Instant::now() < deadline,
-                "{context}: expected fake podman wait for container {name} to record its pid"
+                "{context}: input: fake podman wait for container {name}; expected: wait.pid recorded within 30s; actual: no wait.pid before deadline"
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -846,6 +821,11 @@ case "$subcommand" in
       fail "no such container: $name"
     fi
     printf '%s\n' "$$" > "$FAKE_PODMAN_STATE/$name/wait.pid"
+    if [ -n "${FAKE_PODMAN_WAIT_STATUS_FIFO:-}" ]; then
+      IFS= read -r status < "$FAKE_PODMAN_WAIT_STATUS_FIFO" || exit 1
+      printf '%s\n' "$status"
+      exit 0
+    fi
     if [ -n "${FAKE_PODMAN_WAIT_CONTAINER_STATUS:-}" ]; then
       printf '%s\n' "$FAKE_PODMAN_WAIT_CONTAINER_STATUS"
       exit 0
@@ -950,7 +930,7 @@ pub(crate) fn wait_for_process_exit(pid: u32, context: &str) {
     while proc_entry.exists() {
         assert!(
             Instant::now() < deadline,
-            "{context}: expected process {pid} to be terminated and reaped"
+            "{context}: input: process {pid}; expected: terminated and reaped within 5s; actual: /proc/{pid} still exists"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -1066,13 +1046,14 @@ pub(crate) fn assert_failure(output: &Output, context: &str) {
 
 pub(crate) fn assert_startup_socket_removed(project: &Path, context: &str) {
     let moat_dir = project.join(".nix-moat");
+    let expected_socket = project.join(STARTUP_SOCKET_PATH);
     assert!(
         moat_dir.is_dir(),
-        "{context}: expected runtime directory {moat_dir:?} to exist"
+        "{context}: input: project {project:?}; expected: runtime directory {moat_dir:?} exists; actual: missing"
     );
     assert!(
-        !project.join(STARTUP_SOCKET_PATH).exists(),
-        "{context}: expected startup handshake socket to be removed after moat-ctl exits"
+        !expected_socket.exists(),
+        "{context}: input: project {project:?}; expected: startup handshake socket {expected_socket:?} removed after moat-ctl exits; actual: path exists"
     );
     let gitignore = fs::read_to_string(moat_dir.join(".gitignore"))
         .unwrap_or_else(|error| panic!("{context}: expected .nix-moat/.gitignore: {error}"));

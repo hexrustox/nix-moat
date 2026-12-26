@@ -1,6 +1,34 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Test-owned startup handshake wire facts. Tests deliberately do not import
+/// these from production code, so production wire drift fails tests.
+pub(crate) const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
+pub(crate) const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
+pub(crate) const STARTUP_HANDSHAKE_VERSION: &str = "v2";
+pub(crate) const LAUNCHER_STATE_KIND: u8 = 0x01;
+pub(crate) const SERVER_READY_KIND: u8 = 0x02;
+pub(crate) const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
+pub(crate) const SERVER_READY_FRAME: &[u8] = &[SERVER_READY_KIND, 0x00, 0x00, 0x00, 0x00];
+
+/// Builds a startup handshake frame from the test-owned wire layout: one-byte
+/// kind, little-endian 32-bit payload length, and payload bytes.
+pub(crate) fn handshake_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(kind);
+    frame.extend_from_slice(
+        &u32::try_from(payload.len())
+            .expect("test frame payload length should fit in u32")
+            .to_le_bytes(),
+    );
+    frame.extend_from_slice(payload);
+    frame
+}
+
+pub(crate) fn launcher_state_frame(phrase: &str) -> Vec<u8> {
+    handshake_frame(LAUNCHER_STATE_KIND, phrase.as_bytes())
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut child = Command::new("sha256sum")
         .stdin(Stdio::piped())

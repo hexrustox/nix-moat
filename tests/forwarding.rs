@@ -14,11 +14,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[expect(
+    dead_code,
+    reason = "tests/common is shared across integration test crates that each use a subset"
+)]
+mod common;
+
+use common::{SERVER_READY_FRAME, STARTUP_SOCKET_PATH};
+
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_moat");
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_moat-server");
-// Test-owned wire fact, intentionally independent of production handshake
-// constants so production wire drift fails this test.
-const SERVER_READY_FRAME: &[u8] = &[0x02, 0x00, 0x00, 0x00, 0x00];
 
 struct TempWorkspace {
     path: PathBuf,
@@ -426,88 +431,84 @@ fn server_sends_framed_ready_after_binding_and_securing_command_socket() {
     let root = workspace.project_root();
     let moat_dir = root.join(".nix-moat");
     fs::create_dir(&moat_dir).expect("test should create .nix-moat");
-    let startup_socket = moat_dir.join("startup.sock");
+    let startup_socket = root.join(STARTUP_SOCKET_PATH);
     let listener =
         UnixListener::bind(&startup_socket).expect("test should bind startup handshake socket");
 
     let server = Server::spawn_with(&root, &[], Stdio::null());
-    let mut stream =
-        accept_with_deadline(&listener, "server should notify startup handshake socket");
-    let socket_metadata = fs::symlink_metadata(&server.socket)
-        .expect("server must bind its command socket before sending the startup handshake");
+    let mut stream = accept_with_deadline(
+        &listener,
+        "input: server startup handshake; expected: server connects to startup socket",
+    );
+    let socket_metadata = fs::symlink_metadata(&server.socket).unwrap_or_else(|error| {
+        panic!(
+            "input: server sends startup handshake; expected command socket {:?} to exist; actual error: {error}",
+            server.socket
+        )
+    });
     assert!(
         std::os::unix::fs::FileTypeExt::is_socket(&socket_metadata.file_type()),
-        "expected server command socket; actual file type: {:?}",
+        "input: server startup handshake; expected command socket {:?} to be a Unix socket; actual file type: {:?}",
+        server.socket,
         socket_metadata.file_type()
     );
     assert_mode(
         &server.socket,
         0o600,
-        "server command socket must be secured before the startup handshake is sent",
+        "input: server startup handshake; expected command socket secured before handshake",
     );
 
     let mut frame = Vec::new();
     stream
         .read_to_end(&mut frame)
-        .expect("test should read server-ready frame");
+        .expect("input: accepted startup connection; expected: readable server-ready frame");
 
     assert_eq!(
         frame, SERVER_READY_FRAME,
-        "server must send the framed empty-payload ready message after securing its socket; actual: {frame:?}"
+        "input: server ready startup frame; expected bytes: {SERVER_READY_FRAME:?}; actual: {frame:?}"
     );
 }
 
 #[test]
-fn server_starts_without_startup_handshake_listener() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "without-listener", "printf 'served\\n'");
-    let server = Server::start(&root);
+fn server_starts_when_startup_handshake_connect_is_undeliverable() {
+    for (label, create_stale_socket) in [("missing listener", false), ("stale socket", true)] {
+        let workspace = TempWorkspace::new();
+        let root = workspace.project_root();
+        if create_stale_socket {
+            let moat_dir = root.join(".nix-moat");
+            fs::create_dir(&moat_dir).unwrap_or_else(|error| {
+                panic!("input: {label}; expected: .nix-moat to be creatable; actual error: {error}")
+            });
+            let listener =
+                UnixListener::bind(root.join(STARTUP_SOCKET_PATH)).unwrap_or_else(|error| {
+                    panic!(
+                        "input: {label}; expected: stale socket bind success; actual error: {error}"
+                    )
+                });
+            drop(listener);
+        }
+        let script = write_script(
+            &root,
+            "after-undeliverable-startup-handshake",
+            "printf 'served\\n'",
+        );
+        let server = Server::start(&root);
 
-    let output = client(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+        let output = client(&root)
+            .arg(&script)
+            .output()
+            .expect("moat client should run");
 
-    assert_success(
-        &output,
-        "input: no startup handshake listener; server must still start and serve",
-    );
-    assert_contains(
-        &server.stdout_bytes(),
-        "served\n",
-        "input: no startup handshake listener; server must execute command",
-    );
-}
-
-#[test]
-fn server_starts_when_startup_handshake_send_fails() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let moat_dir = root.join(".nix-moat");
-    fs::create_dir(&moat_dir).expect("test should create .nix-moat");
-    {
-        let listener = UnixListener::bind(moat_dir.join("startup.sock"))
-            .expect("test should bind startup handshake socket");
-        drop(listener);
+        let context =
+            format!("input: {label} startup handshake connect; expected: server starts and serves");
+        assert_success(&output, &context);
+        let stdout = server.stdout_bytes();
+        assert_contains(
+            &stdout,
+            "served\n",
+            &format!("{context}; expected command output"),
+        );
     }
-    let script = write_script(&root, "after-failed-startup-send", "printf 'served\\n'");
-    let server = Server::start(&root);
-
-    let output = client(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
-
-    assert_success(
-        &output,
-        "input: failed startup handshake send; server must still start and serve",
-    );
-    assert_contains(
-        &server.stdout_bytes(),
-        "served\n",
-        "input: failed startup handshake send; server must execute command",
-    );
 }
 
 #[test]
