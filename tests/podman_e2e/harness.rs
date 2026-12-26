@@ -1,16 +1,20 @@
 //! Shared workspace, prerequisite, command, and observation helpers for the
 //! ignored rootless Podman checks.
 
+use std::any::Any;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nix_moat::hex_encode;
@@ -96,6 +100,90 @@ impl Drop for Phase {
         if env::var(PHASE_TIMINGS_ENV).is_ok_and(|value| value == "1") {
             eprintln!("nix-moat e2e phase: {}: {elapsed:.3}s", self.path);
         }
+    }
+}
+
+/// Runs submitted tasks on a bounded pool of scoped worker threads.
+///
+/// Workers inherit the caller's phase stack through [`PhaseContext`], execute
+/// tasks with captured outputs, and join in fixed submission order. The first
+/// task panic in submission order is resumed after all workers finish.
+pub(crate) struct BoundedTasks<'a, T> {
+    tasks: Vec<Box<dyn FnOnce() -> T + Send + 'a>>,
+}
+
+impl<'a, T> BoundedTasks<'a, T> {
+    pub(crate) fn new() -> Self {
+        Self { tasks: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, task: impl FnOnce() -> T + Send + 'a) {
+        self.tasks.push(Box::new(task));
+    }
+}
+
+impl<'a, T: Send + 'a> BoundedTasks<'a, T> {
+    pub(crate) fn run(self) -> Vec<T> {
+        let task_count = self.tasks.len();
+        if task_count == 0 {
+            return Vec::new();
+        }
+        let worker_count = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(task_count);
+        let queued = Mutex::new(self.tasks.into_iter().enumerate().collect::<VecDeque<_>>());
+        let results = Mutex::new(
+            std::iter::repeat_with(|| None)
+                .take(task_count)
+                .collect::<Vec<Option<Result<T, Box<dyn Any + Send>>>>>(),
+        );
+        let queued_ref = &queued;
+        let results_ref = &results;
+        thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let context = Phase::context();
+                scope.spawn(move || {
+                    context.run(|| {
+                        loop {
+                            let next = {
+                                let mut queue = lock_ignoring_poison(queued_ref);
+                                queue.pop_front()
+                            };
+                            let Some((index, task)) = next else {
+                                break;
+                            };
+                            let outcome = panic::catch_unwind(AssertUnwindSafe(task));
+                            lock_ignoring_poison(results_ref)[index] = Some(outcome);
+                        }
+                    });
+                });
+            }
+        });
+        let results = results
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut values = Vec::with_capacity(task_count);
+        let mut first_panic = None;
+        for (index, result) in results.into_iter().enumerate() {
+            let outcome = result
+                .unwrap_or_else(|| panic!("bounded worker did not record task {index} output"));
+            match outcome {
+                Ok(value) => {
+                    if first_panic.is_none() {
+                        values.push(value);
+                    }
+                }
+                Err(payload) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            panic::resume_unwind(payload);
+        }
+        values
     }
 }
 
