@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,10 @@ use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
     about = "Forward commands to the project's moat server"
 )]
 struct Cli {
+    /// Working directory for the forwarded command (defaults to the current directory)
+    #[arg(long, value_name = "PATH")]
+    cwd: Option<PathBuf>,
+
     /// Command and arguments to forward verbatim
     #[arg(
         value_name = "COMMAND",
@@ -36,7 +40,7 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match forward(&cli.command) {
+    match forward(&cli.command, cli.cwd.as_deref()) {
         Ok(status) => finish_with_status(status),
         Err(failure) => {
             let _ = io::stderr()
@@ -47,9 +51,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn forward(command: &[OsString]) -> Result<ExitStatusFrame, Failure> {
+fn forward(command: &[OsString], requested_cwd: Option<&Path>) -> Result<ExitStatusFrame, Failure> {
     let host_cwd = env::current_dir()
         .map_err(|error| Failure::cannot("read", "current working directory").cause(error))?;
+    let command_cwd = resolve_command_cwd(&host_cwd, requested_cwd);
     let root = project_root()?;
     env::set_current_dir(&root).map_err(|error| {
         Failure::cannot("change working directory to", quote(root.display())).cause(error)
@@ -60,7 +65,7 @@ fn forward(command: &[OsString]) -> Result<ExitStatusFrame, Failure> {
             .iter()
             .map(|argument| argument.as_bytes().to_vec())
             .collect(),
-        cwd: host_cwd.as_os_str().as_bytes().to_vec(),
+        cwd: command_cwd.as_os_str().as_bytes().to_vec(),
         env: Vec::new(),
     };
     let command_payload = command_frame
@@ -91,7 +96,28 @@ fn forward(command: &[OsString]) -> Result<ExitStatusFrame, Failure> {
 
     let stop = Arc::new(AtomicBool::new(false));
     spawn_stdin_forwarder(Arc::clone(&writer), Arc::clone(&stop))?;
-    read_session(&stream, &writer, &stop, &command_frame.argv, &host_cwd)
+    read_session(&stream, &writer, &stop, &command_frame.argv, &command_cwd)
+}
+
+fn resolve_command_cwd(host_cwd: &Path, requested: Option<&Path>) -> PathBuf {
+    let Some(requested) = requested else {
+        return host_cwd.to_path_buf();
+    };
+    if requested.is_absolute() {
+        return requested.to_path_buf();
+    }
+    let mut resolved = PathBuf::new();
+    for component in host_cwd.components().chain(requested.components()) {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => resolved.push(part),
+        }
+    }
+    resolved
 }
 
 fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(), Failure> {

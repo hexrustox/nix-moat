@@ -60,10 +60,17 @@ fn run() -> io::Result<()> {
     let listener = UnixListener::bind(socket_path)?;
     fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
     notify_server_ready();
+    serve(&listener, &reaper)
+}
 
+fn serve(listener: &UnixListener, reaper: &Arc<ProcessReaper>) -> io::Result<()> {
     loop {
         match listener.accept() {
-            Ok((stream, _address)) => handle_connection(stream, &reaper),
+            Ok((stream, _address)) => {
+                if let Err(error) = spawn_connection(stream, Arc::clone(reaper)) {
+                    log(format_args!("failed to start connection handler: {error}"));
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
@@ -168,6 +175,13 @@ fn reap_children(state: &ReaperState) {
         log(format_args!("failed to reap child process: {error}"));
         return;
     }
+}
+
+fn spawn_connection(stream: UnixStream, reaper: Arc<ProcessReaper>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("moat-connection".to_owned())
+        .spawn(move || handle_connection(stream, &reaper))
+        .map(|_handle| ())
 }
 
 fn handle_connection(mut stream: UnixStream, reaper: &ProcessReaper) {
@@ -610,8 +624,11 @@ fn log_command(argv: &[Vec<u8>]) {
     log(format_args!("command: {line}"));
 }
 
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
 fn log(arguments: fmt::Arguments<'_>) {
+    let line = format!("{arguments}\n");
+    let _guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut stderr = io::stderr().lock();
-    let _ = stderr.write_fmt(arguments);
-    let _ = stderr.write_all(b"\n");
+    let _ = stderr.write_all(line.as_bytes());
 }
