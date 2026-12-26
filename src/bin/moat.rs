@@ -18,6 +18,7 @@ use nix_moat::protocol::{
     ForwardErrorKind, FrameWriter, ProtocolError,
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
+use signal_hook::iterator::{Handle as SignalHandle, Signals};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -70,7 +71,8 @@ fn main() -> ExitCode {
     };
     let env = resolve_env(&env_specs);
     match forward(&cli.command, cli.cwd.as_deref(), env) {
-        Ok(status) => finish_with_status(status),
+        Ok(ClientOutcome::Status(status)) => finish_with_status(status),
+        Ok(ClientOutcome::BrokenPipe) => finish_with_broken_pipe(),
         Err(failure) => {
             let _ = io::stderr()
                 .lock()
@@ -78,6 +80,11 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
+}
+
+enum ClientOutcome {
+    Status(ExitStatusFrame),
+    BrokenPipe,
 }
 
 fn parse_env_specs(values: &[OsString]) -> Result<Vec<EnvSpec>, String> {
@@ -170,7 +177,7 @@ fn forward(
     command: &[OsString],
     requested_cwd: Option<&Path>,
     env: Vec<EnvOverride>,
-) -> Result<ExitStatusFrame, Failure> {
+) -> Result<ClientOutcome, Failure> {
     let host_cwd = env::current_dir()
         .map_err(|error| Failure::cannot("read", "current working directory").cause(error))?;
     let command_cwd = resolve_command_cwd(&host_cwd, requested_cwd);
@@ -209,11 +216,14 @@ fn forward(
         .map_err(|error| incompatible_server(format!("cannot send client hello: {error}")))?;
     perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
 
+    let signals = create_signal_watcher()?;
     writer
         .send(protocol::KIND_COMMAND, &command_payload)
         .map_err(|error| Failure::cannot("send", "command frame").cause(error))?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let mut signal_forwarding =
+        spawn_signal_forwarding(signals, Arc::clone(&writer), Arc::clone(&stop))?;
     let session = SessionState {
         writer,
         input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
@@ -221,6 +231,7 @@ fn forward(
         stdout_queue: Arc::new(OutputQueue::new()),
         stderr_queue: Arc::new(OutputQueue::new()),
         stop,
+        broken_pipe: Arc::new(AtomicBool::new(false)),
     };
     let stdout_shutdown = stream
         .try_clone()
@@ -231,19 +242,13 @@ fn forward(
     let stdout_thread = spawn_output_writer(
         "stdout",
         io::stdout,
-        Arc::clone(&session.stdout_queue),
-        Arc::clone(&session.output_allowance),
-        Arc::clone(&session.writer),
-        Arc::clone(&session.stop),
+        session.output_writer_context(Arc::clone(&session.stdout_queue)),
         stdout_shutdown,
     )?;
     let stderr_thread = spawn_output_writer(
         "stderr",
         io::stderr,
-        Arc::clone(&session.stderr_queue),
-        Arc::clone(&session.output_allowance),
-        Arc::clone(&session.writer),
-        Arc::clone(&session.stop),
+        session.output_writer_context(Arc::clone(&session.stderr_queue)),
         stderr_shutdown,
     )?;
     spawn_stdin_forwarder(
@@ -253,16 +258,42 @@ fn forward(
     )?;
 
     let result = read_session(&mut stream, &session, &command_frame.argv, &command_cwd);
+    finish_session(
+        &session,
+        &mut signal_forwarding,
+        stdout_thread,
+        stderr_thread,
+        result,
+    )
+}
+
+fn finish_session(
+    session: &SessionState,
+    signal_forwarding: &mut SignalForwarding,
+    stdout_thread: JoinHandle<io::Result<()>>,
+    stderr_thread: JoinHandle<io::Result<()>>,
+    result: Result<ExitStatusFrame, Failure>,
+) -> Result<ClientOutcome, Failure> {
     session.stop.store(true, Ordering::Release);
     session.input_credits.close();
     session.stdout_queue.close();
     session.stderr_queue.close();
+    signal_forwarding.close();
+    if session.broken_pipe.load(Ordering::Acquire) {
+        return Ok(ClientOutcome::BrokenPipe);
+    }
 
     let stdout_result = join_output_writer(stdout_thread.join(), "stdout");
+    if session.broken_pipe.load(Ordering::Acquire) {
+        return Ok(ClientOutcome::BrokenPipe);
+    }
     let stderr_result = join_output_writer(stderr_thread.join(), "stderr");
+    if session.broken_pipe.load(Ordering::Acquire) {
+        return Ok(ClientOutcome::BrokenPipe);
+    }
     stdout_result?;
     stderr_result?;
-    result
+    result.map(ClientOutcome::Status)
 }
 
 struct SessionState {
@@ -272,6 +303,116 @@ struct SessionState {
     stdout_queue: Arc<OutputQueue>,
     stderr_queue: Arc<OutputQueue>,
     stop: Arc<AtomicBool>,
+    broken_pipe: Arc<AtomicBool>,
+}
+
+impl SessionState {
+    fn output_writer_context(&self, queue: Arc<OutputQueue>) -> OutputWriterContext {
+        OutputWriterContext {
+            queue,
+            allowance: Arc::clone(&self.output_allowance),
+            writer: Arc::clone(&self.writer),
+            stop: Arc::clone(&self.stop),
+            broken_pipe: Arc::clone(&self.broken_pipe),
+        }
+    }
+}
+
+struct OutputWriterContext {
+    queue: Arc<OutputQueue>,
+    allowance: Arc<CreditAllowance>,
+    writer: Arc<FrameWriter<UnixStream>>,
+    stop: Arc<AtomicBool>,
+    broken_pipe: Arc<AtomicBool>,
+}
+
+struct SignalForwarding {
+    handle: SignalHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SignalForwarding {
+    fn close(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for SignalForwarding {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn create_signal_watcher() -> Result<Signals, Failure> {
+    let excluded = [
+        libc::SIGKILL,
+        libc::SIGSTOP,
+        libc::SIGCHLD,
+        libc::SIGPIPE,
+        // signal-hook refuses to replace handlers for these synchronous
+        // fatal signals.
+        libc::SIGILL,
+        libc::SIGFPE,
+        libc::SIGSEGV,
+        // Reserved by the Linux NPTL implementation.
+        32,
+        33,
+    ];
+    let catchable: Vec<i32> = (1..=64)
+        .filter(|signal| !excluded.contains(signal))
+        .collect();
+    Signals::new(catchable)
+        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))
+}
+
+fn spawn_signal_forwarding(
+    mut signals: Signals,
+    writer: Arc<FrameWriter<UnixStream>>,
+    stop: Arc<AtomicBool>,
+) -> Result<SignalForwarding, Failure> {
+    let handle = signals.handle();
+    let thread = thread::Builder::new()
+        .name("moat-signals".to_owned())
+        .spawn(move || run_signal_forwarding(&mut signals, &writer, &stop))
+        .map_err(|error| Failure::cannot("start", "signal forwarding").cause(error))?;
+    Ok(SignalForwarding {
+        handle,
+        thread: Some(thread),
+    })
+}
+
+fn run_signal_forwarding(
+    signals: &mut Signals,
+    writer: &FrameWriter<UnixStream>,
+    stop: &AtomicBool,
+) {
+    for signal in signals.forever() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if writer
+            .send(protocol::KIND_SIGNAL, &protocol::encode_signal(signal))
+            .is_err()
+        {
+            break;
+        }
+        if matches!(signal, libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU) {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            // SAFETY: `getpid` takes no arguments and returns the current pid.
+            let pid = unsafe { libc::getpid() };
+            // SAFETY: `pid` is this process and `SIGSTOP` stops it after the
+            // job-control signal frame has been written and flushed.
+            let result = unsafe { libc::kill(pid, libc::SIGSTOP) };
+            if result != 0 {
+                break;
+            }
+        }
+    }
 }
 
 struct OutputQueue {
@@ -330,10 +471,7 @@ impl OutputQueue {
 fn spawn_output_writer<W, F>(
     name: &'static str,
     make_stream: F,
-    queue: Arc<OutputQueue>,
-    allowance: Arc<CreditAllowance>,
-    writer: Arc<FrameWriter<UnixStream>>,
-    stop: Arc<AtomicBool>,
+    context: OutputWriterContext,
     shutdown: UnixStream,
 ) -> Result<JoinHandle<io::Result<()>>, Failure>
 where
@@ -343,15 +481,29 @@ where
     thread::Builder::new()
         .name(format!("moat-{name}"))
         .spawn(move || {
+            let OutputWriterContext {
+                queue,
+                allowance,
+                writer,
+                stop,
+                broken_pipe,
+            } = context;
             let mut stream = make_stream();
             let result = run_output_writer(&mut stream, &queue, &allowance, &writer, &stop);
-            if result.is_err() {
+            if let Err(error) = &result {
+                if is_broken_pipe(error) {
+                    broken_pipe.store(true, Ordering::Release);
+                }
                 stop.store(true, Ordering::Release);
                 let _ = shutdown.shutdown(Shutdown::Both);
             }
             result
         })
         .map_err(|error| Failure::cannot("start", "output forwarding").cause(error))
+}
+
+fn is_broken_pipe(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe || error.raw_os_error() == Some(libc::EPIPE)
 }
 
 fn run_output_writer<W: Write>(
@@ -638,22 +790,31 @@ fn finish_with_status(status: ExitStatusFrame) -> ExitCode {
     }
 }
 
+fn finish_with_broken_pipe() -> ExitCode {
+    raise_default_signal(libc::SIGPIPE);
+    ExitCode::from(1)
+}
+
 fn mirror_signal(signal: u32) {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     let Ok(signal) = i32::try_from(signal) else {
         return;
     };
+    raise_default_signal(signal);
+}
+
+fn raise_default_signal(signal: i32) {
     if signal <= 0 {
         return;
     }
-    // SAFETY: `signal` is a positive signal number received from the child
-    // exit status and is restored to its default disposition before raising.
+    // SAFETY: `signal` is a valid positive signal number that is restored to
+    // its default disposition before raising.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
     }
     // SAFETY: `signal` is the same valid positive signal number raised in the
-    // current process to mirror child signal termination.
+    // current process to mirror termination.
     unsafe {
         libc::raise(signal);
     }
