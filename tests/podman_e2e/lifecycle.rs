@@ -132,9 +132,14 @@ pub(crate) fn run_host_entry_with_moat_command(
     context: &str,
 ) -> MoatInvocation {
     let _phase = Phase::new(format!("host_entry_with_moat/{shell}/{marker}"));
+    // Keep both old failure contexts verbatim now that one host devshell entry
+    // starts the entry marker and forwards the moat command.
+    let context = format!(
+        "{context}; host devshell moat invocation '{capture_name}' in shell '{shell}' should succeed"
+    );
     let capture = prepare_moat_capture(workspace, capture_name);
     let moat_script = moat_capture_script(moat_args, &capture);
-    run_host_devshell_script(workspace, shell, marker, &moat_script, context);
+    run_host_devshell_script(workspace, shell, marker, &moat_script, &context);
     read_moat_capture(&capture)
 }
 

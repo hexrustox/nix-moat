@@ -1156,16 +1156,21 @@ pub(crate) fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &Evaluated
     load_image_package(workspace, &fixture.image_ref, &image_path)
 }
 
-pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
-    let _phase = Phase::new(format!("build_package/{attribute}"));
+fn package_build_command(project: &Path, attributes: &[&str]) -> Command {
     let mut command = Command::new("nix");
     command.current_dir(project).args([
         "build",
         "--no-link",
         "--print-out-paths",
         "--no-write-lock-file",
-        attribute,
     ]);
+    command.args(attributes);
+    command
+}
+
+pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
+    let _phase = Phase::new(format!("build_package/{attribute}"));
+    let mut command = package_build_command(project, &[attribute]);
     let output = run_ok(
         &mut command,
         &format!(
@@ -1190,20 +1195,26 @@ pub(crate) fn build_package_images<const N: usize>(
         .map(|attribute| format!("'{attribute}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut command = Command::new("nix");
-    command.current_dir(project).args([
-        "build",
-        "--no-link",
-        "--print-out-paths",
-        "--no-write-lock-file",
-    ]);
-    command.args(attributes);
-    let output = run_ok(
-        &mut command,
-        &format!(
-            "packages {attribute_list} should build; a cold build requires network access or configured substituters"
-        ),
+    let mut command = package_build_command(project, &attributes);
+    let context = format!(
+        "packages {attribute_list} should build; a cold build requires network access or configured substituters"
     );
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+    if !output.status.success() {
+        // A batched Nix build reports only the group, losing the per-attribute
+        // build context and file-path diagnostics from `build_package_image`.
+        // Fall back to individual builds in submission order on the failure
+        // path only, so success stays a single multi-attribute build.
+        eprintln!(
+            "nix-moat e2e multi-attribute package build failed; falling back to per-attribute builds: status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        return std::array::from_fn(|index| build_package_image(project, attributes[index]));
+    }
     let stdout = output_text(&output.stdout);
     let paths = stdout
         .lines()
