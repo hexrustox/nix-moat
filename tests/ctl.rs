@@ -5,10 +5,11 @@
 //! Startup handshake responses are armed explicitly per test through the
 //! scripted responder in `ctl_support`.
 
+use std::ffi::CString;
 use std::fs::{self, Permissions};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -50,51 +51,34 @@ fn spawn_ctl_waiting_for_startup_socket(
     child
 }
 
-const STALE_SOCKET_HELPER_ENV: &str = "MOAT_CTL_STALE_SOCKET_HELPER_PATH";
-
-#[test]
-#[ignore = "helper process that leaves a stale startup socket inode"]
-fn stale_startup_socket_creator_helper() {
-    let path = std::env::var_os(STALE_SOCKET_HELPER_ENV).unwrap_or_else(|| {
-        panic!("input: {STALE_SOCKET_HELPER_ENV}; expected: socket path value; actual: unset")
-    });
-    let listener = UnixListener::bind(&path).unwrap_or_else(|error| {
-        panic!("input: socket path {path:?}; expected: stale listener bind success; actual error: {error}")
-    });
-    drop(listener);
-}
-
 fn create_stale_startup_socket(project: &Path, context: &str) {
     let moat_dir = project.join(".nix-moat");
     fs::create_dir(&moat_dir).unwrap_or_else(|error| {
         panic!("{context}: input: project {project:?}; expected: .nix-moat creation success; actual error: {error}")
     });
     let socket_path = project.join(STARTUP_SOCKET_PATH);
-    let executable = std::env::current_exe().unwrap_or_else(|error| {
-        panic!("{context}: expected current test executable path; actual error: {error}")
+    let socket_path_c = CString::new(socket_path.as_os_str().as_bytes()).unwrap_or_else(|error| {
+        panic!("{context}: input: socket path {socket_path:?}; expected: no interior NUL bytes; actual error: {error}")
     });
-    let output = Command::new(&executable)
-        .args([
-            "--ignored",
-            "--exact",
-            "stale_startup_socket_creator_helper",
-            "--nocapture",
-        ])
-        .env(STALE_SOCKET_HELPER_ENV, &socket_path)
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("{context}: input: helper executable {executable:?}; expected: successful spawn; actual error: {error}")
-        });
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // SAFETY: `socket_path_c` is a valid NUL-terminated path to an absent file
+    // in the test's project directory. `S_IFSOCK` creates an unbound Unix
+    // socket inode without opening a listening descriptor that a concurrently
+    // spawned test child could inherit across fork; `mknod` ignores `dev` for
+    // socket nodes.
+    let created = unsafe { libc::mknod(socket_path_c.as_ptr(), libc::S_IFSOCK | 0o600, 0) };
+    if created != 0 {
+        let error = std::io::Error::last_os_error();
+        panic!(
+            "{context}: input: socket path {socket_path:?}; expected: stale socket creation success; actual error: {error}"
+        );
+    }
+    let metadata = fs::symlink_metadata(&socket_path).unwrap_or_else(|error| {
+        panic!("{context}: input: stale socket path {socket_path:?}; expected: metadata success; actual error: {error}")
+    });
     assert!(
-        output.status.success(),
-        "{context}: input: helper executable {executable:?} for socket {socket_path:?}; expected: exit status 0; actual: status {:?}, stdout: {stdout:?}, stderr: {stderr:?}",
-        output.status
-    );
-    assert!(
-        fs::symlink_metadata(&socket_path).is_ok(),
-        "{context}: input: helper created stale socket; expected: {socket_path:?} to exist; actual: missing"
+        metadata.file_type().is_socket(),
+        "{context}: input: stale socket creation; expected: {socket_path:?} to be a socket; actual file type: {:?}",
+        metadata.file_type()
     );
 }
 
