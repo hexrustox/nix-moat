@@ -1234,14 +1234,33 @@ pub(crate) fn load_image_package(
     canonical_ref: &str,
     image_path: &str,
 ) -> String {
+    load_image_package_with(workspace, canonical_ref, image_path, false)
+}
+
+pub(crate) fn load_image_package_untraced(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+) -> String {
+    load_image_package_with(workspace, canonical_ref, image_path, true)
+}
+
+fn load_image_package_with(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+    untraced: bool,
+) -> String {
     let _phase = Phase::new("load_image");
     workspace.track_image_for_cleanup(canonical_ref);
-    workspace.podman_ok(
-        &["load", "-i", image_path],
-        &format!(
-            "pinned fixture moat image '{canonical_ref}' should load into Podman from '{image_path}'"
-        ),
+    let context = format!(
+        "pinned fixture moat image '{canonical_ref}' should load into Podman from '{image_path}'"
     );
+    if untraced {
+        workspace.raw_podman_ok(&["load", "-i", image_path], &context);
+    } else {
+        workspace.podman_ok(&["load", "-i", image_path], &context);
+    }
     let loaded = loaded_image_reference(workspace, canonical_ref);
     assert!(
         podman_image_loaded(workspace, canonical_ref),
