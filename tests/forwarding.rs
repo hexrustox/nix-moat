@@ -12,6 +12,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,9 @@ mod wire {
     pub(super) const KIND_PROBE: u8 = 0x0b;
     pub(super) const KIND_PONG: u8 = 0x0c;
     pub(super) const KIND_CREDIT: u8 = 0x0d;
+
+    pub(super) const INITIAL_CREDIT: usize = 256 * 1024;
+    pub(super) const OUTPUT_BYTES_OVER_WINDOW: usize = 512 * 1024;
 
     pub(super) const ERROR_CHDIR: u8 = 1;
     pub(super) const ERROR_SPAWN_NOT_FOUND: u8 = 2;
@@ -739,10 +743,31 @@ fn error_payload(kind: u8, message: &str) -> Vec<u8> {
     payload
 }
 
+fn credit_payload(bytes: u32) -> Vec<u8> {
+    bytes.to_le_bytes().to_vec()
+}
+
 fn exit_status_payload(code: u32) -> Vec<u8> {
     let mut payload = vec![0_u8];
     payload.extend_from_slice(&code.to_le_bytes());
     payload
+}
+
+fn decode_credit_payload(payload: &[u8]) -> u32 {
+    let bytes: [u8; 4] = payload
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected 4-byte credit payload; actual: {payload:?}"));
+    u32::from_le_bytes(bytes)
+}
+
+fn decode_exit_status_payload(payload: &[u8]) -> (u8, u32) {
+    assert_eq!(
+        payload.len(),
+        5,
+        "expected 5-byte exit status payload; actual: {payload:?}"
+    );
+    let value = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    (payload[0], value)
 }
 
 fn command_cwd(payload: &[u8]) -> Vec<u8> {
@@ -3342,6 +3367,470 @@ fn client_rejects_command_frame_over_one_mebibyte_before_connecting() {
         &output.stderr,
         "moat: cannot encode command frame: oversized frame",
         &format!("{context}; expected structured command frame limit diagnostic"),
+    );
+}
+
+#[test]
+fn server_bounds_output_to_initial_credit_until_client_grants_more() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "large-output",
+        &format!("head -c {} /dev/zero", wire::OUTPUT_BYTES_OVER_WINDOW),
+    );
+    let _server = Server::start(&root);
+    let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "test handshake expected server hello kind; actual kind: 0x{hello_kind:02x}"
+    );
+    assert_eq!(
+        hello_payload,
+        server_hello_payload(wire::VERSION),
+        "test handshake expected matching server version"
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+
+    let mut received = Vec::new();
+    while received.len() < wire::INITIAL_CREDIT {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("server should send stdout frame")
+            .expect("server must keep sending stdout until the credit window is exhausted");
+        assert_eq!(
+            kind,
+            wire::KIND_STDOUT_DATA,
+            "expected stdout data while draining initial credit; actual kind: 0x{kind:02x}"
+        );
+        received.extend_from_slice(&payload);
+    }
+    assert_eq!(
+        received.len(),
+        wire::INITIAL_CREDIT,
+        "server must send exactly the initial credit window before blocking; actual bytes: {}",
+        received.len()
+    );
+
+    stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("test stream should accept short read timeout");
+    match read_test_frame(&mut stream) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!(
+            "expected no server frames after initial credit window was exhausted; actual: {other:?}"
+        ),
+    }
+    stream
+        .set_read_timeout(Some(SERVER_READ_TIMEOUT))
+        .expect("test stream should restore read timeout");
+
+    stream
+        .write_all(&frame(
+            wire::KIND_CREDIT,
+            &credit_payload(u32::try_from(wire::INITIAL_CREDIT).expect("credit fits in u32")),
+        ))
+        .expect("raw credit frame should be writable");
+
+    let exit_code;
+    loop {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("server should send frames after credit grant")
+            .expect("server must send exit status after credited output");
+        match kind {
+            wire::KIND_STDOUT_DATA => received.extend_from_slice(&payload),
+            wire::KIND_EXIT_STATUS => {
+                let (status_kind, value) = decode_exit_status_payload(&payload);
+                assert_eq!(
+                    status_kind, 0,
+                    "expected normal exit status after output; actual: {status_kind}"
+                );
+                exit_code = value;
+                break;
+            }
+            other => panic!("unexpected frame kind 0x{other:02x} after credit grant"),
+        }
+    }
+    assert_eq!(exit_code, 0, "child producing credited output must exit 0");
+    assert_eq!(
+        received.len(),
+        wire::OUTPUT_BYTES_OVER_WINDOW,
+        "server must deliver all output once credit is granted; actual bytes: {}",
+        received.len()
+    );
+    assert!(
+        received.iter().all(|byte| *byte == 0),
+        "server must preserve raw stdout bytes across credit replenishment"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "wire workflow checks initial window, blocking, replenishment, and exit"
+)]
+fn client_bounds_stdin_to_initial_credit_until_server_grants_more() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let fake = bind_fake_server(&root, |mut stream| {
+        server_handshake_on_stream(&mut stream);
+        read_command_on_stream(&mut stream);
+
+        let mut received = Vec::new();
+        while received.len() < wire::INITIAL_CREDIT {
+            let (kind, payload) = read_test_frame(&mut stream)
+                .expect("fake server should read stdin frame")
+                .expect("client must send stdin data up to its credit window");
+            assert_eq!(
+                kind,
+                wire::KIND_STDIN_DATA,
+                "expected client stdin data frame; actual kind: 0x{kind:02x}"
+            );
+            received.extend_from_slice(&payload);
+        }
+        assert_eq!(
+            received.len(),
+            wire::INITIAL_CREDIT,
+            "client must send exactly the initial credit window before blocking; actual bytes: {}",
+            received.len()
+        );
+
+        stream
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("fake server stream should accept short read timeout");
+        match read_test_frame(&mut stream) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Ok(Some((kind, payload))) => panic!(
+                "client sent data beyond the granted stdin credit: kind 0x{kind:02x}, {} bytes",
+                payload.len()
+            ),
+            other => {
+                panic!("expected client to block on stdin credit; actual read result: {other:?}")
+            }
+        }
+        stream
+            .set_read_timeout(Some(SERVER_READ_TIMEOUT))
+            .expect("fake server stream should restore read timeout");
+
+        stream
+            .write_all(&frame(wire::KIND_CREDIT, &credit_payload(64 * 1024)))
+            .expect("fake server should grant replacement stdin credit");
+        let mut resumed = 0_usize;
+        while resumed < 64 * 1024 {
+            let (kind, payload) = read_test_frame(&mut stream)
+                .expect("fake server should read resumed stdin frame")
+                .expect("client must send stdin data after receiving replacement credit");
+            assert_eq!(
+                kind,
+                wire::KIND_STDIN_DATA,
+                "expected client stdin data after credit grant; actual kind: 0x{kind:02x}"
+            );
+            resumed += payload.len();
+        }
+        assert_eq!(
+            resumed,
+            64 * 1024,
+            "client must send only the newly granted credit; actual bytes: {resumed}"
+        );
+
+        stream
+            .write_all(&frame(wire::KIND_EXIT_STATUS, &exit_status_payload(5)))
+            .expect("fake server should send exit status");
+    });
+
+    let mut child = client(&root)
+        .current_dir(&root)
+        .arg("/bin/true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+    let mut stdin = child.stdin.take().expect("client stdin should be piped");
+    let input_writer = thread::spawn(move || {
+        let chunk = vec![b'a'; 16 * 1024];
+        for _ in 0..256 {
+            if stdin.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    let output = child
+        .wait_with_output()
+        .expect("moat client should exit after fake server exit frame");
+    input_writer
+        .join()
+        .expect("test stdin writer thread should finish");
+    fake.join().expect("fake credit server should finish");
+
+    assert_exit_code(
+        &output,
+        5,
+        "input: server grants partial stdin credit then exits 5",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected no client diagnostic; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_answers_probe_while_output_blocked_and_ignores_frames_after_exit() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let output_payload: Vec<u8> = (0..wire::INITIAL_CREDIT)
+        .map(|index| u8::try_from((index * 17 + 3) % 251).expect("pattern byte fits u8"))
+        .collect();
+    let expected_output = output_payload.clone();
+    let fake = bind_fake_server(&root, move |mut stream| {
+        server_handshake_on_stream(&mut stream);
+        read_command_on_stream(&mut stream);
+        for chunk in output_payload.chunks(16 * 1024) {
+            stream
+                .write_all(&frame(wire::KIND_STDOUT_DATA, chunk))
+                .expect("fake server should send blocked stdout data");
+        }
+        stream
+            .write_all(&frame(wire::KIND_PROBE, &[]))
+            .expect("fake server should send probe while client output is blocked");
+        loop {
+            let (kind, payload) = read_test_frame(&mut stream)
+                .expect("fake server should read client frame while waiting for pong")
+                .expect("client must keep responding while output is blocked");
+            match kind {
+                wire::KIND_PONG => {
+                    assert!(
+                        payload.is_empty(),
+                        "input: probe response; expected: empty pong payload; actual: {payload:?}"
+                    );
+                    break;
+                }
+                wire::KIND_CREDIT => {
+                    let credit = decode_credit_payload(&payload);
+                    assert!(
+                        credit > 0,
+                        "input: client credit frame; expected: nonzero credit; actual: {credit}"
+                    );
+                }
+                wire::KIND_STDIN_DATA | wire::KIND_STDIN_EOF => {}
+                other => {
+                    panic!("unexpected client frame kind 0x{other:02x} while waiting for pong")
+                }
+            }
+        }
+        stream
+            .write_all(&frame(wire::KIND_EXIT_STATUS, &exit_status_payload(9)))
+            .expect("fake server should send exit status");
+        let _ = stream.write_all(&frame(wire::KIND_STDOUT_DATA, b"after-exit"));
+        let _ = stream.write_all(&frame(0x7f, b"unexpected-after-exit"));
+    });
+
+    let mut child = client(&root)
+        .current_dir(&root)
+        .arg("/bin/true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+    fake.join()
+        .expect("fake probe server should finish while client output is blocked");
+
+    let mut stdout = child.stdout.take().expect("client stdout should be piped");
+    let mut actual_output = Vec::new();
+    stdout
+        .read_to_end(&mut actual_output)
+        .expect("test should read blocked client stdout after probe handling");
+    let output = child
+        .wait_with_output()
+        .expect("moat client should exit after stdout drains");
+
+    assert_exit_code(
+        &output,
+        9,
+        "input: probe while output blocked then exit 9 and post-exit frames",
+    );
+    assert_eq!(
+        actual_output,
+        expected_output,
+        "input: 256 KiB blocked stdout; expected: complete ordered bytes; actual length: {}",
+        actual_output.len()
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "post-exit frames must be ignored without diagnostics; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn slow_stdin_producer_backpressures_and_preserves_byte_order() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "wait-then-record-stdin",
+        "while [ ! -e \"$1\" ]; do sleep 0.01; done\ncat > \"$2\"",
+    );
+    let marker = root.join("stdin-reader-ready");
+    let recorded = root.join("recorded-stdin.bin");
+    let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT * 4 + 777))
+        .map(|index| u8::try_from((index * 37 + 11) % 251).expect("pattern byte fits u8"))
+        .collect();
+    let _server = Server::start(&root);
+
+    let mut child = client(&root)
+        .current_dir(&root)
+        .arg(&script)
+        .arg(&marker)
+        .arg(&recorded)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+    let mut stdin = child.stdin.take().expect("client stdin should be piped");
+    let writer_payload = payload.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let input_writer = thread::spawn(move || {
+        let result = stdin.write_all(&writer_payload);
+        let _ = done_tx.send(result.is_ok());
+    });
+
+    match done_rx.recv_timeout(Duration::from_millis(300)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Ok(result) => panic!(
+            "stdin writer completed ({result}) before child read input; expected flow-control backpressure"
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("stdin writer disappeared before reporting completion");
+        }
+    }
+
+    fs::write(&marker, b"").expect("test should create stdin reader marker");
+    let completed = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("stdin writer should complete after child starts reading");
+    assert!(
+        completed,
+        "input: {} byte payload; expected: stdin writer succeeds; actual: write failed",
+        payload.len()
+    );
+    input_writer
+        .join()
+        .expect("test stdin writer thread should finish");
+
+    let output = child
+        .wait_with_output()
+        .expect("moat client should finish after stdin EOF");
+    assert_success(
+        &output,
+        "input: large patterned stdin after reader becomes ready",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = fs::read(&recorded).expect("child should record forwarded stdin bytes");
+    assert_eq!(
+        actual,
+        payload,
+        "input: {} patterned stdin bytes; expected identical forwarded order",
+        payload.len()
+    );
+}
+
+#[test]
+fn slow_stdout_consumer_backpressures_without_losing_bytes() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let source = root.join("source-output.bin");
+    let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT * 4 + 999))
+        .map(|index| u8::try_from((index * 29 + 7) % 251).expect("pattern byte fits u8"))
+        .collect();
+    fs::write(&source, &payload).expect("test should write source output file");
+    let script = write_script(
+        &root,
+        "wait-output-backpressure",
+        ": > \"$1\"\ncat \"$3\"\n: > \"$2\"",
+    );
+    let started = root.join("output-started");
+    let done = root.join("output-done");
+    let _server = Server::start(&root);
+
+    let mut child = client(&root)
+        .current_dir(&root)
+        .arg(&script)
+        .arg(&started)
+        .arg(&done)
+        .arg(&source)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+    wait_for_path(&started, "child should start writing output");
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !done.exists(),
+        "input: {} byte child output with unconsumed stdout pipe; expected: child blocked before done marker",
+        payload.len()
+    );
+    assert!(
+        child
+            .try_wait()
+            .expect("client status should be readable")
+            .is_none(),
+        "client must remain alive while stdout consumer is blocked"
+    );
+
+    let mut stdout = child.stdout.take().expect("client stdout should be piped");
+    let mut actual = Vec::new();
+    stdout
+        .read_to_end(&mut actual)
+        .expect("test should drain blocked client stdout");
+    let output = child
+        .wait_with_output()
+        .expect("moat client should finish after stdout is consumed");
+
+    assert_success(
+        &output,
+        "input: large patterned stdout after consumer drains",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        actual,
+        payload,
+        "input: {} patterned stdout bytes; expected identical forwarded order",
+        payload.len()
+    );
+    assert!(
+        done.exists(),
+        "child must create done marker once blocked output is consumed"
     );
 }
 
