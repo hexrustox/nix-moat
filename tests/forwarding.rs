@@ -362,11 +362,15 @@ impl Drop for PanicRelease {
 }
 
 fn wait_for_path(path: &Path, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_path_within(path, Duration::from_secs(10), context);
+}
+
+fn wait_for_path_within(path: &Path, timeout: Duration, context: &str) {
+    let deadline = Instant::now() + timeout;
     while !path.exists() {
         assert!(
             Instant::now() < deadline,
-            "{context}; expected path {path:?} to appear within 10s"
+            "{context}; expected path {path:?} to appear within {timeout:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -875,6 +879,58 @@ fn raw_handshake(root: &Path, version: u32) -> (UnixStream, (u8, Vec<u8>)) {
     (stream, response)
 }
 
+fn spawn_stalled_handshake_close(root: &Path, context: &str) -> JoinHandle<Duration> {
+    let root = root.to_path_buf();
+    let context = context.to_owned();
+    thread::spawn(move || {
+        let mut stream = connect_with_timeout(&root);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("stalled handshake stream should accept read timeout");
+        let started = Instant::now();
+        stream
+            .write_all(&frame_header(wire::KIND_CLIENT_HELLO, 20))
+            .expect("stalled handshake header should be writable");
+        wait_for_stream_close(&mut stream, &context);
+        started.elapsed()
+    })
+}
+
+fn spawn_stalled_command_close(root: &Path, context: &str) -> JoinHandle<Duration> {
+    let root = root.to_path_buf();
+    let context = context.to_owned();
+    thread::spawn(move || {
+        let (mut stream, _) = raw_handshake(&root, wire::VERSION);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("stalled command stream should accept read timeout");
+        let started = Instant::now();
+        let mut partial = frame_header(wire::KIND_COMMAND, 10);
+        partial.extend_from_slice(b"ab");
+        stream
+            .write_all(&partial)
+            .expect("stalled command bytes should be writable");
+        wait_for_stream_close(&mut stream, &context);
+        started.elapsed()
+    })
+}
+
+fn wait_for_stream_close(stream: &mut UnixStream, context: &str) {
+    let mut buffer = [0_u8; 64];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(bytes) => panic!(
+                "{context}; expected server to close stalled connection without frames; actual {bytes} bytes"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => panic!(
+                "{context}; failed reading stalled connection while waiting for close: {error}"
+            ),
+        }
+    }
+}
+
 fn raw_session(root: &Path, frames: &[Vec<u8>]) -> Vec<(u8, Vec<u8>)> {
     let (mut stream, (hello_kind, hello_payload)) = raw_handshake(root, wire::VERSION);
     assert_eq!(
@@ -892,13 +948,16 @@ fn raw_session(root: &Path, frames: &[Vec<u8>]) -> Vec<(u8, Vec<u8>)> {
             .write_all(outbound)
             .expect("raw session frame should be writable");
     }
-    stream
-        .shutdown(Shutdown::Write)
-        .expect("raw session write half should shut down");
     let mut responses = Vec::new();
     loop {
         match read_test_frame(&mut stream) {
-            Ok(Some(response)) => responses.push(response),
+            Ok(Some(response)) => {
+                let kind = response.0;
+                responses.push(response);
+                if kind == wire::KIND_EXIT_STATUS || kind == wire::KIND_ERROR {
+                    return responses;
+                }
+            }
             Ok(None) => return responses,
             Err(error) => panic!("failed to read raw session frame: {error}"),
         }
@@ -4405,6 +4464,623 @@ fn client_rejects_env_overrides_over_command_frame_limit_before_connecting() {
         "moat: cannot encode command frame: oversized frame",
         &format!("{context}; expected structured command frame limit diagnostic"),
     );
+}
+
+#[test]
+fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
+    for value in [
+        "abc",
+        "-1",
+        "",
+        "1.5",
+        "999999999999999999999999999999999999999",
+    ] {
+        let workspace = TempWorkspace::new();
+        let root = workspace.project_root();
+        let mut server =
+            Server::spawn_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", value)], Stdio::null());
+        let context = format!("input: NIX_MOAT_PROBE_TIMEOUT={value:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = server
+                .child
+                .try_wait()
+                .unwrap_or_else(|error| panic!("{context}; status read error: {error}"))
+            {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{context}; expected server to fail startup within 5s; stderr: {:?}",
+                server.stderr_text()
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            !status.success(),
+            "{context}; expected nonzero exit status; actual: {status:?}, stderr: {:?}",
+            server.stderr_text()
+        );
+        let stderr = server.stderr_text();
+        assert!(
+            stderr.contains("NIX_MOAT_PROBE_TIMEOUT") && stderr.contains("invalid"),
+            "{context}; expected operational log naming invalid environment variable; actual stderr: {stderr:?}"
+        );
+        assert!(
+            !server.socket.exists(),
+            "{context}; invalid probe timeout must fail before binding socket {:?}",
+            server.socket
+        );
+    }
+}
+
+#[test]
+fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "idle-cat", "exec cat");
+    let _server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
+    let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "input: raw handshake; expected server hello kind"
+    );
+    assert_eq!(
+        hello_payload,
+        server_hello_payload(wire::VERSION),
+        "input: raw handshake; expected matching server hello payload"
+    );
+    let started = Instant::now();
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("raw stream should accept read timeout");
+
+    let (probe_kind, probe_payload) = read_test_frame(&mut stream)
+        .expect("raw client should read idle probe")
+        .expect("idle server must send a probe frame");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        probe_kind,
+        wire::KIND_PROBE,
+        "input: idle session with probe timeout 1s; expected probe frame; actual kind: 0x{probe_kind:02x}"
+    );
+    assert!(
+        probe_payload.is_empty(),
+        "input: idle probe; expected empty payload; actual: {probe_payload:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "input: probe timeout 1s; expected probe not before ~1s; actual elapsed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "input: probe timeout 1s; expected probe within 5s; actual elapsed: {elapsed:?}"
+    );
+
+    stream
+        .write_all(&frame(wire::KIND_STDIN_EOF, &[]))
+        .expect("raw stdin EOF frame should be writable");
+    let exit_code = loop {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("raw client should read frames after probe")
+            .expect("server must send exit status after stdin EOF");
+        match kind {
+            wire::KIND_PROBE => {
+                stream
+                    .write_all(&frame(wire::KIND_PONG, &[]))
+                    .expect("raw client should answer probe");
+            }
+            wire::KIND_EXIT_STATUS => {
+                let (status_kind, value) = decode_exit_status_payload(&payload);
+                assert_eq!(
+                    status_kind, 0,
+                    "input: idle cat before stdin EOF; expected normal exit status kind; actual: {status_kind}"
+                );
+                break value;
+            }
+            other => {
+                panic!("input: idle cat after probe; unexpected server frame kind 0x{other:02x}")
+            }
+        }
+    };
+    assert_eq!(
+        exit_code, 0,
+        "input: idle cat terminated by stdin EOF; expected exit code 0"
+    );
+}
+
+#[test]
+fn server_terminates_process_group_when_client_misses_probe() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "liveness-pgroup",
+        "echo $$ > child.pid\nsleep 30 >/dev/null 2>&1 &\necho $! > bg.pid\nwait",
+    );
+    let server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
+    let (mut stream, _) = raw_handshake(&root, wire::VERSION);
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    wait_for_path(&root.join("child.pid"), "liveness command should start");
+    wait_for_path(
+        &root.join("bg.pid"),
+        "liveness background command should start",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "liveness direct child");
+    let background_pid = read_pid_file(&root.join("bg.pid"), "liveness background child");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _background_guard = ProcessGuard::new(background_pid);
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .expect("raw stream should accept read timeout");
+    let (probe_kind, _) = read_test_frame(&mut stream)
+        .expect("raw client should read liveness probe")
+        .expect("liveness probe must arrive");
+    assert_eq!(
+        probe_kind,
+        wire::KIND_PROBE,
+        "input: idle command with timeout 1s; expected first frame to be probe; actual kind: 0x{probe_kind:02x}"
+    );
+
+    let after_probe = Instant::now();
+    let closed = match read_test_frame(&mut stream) {
+        Ok(None) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            true
+        }
+        other => panic!(
+            "input: missing pong after probe; expected server to close connection; actual: {other:?}"
+        ),
+    };
+    let elapsed = after_probe.elapsed();
+    assert!(
+        closed,
+        "input: missing pong after probe; expected closed connection"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "input: missing pong after probe timeout 1s; expected another full timeout before closing; actual elapsed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "input: missing pong after probe timeout 1s; expected close within 4s; actual elapsed: {elapsed:?}"
+    );
+
+    wait_until_process_gone(
+        background_pid,
+        Duration::from_secs(5),
+        "missing pong must terminate background process group member",
+    );
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(5),
+        "missing pong must terminate direct child",
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: missing pong cleanup; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+    wait_for_stderr_contains(
+        &server,
+        "liveness timeout",
+        "server must log liveness timeout cleanup",
+    );
+}
+
+#[test]
+fn server_cleans_up_command_immediately_on_client_socket_eof() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "eof-pgroup",
+        "echo $$ > child.pid\nsleep 30 >/dev/null 2>&1 &\necho $! > bg.pid\nwait",
+    );
+    let follow_up = write_script(&root, "after-eof-cleanup", "printf 'served\\n'");
+    let server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "30")], Stdio::null());
+    let (mut stream, _) = raw_handshake(&root, wire::VERSION);
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    wait_for_path(&root.join("child.pid"), "eof command should start");
+    wait_for_path(&root.join("bg.pid"), "eof background command should start");
+    let child_pid = read_pid_file(&root.join("child.pid"), "eof direct child");
+    let background_pid = read_pid_file(&root.join("bg.pid"), "eof background child");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _background_guard = ProcessGuard::new(background_pid);
+
+    drop(stream);
+
+    wait_until_process_gone(
+        background_pid,
+        Duration::from_secs(4),
+        "clean client socket EOF must immediately terminate background process group member without waiting for 30s probe timeout",
+    );
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "clean client socket EOF must immediately terminate direct child without waiting for 30s probe timeout",
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: clean EOF cleanup; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+    wait_for_stderr_contains(
+        &server,
+        "client disconnected",
+        "server must log clean client disconnect cleanup",
+    );
+
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after EOF cleanup");
+    assert_success(&output, "server must keep serving after client EOF cleanup");
+    assert_eq!(
+        output.stdout, b"served\n",
+        "follow-up command must run after client EOF cleanup"
+    );
+}
+
+#[test]
+fn live_client_answers_probes_while_stdout_blocked_and_survives() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let source = root.join("blocked-liveness-output.bin");
+    let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT * 2 + 1234))
+        .map(|index| u8::try_from((index * 19 + 5) % 251).expect("pattern byte fits u8"))
+        .collect();
+    fs::write(&source, &payload).expect("test should write blocked output source");
+    let script = write_script(
+        &root,
+        "stdout-blocked-liveness",
+        concat!(
+            ": > output.started\n",
+            "(sleep 2.5; : > liveness-survived) &\n",
+            "cat \"$1\"\n",
+        ),
+    );
+    let _server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
+
+    let mut child = client(&root)
+        .current_dir(&root)
+        .arg(&script)
+        .arg(&source)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+    wait_for_path(
+        &root.join("output.started"),
+        "blocked-output liveness command should start",
+    );
+    wait_for_path_within(
+        &root.join("liveness-survived"),
+        Duration::from_secs(6),
+        "client must answer probes while stdout is blocked so command survives past 2 probe intervals",
+    );
+
+    let mut stdout = child.stdout.take().expect("client stdout should be piped");
+    let mut actual = Vec::new();
+    stdout
+        .read_to_end(&mut actual)
+        .expect("test should drain blocked client stdout");
+    let output = child
+        .wait_with_output()
+        .expect("moat client should finish after stdout drains");
+    assert_success(
+        &output,
+        "input: client survived probes with blocked stdout then drained",
+    );
+    assert_eq!(
+        actual,
+        payload,
+        "input: {} blocked stdout bytes; expected complete ordered payload; actual length: {}",
+        payload.len(),
+        actual.len()
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "input: blocked stdout liveness; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_answers_probe_while_stdin_credit_blocked() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let fake = bind_fake_server(&root, |mut stream| {
+        server_handshake_on_stream(&mut stream);
+        read_command_on_stream(&mut stream);
+        let mut received = 0_usize;
+        while received < wire::INITIAL_CREDIT {
+            let (kind, payload) = read_test_frame(&mut stream)
+                .expect("fake server should read stdin frame")
+                .expect("client must send stdin data up to initial credit");
+            assert_eq!(
+                kind,
+                wire::KIND_STDIN_DATA,
+                "expected client stdin data frame; actual kind: 0x{kind:02x}"
+            );
+            received += payload.len();
+        }
+        assert_eq!(
+            received,
+            wire::INITIAL_CREDIT,
+            "client must stop stdin data at initial credit before probe"
+        );
+        stream
+            .write_all(&frame(wire::KIND_PROBE, &[]))
+            .expect("fake server should probe while stdin is credit-blocked");
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("fake server should read client pong")
+            .expect("client must answer probe while stdin is credit-blocked");
+        match kind {
+            wire::KIND_PONG => assert!(
+                payload.is_empty(),
+                "input: stdin-blocked probe response; expected empty pong; actual: {payload:?}"
+            ),
+            wire::KIND_STDIN_DATA => panic!(
+                "client sent stdin data beyond granted credit: {} bytes",
+                payload.len()
+            ),
+            other => {
+                panic!("unexpected client frame kind 0x{other:02x} while waiting for pong")
+            }
+        }
+        stream
+            .write_all(&frame(wire::KIND_EXIT_STATUS, &exit_status_payload(6)))
+            .expect("fake server should send exit status after pong");
+    });
+
+    let mut child = client(&root)
+        .current_dir(&root)
+        .arg("/bin/true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat client should spawn");
+    let mut stdin = child.stdin.take().expect("client stdin should be piped");
+    let input_writer = thread::spawn(move || {
+        let chunk = vec![b'b'; 16 * 1024];
+        for _ in 0..256 {
+            if stdin.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    let output = child
+        .wait_with_output()
+        .expect("moat client should exit after fake server exit frame");
+    input_writer
+        .join()
+        .expect("test stdin writer thread should finish");
+    fake.join()
+        .expect("fake stdin-blocked probe server should finish");
+    assert_exit_code(
+        &output,
+        6,
+        "input: probe while stdin credit-blocked then exit 6",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "input: stdin-blocked probe; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one concurrent workflow checks fixed handshake and command timeouts for enabled and disabled probing"
+)]
+fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_probe_config() {
+    let disabled_workspace = TempWorkspace::new();
+    let disabled_root = disabled_workspace.project_root();
+    let disabled_server = Server::start_with(
+        &disabled_root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "0")],
+        Stdio::null(),
+    );
+    let enabled_workspace = TempWorkspace::new();
+    let enabled_root = enabled_workspace.project_root();
+    let enabled_server = Server::start_with(
+        &enabled_root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        Stdio::null(),
+    );
+
+    for (root, label) in [
+        (&disabled_root, "probe disabled"),
+        (&enabled_root, "probe timeout 1s"),
+    ] {
+        let mut clean = connect_with_timeout(root);
+        clean
+            .shutdown(Shutdown::Write)
+            .expect("clean EOF test connection should half-close");
+        let mut response = Vec::new();
+        clean
+            .read_to_end(&mut response)
+            .expect("clean EOF test connection should close");
+        assert!(
+            response.is_empty(),
+            "input: {label} clean EOF before any byte; expected empty response; actual: {response:?}"
+        );
+    }
+
+    let disabled_handshake =
+        spawn_stalled_handshake_close(&disabled_root, "input: probe disabled incomplete handshake");
+    let disabled_command = spawn_stalled_command_close(
+        &disabled_root,
+        "input: probe disabled incomplete command frame",
+    );
+    let enabled_handshake = spawn_stalled_handshake_close(
+        &enabled_root,
+        "input: probe timeout 1s incomplete handshake",
+    );
+    let enabled_command = spawn_stalled_command_close(
+        &enabled_root,
+        "input: probe timeout 1s incomplete command frame",
+    );
+
+    let idle_script = write_script(&disabled_root, "no-probe-cat", "exec cat");
+    let (mut idle_stream, _) = raw_handshake(&disabled_root, wire::VERSION);
+    idle_stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[idle_script.as_os_str().as_bytes()],
+                disabled_root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("idle command frame should be writable");
+    idle_stream
+        .set_read_timeout(Some(Duration::from_millis(10_600)))
+        .expect("idle stream should accept long read timeout");
+    let idle_started = Instant::now();
+    match read_test_frame(&mut idle_stream) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        Ok(Some((kind, payload))) => panic!(
+            "input: NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected no probe; actual frame kind 0x{kind:02x} with {} bytes",
+            payload.len()
+        ),
+        Ok(None) => panic!(
+            "input: NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected connection open; actual closed"
+        ),
+        Err(error) => panic!(
+            "input: NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected no probe; actual error: {error}"
+        ),
+    }
+    let idle_elapsed = idle_started.elapsed();
+    assert!(
+        idle_elapsed >= Duration::from_millis(10_300),
+        "input: NIX_MOAT_PROBE_TIMEOUT=0; expected no probe through 10s default interval; actual wait: {idle_elapsed:?}"
+    );
+    idle_stream
+        .write_all(&frame(wire::KIND_STDIN_EOF, &[]))
+        .expect("idle stdin EOF frame should be writable");
+    idle_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("idle stream should restore read timeout");
+    loop {
+        let (kind, payload) = read_test_frame(&mut idle_stream)
+            .expect("idle stream should read exit status")
+            .expect("idle cat should exit after stdin EOF");
+        match kind {
+            wire::KIND_EXIT_STATUS => {
+                assert_eq!(
+                    decode_exit_status_payload(&payload),
+                    (0, 0),
+                    "input: idle cat with probing disabled; expected exit status 0"
+                );
+                break;
+            }
+            wire::KIND_PROBE => {
+                idle_stream
+                    .write_all(&frame(wire::KIND_PONG, &[]))
+                    .expect("idle stream should answer unexpected post-wait probe");
+            }
+            other => {
+                panic!("input: idle cat with probing disabled; unexpected frame kind 0x{other:02x}")
+            }
+        }
+    }
+
+    for (handle, label) in [
+        (disabled_handshake, "probe disabled incomplete handshake"),
+        (disabled_command, "probe disabled incomplete command frame"),
+        (enabled_handshake, "probe timeout 1s incomplete handshake"),
+        (enabled_command, "probe timeout 1s incomplete command frame"),
+    ] {
+        let elapsed = handle
+            .join()
+            .unwrap_or_else(|_| panic!("input: {label}; stalled-connection watcher panicked"));
+        assert!(
+            elapsed >= Duration::from_secs(8),
+            "input: {label}; expected fixed 10s read timeout not shortened by probe config; actual elapsed: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(14),
+            "input: {label}; expected fixed 10s read timeout to close connection promptly; actual elapsed: {elapsed:?}"
+        );
+    }
+
+    for (server, label) in [
+        (&disabled_server, "probe disabled server"),
+        (&enabled_server, "probe timeout 1s server"),
+    ] {
+        wait_for_stderr_occurrences(
+            server,
+            b"read timed out waiting for",
+            2,
+            &format!("input: {label}; expected both handshake and command read timeouts logged"),
+        );
+        let stderr = server.stderr_text();
+        let rejected: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.starts_with("rejected request:"))
+            .collect();
+        assert_eq!(
+            rejected.len(),
+            2,
+            "input: {label}; expected exactly the two timeout rejections and silent clean EOF; actual stderr: {stderr:?}"
+        );
+        assert!(
+            rejected
+                .iter()
+                .all(|line| line.starts_with("rejected request: read timed out waiting for")),
+            "input: {label}; expected timeout rejections only; actual stderr: {stderr:?}"
+        );
+    }
 }
 
 #[test]
