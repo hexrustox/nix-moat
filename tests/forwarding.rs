@@ -1,5 +1,6 @@
 //! Integration tests for the compiled `moat` client and `moat-server` over Unix sockets.
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
@@ -1355,10 +1356,16 @@ fn server_creates_private_moat_directory_gitignore_and_socket() {
         actual_root_gitignore, expected_root_gitignore,
         "server must not modify the project root .gitignore; path: {root_gitignore:?}; expected: {expected_root_gitignore:?}; actual: {actual_root_gitignore:?}"
     );
+    let stderr = server.stderr_text();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "empty readiness connections should only produce the readiness log; actual stderr: {stderr:?}"
+    );
     assert!(
-        server.stderr_text().is_empty(),
-        "empty readiness connections should not log errors; actual stderr: {:?}",
-        server.stderr_text()
+        lines[0].contains("INFO moat-server: listening on '.nix-moat/server.sock'"),
+        "expected readiness log line; actual stderr: {stderr:?}"
     );
 }
 
@@ -1747,12 +1754,12 @@ fn client_forwards_stdout_stderr_and_exit_status_without_mirroring_to_server_log
     let server_stderr = server.stderr_bytes();
     assert_contains(
         &server_stderr,
-        "command:",
-        &format!("{context}; server must log the command line"),
+        "accepted '",
+        &format!("{context}; server must log accepted commands"),
     );
     assert_contains(
         &server_stderr,
-        "exit status: 7",
+        "exited with status 7",
         &format!("{context}; server must log the exit status"),
     );
     assert_not_contains(
@@ -1811,8 +1818,8 @@ fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
     );
     assert_contains(
         &server.stderr_bytes(),
-        "command:",
-        &format!("{context}; server must log the command line"),
+        "accepted '",
+        &format!("{context}; server must log accepted commands"),
     );
 }
 
@@ -1856,7 +1863,7 @@ fn client_accepts_double_dash_before_command_starting_with_hyphen() {
     );
     assert_contains(
         &server.stderr_bytes(),
-        "command: -dash-command --help",
+        "accepted '-dash-command' '--help' in",
         &format!("{context}; expected server to receive command and trailing option verbatim"),
     );
 }
@@ -1912,6 +1919,103 @@ fn server_passes_arguments_directly_without_shell_and_preserves_non_utf8_bytes()
         &server_stderr,
         "dump-args",
         &format!("{context}; server command log must include the command path"),
+    );
+}
+
+#[test]
+fn server_logs_untrusted_arguments_escaped_in_formatted_single_lines() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "log-escaped-args", "exit 0");
+    let server = Server::start(&root);
+    let arguments = [
+        OsString::from("line\nwith\rcarriage"),
+        OsString::from("quote'back\\slash"),
+        OsString::from_vec(vec![0xff, 0xfe]),
+    ];
+    let mut command = client(&root);
+    command.current_dir(&root).arg(&script).args(&arguments);
+    let output = command.output().expect("moat client should run");
+    let context = "input: arguments with newline, control, quote, backslash, and non-UTF-8 bytes";
+    assert_success(&output, context);
+
+    let stderr = server.stderr_text();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "{context}; expected readiness, acceptance, and outcome lines; actual stderr: {stderr:?}"
+    );
+    for line in &lines {
+        assert_log_line_format(line);
+    }
+    assert_eq!(
+        log_event(lines[0]),
+        "listening on '.nix-moat/server.sock'",
+        "{context}; expected readiness event; actual stderr: {stderr:?}"
+    );
+    let expected_acceptance = format!(
+        "command 0: accepted '{}' 'line\\nwith\\rcarriage' \"quote'back\\\\slash\" '\\xff\\xfe' in '{}'",
+        script.display(),
+        root.display()
+    );
+    assert_eq!(
+        log_event(lines[1]),
+        expected_acceptance,
+        "{context}; expected quoted and escaped acceptance event; actual stderr: {stderr:?}"
+    );
+    assert_eq!(
+        log_event(lines[2]),
+        "command 0: exited with status 0",
+        "{context}; expected outcome event with command ID; actual stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn server_truncates_oversized_log_line_keeping_prefix_and_command_id() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(&root, "log-truncated-arg", "exit 0");
+    let server = Server::start(&root);
+    let large_argument = "y".repeat(5_000);
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&script)
+        .arg(&large_argument)
+        .output()
+        .expect("moat client should run");
+    let context = "input: forwarded argument producing oversized log line";
+    assert_success(&output, context);
+
+    let stderr = server.stderr_text();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "{context}; expected readiness, acceptance, and outcome lines; actual stderr: {stderr:?}"
+    );
+    for line in &lines {
+        assert_log_line_format(line);
+    }
+    let acceptance = lines[1];
+    assert!(
+        acceptance.len() < 4096,
+        "{context}; expected finished log line at most 4096 bytes including newline; actual acceptance length: {}",
+        acceptance.len() + 1
+    );
+    assert!(
+        acceptance.contains(" INFO moat-server: command 0: accepted '"),
+        "{context}; expected fixed prefix and command ID intact; actual acceptance: {acceptance:?}"
+    );
+    assert!(
+        acceptance.ends_with(" ... [truncated]"),
+        "{context}; expected truncation marker; actual acceptance tail: {:?}",
+        &acceptance[acceptance.len().saturating_sub(60)..]
+    );
+    assert_eq!(
+        log_event(lines[2]),
+        "command 0: exited with status 0",
+        "{context}; expected outcome event with command ID; actual stderr: {stderr:?}"
     );
 }
 
@@ -2446,7 +2550,7 @@ fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
     let server_stderr = server.stderr_bytes();
     assert_contains(
         &server_stderr,
-        "failed to spawn command",
+        "failed to start: cannot run",
         "server must log spawn failures",
     );
 }
@@ -2479,7 +2583,7 @@ fn client_reports_other_spawn_failure_as_126() {
     );
     assert_contains(
         &server.stderr_bytes(),
-        "failed to spawn command",
+        "failed to start: cannot run",
         "server must log other spawn failures",
     );
 }
@@ -2844,6 +2948,46 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
     );
 }
 
+fn log_event(line: &str) -> &str {
+    let Some((_, event)) = line.split_once(" moat-server: ") else {
+        panic!("log line must contain fixed moat-server prefix; actual: {line:?}");
+    };
+    event
+}
+
+fn assert_log_line_format(line: &str) {
+    let Some((fixed, _)) = line.split_once(" moat-server: ") else {
+        panic!("log line must contain fixed moat-server prefix; actual: {line:?}");
+    };
+    let Some((timestamp, level)) = fixed.split_once(' ') else {
+        panic!("log line must contain timestamp and level; actual: {line:?}");
+    };
+    let bytes = timestamp.as_bytes();
+    let timestamp_shape_ok = bytes.len() == 24
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[10] == b'T'
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[16] == b':'
+        && bytes[17..19].iter().all(u8::is_ascii_digit)
+        && bytes[19] == b'.'
+        && bytes[20..23].iter().all(u8::is_ascii_digit)
+        && bytes[23] == b'Z';
+    assert!(
+        timestamp_shape_ok,
+        "log timestamp must be UTC RFC 3339 with millisecond precision; actual line: {line:?}"
+    );
+    assert!(
+        matches!(level, "ERROR" | "WARNING" | "INFO" | "DEBUG"),
+        "log level must be ERROR, WARNING, INFO, or DEBUG; actual line: {line:?}"
+    );
+}
+
 fn wait_for_stderr_contains(server: &Server, needle: &str, context: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -3024,13 +3168,13 @@ done"#,
     );
     wait_for_stderr_contains(
         &server,
-        "malformed frame: peer sent",
+        "malformed frame: peer exceeded granted stdin credit",
         &format!("{context}; server must reject overrun as malformed"),
     );
-    wait_for_stderr_contains(
-        &server,
-        "credit bytes available",
-        &format!("{context}; server overrun rejection must report available credit"),
+    assert_not_contains(
+        &server.stderr_bytes(),
+        b"peer sent",
+        &format!("{context}; overrun rejection must not echo wire byte counts"),
     );
     drop(stream);
 
@@ -3090,7 +3234,7 @@ fn server_reports_chdir_failure_as_structured_error_frame() {
     );
     wait_for_stderr_contains(
         &server,
-        "failed to change directory",
+        "failed to start: cannot change directory",
         "server must log chdir failure",
     );
 }
@@ -3507,7 +3651,11 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
         &root.join("first.started"),
         "input: first logged command start",
     );
-    let first_command_line = format!("command: {}", first_script.display());
+    let first_command_line = format!(
+        "command 0: accepted '{}' in '{}'",
+        first_script.display(),
+        root.display()
+    );
     wait_for_stderr_contains(
         &server,
         &first_command_line,
@@ -3529,7 +3677,11 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
         second_output.stdout
     );
 
-    let second_command_line = format!("command: {}", second_script.display());
+    let second_command_line = format!(
+        "command 1: accepted '{}' in '{}'",
+        second_script.display(),
+        root.display()
+    );
     wait_for_stderr_contains(
         &server,
         &second_command_line,
@@ -3537,19 +3689,23 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
     );
     wait_for_stderr_contains(
         &server,
-        "child exited: exit status: 0",
+        "command 1: exited with status 0",
         "server must log the second exit while first is gated",
     );
-    let lines_before_release: Vec<String> =
-        server.stderr_text().lines().map(str::to_owned).collect();
+    let events_before_release: Vec<String> = server
+        .stderr_text()
+        .lines()
+        .map(|line| log_event(line).to_owned())
+        .collect();
     assert_eq!(
-        lines_before_release,
+        events_before_release,
         vec![
+            "listening on '.nix-moat/server.sock'".to_owned(),
             first_command_line.clone(),
             second_command_line.clone(),
-            "child exited: exit status: 0".to_owned(),
+            "command 1: exited with status 0".to_owned(),
         ],
-        "log lines before releasing first must follow write time, not group by connection; actual: {lines_before_release:?}"
+        "log lines before releasing first must follow write time, not group by connection; actual: {events_before_release:?}"
     );
 
     fs::write(&release, b"release\n").expect("test should release the first command gate");
@@ -3564,20 +3720,29 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
         first_output.stdout
     );
 
-    let final_lines: Vec<String> = server.stderr_text().lines().map(str::to_owned).collect();
+    let final_events: Vec<String> = server
+        .stderr_text()
+        .lines()
+        .map(|line| log_event(line).to_owned())
+        .collect();
     assert_eq!(
-        final_lines,
+        final_events,
         vec![
+            "listening on '.nix-moat/server.sock'".to_owned(),
             first_command_line,
             second_command_line,
-            "child exited: exit status: 0".to_owned(),
-            "child exited: exit status: 0".to_owned(),
+            "command 1: exited with status 0".to_owned(),
+            "command 0: exited with status 0".to_owned(),
         ],
-        "final log must preserve write-time order with complete serialized lines; actual: {final_lines:?}"
+        "final log must preserve write-time order with complete serialized lines; actual: {final_events:?}"
     );
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow starts concurrent commands and verifies every serialized log event"
+)]
 fn server_serializes_log_lines_from_concurrent_commands() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
@@ -3586,7 +3751,7 @@ fn server_serializes_log_lines_from_concurrent_commands() {
     let client_count = 4_usize;
     let server = Server::start(&root);
     let mut clients = Vec::new();
-    let mut expected_command_lines = Vec::new();
+    let mut forwarded_commands = Vec::new();
     for index in 0..client_count {
         let script = write_script(
             &root,
@@ -3596,7 +3761,7 @@ fn server_serializes_log_lines_from_concurrent_commands() {
             ),
         );
         let token = format!("{index:02}-{}", "x".repeat(1024));
-        expected_command_lines.push(format!("command: {} {token}", script.display()));
+        forwarded_commands.push((script.clone(), token.clone()));
         let mut command = client(&root);
         command.current_dir(&root).arg(&script).arg(&token);
         clients.push(RunningClient::spawn(
@@ -3630,25 +3795,89 @@ fn server_serializes_log_lines_from_concurrent_commands() {
         "input: concurrent log lines; expected trailing newline; actual stderr: {:?}",
         String::from_utf8_lossy(&stderr)
     );
-    let body = stderr.strip_suffix(b"\n").unwrap_or(&stderr);
-    let actual = if body.is_empty() {
-        Vec::new()
-    } else {
-        body.split(|byte| *byte == b'\n')
-            .map(|line| String::from_utf8_lossy(line).into_owned())
-            .collect::<Vec<_>>()
-    };
-    let mut actual_sorted = actual;
-    actual_sorted.sort();
-    let mut expected = expected_command_lines;
-    expected.extend((0..client_count).map(|_| "child exited: exit status: 0".to_owned()));
-    expected.sort();
+    let lines: Vec<&str> = std::str::from_utf8(&stderr)
+        .expect("server log output must be UTF-8")
+        .lines()
+        .collect();
     assert_eq!(
-        actual_sorted,
-        expected,
-        "input: {client_count} concurrent long command lines; expected complete serialized log lines; actual stderr: {:?}",
+        lines.len(),
+        1 + client_count * 2,
+        "input: {client_count} concurrent long commands; expected readiness, acceptance, and outcome line per command; actual stderr: {:?}",
         String::from_utf8_lossy(&stderr)
     );
+    assert_eq!(
+        log_event(lines[0]),
+        "listening on '.nix-moat/server.sock'",
+        "expected readiness event first; actual stderr: {:?}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let mut events_by_command_id: HashMap<String, Vec<String>> = HashMap::new();
+    for line in &lines[1..] {
+        let event = log_event(line);
+        let (command_field, event_body) = event
+            .strip_prefix("command ")
+            .and_then(|rest| rest.split_once(": "))
+            .unwrap_or_else(|| panic!("expected command-scoped event; actual line: {line:?}"));
+        events_by_command_id
+            .entry(command_field.to_owned())
+            .or_default()
+            .push(event_body.to_owned());
+    }
+    assert_eq!(
+        events_by_command_id.len(),
+        client_count,
+        "input: {client_count} concurrent commands; expected unique command IDs; actual keys: {:?}; stderr: {:?}",
+        events_by_command_id.keys().collect::<Vec<_>>(),
+        String::from_utf8_lossy(&stderr)
+    );
+    let mut assigned_ids = HashSet::new();
+    for (script, token) in &forwarded_commands {
+        let expected_prefix = format!("accepted '{}'", script.display());
+        let matching: Vec<&String> = events_by_command_id
+            .iter()
+            .filter(|(_, events)| {
+                events
+                    .iter()
+                    .any(|event| event.starts_with(&expected_prefix))
+            })
+            .map(|(command_id, _)| command_id)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected one accepted event per forwarded script {}; actual: {:?}; stderr: {:?}",
+            script.display(),
+            events_by_command_id,
+            String::from_utf8_lossy(&stderr)
+        );
+        let command_id = matching[0].clone();
+        assert!(
+            assigned_ids.insert(command_id.clone()),
+            "each command ID must map to one script; duplicate assignment: {command_id}; stderr: {:?}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let expected_accepted = format!(
+            "command {command_id}: accepted '{}' '{token}' in '{}'",
+            script.display(),
+            root.display()
+        );
+        let events = &events_by_command_id[&command_id];
+        assert_eq!(
+            events.len(),
+            2,
+            "each command must log acceptance and outcome; actual events for command {command_id}: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| { format!("command {command_id}: {event}") == expected_accepted }),
+            "expected complete accepted event {expected_accepted:?}; actual events: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event == "exited with status 0"),
+            "expected complete exited event for command {command_id}; actual events: {events:?}"
+        );
+    }
 }
 
 #[test]
@@ -3843,10 +4072,16 @@ fn server_handles_empty_connections_harmlessly() {
         let stream = UnixStream::connect(&server.socket).expect("empty probe should connect");
         drop(stream);
     }
+    let stderr = server.stderr_text();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "input: empty connections; expected only readiness log; actual stderr: {stderr:?}"
+    );
     assert!(
-        server.stderr_bytes().is_empty(),
-        "input: empty connections; expected: no error logs; actual stderr: {:?}",
-        server.stderr_text()
+        lines[0].contains("INFO moat-server: listening on '.nix-moat/server.sock'"),
+        "input: empty connections; expected readiness log; actual stderr: {stderr:?}"
     );
 
     let output = client(&root)
@@ -5071,10 +5306,9 @@ while :; do sleep 0.05; done"#,
         "shutting down on signal 15",
         &format!("{context}; server must log shutdown signal"),
     );
-    assert_contains(
-        server_stderr.as_bytes(),
-        "shutdown complete",
-        &format!("{context}; server must log completed cleanup"),
+    assert!(
+        !server_stderr.contains("shutdown complete"),
+        "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
     let follow_up = client(&root)
         .current_dir(&root)
@@ -5187,10 +5421,9 @@ while :; do sleep 0.05; done"#,
         "shutting down on signal 2",
         &format!("{context}; server must log shutdown signal"),
     );
-    assert_contains(
-        server_stderr.as_bytes(),
-        "shutdown complete",
-        &format!("{context}; server must log completed cleanup"),
+    assert!(
+        !server_stderr.contains("shutdown complete"),
+        "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
     let follow_up = client(&root)
         .current_dir(&root)
@@ -5271,8 +5504,8 @@ while :; do sleep 1; done"#,
     );
     assert_eq!(
         count_occurrences(server_stderr.as_bytes(), b"shutdown complete"),
-        1,
-        "{context}; shutdown must complete exactly once; actual stderr: {server_stderr:?}"
+        0,
+        "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
     assert_not_contains(
         server_stderr.as_bytes(),
@@ -6717,8 +6950,13 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
         );
         let stderr = server.stderr_text();
         assert!(
-            stderr.contains("NIX_MOAT_PROBE_TIMEOUT") && stderr.contains("invalid"),
-            "{context}; expected operational log naming invalid environment variable; actual stderr: {stderr:?}"
+            stderr.contains("ERROR moat-server: failed to start moat server:")
+                && stderr.contains("invalid probe timeout"),
+            "{context}; expected operational startup failure log; actual stderr: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("NIX_MOAT_PROBE_TIMEOUT") && !stderr.contains(&format!("\"{value}\"")),
+            "{context}; startup log must not include environment names or values; actual stderr: {stderr:?}"
         );
         assert!(
             !server.socket.exists(),
@@ -7305,7 +7543,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         let stderr = server.stderr_text();
         let rejected: Vec<&str> = stderr
             .lines()
-            .filter(|line| line.starts_with("rejected connection:"))
+            .filter(|line| line.contains("rejected connection:"))
             .collect();
         assert_eq!(
             rejected.len(),
@@ -7315,7 +7553,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         assert!(
             rejected
                 .iter()
-                .all(|line| line.starts_with("rejected connection: read timed out waiting for")),
+                .all(|line| { line.contains("rejected connection: read timed out waiting for") }),
             "input: {label}; expected timeout rejections only; actual stderr: {stderr:?}"
         );
     }
