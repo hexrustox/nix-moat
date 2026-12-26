@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -25,12 +25,14 @@ const GROUP_KILL_WAIT: Duration = Duration::from_secs(5);
 const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const FORWARDED_SIGNAL_GRACE: Duration = Duration::from_millis(500);
 const OUTPUT_POLL_TIMEOUT: libc::c_int = 25;
+const STDIN_WRITE_POLL_TIMEOUT: libc::c_int = 25;
 const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PROBE_TIMEOUT_ENV: &str = "NIX_MOAT_PROBE_TIMEOUT";
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
 use nix_moat::protocol::{
     self, CommandFrame, CreditAllowance, CreditWindow, ErrorFrame, ExitStatusFrame,
     ForwardErrorKind, FrameWriter, ProtocolError,
@@ -114,12 +116,7 @@ extern "C" fn handle_shutdown_signal(signal: libc::c_int) {
     let _ =
         RECEIVED_SHUTDOWN_SIGNAL.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
     let fd = SHUTDOWN_SIGNAL_WAKE_FD.load(Ordering::SeqCst);
-    if fd >= 0 {
-        let byte = [1_u8];
-        // SAFETY: `write` targets the open nonblocking self-pipe descriptor with
-        // a valid one-byte buffer; it is async-signal-safe and its result is unused.
-        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
-    }
+    forwarding::notify_signal_pipe(fd, 1);
 }
 
 struct ShutdownSignals {
@@ -129,31 +126,13 @@ struct ShutdownSignals {
 
 impl ShutdownSignals {
     fn install() -> io::Result<Self> {
-        let (read_end, write_end) = UnixStream::pair()?;
-        read_end.set_nonblocking(true)?;
-        write_end.set_nonblocking(true)?;
+        let (read_end, write_end) = forwarding::signal_pipe_pair()?;
         SHUTDOWN_SIGNAL_WAKE_FD.store(write_end.as_raw_fd(), Ordering::SeqCst);
-
-        // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
-        // are filled in before `sigaction` is called.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = shutdown_signal_handler();
-        action.sa_flags = 0;
-        // SAFETY: `sa_mask` is a valid `sigset_t` field and `sigemptyset` only
-        // initializes that field.
-        let empty_mask = unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
-        if empty_mask != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: `action` is initialized and remains valid for the call;
-            // passing a null old-action pointer is permitted.
-            let result =
-                unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        forwarding::install_signal_actions(
+            &[libc::SIGINT, libc::SIGTERM],
+            handle_shutdown_signal,
+            0,
+        )?;
         Ok(Self {
             read_end,
             _write_end: write_end,
@@ -176,14 +155,6 @@ impl ShutdownSignals {
             }
         }
     }
-}
-
-#[expect(
-    clippy::as_conversions,
-    reason = "libc exposes signal handler addresses as the integer sighandler_t type"
-)]
-fn shutdown_signal_handler() -> libc::sighandler_t {
-    handle_shutdown_signal as *const () as libc::sighandler_t
 }
 
 fn received_shutdown_signal() -> Option<i32> {
@@ -216,16 +187,7 @@ fn serve(
                 revents: 0,
             },
         ];
-        // SAFETY: `poll` accesses the two valid `pollfd` entries in `poll_fds`
-        // for the duration of the call and does not retain pointers.
-        let result = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
+        forwarding::poll_fds(&mut poll_fds, -1)?;
         if poll_fds[1].revents != 0 {
             signals.drain();
             if let Some(signal) = received_shutdown_signal() {
@@ -517,18 +479,55 @@ fn spawn_connection(
         .map(|_handle| ())
 }
 
+struct DeadlineReader<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineReader<'a> {
+    fn new(stream: &'a mut UnixStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
+    }
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "initial handshake and command read deadline elapsed",
+            ));
+        };
+        self.stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        match self.stream.read(buffer) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "initial handshake and command read deadline elapsed",
+                ))
+            }
+            other => other,
+        }
+    }
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     reaper: &ProcessReaper,
     registry: &CommandRegistry,
     probe_timeout: Option<Duration>,
 ) {
-    if let Err(error) = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT)) {
-        log(format_args!(
-            "failed to configure connection read timeout: {error}"
-        ));
-        return;
-    }
+    let request_deadline = Instant::now() + HANDSHAKE_READ_TIMEOUT;
     let write_stream = match stream.try_clone() {
         Ok(write_stream) => write_stream,
         Err(error) => {
@@ -537,27 +536,31 @@ fn handle_connection(
         }
     };
     let writer = Arc::new(FrameWriter::new(write_stream));
-    if !perform_handshake(&mut stream, &writer) {
+    if !perform_handshake(&mut stream, &writer, request_deadline) {
         return;
     }
 
-    let frame = match protocol::read_frame(&mut stream) {
+    let read_result = {
+        let mut request_reader = DeadlineReader::new(&mut stream, request_deadline);
+        protocol::read_frame(&mut request_reader)
+    };
+    let frame = match read_result {
         Ok(Some(frame)) => frame,
         Ok(None) => return,
         Err(error) => {
             if is_read_timeout(&error) {
                 log(format_args!(
-                    "rejected request: read timed out waiting for command frame"
+                    "rejected connection: read timed out waiting for command frame"
                 ));
             } else {
-                log(format_args!("rejected request: {error}"));
+                log(format_args!("rejected connection: {error}"));
             }
             return;
         }
     };
     if frame.kind != protocol::KIND_COMMAND {
         log(format_args!(
-            "rejected request: malformed frame: expected command frame, received kind 0x{:02x}",
+            "rejected connection: malformed frame: expected command frame, received kind 0x{:02x}",
             frame.kind
         ));
         return;
@@ -565,7 +568,7 @@ fn handle_connection(
     let command = match CommandFrame::decode(&frame.payload) {
         Ok(command) => command,
         Err(error) => {
-            log(format_args!("rejected request: {error}"));
+            log(format_args!("rejected connection: {error}"));
             return;
         }
     };
@@ -589,24 +592,32 @@ fn is_read_timeout(error: &ProtocolError) -> bool {
     )
 }
 
-fn perform_handshake(stream: &mut UnixStream, writer: &FrameWriter<UnixStream>) -> bool {
-    let frame = match protocol::read_frame(stream) {
+fn perform_handshake(
+    stream: &mut UnixStream,
+    writer: &FrameWriter<UnixStream>,
+    deadline: Instant,
+) -> bool {
+    let read_result = {
+        let mut reader = DeadlineReader::new(stream, deadline);
+        protocol::read_frame(&mut reader)
+    };
+    let frame = match read_result {
         Ok(Some(frame)) => frame,
         Ok(None) => return false,
         Err(error) => {
             if is_read_timeout(&error) {
                 log(format_args!(
-                    "rejected request: read timed out waiting for client handshake"
+                    "rejected connection: read timed out waiting for client handshake"
                 ));
             } else {
-                log(format_args!("rejected request: {error}"));
+                log(format_args!("rejected connection: {error}"));
             }
             return false;
         }
     };
     if frame.kind != protocol::KIND_CLIENT_HELLO {
         log(format_args!(
-            "rejected request: malformed frame: expected client magic/version frame, received kind 0x{:02x}",
+            "rejected connection: malformed frame: expected client magic/version frame, received kind 0x{:02x}",
             frame.kind
         ));
         return false;
@@ -614,7 +625,7 @@ fn perform_handshake(stream: &mut UnixStream, writer: &FrameWriter<UnixStream>) 
     let client_version = match protocol::decode_client_hello(&frame.payload) {
         Ok(version) => version,
         Err(error) => {
-            log(format_args!("rejected request: {error}"));
+            log(format_args!("rejected connection: {error}"));
             return false;
         }
     };
@@ -624,7 +635,7 @@ fn perform_handshake(stream: &mut UnixStream, writer: &FrameWriter<UnixStream>) 
             &protocol::encode_server_hello(protocol::PROTOCOL_VERSION),
         );
         log(format_args!(
-            "rejected request: client protocol version {client_version} does not match server version {}",
+            "rejected connection: client protocol version {client_version} does not match server version {}",
             protocol::PROTOCOL_VERSION
         ));
         return false;
@@ -805,7 +816,7 @@ fn execute_forwarded_command(
     } = match registry.spawn(reaper, &mut child_command) {
         Ok(Some(spawned)) => spawned,
         Ok(None) => {
-            log(format_args!("rejected request: server is shutting down"));
+            log(format_args!("rejected connection: server is shutting down"));
             send_forward_error(
                 writer,
                 ForwardErrorKind::Runtime,
@@ -814,13 +825,16 @@ fn execute_forwarded_command(
             return;
         }
         Err(error) => {
-            let kind = if error.kind() == io::ErrorKind::NotFound {
-                ForwardErrorKind::SpawnNotFound
+            let (kind, message) = classify_spawn_failure(cwd, &error);
+            if kind == ForwardErrorKind::Chdir {
+                log(format_args!(
+                    "failed to change directory to '{}': {message}",
+                    cwd.display()
+                ));
             } else {
-                ForwardErrorKind::SpawnOther
-            };
-            log(format_args!("failed to spawn command: {error}"));
-            send_forward_error(writer, kind, error.to_string());
+                log(format_args!("failed to spawn command: {error}"));
+            }
+            send_forward_error(writer, kind, message);
             return;
         }
     };
@@ -850,7 +864,7 @@ fn execute_forwarded_command(
             Arc::clone(&stop),
         )
     });
-    let input = spawn_input_forwarding(
+    let mut input = spawn_input_forwarding(
         stream,
         child.stdin.take(),
         InputForwardingContext {
@@ -869,6 +883,11 @@ fn execute_forwarded_command(
     stop.store(true, Ordering::Release);
     if !matches!(&outcome, CommandOutcome::Exited(_)) {
         output_credits.close();
+    }
+    if matches!(
+        &outcome,
+        CommandOutcome::Disconnected | CommandOutcome::LivenessTimeout
+    ) {
         let _ = shutdown_stream.shutdown(Shutdown::Both);
     }
     if let Some(handle) = stdout_thread {
@@ -878,7 +897,7 @@ fn execute_forwarded_command(
         let _ = handle.join();
     }
     output_credits.close();
-    input.close();
+    input.close_writer();
     if matches!(
         &outcome,
         CommandOutcome::Disconnected | CommandOutcome::LivenessTimeout
@@ -887,7 +906,20 @@ fn execute_forwarded_command(
     }
 
     report_command_outcome(writer, child_pid, &outcome);
+    input.close_reader(&shutdown_stream);
     registry.finish(&active);
+}
+
+fn classify_spawn_failure(cwd: &Path, spawn_error: &io::Error) -> (ForwardErrorKind, String) {
+    if let Err(cwd_error) = check_cwd(cwd) {
+        return (ForwardErrorKind::Chdir, cwd_error.to_string());
+    }
+    let kind = if spawn_error.kind() == io::ErrorKind::NotFound {
+        ForwardErrorKind::SpawnNotFound
+    } else {
+        ForwardErrorKind::SpawnOther
+    };
+    (kind, spawn_error.to_string())
 }
 
 fn report_command_outcome(
@@ -1227,87 +1259,23 @@ fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
     }
 }
 
-enum StdinChunk {
-    Data(Vec<u8>),
-    Eof,
-}
-
-struct StdinQueue {
-    state: Mutex<StdinState>,
-    changed: Condvar,
-}
-
-struct StdinState {
-    pending: Vec<u8>,
-    eof: bool,
-    closed: bool,
-}
-
-impl StdinQueue {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(StdinState {
-                pending: Vec::new(),
-                eof: false,
-                closed: false,
-            }),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn push(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.closed || state.eof {
-            return;
-        }
-        state.pending.extend_from_slice(bytes);
-        self.changed.notify_one();
-    }
-
-    fn finish(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.closed {
-            state.eof = true;
-            self.changed.notify_all();
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
-        state.pending.clear();
-        self.changed.notify_all();
-    }
-
-    fn pop(&self) -> Option<StdinChunk> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if state.closed {
-                return None;
-            }
-            if !state.pending.is_empty() {
-                return Some(StdinChunk::Data(std::mem::take(&mut state.pending)));
-            }
-            if state.eof {
-                return Some(StdinChunk::Eof);
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
 struct InputForwarding {
-    queue: Arc<StdinQueue>,
+    queue: Arc<ByteQueue>,
     writer: Option<JoinHandle<()>>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl InputForwarding {
-    fn close(self) {
-        self.queue.close();
-        if let Some(handle) = self.writer {
+    fn close_writer(&mut self) {
+        self.queue.abort();
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn close_reader(&mut self, shutdown: &UnixStream) {
+        let _ = shutdown.shutdown(Shutdown::Both);
+        if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
     }
@@ -1335,7 +1303,7 @@ fn spawn_input_forwarding(
         output_credits,
         child_pid,
     } = context;
-    let queue = Arc::new(StdinQueue::new());
+    let queue = Arc::new(ByteQueue::new());
 
     let writer_handle = {
         let queue = Arc::clone(&queue);
@@ -1371,41 +1339,111 @@ fn spawn_input_forwarding(
                 );
             })
     };
-    if let Err(error) = reader_result {
-        log(format_args!("failed to start stdin reader: {error}"));
-        connection.mark_disconnected();
-    }
+    let reader = match reader_result {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log(format_args!("failed to start stdin reader: {error}"));
+            connection.mark_disconnected();
+            None
+        }
+    };
 
     InputForwarding {
         queue,
         writer: writer_handle,
+        reader,
     }
+}
+
+enum StdinWrite {
+    Written,
+    Closed,
+    Stopped,
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fcntl` with `F_GETFL` reads the open descriptor's status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is open and `flags` came from `F_GETFL`; `F_SETFL` updates
+    // the descriptor status flags.
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_stdin_all(fd: RawFd, bytes: &[u8], stop: &AtomicBool) -> StdinWrite {
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        if stop.load(Ordering::Acquire) {
+            return StdinWrite::Stopped;
+        }
+        let remaining = &bytes[offset..];
+        // SAFETY: `fd` is the open child stdin pipe descriptor and `remaining`
+        // is a valid byte slice for the length passed.
+        let result = unsafe { libc::write(fd, remaining.as_ptr().cast(), remaining.len()) };
+        if result > 0 {
+            let Ok(written) = usize::try_from(result) else {
+                return StdinWrite::Closed;
+            };
+            offset += written;
+            continue;
+        }
+        if result == 0 {
+            return StdinWrite::Closed;
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => {
+                if forwarding::poll_fd(fd, libc::POLLOUT, STDIN_WRITE_POLL_TIMEOUT).is_err() {
+                    return StdinWrite::Closed;
+                }
+            }
+            _ => return StdinWrite::Closed,
+        }
+    }
+    StdinWrite::Written
 }
 
 fn run_stdin_writer(
     mut child_stdin: Option<ChildStdin>,
-    queue: &StdinQueue,
+    queue: &ByteQueue,
     allowance: &CreditAllowance,
     writer: &FrameWriter<UnixStream>,
     connection: &ConnectionState,
     stop: &AtomicBool,
 ) {
+    if let Some(pipe) = child_stdin.as_ref()
+        && let Err(error) = set_nonblocking(pipe.as_raw_fd())
+    {
+        log(format_args!("failed to configure child stdin: {error}"));
+        child_stdin = None;
+    }
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
-        match queue.pop() {
+        match queue.take() {
             None => return,
-            Some(StdinChunk::Eof) => {
+            Some(ByteQueueItem::Eof) => {
                 drop(child_stdin);
                 return;
             }
-            Some(StdinChunk::Data(bytes)) => {
+            Some(ByteQueueItem::Data(bytes)) => {
                 let length = bytes.len();
-                if let Some(pipe) = child_stdin.as_mut()
-                    && pipe.write_all(&bytes).and_then(|()| pipe.flush()).is_err()
-                {
-                    child_stdin = None;
+                let outcome = child_stdin.as_ref().map_or(StdinWrite::Closed, |pipe| {
+                    write_stdin_all(pipe.as_raw_fd(), &bytes, stop)
+                });
+                match outcome {
+                    StdinWrite::Written => {}
+                    StdinWrite::Closed => child_stdin = None,
+                    StdinWrite::Stopped => return,
                 }
                 if stop.load(Ordering::Acquire) {
                     return;
@@ -1424,28 +1462,17 @@ fn run_stdin_writer(
 }
 
 fn wait_for_pipe_readable<R: AsRawFd>(pipe: &R, timeout: libc::c_int) -> io::Result<bool> {
-    let mut poll_fd = libc::pollfd {
-        fd: pipe.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: `poll` reads and writes the single valid `pollfd` entry
-        // `poll_fd` for the duration of the call.
-        let result = unsafe { libc::poll(&raw mut poll_fd, 1, timeout) };
-        if result >= 0 {
-            return Ok(result > 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    forwarding::poll_fd(pipe.as_raw_fd(), libc::POLLIN, timeout).map(|revents| revents != 0)
+}
+
+fn disconnect_connection(connection: &ConnectionState, output_credits: &CreditWindow) {
+    connection.mark_disconnected();
+    output_credits.close();
 }
 
 fn run_input_reader(
     stream: &mut UnixStream,
-    queue: &StdinQueue,
+    queue: &ByteQueue,
     input_allowance: &CreditAllowance,
     output_credits: &CreditWindow,
     connection: &ConnectionState,
@@ -1458,8 +1485,7 @@ fn run_input_reader(
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 if peer_closed_socket(stream) {
-                    connection.mark_disconnected();
-                    output_credits.close();
+                    disconnect_connection(connection, output_credits);
                 } else if !stop.load(Ordering::Acquire) {
                     queue.finish();
                 }
@@ -1474,16 +1500,14 @@ fn run_input_reader(
                         | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                connection.mark_disconnected();
-                output_credits.close();
+                disconnect_connection(connection, output_credits);
                 return;
             }
             Err(error) => {
                 if !stop.load(Ordering::Acquire) {
                     log(format_args!("rejected frame during command: {error}"));
                 }
-                connection.mark_disconnected();
-                output_credits.close();
+                disconnect_connection(connection, output_credits);
                 return;
             }
         };
@@ -1505,8 +1529,7 @@ fn run_input_reader(
                 }
                 if let Err(error) = input_allowance.receive(frame.payload.len()) {
                     log(format_args!("rejected frame during command: {error}"));
-                    connection.mark_disconnected();
-                    output_credits.close();
+                    disconnect_connection(connection, output_credits);
                     return;
                 }
                 queue.push(&frame.payload);
@@ -1519,8 +1542,7 @@ fn run_input_reader(
                     log(format_args!(
                         "rejected frame during command: malformed frame: stdin EOF payload is not empty"
                     ));
-                    connection.mark_disconnected();
-                    output_credits.close();
+                    disconnect_connection(connection, output_credits);
                     return;
                 }
             }
@@ -1529,13 +1551,20 @@ fn run_input_reader(
                     return;
                 }
             }
-            protocol::KIND_PONG => {}
+            protocol::KIND_PONG => {
+                if !frame.payload.is_empty() {
+                    log(format_args!(
+                        "rejected frame during command: malformed frame: pong payload is not empty"
+                    ));
+                    disconnect_connection(connection, output_credits);
+                    return;
+                }
+            }
             protocol::KIND_CREDIT => match protocol::decode_credit(&frame.payload) {
                 Ok(credit) => output_credits.grant(credit),
                 Err(error) => {
                     log(format_args!("rejected frame during command: {error}"));
-                    connection.mark_disconnected();
-                    output_credits.close();
+                    disconnect_connection(connection, output_credits);
                     return;
                 }
             },
@@ -1543,8 +1572,7 @@ fn run_input_reader(
                 log(format_args!(
                     "rejected frame during command: malformed frame: unexpected frame kind 0x{kind:02x}"
                 ));
-                connection.mark_disconnected();
-                output_credits.close();
+                disconnect_connection(connection, output_credits);
                 return;
             }
         }
@@ -1572,8 +1600,7 @@ fn relay_signal_frame(
         }
         Err(error) => {
             log(format_args!("rejected frame during command: {error}"));
-            connection.mark_disconnected();
-            output_credits.close();
+            disconnect_connection(connection, output_credits);
             false
         }
     }
@@ -1583,22 +1610,9 @@ fn peer_closed_socket(stream: &UnixStream) -> bool {
     // EOF on a half-closed write side is a normal end of client frames while
     // the client is still reading output. A full close sets POLLHUP, which
     // means the connection has ended and its command must be cleaned up.
-    let mut poll_fd = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: `poll` reads and writes the single valid `pollfd` entry
-        // `poll_fd` for the duration of the call.
-        let result = unsafe { libc::poll(&raw mut poll_fd, 1, 0) };
-        if result >= 0 {
-            return poll_fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return true;
-        }
+    match forwarding::poll_fd(stream.as_raw_fd(), libc::POLLIN, 0) {
+        Ok(revents) => revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0,
+        Err(_) => true,
     }
 }
 
@@ -1620,4 +1634,74 @@ fn log(arguments: fmt::Arguments<'_>) {
     let _guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut stderr = io::stderr().lock();
     let _ = stderr.write_all(line.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use nix_moat::protocol::ForwardErrorKind;
+
+    use super::classify_spawn_failure;
+
+    #[test]
+    fn spawn_failure_rechecks_cwd_before_classifying_executable_error() {
+        let base =
+            std::env::temp_dir().join(format!("nix-moat-classify-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).expect("test directory should be creatable");
+        let file = base.join("not-a-directory");
+        std::fs::write(&file, b"file").expect("test file should be writable");
+        let missing = base.join("vanished-cwd");
+        let enoent = io::Error::from_raw_os_error(libc::ENOENT);
+
+        let (kind, message) = classify_spawn_failure(&missing, &enoent);
+        assert_eq!(
+            kind,
+            ForwardErrorKind::Chdir,
+            "input: missing cwd {} with ENOENT spawn error; expected: Chdir classification; actual kind: {kind:?}, message: {message:?}",
+            missing.display()
+        );
+        assert!(
+            message.contains("No such file or directory"),
+            "input: missing cwd {}; expected: OS cause containing No such file or directory; actual message: {message:?}",
+            missing.display()
+        );
+
+        let (kind, message) = classify_spawn_failure(&base, &enoent);
+        assert_eq!(
+            kind,
+            ForwardErrorKind::SpawnNotFound,
+            "input: existing cwd {} with executable ENOENT spawn error; expected: SpawnNotFound classification; actual kind: {kind:?}, message: {message:?}",
+            base.display()
+        );
+        assert!(
+            message.contains("No such file or directory"),
+            "input: existing cwd with executable ENOENT; expected: OS cause; actual message: {message:?}"
+        );
+
+        let (kind, message) = classify_spawn_failure(&file, &enoent);
+        assert_eq!(
+            kind,
+            ForwardErrorKind::Chdir,
+            "input: non-directory cwd {} with ENOENT spawn error; expected: Chdir classification; actual kind: {kind:?}, message: {message:?}",
+            file.display()
+        );
+        assert!(
+            message.contains("Not a directory"),
+            "input: non-directory cwd {}; expected: Not a directory cause; actual message: {message:?}",
+            file.display()
+        );
+
+        let permission_denied = io::Error::from_raw_os_error(libc::EACCES);
+        let (kind, message) = classify_spawn_failure(&base, &permission_denied);
+        assert_eq!(
+            kind,
+            ForwardErrorKind::SpawnOther,
+            "input: existing cwd {} with EACCES spawn error; expected: SpawnOther classification; actual kind: {kind:?}, message: {message:?}",
+            base.display()
+        );
+
+        std::fs::remove_dir_all(&base).expect("test directory should be removable");
+    }
 }
