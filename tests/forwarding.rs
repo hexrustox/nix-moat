@@ -5714,6 +5714,39 @@ while :; do printf 'flood\n' >&2; done"#,
 }
 
 #[test]
+fn client_forwards_catchable_synchronous_fatal_signal() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "forward-segv",
+        r#"trap 'printf "shell-segv\n" >> segv.log; exit 0' SEGV
+: > ready
+while :; do :; done"#,
+    );
+    let _server = Server::start(&root);
+    let context = "input: SIGSEGV sent to moat client";
+
+    let running = RunningClient::spawn(
+        {
+            let mut command = client(&root);
+            command.current_dir(&root).arg(&script);
+            command
+        },
+        context,
+    );
+    wait_for_path(&root.join("ready"), context);
+    signal_test_process(running.pid(), "SEGV");
+    let output = running.wait(Instant::now() + Duration::from_secs(10), context);
+    assert_success(&output, context);
+    let log = wait_for_file_contains(&root.join("segv.log"), "shell-segv", context);
+    assert!(
+        log.contains("shell-segv"),
+        "{context}; expected client to forward SIGSEGV to child and remain alive; actual child log: {log:?}"
+    );
+}
+
+#[test]
 fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_command() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
