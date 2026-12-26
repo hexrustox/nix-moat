@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Current forwarding protocol version exchanged in the handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -54,6 +54,12 @@ pub const KIND_PROBE: u8 = 0x0b;
 pub const KIND_PONG: u8 = 0x0c;
 /// Flow-control credit frame carrying a little-endian `u32` byte count.
 pub const KIND_CREDIT: u8 = 0x0d;
+
+/// Implicit credit window available in each data direction at session start.
+pub const INITIAL_CREDIT_BYTES: u32 = 256 * 1024;
+
+/// Consumed bytes a receiver accumulates before granting replacement credit.
+pub const CREDIT_REPLENISH_BYTES: u32 = 64 * 1024;
 
 /// One decoded wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +145,136 @@ impl<W: Write> FrameWriter<W> {
     pub fn send(&self, kind: u8, payload: &[u8]) -> Result<(), ProtocolError> {
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         write_frame(&mut *writer, kind, payload)
+    }
+}
+
+/// Sending-side flow-control credit window for one data direction.
+#[derive(Debug)]
+pub struct CreditWindow {
+    state: Mutex<CreditWindowState>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+struct CreditWindowState {
+    available: usize,
+    closed: bool,
+}
+
+impl CreditWindow {
+    /// Creates a window with `initial_bytes` of immediately available credit.
+    #[must_use]
+    pub fn new(initial_bytes: u32) -> Self {
+        Self {
+            state: Mutex::new(CreditWindowState {
+                available: usize::try_from(initial_bytes).unwrap_or(usize::MAX),
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Waits until credit is available and reserves up to `max_bytes`.
+    ///
+    /// Returns the reserved nonzero byte count, or `None` once the window is
+    /// closed. A caller must not pass zero for `max_bytes`.
+    pub fn acquire(&self, max_bytes: usize) -> Option<usize> {
+        debug_assert!(max_bytes > 0, "credit request must be nonzero");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if state.available > 0 {
+                let granted = state.available.min(max_bytes);
+                state.available -= granted;
+                return Some(granted);
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Adds credit granted by the peer and wakes waiting senders.
+    pub fn grant(&self, bytes: u32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        state.available = state.available.saturating_add(bytes);
+        self.changed.notify_all();
+    }
+
+    /// Permanently closes the window, waking all waiting senders with `None`.
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Receiving-side flow-control accounting for one data direction.
+///
+/// Tracks the credit granted to the peer and accumulates consumed bytes until
+/// replacement credit should be sent back.
+#[derive(Debug)]
+pub struct CreditAllowance {
+    state: Mutex<CreditAllowanceState>,
+}
+
+#[derive(Debug)]
+struct CreditAllowanceState {
+    available: usize,
+    consumed_since_grant: u32,
+}
+
+impl CreditAllowance {
+    /// Creates an allowance with `initial_bytes` of implicit peer credit.
+    #[must_use]
+    pub fn new(initial_bytes: u32) -> Self {
+        Self {
+            state: Mutex::new(CreditAllowanceState {
+                available: usize::try_from(initial_bytes).unwrap_or(usize::MAX),
+                consumed_since_grant: 0,
+            }),
+        }
+    }
+
+    /// Accounts for received data bytes, rejecting an overrun of peer credit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Malformed`] when `bytes` exceeds the credit
+    /// currently granted to the peer.
+    pub fn receive(&self, bytes: usize) -> Result<(), ProtocolError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if bytes > state.available {
+            return Err(ProtocolError::Malformed(format!(
+                "peer sent {bytes} data bytes with only {} credit bytes available",
+                state.available
+            )));
+        }
+        state.available -= bytes;
+        Ok(())
+    }
+
+    /// Records bytes delivered to the destination and returns credit to grant
+    /// once the replenishment threshold is reached.
+    pub fn consume(&self, bytes: usize) -> Option<u32> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.available = state.available.saturating_add(bytes);
+        let consumed = u32::try_from(bytes).unwrap_or(u32::MAX);
+        state.consumed_since_grant = state.consumed_since_grant.saturating_add(consumed);
+        if state.consumed_since_grant >= CREDIT_REPLENISH_BYTES {
+            let grant = state.consumed_since_grant;
+            state.consumed_since_grant = 0;
+            Some(grant)
+        } else {
+            None
+        }
     }
 }
 
