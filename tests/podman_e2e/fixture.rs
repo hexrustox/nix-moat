@@ -186,7 +186,7 @@ fn evaluate_batch(project: &Path, known_image_ref: Option<&str>) -> Option<Evalu
     }
 }
 
-fn batch_evaluation_expression(include_image_tag: bool) -> String {
+pub(crate) fn fixture_batch_expression_fields(include_image_tag: bool) -> String {
     let layers = LAYERS
         .iter()
         .map(|spec| {
@@ -205,13 +205,20 @@ fn batch_evaluation_expression(include_image_tag: bool) -> String {
         String::new()
     };
     format!(
-        "let f = builtins.getFlake (toString ./.); in {{ {image_tag}fixtureMoatPackagePaths = {}; controlledDependencyPaths = {}; layers = [ {layers} ]; }}",
+        "{image_tag}fixtureMoatPackagePaths = {}; controlledDependencyPaths = {}; layers = [ {layers} ];",
         nix_attribute_expression(FIXTURE_MOAT_PACKAGE_PATHS_ATTR),
         nix_attribute_expression(CONTROLLED_DEPENDENCY_PATHS_ATTR),
     )
 }
 
-fn nix_attribute_expression(attribute: &str) -> String {
+fn batch_evaluation_expression(include_image_tag: bool) -> String {
+    format!(
+        "let f = builtins.getFlake (toString ./.); in {{ {} }}",
+        fixture_batch_expression_fields(include_image_tag)
+    )
+}
+
+pub(crate) fn nix_attribute_expression(attribute: &str) -> String {
     let path = attribute.strip_prefix(".#").unwrap_or_else(|| {
         panic!("fixture attribute should start with '.#'; actual: {attribute:?}")
     });
@@ -226,13 +233,29 @@ fn parse_batch_fixture(value: Value, include_image_tag: bool) -> Option<RawFixtu
     let Value::Object(mut object) = value else {
         return None;
     };
+    parse_batch_fixture_fields(&mut object, include_image_tag)
+}
+
+pub(crate) fn parse_fixture_batch_fields(
+    object: &mut serde_json::Map<String, Value>,
+) -> Result<EvaluatedFixture, String> {
+    let raw = parse_batch_fixture_fields(object, true).ok_or_else(|| {
+        "fixture evaluation should return fixture values in the expected JSON shape".to_owned()
+    })?;
+    validate_fixture(raw, None)
+}
+
+fn parse_batch_fixture_fields(
+    object: &mut serde_json::Map<String, Value>,
+    include_image_tag: bool,
+) -> Option<RawFixture> {
     let image_tag = if include_image_tag {
-        Some(take_string(&mut object, "imageTag")?)
+        Some(take_string(object, "imageTag")?)
     } else {
         None
     };
-    let fixture_moat_package_paths = take_string_list(&mut object, "fixtureMoatPackagePaths")?;
-    let controlled_dependency_paths = take_string_list(&mut object, "controlledDependencyPaths")?;
+    let fixture_moat_package_paths = take_string_list(object, "fixtureMoatPackagePaths")?;
+    let controlled_dependency_paths = take_string_list(object, "controlledDependencyPaths")?;
     let layers = match object.remove("layers")? {
         Value::Array(values) if values.len() == LAYERS.len() => values,
         _ => return None,
