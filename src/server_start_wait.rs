@@ -775,6 +775,129 @@ mod tests {
     }
 
     #[test]
+    fn container_exit_wins_over_pending_handshake_failure_and_stops_adapters() {
+        let mut source = ScriptedEventSource::new([
+            Event::ContainerExited { status: 17 },
+            Event::Invalid {
+                reason: "timed out reading handshake frame".to_owned(),
+            },
+        ]);
+        let mut sink = RecordingSink::default();
+
+        let failure = run_wait(CONTAINER, &mut source, &mut |phrase| sink.record(phrase))
+            .expect_err("container exit must win over a pending handshake failure");
+
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "cannot wait for moat server: container '{CONTAINER}' exited with status 17 before the server-start handshake"
+            ),
+            "input: container exit event before pending handshake failure; expected exit diagnostic; actual: {failure}"
+        );
+        assert_eq!(
+            source.remaining_events(),
+            1,
+            "input: exit before pending handshake failure; expected later handshake failure left unconsumed; actual remaining: {}",
+            source.remaining_events()
+        );
+        assert_stopped(&source, "container exit with pending handshake failure");
+    }
+
+    #[test]
+    fn handshake_receive_failures_and_invalid_outcomes_map_to_expected_diagnostics() {
+        let cases: Vec<(&str, Result<HandshakeOutcome, ReceiveError>, &str)> = vec![
+            (
+                "handshake configure timeout",
+                Err(ReceiveError::ConfigureTimeout(io::Error::other(
+                    "timeout setup failed",
+                ))),
+                "cannot prepare startup handshake socket '.nix-moat/startup.sock': timeout setup failed",
+            ),
+            (
+                "handshake read",
+                Err(ReceiveError::Read(io::Error::other("read failed"))),
+                "cannot read server-start handshake from socket '.nix-moat/startup.sock': read failed",
+            ),
+            (
+                "invalid handshake outcome",
+                Ok(HandshakeOutcome::Invalid {
+                    reason: "unknown frame kind 0x03".to_owned(),
+                }),
+                "cannot verify server-start handshake from socket '.nix-moat/startup.sock': unknown frame kind 0x03",
+            ),
+        ];
+
+        for (label, receive_result, expected_display) in cases {
+            let event = handshake_event(receive_result);
+            let mut source = ScriptedEventSource::new([event]);
+            let mut sink = RecordingSink::default();
+
+            let failure = run_wait(CONTAINER, &mut source, &mut |phrase| sink.record(phrase))
+                .expect_err(label);
+
+            assert_eq!(
+                failure.to_string(),
+                expected_display,
+                "input: {label}; expected display: {expected_display:?}; actual: {failure}"
+            );
+            assert_stopped(&source, label);
+        }
+    }
+
+    #[test]
+    fn podman_wait_output_parses_exit_status_and_maps_failures() {
+        let wait_output = |status: i32, stdout: &[u8], stderr: &[u8]| {
+            finish_wait_output(std::process::Output {
+                status: ExitStatus::from_raw(status),
+                stdout: stdout.to_vec(),
+                stderr: stderr.to_vec(),
+            })
+        };
+        let cases: Vec<(&str, Event, String)> = vec![
+            (
+                "numeric container exit status",
+                wait_output(0, b"17\n", b""),
+                format!(
+                    "cannot wait for moat server: container '{CONTAINER}' exited with status 17 before the server-start handshake"
+                ),
+            ),
+            (
+                "invalid container exit status",
+                wait_output(0, b" not-a-status \n", b""),
+                "cannot wait for moat server: 'podman' reported invalid container exit status 'not-a-status'"
+                    .to_owned(),
+            ),
+            (
+                "podman wait command failure",
+                wait_output(125 << 8, b"", b"Error: wait failed\n"),
+                "cannot wait for moat server: 'podman' exited with status 125".to_owned(),
+            ),
+        ];
+
+        for (label, event, expected_display) in cases {
+            let mut source = ScriptedEventSource::new([event]);
+            let mut sink = RecordingSink::default();
+
+            let failure = run_wait(CONTAINER, &mut source, &mut |phrase| sink.record(phrase))
+                .expect_err(label);
+
+            assert_eq!(
+                failure.to_string(),
+                expected_display.as_str(),
+                "input: {label}; expected display: {expected_display:?}; actual: {failure}"
+            );
+            if label == "podman wait command failure" {
+                assert_eq!(
+                    failure.render_cli("moat-ctl"),
+                    "moat-ctl: cannot wait for moat server: 'podman' exited with status 125\nError: wait failed\n",
+                    "input: podman wait command failure output; expected CLI diagnostic with captured stderr"
+                );
+            }
+            assert_stopped(&source, label);
+        }
+    }
+
+    #[test]
     fn observed_failure_is_preserved_when_exit_termination_also_fails() {
         let mut source = ScriptedEventSource::new([Event::ContainerExited { status: 17 }])
             .with_stop_failure(AdapterFailure::WaitTermination(io::Error::other(

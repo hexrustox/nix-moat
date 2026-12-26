@@ -6,7 +6,7 @@
 //! scripted responder in `ctl_support`.
 
 use std::fs::{self, Permissions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -123,32 +123,6 @@ fn assert_no_podman_wait_call(workspace: &Workspace, context: &str) {
             .all(|call| call.first().map(String::as_str) != Some("wait")),
         "{context}: expected no podman wait call; actual calls: {calls:?}"
     );
-}
-
-fn wait_for_accepted_startup_connection(pid: u32, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let mut socket_fds = 0;
-        let entries = fs::read_dir(format!("/proc/{pid}/fd"))
-            .unwrap_or_else(|error| panic!("{context}: failed to inspect fds for {pid}: {error}"));
-        for entry in entries {
-            let entry = entry.unwrap_or_else(|error| {
-                panic!("{context}: failed to read fd entry for {pid}: {error}")
-            });
-            let target = fs::read_link(entry.path()).unwrap_or_default();
-            if target.to_string_lossy().starts_with("socket:[") {
-                socket_fds += 1;
-            }
-        }
-        if socket_fds >= 2 {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{context}: input: moat-ctl pid {pid} accepted startup connection; expected: at least 2 socket fds; actual: {socket_fds}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
 }
 
 #[test]
@@ -1396,62 +1370,6 @@ fn running_container_without_readiness_is_not_timed_out() {
     );
     wait_for_process_exit(wait_pid, "delayed readiness wait cleanup");
     assert_startup_socket_removed(&project, "delayed readiness wait cleanup");
-}
-
-#[test]
-fn container_exit_during_partial_handshake_frame_fails_with_early_exit_diagnostic() {
-    let workspace = Workspace::new();
-    let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
-    let wait_status_fifo = workspace.root.join("wait-status.fifo");
-    let mkfifo_status = Command::new("mkfifo")
-        .arg(&wait_status_fifo)
-        .status()
-        .unwrap_or_else(|error| panic!("test should run mkfifo for {wait_status_fifo:?}: {error}"));
-    assert!(
-        mkfifo_status.success(),
-        "input: create status fifo {wait_status_fifo:?}; expected: mkfifo exit status 0; actual: {mkfifo_status:?}"
-    );
-    let mut command = workspace.command(&project);
-    command.env("FAKE_PODMAN_WAIT_STATUS_FIFO", &wait_status_fifo);
-    let child =
-        spawn_ctl_waiting_for_startup_socket(command, &project, "partial frame container exit");
-    let wait_pid = workspace.wait_for_container_wait(&container, "partial frame container exit");
-
-    // One workflow: queue a partial handshake frame on an accepted connection,
-    // then let the container exit while the peer keeps the connection open.
-    workspace.step_handshake(
-        &project,
-        HandshakeReaction::send_and_hold(vec![LAUNCHER_STATE_KIND, 0x05, 0x00]),
-        "partial handshake frame held open",
-    );
-    wait_for_accepted_startup_connection(child.id(), "partial frame container exit");
-    let mut wait_status = fs::OpenOptions::new()
-        .write(true)
-        .open(&wait_status_fifo)
-        .unwrap_or_else(|error| {
-            panic!("test should open status fifo {wait_status_fifo:?}: {error}")
-        });
-    wait_status
-        .write_all(b"17\n")
-        .unwrap_or_else(|error| panic!("test should report container exit status: {error}"));
-    drop(wait_status);
-
-    let output = wait_for_child_output(child, "partial frame container exit failure");
-    assert_failure(
-        &output,
-        "input: container exit during partial handshake frame; expected: failure",
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let expected_stderr = format!(
-        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
-    );
-    assert_eq!(
-        stderr, expected_stderr,
-        "input: container exits while holding a partial handshake frame; expected stderr: {expected_stderr:?}; actual: {stderr:?}"
-    );
-    wait_for_process_exit(wait_pid, "partial frame container exit cleanup");
-    assert_startup_socket_removed(&project, "partial frame container exit cleanup");
 }
 
 #[test]

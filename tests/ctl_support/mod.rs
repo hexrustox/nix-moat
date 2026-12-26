@@ -821,11 +821,6 @@ case "$subcommand" in
       fail "no such container: $name"
     fi
     printf '%s\n' "$$" > "$FAKE_PODMAN_STATE/$name/wait.pid"
-    if [ -n "${FAKE_PODMAN_WAIT_STATUS_FIFO:-}" ]; then
-      IFS= read -r status < "$FAKE_PODMAN_WAIT_STATUS_FIFO" || exit 1
-      printf '%s\n' "$status"
-      exit 0
-    fi
     if [ -n "${FAKE_PODMAN_WAIT_CONTAINER_STATUS:-}" ]; then
       printf '%s\n' "$FAKE_PODMAN_WAIT_CONTAINER_STATUS"
       exit 0
