@@ -2280,11 +2280,6 @@ enum LogLevel {
     Error,
     Warning,
     Info,
-    #[expect(
-        dead_code,
-        reason = "the log format defines DEBUG for future optional detail"
-    )]
-    Debug,
 }
 
 impl LogLevel {
@@ -2293,7 +2288,6 @@ impl LogLevel {
             Self::Error => "ERROR",
             Self::Warning => "WARNING",
             Self::Info => "INFO",
-            Self::Debug => "DEBUG",
         }
     }
 }

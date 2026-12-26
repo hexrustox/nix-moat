@@ -2983,8 +2983,8 @@ fn assert_log_line_format(line: &str) {
         "log timestamp must be UTC RFC 3339 with millisecond precision; actual line: {line:?}"
     );
     assert!(
-        matches!(level, "ERROR" | "WARNING" | "INFO" | "DEBUG"),
-        "log level must be ERROR, WARNING, INFO, or DEBUG; actual line: {line:?}"
+        matches!(level, "ERROR" | "WARNING" | "INFO"),
+        "log level must be ERROR, WARNING, or INFO; actual line: {line:?}"
     );
 }
 

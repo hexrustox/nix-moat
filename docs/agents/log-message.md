@@ -14,7 +14,7 @@ Write each event as one line in one of these forms:
 - Keep the fixed fields in this order: timestamp, one space, level, one space, literal `moat-server:`, optional command field, one space, event.
 - For anything about a **forwarded command**, insert `command <id>:` between `moat-server:` and `<event>`.
 - Write the timestamp in UTC as RFC 3339 with millisecond precision, such as `2026-01-02T03:04:05.123Z`. Take the timestamp when the line is recorded, not when the command or request started.
-- Write the level as `ERROR`, `WARNING`, `INFO`, or `DEBUG`.
+- Write the level as `ERROR`, `WARNING`, or `INFO`.
 - Write the event in lowercase, naming what happened and its relevant values. End the line after the event. Do not add a trailing period, decoration, thread name, or stack trace.
 - Assign a command ID once when the **forwarded command** is accepted. Keep the ID unique within that **moat server** process and include it on every later line for that command until cleanup finishes.
 - Write one complete UTF-8 line ending in a newline through the shared log sink.
@@ -29,7 +29,6 @@ Do not use the level as a filter or configuration setting. Emit every line with 
 - `ERROR`: the **moat server** failed at work it owns, or cleanup is incomplete. Examples include startup failure, a lost child reaper, a failed socket removal, and a failed process-group signal.
 - `WARNING`: the **moat server** handled an unexpected external or **moat client** condition, or forced cleanup. Examples include rejected or incompatible connections, invalid client traffic, liveness timeouts, and `SIGKILL` escalation after a process group ignored `SIGTERM`.
 - `INFO`: expected **moat server** and command lifecycle events. This includes readiness, shutdown signals, accepted commands, command outcomes, and start failures caused by the requested working directory or executable.
-- `DEBUG`: optional detail that is not needed to explain an error or warning. No required lifecycle event uses `DEBUG`; do not emit `DEBUG` during normal operation.
 - Select the level by who or what caused the condition, not only by severity. Log a user's missing working directory as an `INFO` command outcome even though the command failed. Log malformed **moat client** traffic as a `WARNING` even when the **moat server** rejects it cleanly.
 
 ### Required events
