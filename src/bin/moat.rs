@@ -82,7 +82,7 @@ fn main() -> ExitCode {
         Err(failure) => {
             let _ = io::stderr()
                 .lock()
-                .write_all(failure.render_cli_line(env!("CARGO_BIN_NAME")).as_bytes());
+                .write_all(&failure.render_cli_line(env!("CARGO_BIN_NAME")));
             ExitCode::from(failure.exit_code())
         }
     }
@@ -207,11 +207,11 @@ fn forward(
     let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|error| {
         Failure::cannot("connect to socket", quote(SOCKET_PATH))
             .cause(error)
-            .hint("start the moat devshell to launch the server")
+            .hint("start the host devshell to launch the moat server")
     })?;
     let write_stream = stream
         .try_clone()
-        .map_err(|error| Failure::cannot("prepare", "server connection").cause(error))?;
+        .map_err(|error| Failure::cannot("prepare", "moat server connection").cause(error))?;
     let writer = Arc::new(FrameWriter::new(write_stream));
 
     writer
@@ -219,7 +219,7 @@ fn forward(
             protocol::KIND_CLIENT_HELLO,
             &protocol::encode_client_hello(protocol::PROTOCOL_VERSION),
         )
-        .map_err(|error| protocol_failure("send", "client hello", error))?;
+        .map_err(|error| protocol_failure("send", "moat client hello", error))?;
     perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
 
     let signal_watchers = install_signal_watchers()?;
@@ -660,15 +660,15 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
         Ok(Some(frame)) => frame,
         Ok(None) => {
             return Err(incompatible_server(
-                "server closed without a valid protocol hello".to_owned(),
+                "moat server closed without a valid protocol hello".to_owned(),
             ));
         }
         Err(ProtocolError::Io(error)) => {
-            return Err(Failure::cannot("receive", "server hello").cause(error));
+            return Err(Failure::cannot("receive", "moat server hello").cause(error));
         }
         Err(error) => {
             return Err(incompatible_server(format!(
-                "server protocol hello is invalid: {error}"
+                "moat server protocol hello is invalid: {error}"
             )));
         }
     };
@@ -676,21 +676,21 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
         protocol::KIND_SERVER_HELLO => {
             let server_version =
                 protocol::decode_server_hello(&frame.payload).map_err(|error| {
-                    incompatible_server(format!("server protocol hello is invalid: {error}"))
+                    incompatible_server(format!("moat server protocol hello is invalid: {error}"))
                 })?;
             if server_version != client_version {
                 return Err(incompatible_server(format!(
-                    "server protocol version {server_version} does not match client version {client_version}"
+                    "moat server protocol version {server_version} does not match moat client version {client_version}"
                 )));
             }
             Ok(())
         }
         protocol::KIND_ERROR => {
             let error = ErrorFrame::decode(&frame.payload).map_err(|error| {
-                incompatible_server(format!("server handshake error is invalid: {error}"))
+                incompatible_server(format!("moat server handshake error is invalid: {error}"))
             })?;
             Err(incompatible_server(format!(
-                "server rejected handshake: {}",
+                "moat server rejected handshake: {}",
                 error.message
             )))
         }
@@ -703,7 +703,10 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
 fn incompatible_server(cause: String) -> Failure {
     Failure::cannot(
         "start",
-        format!("session with incompatible server {}", quote(SOCKET_PATH)),
+        format!(
+            "session with incompatible moat server {}",
+            quote(SOCKET_PATH)
+        ),
     )
     .cause(Detail::new(cause))
     .hint("perform manual teardown to update the moat server")
@@ -792,7 +795,7 @@ fn read_session(
                 if let Some(failure) = session.take_stdin_failure() {
                     return Err(failure);
                 }
-                return Err(Failure::cannot("receive", "exit status from server")
+                return Err(Failure::cannot("receive", "exit status from moat server")
                     .cause(Detail::new("connection closed before exit status")));
             }
             Err(ProtocolError::Io(error)) => {
@@ -800,11 +803,11 @@ fn read_session(
                 if let Some(failure) = session.take_stdin_failure() {
                     return Err(failure);
                 }
-                return Err(Failure::cannot("receive", "response from server").cause(error));
+                return Err(Failure::cannot("receive", "response from moat server").cause(error));
             }
             Err(error) => {
                 session.stop.store(true, Ordering::Release);
-                return Err(Failure::cannot("interpret", "server response").cause(error));
+                return Err(Failure::cannot("interpret", "moat server response").cause(error));
             }
         };
 
@@ -826,34 +829,34 @@ fn read_session(
             protocol::KIND_CREDIT => {
                 let credit = protocol::decode_credit(&frame.payload).map_err(|error| {
                     session.stop.store(true, Ordering::Release);
-                    Failure::cannot("interpret", "credit frame from server").cause(error)
+                    Failure::cannot("interpret", "credit frame from moat server").cause(error)
                 })?;
                 session.input_credits.grant(credit);
             }
             protocol::KIND_EXIT_STATUS => {
                 session.stop.store(true, Ordering::Release);
                 return ExitStatusFrame::decode(&frame.payload).map_err(|error| {
-                    Failure::cannot("interpret", "exit status from server").cause(error)
+                    Failure::cannot("interpret", "exit status from moat server").cause(error)
                 });
             }
             protocol::KIND_ERROR => {
                 session.stop.store(true, Ordering::Release);
                 let error = ErrorFrame::decode(&frame.payload).map_err(|error| {
-                    Failure::cannot("interpret", "error response from server").cause(error)
+                    Failure::cannot("interpret", "error response from moat server").cause(error)
                 })?;
                 return Err(failure_from_server(error, argv, requested_cwd));
             }
             protocol::KIND_PROBE => {
                 if !frame.payload.is_empty() {
                     session.stop.store(true, Ordering::Release);
-                    return Err(Failure::cannot("interpret", "probe from server")
+                    return Err(Failure::cannot("interpret", "probe from moat server")
                         .cause(Detail::new("probe frame payload is not empty")));
                 }
                 let _ = session.writer.send(protocol::KIND_PONG, &[]);
             }
             kind => {
                 session.stop.store(true, Ordering::Release);
-                return Err(Failure::cannot("interpret", "frame from server")
+                return Err(Failure::cannot("interpret", "frame from moat server")
                     .cause(Detail::new(format!("unexpected frame kind 0x{kind:02x}"))));
             }
         }
@@ -870,7 +873,7 @@ fn receive_output(
     }
     allowance
         .receive(payload.len())
-        .map_err(|error| Failure::cannot("interpret", "server response").cause(error))?;
+        .map_err(|error| Failure::cannot("interpret", "moat server response").cause(error))?;
     queue.push(payload);
     Ok(())
 }

@@ -5,10 +5,10 @@
 //! Startup handshake responses are armed explicitly per test through the
 //! scripted responder in `ctl_support`.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::{self, Permissions};
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -1084,7 +1084,7 @@ fn container_exit_before_readiness_fails_with_container_status_and_log_hint() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let expected_stderr = format!(
-        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+        "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: moat container '{container}' exited with status 17 before the server-start handshake\nmoat-ctl: hint: inspect moat container logs with 'podman logs {container}'\n"
     );
     assert_eq!(
         stderr, expected_stderr,
@@ -1118,7 +1118,7 @@ fn container_exit_during_recreation_fails_with_container_status_and_cleans_socke
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let expected_stderr = format!(
-        "moat-ctl: recreating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 23 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+        "moat-ctl: recreating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: moat container '{container}' exited with status 23 before the server-start handshake\nmoat-ctl: hint: inspect moat container logs with 'podman logs {container}'\n"
     );
     assert_eq!(
         stderr, expected_stderr,
@@ -1160,7 +1160,7 @@ fn container_exit_during_labeled_stopped_start_fails_with_container_status_and_c
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     let expected_stderr = format!(
-        "moat-ctl: starting moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: container '{container}' exited with status 42 before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {container}'\n"
+        "moat-ctl: starting moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot wait for moat server: moat container '{container}' exited with status 42 before the server-start handshake\nmoat-ctl: hint: inspect moat container logs with 'podman logs {container}'\n"
     );
     assert_eq!(
         stderr, expected_stderr,
@@ -2665,7 +2665,7 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: cannot stop outdated container '{container}': 'podman' exited with status 1\nfake podman stop failure\n"
+            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: cannot stop outdated moat container '{container}': 'podman' exited with status 1\nfake podman stop failure\n"
         ),
         "stop failure must keep the recreating state message and name the container, tool status, and raw stderr"
     );
@@ -2710,7 +2710,7 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: cannot remove outdated container '{container}': 'podman' exited with status 1\nfake podman rm failure\n"
+            "moat-ctl: recreating moat container '{container}'\nmoat-ctl: cannot remove outdated moat container '{container}': 'podman' exited with status 1\nfake podman rm failure\n"
         ),
         "removal failure must keep the recreating state message and name the container, tool status, and raw stderr"
     );
@@ -2841,7 +2841,7 @@ fn missing_flake_nix_fails_clearly_without_invoking_tools() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot find flake.nix in '{}' or any parent directory\n",
+            "moat-ctl: cannot find 'flake.nix' in '{}' or any parent directory\n",
             canonical.display()
         ),
         "missing flake error must identify the searched directory in standard format"
@@ -3086,7 +3086,7 @@ fn container_exists_failure_status_reports_error_without_other_tool_calls() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot check whether container '{container}' exists: 'podman' exited with status 2\n"
+            "moat-ctl: cannot check whether moat container '{container}' exists: 'podman' exited with status 2\n"
         ),
         "exists failure must mention the check and Podman exit status and omit empty stderr"
     );
@@ -3121,7 +3121,7 @@ fn external_command_failure_preserves_raw_stderr_verbatim() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 23\n{raw_stderr}"
+            "moat-ctl: cannot inspect moat container '{container}': 'podman' exited with status 23\n{raw_stderr}"
         ),
         "raw stderr must appear verbatim after the main diagnostic"
     );
@@ -3145,7 +3145,7 @@ fn external_command_failure_without_hint_preserves_unterminated_stderr() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 1\nunterminated"
+            "moat-ctl: cannot inspect moat container '{container}': 'podman' exited with status 1\nunterminated"
         ),
         "unterminated raw stderr without a hint must be preserved without appending a newline"
     );
@@ -3169,9 +3169,40 @@ fn external_command_failure_omits_empty_stderr_block() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 1\n"
+            "moat-ctl: cannot inspect moat container '{container}': 'podman' exited with status 1\n"
         ),
         "empty captured stderr must not render a blank stderr block"
+    );
+}
+
+#[test]
+fn external_command_failure_preserves_non_utf8_stderr_bytes_verbatim() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_container_running(&container, true);
+    let raw_stderr = [b'o', b'k', 0xff];
+
+    let output = workspace
+        .command(&project)
+        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+        .env(
+            "FAKE_PODMAN_FAIL_STDERR",
+            OsString::from_vec(raw_stderr.to_vec()),
+        )
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(&output, "non-UTF-8 external command stderr must fail setup");
+    let mut expected = format!(
+        "moat-ctl: cannot inspect moat container '{container}': 'podman' exited with status 1\n"
+    )
+    .into_bytes();
+    expected.extend_from_slice(&raw_stderr);
+    assert_eq!(
+        output.stderr, expected,
+        "input: FAKE_PODMAN_FAIL_STDERR={raw_stderr:?}; expected: {expected:?}; actual: {:?}",
+        output.stderr
     );
 }
 
@@ -3192,7 +3223,7 @@ fn inspect_failure_reports_error_and_leaves_existing_container_untouched() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: cannot inspect container '{container}': 'podman' exited with status 1\nfake podman inspect failure\n"
+            "moat-ctl: cannot inspect moat container '{container}': 'podman' exited with status 1\nfake podman inspect failure\n"
         ),
         "inspection error must name the failed operation, container, tool status, and raw stderr"
     );
@@ -3230,7 +3261,7 @@ fn create_failure_reports_error_and_does_not_start_container() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot create container '{container}' from image '{IMAGE_REF}': 'podman' exited with status 1\nfake podman create failure\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot create moat container '{container}' from image '{IMAGE_REF}': 'podman' exited with status 1\nfake podman create failure\n"
         ),
         "creation error must keep the creating state message and name the container, image, tool status, and raw stderr"
     );
@@ -3265,7 +3296,7 @@ fn start_failure_for_new_container_reports_error() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot start newly created container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: cannot start newly created moat container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
         ),
         "new-container start error must keep the creating state message and name the container, tool status, and raw stderr"
     );
@@ -3303,7 +3334,7 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: starting moat container '{container}'\nmoat-ctl: cannot start existing container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
+            "moat-ctl: starting moat container '{container}'\nmoat-ctl: cannot start existing moat container '{container}': 'podman' exited with status 1\nfake podman start failure\n"
         ),
         "existing-container start error must keep the starting state message and name the container, tool status, and raw stderr"
     );
@@ -3370,7 +3401,7 @@ fn forbidden_podman_create_options_fail_before_invoking_tools() {
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!(
-                "moat-ctl: invalid podman create option '{option}': is not allowed because nix-moat manages container identity and persistence\n"
+                "moat-ctl: invalid podman create option '{option}': is not allowed because nix-moat manages moat container identity and persistence\n"
             ),
             "forbidden option error must name the rejected token in standard format"
         );

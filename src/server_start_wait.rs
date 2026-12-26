@@ -262,7 +262,10 @@ fn run_exit_adapter(state: &ExitState, events: &Sender<Event>) {
             let mut child = lock_mutex(&state.child);
             let Some(child) = child.as_mut() else {
                 let _ = events.send(Event::Failed(AdapterFailure::WaitExit(io::Error::other(
-                    "podman wait child disappeared while monitoring",
+                    format!(
+                        "{} child disappeared while monitoring",
+                        quote("podman wait")
+                    ),
                 ))));
                 return;
             };
@@ -274,9 +277,10 @@ fn run_exit_adapter(state: &ExitState, events: &Sender<Event>) {
                 let child = lock_mutex(&state.child).take();
                 let event = match child {
                     Some(child) => finish_wait(child),
-                    None => Event::Failed(AdapterFailure::WaitExit(io::Error::other(
-                        "podman wait child disappeared before collecting its status",
-                    ))),
+                    None => Event::Failed(AdapterFailure::WaitExit(io::Error::other(format!(
+                        "{} child disappeared before collecting its status",
+                        quote("podman wait")
+                    )))),
                 };
                 let _ = events.send(event);
                 return;
@@ -574,7 +578,7 @@ fn adapter_failure(failure: AdapterFailure) -> Failure {
         | AdapterFailure::WaitTermination(error) => wait_failure().cause(error),
         AdapterFailure::WaitCommand(output) => wait_failure().command_failure("podman", &output),
         AdapterFailure::WaitInvalidStatus { status } => wait_failure().cause(Detail::new(format!(
-            "{} reported invalid container exit status {}",
+            "{} reported invalid moat container exit status {}",
             quote("podman"),
             quote(status)
         ))),
@@ -598,11 +602,11 @@ fn wait_failure() -> Failure {
 fn container_exit_failure(container: &str, exit_status: i32) -> Failure {
     wait_failure()
         .cause(Detail::new(format!(
-            "container {} exited with status {exit_status} before the server-start handshake",
+            "moat container {} exited with status {exit_status} before the server-start handshake",
             quote(container)
         )))
         .hint(format!(
-            "inspect container logs with {}",
+            "inspect moat container logs with {}",
             quote(format!("podman logs {container}"))
         ))
 }
@@ -623,20 +627,20 @@ mod tests {
     const HANDSHAKE_READ_DISPLAY: &str =
         "cannot read server-start handshake from socket '.nix-moat/startup.sock': read failed";
     const INVALID_HANDSHAKE_DISPLAY: &str = "cannot verify server-start handshake from socket '.nix-moat/startup.sock': unknown frame kind 0x03";
-    const WAIT_INVALID_STATUS_DISPLAY: &str = "cannot wait for moat server: 'podman' reported invalid container exit status 'not-a-status'";
+    const WAIT_INVALID_STATUS_DISPLAY: &str = "cannot wait for moat server: 'podman' reported invalid moat container exit status 'not-a-status'";
     const WAIT_COMMAND_DISPLAY: &str =
         "cannot wait for moat server: 'podman' exited with status 125";
     const WAIT_COMMAND_CLI: &str = "moat-ctl: cannot wait for moat server: 'podman' exited with status 125\nError: wait failed\n";
 
     fn container_exit_display(status: i32) -> String {
         format!(
-            "cannot wait for moat server: container '{CONTAINER}' exited with status {status} before the server-start handshake"
+            "cannot wait for moat server: moat container '{CONTAINER}' exited with status {status} before the server-start handshake"
         )
     }
 
     fn container_exit_cli(status: i32) -> String {
         format!(
-            "moat-ctl: cannot wait for moat server: container '{CONTAINER}' exited with status {status} before the server-start handshake\nmoat-ctl: hint: inspect container logs with 'podman logs {CONTAINER}'"
+            "moat-ctl: cannot wait for moat server: moat container '{CONTAINER}' exited with status {status} before the server-start handshake\nmoat-ctl: hint: inspect moat container logs with 'podman logs {CONTAINER}'"
         )
     }
 
@@ -730,11 +734,12 @@ mod tests {
             "input: {label}; expected display: {expected_display:?}; actual: {failure}"
         );
         if let Some(expected_cli) = expected_cli {
+            let actual_cli = failure.render_cli("moat-ctl");
             assert_eq!(
-                failure.render_cli("moat-ctl"),
-                expected_cli,
+                actual_cli.as_slice(),
+                expected_cli.as_bytes(),
                 "input: {label}; expected CLI diagnostic: {expected_cli:?}; actual: {:?}",
-                failure.render_cli("moat-ctl")
+                String::from_utf8_lossy(&actual_cli)
             );
         }
         assert_stop_called_once(source, label);

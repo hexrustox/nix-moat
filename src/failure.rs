@@ -185,7 +185,7 @@ impl ExitKind {
 pub struct Failure {
     summary: Summary,
     cause: Option<Box<dyn Error + 'static>>,
-    stderr: Option<String>,
+    stderr: Option<Vec<u8>>,
     hint: Option<Hint>,
     kind: ExitKind,
     exit_code_override: Option<u8>,
@@ -232,22 +232,22 @@ impl Failure {
 
     /// Attaches an external-command cause and any captured stderr.
     ///
-    /// The output's stderr is decoded lossily and preserved unchanged. Empty
+    /// The output's stderr bytes are retained unchanged without decoding. Empty
     /// stderr is omitted.
     #[must_use]
     pub fn command_failure(mut self, program: impl Into<String>, output: &Output) -> Self {
         self.cause = Some(Box::new(CommandFailure::new(program, output.status)));
-        self.stderr = stderr_text(&output.stderr);
+        self.stderr = captured_stderr(&output.stderr);
         self
     }
 
     /// Attaches captured external-command stderr.
     ///
-    /// The bytes are decoded lossily and preserved unchanged. Completely empty
+    /// The bytes are retained unchanged without decoding. Completely empty
     /// stderr is omitted.
     #[must_use]
     pub fn stderr(mut self, stderr: impl AsRef<[u8]>) -> Self {
-        self.stderr = stderr_text(stderr.as_ref());
+        self.stderr = captured_stderr(stderr.as_ref());
         self
     }
 
@@ -271,8 +271,8 @@ impl Failure {
         self.kind
     }
 
-    /// Overrides the process exit status for failures with a shell-compatible
-    /// status such as executable spawn failures (126 or 127).
+    /// Overrides the process exit status for the **moat client**'s executable
+    /// spawn failures (126 or 127).
     #[must_use]
     pub fn with_exit_code(mut self, exit_code: u8) -> Self {
         self.exit_code_override = Some(exit_code);
@@ -285,22 +285,22 @@ impl Failure {
         self.exit_code_override.unwrap_or(self.kind.exit_code())
     }
 
-    /// Renders this failure for a CLI boundary as a complete diagnostic line
+    /// Renders this failure for a CLI boundary as a complete diagnostic byte
     /// block.
     ///
     /// This matches [`Failure::render_cli`] and appends a trailing newline
     /// unless the diagnostic ends with unterminated captured stderr and no
     /// hint follows.
     #[must_use]
-    pub fn render_cli_line(&self, program: &str) -> String {
+    pub fn render_cli_line(&self, program: &str) -> Vec<u8> {
         let mut rendered = self.render_cli(program);
         let preserves_unterminated_stderr = self.hint.is_none()
             && self
                 .stderr
                 .as_ref()
-                .is_some_and(|stderr| !stderr.ends_with('\n'));
-        if !preserves_unterminated_stderr && !rendered.ends_with('\n') {
-            rendered.push('\n');
+                .is_some_and(|stderr| !stderr.ends_with(b"\n"));
+        if !preserves_unterminated_stderr && !rendered.ends_with(b"\n") {
+            rendered.push(b'\n');
         }
         rendered
     }
@@ -309,33 +309,33 @@ impl Failure {
     ///
     /// The result contains the prefixed plain failure, then the verbatim
     /// captured stderr block when present, then the prefixed `hint:` line when
-    /// present. A newline is inserted before the hint when the preceding output
-    /// does not already end with one. Captured stderr bytes are not otherwise
-    /// modified.
+    /// present, as raw bytes because captured stderr may not be UTF-8. A
+    /// newline is inserted before the hint when the preceding output does not
+    /// already end with one. Captured stderr bytes are appended unchanged.
     #[must_use]
-    pub fn render_cli(&self, program: &str) -> String {
-        let mut rendered = format!("{program}: {self}");
+    pub fn render_cli(&self, program: &str) -> Vec<u8> {
+        let mut rendered = format!("{program}: {self}").into_bytes();
         if let Some(stderr) = &self.stderr {
-            rendered.push('\n');
-            rendered.push_str(stderr);
+            rendered.push(b'\n');
+            rendered.extend_from_slice(stderr);
         }
         if let Some(hint) = &self.hint {
-            if !rendered.ends_with('\n') {
-                rendered.push('\n');
+            if !rendered.ends_with(b"\n") {
+                rendered.push(b'\n');
             }
-            rendered.push_str(program);
-            rendered.push_str(": hint: ");
-            rendered.push_str(&hint.0);
+            rendered.extend_from_slice(program.as_bytes());
+            rendered.extend_from_slice(b": hint: ");
+            rendered.extend_from_slice(hint.0.as_bytes());
         }
         rendered
     }
 }
 
-fn stderr_text(stderr: &[u8]) -> Option<String> {
+fn captured_stderr(stderr: &[u8]) -> Option<Vec<u8>> {
     if stderr.is_empty() {
         None
     } else {
-        Some(String::from_utf8_lossy(stderr).into_owned())
+        Some(stderr.to_vec())
     }
 }
 
@@ -491,14 +491,14 @@ mod tests {
 
     #[test]
     fn plain_display_excludes_prefix_stderr_and_hint() {
-        let failure = Failure::cannot("start container", quote("app"))
+        let failure = Failure::cannot("start moat container", quote("app"))
             .cause(Detail::new("image missing"))
             .stderr(b"raw podman output\n")
             .hint(format!("restore {}/image", quote("cache")));
 
         assert_eq!(
             failure.to_string(),
-            "cannot start container 'app': image missing",
+            "cannot start moat container 'app': image missing",
             "plain display must omit prefix, stderr, and hint; actual: {failure}"
         );
     }
@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn render_cli_orders_prefix_stderr_then_hint() {
-        let failure = Failure::cannot("start container", quote("app"))
+        let failure = Failure::cannot("start moat container", quote("app"))
             .cause(CommandFailure::new(
                 "podman",
                 ExitStatus::from_raw(125 << 8),
@@ -540,12 +540,13 @@ mod tests {
             .hint("start the host devshell");
 
         assert_eq!(
-            failure.render_cli("moat"),
+            failure.render_cli("moat").as_slice(),
             concat!(
-                "moat: cannot start container 'app': 'podman' exited with status 125\n",
+                "moat: cannot start moat container 'app': 'podman' exited with status 125\n",
                 "raw podman line\n",
                 "moat: hint: start the host devshell",
-            ),
+            )
+            .as_bytes(),
             "CLI rendering must order prefix, stderr, then hint"
         );
     }
@@ -557,12 +558,13 @@ mod tests {
             .hint("fix the file");
 
         assert_eq!(
-            failure.render_cli("moat"),
+            failure.render_cli("moat").as_slice(),
             concat!(
                 "moat: invalid watch file 'src/foo.rs'\n",
                 "raw output\n",
                 "moat: hint: fix the file",
-            ),
+            )
+            .as_bytes(),
             "CLI rendering must insert a newline before a hint after unterminated stderr"
         );
     }
@@ -572,8 +574,8 @@ mod tests {
         let failure = Failure::invalid("watch file 'src/foo.rs'").stderr(b"raw output");
 
         assert_eq!(
-            failure.render_cli("moat"),
-            "moat: invalid watch file 'src/foo.rs'\nraw output",
+            failure.render_cli("moat").as_slice(),
+            b"moat: invalid watch file 'src/foo.rs'\nraw output",
             "CLI rendering must preserve raw stderr without appending a newline when no hint follows"
         );
     }
@@ -585,12 +587,13 @@ mod tests {
             .hint("fix the file");
 
         assert_eq!(
-            failure.render_cli("moat"),
+            failure.render_cli("moat").as_slice(),
             concat!(
                 "moat: invalid watch file 'src/foo.rs'\n",
                 "\n  indented line\n\n\ttrailing tab\n",
                 "moat: hint: fix the file",
-            ),
+            )
+            .as_bytes(),
             "CLI rendering must preserve raw stderr bytes without trimming or reindenting"
         );
     }
@@ -602,11 +605,12 @@ mod tests {
             .hint("check NIX_MOAT_CONFIG");
 
         assert_eq!(
-            failure.render_cli("moat"),
+            failure.render_cli("moat").as_slice(),
             concat!(
                 "moat: invalid configuration\n",
                 "moat: hint: check NIX_MOAT_CONFIG",
-            ),
+            )
+            .as_bytes(),
             "empty captured stderr must not produce a blank block"
         );
     }
@@ -616,8 +620,8 @@ mod tests {
         let failure = Failure::invalid("configuration");
 
         assert_eq!(
-            failure.render_cli_line("moat"),
-            "moat: invalid configuration\n",
+            failure.render_cli_line("moat").as_slice(),
+            b"moat: invalid configuration\n",
             "complete diagnostic rendering must terminate plain diagnostics with a newline"
         );
     }
@@ -627,8 +631,8 @@ mod tests {
         let failure = Failure::invalid("watch file 'src/foo.rs'").stderr(b"raw output");
 
         assert_eq!(
-            failure.render_cli_line("moat"),
-            "moat: invalid watch file 'src/foo.rs'\nraw output",
+            failure.render_cli_line("moat").as_slice(),
+            b"moat: invalid watch file 'src/foo.rs'\nraw output",
             "complete diagnostic rendering must not append bytes after unterminated stderr without a hint"
         );
     }
@@ -639,19 +643,20 @@ mod tests {
             .stderr(b"raw output")
             .hint("fix the file");
         assert_eq!(
-            with_hint.render_cli_line("moat"),
+            with_hint.render_cli_line("moat").as_slice(),
             concat!(
                 "moat: invalid watch file 'src/foo.rs'\n",
                 "raw output\n",
                 "moat: hint: fix the file\n",
-            ),
+            )
+            .as_bytes(),
             "complete diagnostic rendering must terminate the hint line"
         );
 
         let terminated = Failure::invalid("watch file 'src/foo.rs'").stderr(b"raw output\n");
         assert_eq!(
-            terminated.render_cli_line("moat"),
-            "moat: invalid watch file 'src/foo.rs'\nraw output\n",
+            terminated.render_cli_line("moat").as_slice(),
+            b"moat: invalid watch file 'src/foo.rs'\nraw output\n",
             "complete diagnostic rendering must not append an extra newline after terminated stderr"
         );
     }
@@ -662,20 +667,51 @@ mod tests {
             Failure::cannot("read", quote("src/foo.rs")).cause(Detail::new("Permission denied"));
 
         assert_eq!(
-            failure.render_cli("moat"),
-            "moat: cannot read 'src/foo.rs': Permission denied",
+            failure.render_cli("moat").as_slice(),
+            b"moat: cannot read 'src/foo.rs': Permission denied",
             "CLI rendering must omit the hint line when no hint is attached"
         );
     }
 
     #[test]
-    fn render_cli_decodes_stderr_lossily() {
+    fn render_cli_preserves_non_utf8_stderr_bytes() {
         let failure = Failure::invalid("configuration").stderr([b'o', b'k', 0xff]);
+        let expected = b"moat: invalid configuration\nok\xff";
+        let rendered = failure.render_cli("moat");
 
         assert_eq!(
-            failure.render_cli("moat"),
-            "moat: invalid configuration\nok\u{fffd}",
-            "non-UTF-8 stderr must be decoded lossily and preserved"
+            rendered.as_slice(),
+            expected.as_slice(),
+            "input: stderr [b'o', b'k', 0xff]; expected: {expected:?}; actual: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn render_cli_line_preserves_non_utf8_stderr_bytes() {
+        let failure = Failure::invalid("configuration").stderr([b'o', b'k', 0xff]);
+        let expected = b"moat: invalid configuration\nok\xff";
+        let rendered = failure.render_cli_line("moat");
+
+        assert_eq!(
+            rendered.as_slice(),
+            expected.as_slice(),
+            "input: stderr [b'o', b'k', 0xff]; expected: {expected:?}; actual: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn command_failure_preserves_non_utf8_stderr_bytes() {
+        let failure = Failure::cannot("start", quote("app")).command_failure(
+            "podman",
+            &output(ExitStatus::from_raw(1 << 8), b"bad \xff\n"),
+        );
+        let expected = b"moat: cannot start 'app': 'podman' exited with status 1\nbad \xff\n";
+        let rendered = failure.render_cli("moat");
+
+        assert_eq!(
+            rendered.as_slice(),
+            expected.as_slice(),
+            "input: podman status 1 stderr [b'b', b'a', b'd', b' ', 0xff, b'\\n']; expected: {expected:?}; actual: {rendered:?}"
         );
     }
 
@@ -688,8 +724,8 @@ mod tests {
         let hint = Hint::new(format!("run {}", quote(&server)));
 
         assert_eq!(
-            failure.render_cli("moat"),
-            "moat: cannot start 'moat-server'\nmoat: hint: run 'moat-server'",
+            failure.render_cli("moat").as_slice(),
+            b"moat: cannot start 'moat-server'\nmoat: hint: run 'moat-server'",
             "hint must accept owned text with runtime values and render separately"
         );
         assert_eq!(
@@ -739,39 +775,40 @@ mod tests {
 
     #[test]
     fn command_failure_renders_exited_status() {
-        let failure = Failure::cannot("start container", quote("app")).command_failure(
+        let failure = Failure::cannot("start moat container", quote("app")).command_failure(
             "podman",
             &output(ExitStatus::from_raw(125 << 8), b"stderr detail\n"),
         );
 
         assert_eq!(
             failure.to_string(),
-            "cannot start container 'app': 'podman' exited with status 125",
+            "cannot start moat container 'app': 'podman' exited with status 125",
             "exited command failure must render program and exit code; actual: {failure}"
         );
         assert_eq!(
-            failure.render_cli("moat"),
+            failure.render_cli("moat").as_slice(),
             concat!(
-                "moat: cannot start container 'app': 'podman' exited with status 125\n",
+                "moat: cannot start moat container 'app': 'podman' exited with status 125\n",
                 "stderr detail\n",
-            ),
+            )
+            .as_bytes(),
             "command failure builder must attach captured stderr to the boundary"
         );
     }
 
     #[test]
     fn command_failure_renders_terminating_signal() {
-        let failure = Failure::cannot("start container", quote("app"))
+        let failure = Failure::cannot("start moat container", quote("app"))
             .command_failure("podman", &output(ExitStatus::from_raw(9), b""));
 
         assert_eq!(
             failure.to_string(),
-            "cannot start container 'app': 'podman' terminated by signal 9",
+            "cannot start moat container 'app': 'podman' terminated by signal 9",
             "signaled command failure must render program and signal; actual: {failure}"
         );
         assert_eq!(
-            failure.render_cli("moat"),
-            "moat: cannot start container 'app': 'podman' terminated by signal 9",
+            failure.render_cli("moat").as_slice(),
+            b"moat: cannot start moat container 'app': 'podman' terminated by signal 9",
             "empty command stderr must be omitted from CLI rendering"
         );
     }

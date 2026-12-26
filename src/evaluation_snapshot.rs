@@ -69,11 +69,11 @@ impl SnapshotStore for NixSnapshotStore {
         if !output.status.success() {
             return Err(Failure::cannot("create", "evaluation snapshot")
                 .command_failure("nix", &output)
-                .hint("ensure flake.lock is present and up to date"));
+                .hint("ensure 'flake.lock' is present and up to date"));
         }
         let stdout = std::str::from_utf8(&output.stdout).map_err(|_| {
             Failure::invalid("evaluation snapshot path")
-                .cause(Detail::new("nix flake archive returned non-UTF-8 output"))
+                .cause(Detail::new("'nix flake archive' returned non-UTF-8 output"))
         })?;
         let snapshot = parse_flake_archive_path(stdout)?;
         validate_snapshot_directory(&snapshot)?;
@@ -98,13 +98,13 @@ impl SnapshotStore for NixSnapshotStore {
         }
         let stdout = std::str::from_utf8(&output.stdout).map_err(|_| {
             Failure::invalid("evaluation snapshot path")
-                .cause(Detail::new("nix-store --add returned non-UTF-8 output"))
+                .cause(Detail::new("'nix-store --add' returned non-UTF-8 output"))
         })?;
         let path = stdout.trim();
         if path.is_empty() || path.contains(['\n', '\r']) {
             return Err(
                 Failure::invalid("evaluation snapshot path").cause(Detail::new(
-                    "nix-store --add returned an empty or multiline path",
+                    "'nix-store --add' returned an empty or multiline path",
                 )),
             );
         }
@@ -122,11 +122,11 @@ struct FlakeArchive {
 fn parse_flake_archive_path(json: &str) -> Result<PathBuf, Failure> {
     let archive: FlakeArchive = serde_json::from_str(json).map_err(|_| {
         Failure::invalid("evaluation snapshot path")
-            .cause(Detail::new("nix flake archive returned malformed JSON"))
+            .cause(Detail::new("'nix flake archive' returned malformed JSON"))
     })?;
     if archive.path.is_empty() {
         return Err(Failure::invalid("evaluation snapshot path")
-            .cause(Detail::new("nix flake archive returned an empty path")));
+            .cause(Detail::new("'nix flake archive' returned an empty path")));
     }
     Ok(PathBuf::from(archive.path))
 }

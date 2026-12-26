@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
-            let _ = io::stderr().lock().write_all(rendered.as_bytes());
+            let _ = io::stderr().lock().write_all(&rendered);
             ExitCode::from(failure.exit_code())
         }
     }
@@ -164,7 +164,7 @@ fn validate_podman_create_options(options: &[OsString]) -> Result<(), Failure> {
                     quote(option.to_string_lossy())
                 ))
                 .cause(Detail::new(
-                    "is not allowed because nix-moat manages container identity and persistence",
+                    "is not allowed because nix-moat manages moat container identity and persistence",
                 )));
             }
         }
@@ -205,7 +205,8 @@ fn discover_project_root() -> Result<PathBuf, Failure> {
     Err(Failure::cannot(
         "find",
         format!(
-            "flake.nix in {} or any parent directory",
+            "{} in {} or any parent directory",
+            quote("flake.nix"),
             quote(canonical.display())
         ),
     ))
@@ -292,7 +293,7 @@ fn decide_lifecycle(
     if exists.status.code() != Some(1) {
         return Err(Failure::cannot(
             "check",
-            format!("whether container {} exists", quote(container)),
+            format!("whether moat container {} exists", quote(container)),
         )
         .command_failure("podman", &exists));
     }
@@ -437,7 +438,7 @@ impl StartTransaction<'_> {
             return Err(Failure::cannot(
                 "create",
                 format!(
-                    "container {} from image {}",
+                    "moat container {} from image {}",
                     quote(self.container),
                     quote(self.config.image_ref())
                 ),
@@ -449,7 +450,7 @@ impl StartTransaction<'_> {
         if !start.status.success() {
             return Err(Failure::cannot(
                 "start",
-                format!("newly created container {}", quote(self.container)),
+                format!("newly created moat container {}", quote(self.container)),
             )
             .command_failure("podman", &start));
         }
@@ -469,7 +470,7 @@ impl StartTransaction<'_> {
         if !start.status.success() {
             return Err(Failure::cannot(
                 "start",
-                format!("existing container {}", quote(self.container)),
+                format!("existing moat container {}", quote(self.container)),
             )
             .command_failure("podman", &start));
         }
@@ -635,7 +636,7 @@ fn inspect(container: &str, format: &str) -> Result<Output, Failure> {
     ])?;
     if !inspect.status.success() {
         return Err(
-            Failure::cannot("inspect", format!("container {}", quote(container)))
+            Failure::cannot("inspect", format!("moat container {}", quote(container)))
                 .command_failure("podman", &inspect),
         );
     }
@@ -645,10 +646,11 @@ fn inspect(container: &str, format: &str) -> Result<Output, Failure> {
 fn stop_container(container: &str) -> Result<(), Failure> {
     let stop = podman(&[OsStr::new("stop"), OsStr::new(container)])?;
     if !stop.status.success() {
-        return Err(
-            Failure::cannot("stop", format!("outdated container {}", quote(container)))
-                .command_failure("podman", &stop),
-        );
+        return Err(Failure::cannot(
+            "stop",
+            format!("outdated moat container {}", quote(container)),
+        )
+        .command_failure("podman", &stop));
     }
     Ok(())
 }
@@ -656,10 +658,11 @@ fn stop_container(container: &str) -> Result<(), Failure> {
 fn remove_container(container: &str) -> Result<(), Failure> {
     let remove = podman(&[OsStr::new("rm"), OsStr::new(container)])?;
     if !remove.status.success() {
-        return Err(
-            Failure::cannot("remove", format!("outdated container {}", quote(container)))
-                .command_failure("podman", &remove),
-        );
+        return Err(Failure::cannot(
+            "remove",
+            format!("outdated moat container {}", quote(container)),
+        )
+        .command_failure("podman", &remove));
     }
     Ok(())
 }

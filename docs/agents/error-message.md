@@ -21,8 +21,7 @@ Write these lines in order, omitting optional lines:
 
 - Write error messages to stderr. Keep stdout for data.
 - Emit one error message for a failed operation. Omit error messages on success.
-- Exit 1 for a runtime failure and 2 for a usage error.
-- Exit 127 for an executable spawn failure when the executable is not found (`ENOENT`). Exit 126 for every other executable spawn failure.
+- Exit 1 for a runtime failure and 2 for a usage error. The **moat client** also exits 127 for an executable spawn failure when the executable is not found (`ENOENT`), and 126 for every other executable spawn failure.
 - Format the `<tool>:` prefix, captured stderr, hint, and any future color only at the CLI boundary. Keep internal errors plain.
 - The **moat client** command-line parser uses standard `clap` output instead of the structured error format. `--help` and `--version` print to stdout and exit 0. Usage errors, including missing or unknown options and malformed `--env` entries, print `clap` standard stderr error and usage lines and exit 2. Runtime failures still use the error format and exit 1, except for the 126 and 127 spawn-failure exits.
 - **moat server** operational logs are not error messages. Leave server logging and server-shared `io::Result` helpers unchanged.
@@ -44,9 +43,9 @@ Write these lines in order, omitting optional lines:
 - Build user-facing failures through `Failure::cannot` and `Failure::invalid`, which produce the only approved summary shapes. In debug builds, the summary constructors reject empty fields, an action that does not start with a lowercase letter, and trailing periods.
 - Attach a cause with `Failure::cause`. For a failed external command, attach the cause and captured stderr together with `Failure::command_failure`. Use `Detail` for plain non-I/O detail text and `CommandFailure` for an external command's exit status or signal.
 - Attach remedy text with `Failure::hint`, captured stderr with `Failure::stderr`, and the usage exit kind with `Failure::usage`.
-- For a spawn failure, keep the structured error format and combine the operation summary with the operating-system error as the cause. Map `ENOENT` to exit 127 and every other spawn error to exit 126 with `Failure::with_exit_code`.
+- For a spawn failure, keep the structured error format and combine the operation summary with the operating-system error as the cause. In the **moat client**, map `ENOENT` to exit 127 and every other spawn error to exit 126 with `Failure::with_exit_code`.
 - Render a failure's plain `Display` as the summary and optional cause only. Expose the cause through `Error::source`.
-- Render the invoked binary name prefix, captured stderr, and hint in that order at each binary's boundary. Map the exit kind to status 1 or 2, and use an explicit `Failure::with_exit_code` override for a shell-compatible spawn status such as 126 or 127.
+- Render the invoked binary name prefix, captured stderr, and hint in that order at each binary's boundary. Map the exit kind to status 1 or 2. Use an explicit `Failure::with_exit_code` override only for the **moat client**'s 126 and 127 spawn-failure exits.
 
 ## Examples
 

@@ -1,6 +1,6 @@
 //! Validation for the moat devshell output name.
 
-use crate::failure::Detail;
+use crate::failure::{Detail, quote};
 
 const MOAT_DEVSHELL_NAME_PATTERN: &str = "[A-Za-z_][A-Za-z0-9_'-]*";
 
@@ -28,7 +28,8 @@ pub fn validate_devshell_name(value: &str) -> Result<(), Detail> {
         Ok(())
     } else {
         Err(Detail::new(format!(
-            "moatDevShellName must match {MOAT_DEVSHELL_NAME_PATTERN}"
+            "moatDevShellName must match {}",
+            quote(MOAT_DEVSHELL_NAME_PATTERN)
         )))
     }
 }
@@ -87,7 +88,7 @@ mod tests {
 
         assert_eq!(
             detail.to_string(),
-            "moatDevShellName must match [A-Za-z_][A-Za-z0-9_'-]*",
+            "moatDevShellName must match \"[A-Za-z_][A-Za-z0-9_'-]*\"",
             "validation detail must name the field and identifier pattern"
         );
     }

@@ -524,7 +524,7 @@ fn restore_cached_environment(
             return Err(
                 Failure::cannot("restore", "moat devshell closure paths").cause(Detail::new(
                     format!(
-                        "nix-store --realise did not restore {}",
+                        "'nix-store --realise' did not restore {}",
                         still_missing.join(", ")
                     ),
                 )),
@@ -542,7 +542,7 @@ fn restore_cached_environment(
                 quote(profile_target.display()),
             )
             .cause(Detail::new(
-                "nix-store --import did not create the profile target",
+                "'nix-store --import' did not create the profile target",
             )));
         }
     }
