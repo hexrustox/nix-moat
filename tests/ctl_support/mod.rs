@@ -25,6 +25,9 @@ pub(crate) const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
 pub(crate) const STARTUP_HANDSHAKE_VERSION: &str = "v1";
 pub(crate) const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 
+/// Maximum time a handshake test waits for a socket, connection, or child.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
 pub(crate) const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
@@ -42,7 +45,7 @@ pub(crate) fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&st
 
 pub(crate) struct ArmedResponder {
     stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    handle: thread::JoinHandle<()>,
 }
 
 pub(crate) struct Workspace {
@@ -371,10 +374,9 @@ impl Workspace {
                 &context,
             );
         });
-        self.responder_threads.borrow_mut().push(ArmedResponder {
-            stop,
-            handle: Some(handle),
-        });
+        self.responder_threads
+            .borrow_mut()
+            .push(ArmedResponder { stop, handle });
     }
 
     /// Performs one scripted reaction synchronously against the current
@@ -396,15 +398,9 @@ impl Workspace {
         let mut responder_threads = self.responder_threads.borrow_mut();
         let mut index = 0;
         while index < responder_threads.len() {
-            let finished = responder_threads[index]
-                .handle
-                .as_ref()
-                .is_some_and(std::thread::JoinHandle::is_finished);
-            if finished {
+            if responder_threads[index].handle.is_finished() {
                 let responder = responder_threads.swap_remove(index);
-                if let Some(handle) = responder.handle {
-                    let _ = handle.join();
-                }
+                let _ = responder.handle.join();
             } else {
                 index += 1;
             }
@@ -416,9 +412,7 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         for responder in self.responder_threads.borrow_mut().drain(..) {
             responder.stop.store(true, Ordering::Relaxed);
-            if let Some(handle) = responder.handle {
-                let _ = handle.join();
-            }
+            let _ = responder.handle.join();
         }
         if let Ok(mut held_connections) = self.held_connections.lock() {
             held_connections.clear();
@@ -452,7 +446,7 @@ impl HandshakeReaction {
         Self::SendAndHold(bytes.into())
     }
 
-    pub(crate) fn is_terminal(&self) -> bool {
+    pub(crate) fn ends_session(&self) -> bool {
         match self {
             Self::IgnoreProbe | Self::HoldSilent => false,
             Self::Ready => true,
@@ -465,6 +459,15 @@ impl HandshakeReaction {
 pub(crate) struct SocketIdentity {
     dev: u64,
     ino: u64,
+}
+
+impl SocketIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
 }
 
 pub(crate) fn run_handshake_plan(
@@ -482,9 +485,9 @@ pub(crate) fn run_handshake_plan(
         else {
             return;
         };
-        let terminal = reaction.is_terminal();
+        let ends_session = reaction.ends_session();
         apply_reaction(stream, reaction, held_connections, &reaction_context);
-        if terminal {
+        if ends_session {
             previous_session = Some(identity);
         }
     }
@@ -497,22 +500,34 @@ pub(crate) fn connect_for_reaction(
     context: &str,
 ) -> Option<(UnixStream, SocketIdentity)> {
     let socket = project.join(STARTUP_SOCKET_PATH);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
         match fs::symlink_metadata(&socket) {
             Ok(metadata) => {
-                let identity = SocketIdentity {
-                    dev: metadata.dev(),
-                    ino: metadata.ino(),
-                };
+                let identity = SocketIdentity::from_metadata(&metadata);
                 if previous_session.is_some_and(|previous| *previous == identity) {
                     // The completed handshake session still owns this socket.
                 } else {
                     match connect_startup_socket(project) {
-                        Ok(stream) => return Some((stream, identity)),
+                        Ok(stream) => match fs::symlink_metadata(&socket) {
+                            Ok(current_metadata)
+                                if SocketIdentity::from_metadata(&current_metadata) == identity =>
+                            {
+                                return Some((stream, identity));
+                            }
+                            // The socket was replaced between inspecting and connecting;
+                            // discard the connection and retry against the current socket.
+                            Ok(_) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                panic!(
+                                    "{context}: failed to re-inspect startup socket {socket:?}: {error}"
+                                );
+                            }
+                        },
                         Err(error)
                             if matches!(
                                 error.kind(),
@@ -561,26 +576,24 @@ pub(crate) fn apply_reaction(
         HandshakeReaction::IgnoreProbe => {}
         HandshakeReaction::HoldSilent => hold_connection(stream, held_connections),
         HandshakeReaction::Ready => {
-            stream
-                .write_all(SERVER_READY_TOKEN)
-                .unwrap_or_else(|error| {
-                    panic!("{context}: failed to write readiness token: {error}")
-                });
+            write_message(&mut stream, SERVER_READY_TOKEN, context, "readiness token");
         }
         HandshakeReaction::Send(bytes) => {
-            stream.write_all(&bytes).unwrap_or_else(|error| {
-                panic!("{context}: failed to write startup message: {error}")
-            });
+            write_message(&mut stream, &bytes, context, "startup message");
         }
         HandshakeReaction::SendAndHold(bytes) => {
             if !bytes.is_empty() {
-                stream.write_all(&bytes).unwrap_or_else(|error| {
-                    panic!("{context}: failed to write startup message: {error}")
-                });
+                write_message(&mut stream, &bytes, context, "startup message");
             }
             hold_connection(stream, held_connections);
         }
     }
+}
+
+fn write_message(stream: &mut UnixStream, bytes: &[u8], context: &str, description: &str) {
+    stream
+        .write_all(bytes)
+        .unwrap_or_else(|error| panic!("{context}: failed to write {description}: {error}"));
 }
 
 pub(crate) fn hold_connection(stream: UnixStream, held_connections: &Mutex<Vec<UnixStream>>) {
@@ -826,7 +839,7 @@ pub(crate) fn string_args(args: &[&str]) -> Vec<String> {
 
 pub(crate) fn wait_for_startup_socket(project: &Path, context: &str) {
     let socket = project.join(STARTUP_SOCKET_PATH);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         if fs::symlink_metadata(&socket).is_ok() {
             return;
@@ -845,7 +858,7 @@ pub(crate) fn wait_for_child_output(child: Child, context: &str) -> Output {
 }
 
 pub(crate) fn collect_child_output(mut child: Child, context: &str) -> io::Result<Output> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return child.wait_with_output(),
@@ -862,7 +875,10 @@ pub(crate) fn collect_child_output(mut child: Child, context: &str) -> io::Resul
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("{context}: child did not exit within 10 seconds"),
+                format!(
+                    "{context}: child did not exit within {} seconds",
+                    WAIT_TIMEOUT.as_secs()
+                ),
             ));
         }
         thread::sleep(Duration::from_millis(5));

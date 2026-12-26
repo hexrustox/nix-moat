@@ -9,7 +9,8 @@ use std::fs::{self, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 mod common;
 mod ctl_support;
@@ -26,6 +27,20 @@ use ctl_support::{
     project_id, seed_devshell_cache, shell_path, string_args, wait_for_child_output,
     wait_for_startup_socket, write_script,
 };
+
+fn spawn_ctl_waiting_for_startup_socket(
+    mut command: Command,
+    project: &Path,
+    context: &str,
+) -> Child {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("{context}: moat-ctl should spawn: {error}"));
+    wait_for_startup_socket(project, context);
+    child
+}
 
 #[test]
 fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handshake() {
@@ -989,14 +1004,11 @@ fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let mut child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "waiting for handshake");
+    let mut child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "waiting for handshake",
+    );
     let early_status = child
         .try_wait()
         .expect("moat-ctl status should be readable");
@@ -1072,14 +1084,11 @@ fn ctl_accepts_exact_token_even_when_peer_stays_open() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "open-peer handshake");
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "open-peer handshake",
+    );
     workspace.step_handshake(
         &project,
         HandshakeReaction::send_and_hold(SERVER_READY_TOKEN),
@@ -1102,14 +1111,11 @@ fn ctl_rejects_unexpected_startup_handshake_message() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "unexpected handshake");
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "unexpected handshake",
+    );
     workspace.step_handshake(
         &project,
         HandshakeReaction::send(b"nope"),
@@ -1133,14 +1139,11 @@ fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let mut child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "silent connection timeout");
+    let mut child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "silent connection timeout",
+    );
     workspace.step_handshake(
         &project,
         HandshakeReaction::HoldSilent,
@@ -1176,14 +1179,11 @@ fn ctl_rejects_truncated_startup_handshake() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "truncated handshake");
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "truncated handshake",
+    );
     workspace.step_handshake(
         &project,
         HandshakeReaction::send(b"nix-moat:server-ready:v1".to_vec()),
@@ -1207,14 +1207,11 @@ fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "partial timeout handshake");
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "partial timeout handshake",
+    );
     // Keep the peer open so the read times out after handshake bytes have arrived.
     workspace.step_handshake(
         &project,
@@ -1239,14 +1236,11 @@ fn ctl_rejects_startup_handshake_with_control_bytes_using_safe_reason() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let child = workspace
-        .command(&project)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-
-    wait_for_startup_socket(&project, "control-byte handshake");
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "control-byte handshake",
+    );
     workspace.step_handshake(
         &project,
         HandshakeReaction::send(b"bad\x1b\nnext".to_vec()),
@@ -1398,13 +1392,11 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
         STARTUP_HANDSHAKE_VERSION,
     );
 
-    let mut child = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-    wait_for_startup_socket(&project, "labeled stopped container start");
+    let mut child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command_with_watch_files(&project, &["flake.lock"]),
+        &project,
+        "labeled stopped container start",
+    );
     let early_status = child
         .try_wait()
         .expect("moat-ctl status should be readable");
