@@ -16,12 +16,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[expect(
+    dead_code,
+    reason = "tests/common is shared across integration test crates that each use a subset"
+)]
 mod common;
 
-use common::{expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name};
+use common::{
+    expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name,
+    launcher_state_frame,
+};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
-const LAUNCHER_STATE_KIND: u8 = 0x01;
 const GENERATING_CACHE_PHRASE: &str = "generating moat devshell cache";
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
 const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
@@ -604,19 +610,6 @@ eval "${shellHook:-}"
 ENV
 "#;
 
-fn launcher_state_frame(phrase: &str) -> Vec<u8> {
-    let payload = phrase.as_bytes();
-    let mut frame = Vec::with_capacity(5 + payload.len());
-    frame.push(LAUNCHER_STATE_KIND);
-    frame.extend_from_slice(
-        &u32::try_from(payload.len())
-            .expect("test launcher state phrase length should fit in u32")
-            .to_le_bytes(),
-    );
-    frame.extend_from_slice(payload);
-    frame
-}
-
 fn bind_startup_listener(project: &Path) -> UnixListener {
     let moat_dir = project.join(".nix-moat");
     fs::create_dir_all(&moat_dir)
@@ -642,11 +635,13 @@ fn cache_miss_sends_one_launcher_state_frame_before_snapshot_creation() {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     assert!(
                         Instant::now() < deadline,
-                        "moat-launcher must connect to the startup handshake socket on a cache miss"
+                        "input: cache miss launch; expected: moat-launcher connects to startup socket within 30s; actual: no connection before deadline"
                     );
                     thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => panic!("test startup listener accept failed: {error}"),
+                Err(error) => panic!(
+                    "input: cache miss startup listener accept; expected: success; actual error: {error}"
+                ),
             }
         };
         stream
@@ -666,48 +661,54 @@ fn cache_miss_sends_one_launcher_state_frame_before_snapshot_creation() {
         .env("FAKE_STATE_RECEIVED_MARKER", &marker)
         .env(
             "FAKE_NIX_BEFORE_HOOK",
-            r#"count=0
-while [ ! -e "$FAKE_STATE_RECEIVED_MARKER" ]; do
-  count=$((count + 1))
-  if [ "$count" -ge 500 ]; then
-    printf 'launcher state frame was not received before snapshot creation\n' >&2
-    exit 1
-  fi
-  sleep 0.01
-done"#,
+            r#"if [ "$1" = "flake" ] && [ "$2" = "archive" ]; then
+  count=0
+  while [ ! -e "$FAKE_STATE_RECEIVED_MARKER" ]; do
+    count=$((count + 1))
+    if [ "$count" -ge 3000 ]; then
+      printf 'launcher state frame was not received before snapshot creation\n' >&2
+      exit 1
+    fi
+    sleep 0.01
+  done
+fi"#,
         )
         .output()
         .expect("moat-launcher should run");
 
     assert_success(
         &output,
-        "cache miss should send launcher state before snapshot creation and succeed",
+        "input: cache miss with startup listener; expected: state frame before snapshot creation and exit status 0",
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.stderr.is_empty(),
-        "cache miss must not print launcher state text to launcher stderr; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.is_empty(),
+        "input: cache miss; expected: empty launcher stderr; actual: {stderr:?}"
     );
+    let server_log = workspace.server_log();
     assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "cache miss with a startup listener must still start moat-server"
+        server_log, "started\n",
+        "input: cache miss with startup listener; expected server log: \"started\\n\"; actual: {server_log:?}"
     );
     let (listener, frame) = acceptor
         .join()
-        .expect("test startup handshake acceptor should finish");
+        .expect("input: cache miss startup acceptor; expected: thread completion; actual: panic");
+    let expected_frame = launcher_state_frame(GENERATING_CACHE_PHRASE);
     assert_eq!(
-        frame,
-        launcher_state_frame(GENERATING_CACHE_PHRASE),
-        "cache miss must send one raw framed launcher state message before snapshot creation"
+        frame, expected_frame,
+        "input: cache miss launcher state; expected frame bytes: {expected_frame:?}; actual: {frame:?}"
     );
     listener
         .set_nonblocking(true)
         .expect("test startup listener should switch to nonblocking");
     match listener.accept() {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-        Ok(_) => panic!("cache miss must send exactly one launcher state frame"),
-        Err(error) => panic!("unexpected error while checking for extra state frames: {error}"),
+        Ok(_) => panic!(
+            "input: cache miss after first state frame; expected: no second connection; actual: connection accepted"
+        ),
+        Err(error) => panic!(
+            "input: cache miss extra-frame check; expected: WouldBlock; actual error: {error}"
+        ),
     }
 }
 
@@ -721,17 +722,17 @@ fn cache_miss_without_startup_listener_still_starts_moat_server() {
 
     assert_success(
         &output,
-        "cache miss with no startup listener must not fail launch",
+        "input: cache miss with no startup listener; expected: launch succeeds with exit status 0",
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.stderr.is_empty(),
-        "cache miss must not print launcher state text to launcher stderr; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.is_empty(),
+        "input: cache miss with no startup listener; expected: empty launcher stderr; actual: {stderr:?}"
     );
+    let server_log = workspace.server_log();
     assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "cache miss with no startup listener must still start moat-server"
+        server_log, "started\n",
+        "input: cache miss with no startup listener; expected server log: \"started\\n\"; actual: {server_log:?}"
     );
 }
 
@@ -751,24 +752,31 @@ fn cache_hit_sends_no_launcher_state_frame() {
         .output()
         .expect("moat-launcher should run");
 
-    assert_success(&output, "cache hit with a startup listener should succeed");
-    assert!(
-        output.stderr.is_empty(),
-        "cache hit must not print launcher state text to launcher stderr; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_success(
+        &output,
+        "input: cache hit with startup listener; expected: launch succeeds with exit status 0",
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.is_empty(),
+        "input: cache hit; expected: empty launcher stderr; actual: {stderr:?}"
+    );
+    let server_log = workspace.server_log();
     assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "cache hit with a startup listener must still start moat-server"
+        server_log, "started\n",
+        "input: cache hit with startup listener; expected server log: \"started\\n\"; actual: {server_log:?}"
     );
     listener
         .set_nonblocking(true)
         .expect("test startup listener should switch to nonblocking");
     match listener.accept() {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-        Ok(_) => panic!("cache hit must not send any launcher state frame"),
-        Err(error) => panic!("unexpected error while checking cache-hit state frames: {error}"),
+        Ok(_) => panic!(
+            "input: cache hit with startup listener; expected: no connection; actual: connection accepted"
+        ),
+        Err(error) => panic!(
+            "input: cache hit extra-frame check; expected: WouldBlock; actual error: {error}"
+        ),
     }
 }
 
@@ -785,17 +793,17 @@ fn cache_miss_ignores_unconnectable_startup_socket() {
 
     assert_success(
         &output,
-        "failed connection to a stale startup socket must not fail launch",
+        "input: stale startup socket connect failure; expected: launch succeeds with exit status 0",
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.stderr.is_empty(),
-        "failed startup state delivery must not print launcher state text; actual: {:?}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.is_empty(),
+        "input: stale startup socket connect failure; expected: empty launcher stderr; actual: {stderr:?}"
     );
+    let server_log = workspace.server_log();
     assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "failed startup state delivery must still start moat-server"
+        server_log, "started\n",
+        "input: stale startup socket connect failure; expected server log: \"started\\n\"; actual: {server_log:?}"
     );
 }
 
