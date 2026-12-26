@@ -38,6 +38,57 @@ pub(super) struct BaseImageEvaluation {
     pub(super) base_image_tags: BaseImageTags,
 }
 
+pub(super) struct BaseImagePackages {
+    pub(super) image: String,
+    pub(super) image_with_base: String,
+    pub(super) image_with_alternate_base: String,
+    pub(super) image_with_base_missing_env_key: String,
+    pub(super) image_with_base_missing_env_keys: String,
+    pub(super) image_with_base_empty_env: String,
+    pub(super) image_with_base_empty_env_values: String,
+    pub(super) image_with_base_literal_path: String,
+    pub(super) base_image: String,
+}
+
+const BASE_IMAGE_PACKAGE_ATTRIBUTES: [&str; 9] = [
+    ".#packages.x86_64-linux.image",
+    ".#packages.x86_64-linux.image-with-base",
+    ".#packages.x86_64-linux.image-with-alternate-base",
+    ".#packages.x86_64-linux.image-with-base-missing-env-key",
+    ".#packages.x86_64-linux.image-with-base-missing-env-keys",
+    ".#packages.x86_64-linux.image-with-base-empty-env",
+    ".#packages.x86_64-linux.image-with-base-empty-env-values",
+    ".#packages.x86_64-linux.image-with-base-literal-path",
+    ".#packages.x86_64-linux.base-image",
+];
+
+pub(super) fn build_base_image_packages(project: &Path) -> BaseImagePackages {
+    // `nix build --print-out-paths` prints one path per installable in
+    // installable order; keep this destructuring aligned with the attributes.
+    let [
+        image,
+        image_with_base,
+        image_with_alternate_base,
+        image_with_base_missing_env_key,
+        image_with_base_missing_env_keys,
+        image_with_base_empty_env,
+        image_with_base_empty_env_values,
+        image_with_base_literal_path,
+        base_image,
+    ] = crate::layers::build_package_images(project, BASE_IMAGE_PACKAGE_ATTRIBUTES);
+    BaseImagePackages {
+        image,
+        image_with_base,
+        image_with_alternate_base,
+        image_with_base_missing_env_key,
+        image_with_base_missing_env_keys,
+        image_with_base_empty_env,
+        image_with_base_empty_env_values,
+        image_with_base_literal_path,
+        base_image,
+    }
+}
+
 pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation {
     let _phase = Phase::new("evaluate_base_image_values");
     let expression = base_image_evaluation_expression();
@@ -295,12 +346,10 @@ pub(super) fn verify_moat_image_build_is_deterministic(
     );
 }
 
-pub(super) fn materialize_and_evaluate_base_path(project: &Path) -> String {
+pub(super) fn materialize_and_evaluate_base_path(project: &Path, base_image_path: &str) -> String {
     let _phase = Phase::new("materialize_base_image_path");
-    let base_image_path =
-        crate::layers::build_package_image(project, ".#packages.x86_64-linux.base-image");
     let archive_path = project.join("base-image.tar");
-    fs::copy(&base_image_path, &archive_path).unwrap_or_else(|error| {
+    fs::copy(base_image_path, &archive_path).unwrap_or_else(|error| {
         panic!(
             "failed to copy built base image archive from {base_image_path:?} to {archive_path:?}: {error}"
         )
