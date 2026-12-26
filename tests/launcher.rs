@@ -9,15 +9,20 @@ use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 mod common;
 
 use common::{expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
+const LAUNCHER_STATE_KIND: u8 = 0x01;
+const GENERATING_CACHE_PHRASE: &str = "generating moat devshell cache";
 const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nix-shell-env";
 const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
 const WATCH_FILES: &[&str] = &["flake.nix"];
@@ -455,6 +460,10 @@ for arg in "$@"; do
   printf '%s\n' "$arg" >> "$FAKE_NIX_LOG"
 done
 
+if [ -n "${FAKE_NIX_BEFORE_HOOK:-}" ]; then
+  eval "$FAKE_NIX_BEFORE_HOOK" || exit 1
+fi
+
 if [ "${FAKE_NIX_FAIL:-0}" = "1" ]; then
   if [ "${FAKE_NIX_FAIL_STDERR+x}" = x ]; then
     printf '%s' "$FAKE_NIX_FAIL_STDERR" >&2
@@ -594,6 +603,201 @@ export shellHook
 eval "${shellHook:-}"
 ENV
 "#;
+
+fn launcher_state_frame(phrase: &str) -> Vec<u8> {
+    let payload = phrase.as_bytes();
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(LAUNCHER_STATE_KIND);
+    frame.extend_from_slice(
+        &u32::try_from(payload.len())
+            .expect("test launcher state phrase length should fit in u32")
+            .to_le_bytes(),
+    );
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn bind_startup_listener(project: &Path) -> UnixListener {
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir_all(&moat_dir)
+        .unwrap_or_else(|error| panic!("failed to create moat directory {moat_dir:?}: {error}"));
+    UnixListener::bind(moat_dir.join("startup.sock"))
+        .unwrap_or_else(|error| panic!("failed to bind test startup socket: {error}"))
+}
+
+#[test]
+fn cache_miss_sends_one_launcher_state_frame_before_snapshot_creation() {
+    let workspace = Workspace::new();
+    let listener = bind_startup_listener(&workspace.project);
+    let marker = workspace.root.join("state-frame-received");
+    let marker_for_thread = marker.clone();
+    let acceptor = thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("test startup listener should accept nonblocking");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "moat-launcher must connect to the startup handshake socket on a cache miss"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("test startup listener accept failed: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("accepted startup connection should switch to blocking");
+        let mut frame = Vec::new();
+        stream
+            .read_to_end(&mut frame)
+            .expect("test should read the launcher state frame");
+        fs::write(&marker_for_thread, "received\n")
+            .expect("test should record the received launcher state frame");
+        (listener, frame)
+    });
+
+    let output = workspace
+        .launcher()
+        .env("FAKE_STATE_RECEIVED_MARKER", &marker)
+        .env(
+            "FAKE_NIX_BEFORE_HOOK",
+            r#"count=0
+while [ ! -e "$FAKE_STATE_RECEIVED_MARKER" ]; do
+  count=$((count + 1))
+  if [ "$count" -ge 500 ]; then
+    printf 'launcher state frame was not received before snapshot creation\n' >&2
+    exit 1
+  fi
+  sleep 0.01
+done"#,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "cache miss should send launcher state before snapshot creation and succeed",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "cache miss must not print launcher state text to launcher stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "cache miss with a startup listener must still start moat-server"
+    );
+    let (listener, frame) = acceptor
+        .join()
+        .expect("test startup handshake acceptor should finish");
+    assert_eq!(
+        frame,
+        launcher_state_frame(GENERATING_CACHE_PHRASE),
+        "cache miss must send one raw framed launcher state message before snapshot creation"
+    );
+    listener
+        .set_nonblocking(true)
+        .expect("test startup listener should switch to nonblocking");
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("cache miss must send exactly one launcher state frame"),
+        Err(error) => panic!("unexpected error while checking for extra state frames: {error}"),
+    }
+}
+
+#[test]
+fn cache_miss_without_startup_listener_still_starts_moat_server() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher()
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "cache miss with no startup listener must not fail launch",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "cache miss must not print launcher state text to launcher stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "cache miss with no startup listener must still start moat-server"
+    );
+}
+
+#[test]
+fn cache_hit_sends_no_launcher_state_frame() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
+    let listener = bind_startup_listener(&workspace.project);
+
+    let output = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            MOAT_DEV_SHELL_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(&output, "cache hit with a startup listener should succeed");
+    assert!(
+        output.stderr.is_empty(),
+        "cache hit must not print launcher state text to launcher stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "cache hit with a startup listener must still start moat-server"
+    );
+    listener
+        .set_nonblocking(true)
+        .expect("test startup listener should switch to nonblocking");
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("cache hit must not send any launcher state frame"),
+        Err(error) => panic!("unexpected error while checking cache-hit state frames: {error}"),
+    }
+}
+
+#[test]
+fn cache_miss_ignores_unconnectable_startup_socket() {
+    let workspace = Workspace::new();
+    let listener = bind_startup_listener(&workspace.project);
+    drop(listener);
+
+    let output = workspace
+        .launcher()
+        .output()
+        .expect("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "failed connection to a stale startup socket must not fail launch",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "failed startup state delivery must not print launcher state text; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "failed startup state delivery must still start moat-server"
+    );
+}
 
 const FAKE_NIX_STORE_SCRIPT: &str = r#"
 set -u
