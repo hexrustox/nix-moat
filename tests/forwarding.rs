@@ -14,10 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix_moat::startup_handshake::SERVER_READY_TOKEN;
-
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_moat");
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_moat-server");
+const SERVER_READY_TOKEN: &[u8] = b"nix-moat:server-ready:v1\n";
 
 struct TempWorkspace {
     path: PathBuf,

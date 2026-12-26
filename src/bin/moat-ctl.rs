@@ -3,14 +3,14 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -24,7 +24,8 @@ use nix_moat::{
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
     startup_handshake::{
-        SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+        self, HandshakeOutcome, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION,
+        STARTUP_SOCKET_PATH,
     },
     watch_files::WatchFiles,
 };
@@ -367,14 +368,13 @@ impl StartupSocket {
                     return Err(startup_socket_failure("accept").cause(error));
                 }
             };
-            match read_handshake(stream)? {
-                HandshakeRead::Probe => {}
-                HandshakeRead::Ready => return Ok(()),
-                HandshakeRead::Unexpected(message) => {
-                    return Err(handshake_failure("verify").cause(Detail::new(format!(
-                        "unexpected message {}",
-                        quote(String::from_utf8_lossy(&message))
-                    ))));
+            match startup_handshake::receive(stream)
+                .map_err(|error| handshake_failure("read").cause(error))?
+            {
+                HandshakeOutcome::Ignored => {}
+                HandshakeOutcome::Ready => return Ok(()),
+                HandshakeOutcome::Invalid { reason } => {
+                    return Err(handshake_failure("verify").cause(Detail::new(reason)));
                 }
             }
         }
@@ -439,56 +439,6 @@ fn probe_existing_socket(socket_path: &Path) -> Result<ExistingSocket, Failure> 
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(ExistingSocket::Stale),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ExistingSocket::Absent),
         Err(error) => Err(startup_socket_failure("probe").cause(error)),
-    }
-}
-
-enum HandshakeRead {
-    Probe,
-    Ready,
-    Unexpected(Vec<u8>),
-}
-
-fn read_handshake(mut stream: UnixStream) -> Result<HandshakeRead, Failure> {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .map_err(|error| startup_socket_failure("prepare").cause(error))?;
-    let mut message = Vec::new();
-    let mut buffer = [0_u8; 64];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => return Ok(classify_handshake(message)),
-            Ok(bytes_read) => {
-                message.extend_from_slice(&buffer[..bytes_read]);
-                if message == SERVER_READY_TOKEN {
-                    return Ok(HandshakeRead::Ready);
-                }
-                if !SERVER_READY_TOKEN.starts_with(&message) {
-                    return Ok(HandshakeRead::Unexpected(message));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(HandshakeRead::Probe);
-            }
-            Err(error) => {
-                return Err(handshake_failure("read").cause(error));
-            }
-        }
-    }
-}
-
-fn classify_handshake(message: Vec<u8>) -> HandshakeRead {
-    if message.is_empty() {
-        HandshakeRead::Probe
-    } else if message == SERVER_READY_TOKEN {
-        HandshakeRead::Ready
-    } else {
-        HandshakeRead::Unexpected(message)
     }
 }
 
