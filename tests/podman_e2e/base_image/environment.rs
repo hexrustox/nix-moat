@@ -9,15 +9,14 @@ use crate::harness::{Phase, TestWorkspace, output_text, shell_quote};
 use crate::layers::{build_package_image, load_image_package};
 
 use super::{
-    BASE_IMAGE_MARKER, BASE_STORE_SENTINEL, DEFAULT_IMAGE_ENV, MOAT_SSL_CERT_FILE, eval_raw,
+    BASE_IMAGE_MARKER, BASE_STORE_SENTINEL, DEFAULT_IMAGE_ENV, MOAT_SSL_CERT_FILE,
+    evaluation::BaseImageTags,
 };
 
-pub(super) fn verify_default_image_environment(workspace: &TestWorkspace) {
+pub(super) fn verify_default_image_environment(workspace: &TestWorkspace, image_ref: &str) {
     let _phase = Phase::new("verify_default_image_environment");
     let image_path = build_package_image(&workspace.project, ".#packages.x86_64-linux.image");
-    let image_tag = eval_raw(&workspace.project, ".#packages.x86_64-linux.image.imageTag");
-    let image_ref = format!("nix-moat:{image_tag}");
-    let loaded_ref = load_image_package(workspace, &image_ref, &image_path);
+    let loaded_ref = load_image_package(workspace, image_ref, &image_path);
     verify_image_env_config(
         workspace,
         &loaded_ref,
@@ -36,12 +35,12 @@ pub(super) fn verify_default_image_environment(workspace: &TestWorkspace) {
     );
 }
 
-pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
+pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace, tags: &BaseImageTags) {
     let _phase = Phase::new("verify_base_image_env_variants");
-    for (label, tag_attr, package_attr, expected) in [
+    for (label, tag, package_attr, expected) in [
         (
             "missing-env-key",
-            ".#baseImageTags.x86_64-linux.withMissingEnvKey",
+            tags.missing_env_key.as_str(),
             ".#packages.x86_64-linux.image-with-base-missing-env-key",
             &[
                 ("HOME", "/root"),
@@ -51,7 +50,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
         ),
         (
             "missing-env-keys",
-            ".#baseImageTags.x86_64-linux.withMissingEnvKeys",
+            tags.missing_env_keys.as_str(),
             ".#packages.x86_64-linux.image-with-base-missing-env-keys",
             &[
                 ("BASE_ONLY", "missing-env-keys"),
@@ -62,7 +61,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
         ),
         (
             "empty-env",
-            ".#baseImageTags.x86_64-linux.withEmptyEnv",
+            tags.empty_env.as_str(),
             ".#packages.x86_64-linux.image-with-base-empty-env",
             &[
                 ("HOME", "/root"),
@@ -72,7 +71,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
         ),
         (
             "empty-env-values",
-            ".#baseImageTags.x86_64-linux.withEmptyEnvValues",
+            tags.empty_env_values.as_str(),
             ".#packages.x86_64-linux.image-with-base-empty-env-values",
             &[
                 ("BASE_ONLY", "empty-env-values"),
@@ -83,7 +82,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
         ),
         (
             "literal-path",
-            ".#baseImageTags.x86_64-linux.withLiteralPath",
+            tags.literal_path.as_str(),
             ".#packages.x86_64-linux.image-with-base-literal-path",
             &[
                 ("BASE_ONLY", "literal-path"),
@@ -93,7 +92,6 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
             ][..],
         ),
     ] {
-        let tag = eval_raw(&workspace.project, tag_attr);
         let image_path = build_package_image(&workspace.project, package_attr);
         let image_ref = format!("nix-moat:{tag}");
         let loaded_ref = load_image_package(workspace, &image_ref, &image_path);
@@ -102,7 +100,7 @@ pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
             verify_image_config_and_tags(
                 workspace,
                 &loaded_ref,
-                &tag,
+                tag,
                 &DEFAULT_IMAGE_ENV,
                 "raw base archive with a missing Env key and top-level container_config should produce the managed moat image configuration",
             );

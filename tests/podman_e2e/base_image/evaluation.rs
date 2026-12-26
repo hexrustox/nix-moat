@@ -4,20 +4,145 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use crate::fixture::{EvaluatedFixture, run_git, run_nix};
-use crate::harness::{BoundedTasks, Phase, output_text, sha256_hex};
+use serde_json::Value;
+
+use crate::fixture::{
+    EvaluatedFixture, fixture_batch_expression_fields, nix_attribute_expression,
+    parse_fixture_batch_fields, run_git, run_nix,
+};
+use crate::harness::{BoundedTasks, Phase, assert_success, output_text, sha256_hex};
 
 use super::eval_raw;
 
-pub(super) fn verify_default_image_unchanged(project: &Path) {
-    let _phase = Phase::new("verify_default_image_unchanged");
-    let moat_image = eval_raw(project, ".#defaultImagePaths.x86_64-linux.moatImage");
-    let moat_image_drv = eval_raw(project, ".#defaultImagePaths.x86_64-linux.moatImageDrv");
-    let mk_packages_image = eval_raw(project, ".#defaultImagePaths.x86_64-linux.mkPackagesImage");
-    let mk_packages_image_drv = eval_raw(
+pub(super) struct DefaultImagePaths {
+    moat_image: String,
+    moat_image_drv: String,
+    mk_packages_image: String,
+    mk_packages_image_drv: String,
+}
+
+pub(super) struct BaseImageTags {
+    pub(super) derivation: String,
+    pub(super) alternate_derivation: String,
+    pub(super) missing_env_key: String,
+    pub(super) missing_env_keys: String,
+    pub(super) empty_env: String,
+    pub(super) empty_env_values: String,
+    pub(super) literal_path: String,
+}
+
+pub(super) struct BaseImageEvaluation {
+    default_image_paths: DefaultImagePaths,
+    pub(super) fixture: EvaluatedFixture,
+    pub(super) managed_store_collision: String,
+    pub(super) base_image_tags: BaseImageTags,
+}
+
+pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation {
+    let _phase = Phase::new("evaluate_base_image_values");
+    let expression = base_image_evaluation_expression();
+    let output = run_nix(
         project,
-        ".#defaultImagePaths.x86_64-linux.mkPackagesImageDrv",
+        &["eval", "--json", "--impure", "--expr", &expression],
     );
+    assert_success(
+        &output,
+        "fixture success-only base image values should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture success-only base image evaluation should return valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(mut object) = value else {
+        panic!(
+            "fixture success-only base image evaluation should return a JSON object; actual: {value:?}"
+        );
+    };
+    let fixture =
+        parse_fixture_batch_fields(&mut object).unwrap_or_else(|reason| panic!("{reason}"));
+    let default_image_paths =
+        parse_default_image_paths(&mut take_object(&mut object, "defaultImagePaths"));
+    let base_image_tags = parse_base_image_tags(&mut take_object(&mut object, "baseImageTags"));
+    let managed_store_collision = take_string(&mut object, "managedStoreCollision");
+    BaseImageEvaluation {
+        default_image_paths,
+        fixture,
+        managed_store_collision,
+        base_image_tags,
+    }
+}
+
+fn base_image_evaluation_expression() -> String {
+    format!(
+        "let f = builtins.getFlake (toString ./.); in {{ {} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; mkPackagesImage = {}; mkPackagesImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {}; }}",
+        fixture_batch_expression_fields(true),
+        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImage"),
+        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImageDrv"),
+        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.mkPackagesImage"),
+        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.mkPackagesImageDrv"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withDerivation"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withAlternateDerivation"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withMissingEnvKey"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withMissingEnvKeys"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withEmptyEnv"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withEmptyEnvValues"),
+        nix_attribute_expression(".#baseImageTags.x86_64-linux.withLiteralPath"),
+        nix_attribute_expression(".#managedStoreCollision.x86_64-linux"),
+    )
+}
+
+fn parse_default_image_paths(object: &mut serde_json::Map<String, Value>) -> DefaultImagePaths {
+    DefaultImagePaths {
+        moat_image: take_string(object, "moatImage"),
+        moat_image_drv: take_string(object, "moatImageDrv"),
+        mk_packages_image: take_string(object, "mkPackagesImage"),
+        mk_packages_image_drv: take_string(object, "mkPackagesImageDrv"),
+    }
+}
+
+fn parse_base_image_tags(object: &mut serde_json::Map<String, Value>) -> BaseImageTags {
+    BaseImageTags {
+        derivation: take_string(object, "withDerivation"),
+        alternate_derivation: take_string(object, "withAlternateDerivation"),
+        missing_env_key: take_string(object, "withMissingEnvKey"),
+        missing_env_keys: take_string(object, "withMissingEnvKeys"),
+        empty_env: take_string(object, "withEmptyEnv"),
+        empty_env_values: take_string(object, "withEmptyEnvValues"),
+        literal_path: take_string(object, "withLiteralPath"),
+    }
+}
+
+fn take_string(object: &mut serde_json::Map<String, Value>, key: &str) -> String {
+    match object.remove(key) {
+        Some(Value::String(value)) => value,
+        other => panic!(
+            "fixture success-only base image evaluation should return string '{key}'; actual: {other:?}"
+        ),
+    }
+}
+
+fn take_object(
+    object: &mut serde_json::Map<String, Value>,
+    key: &str,
+) -> serde_json::Map<String, Value> {
+    match object.remove(key) {
+        Some(Value::Object(value)) => value,
+        other => panic!(
+            "fixture success-only base image evaluation should return object '{key}'; actual: {other:?}"
+        ),
+    }
+}
+
+pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
+    let _phase = Phase::new("verify_default_image_unchanged");
+    let DefaultImagePaths {
+        moat_image,
+        moat_image_drv,
+        mk_packages_image,
+        mk_packages_image_drv,
+    } = &evaluation.default_image_paths;
     assert_eq!(
         moat_image, mk_packages_image,
         "omitting image should keep mkMoat's image identical to mkPackages' default image; expected: {mk_packages_image:?}; actual mkMoat image: {moat_image:?}"
@@ -26,11 +151,10 @@ pub(super) fn verify_default_image_unchanged(project: &Path) {
         moat_image_drv, mk_packages_image_drv,
         "omitting image should keep mkMoat's image derivation identical to mkPackages' default image; expected: {mk_packages_image_drv:?}; actual mkMoat derivation: {moat_image_drv:?}"
     );
-    let fixture = EvaluatedFixture::evaluate(project);
     assert!(
-        fixture.image_ref.starts_with("nix-moat:"),
+        evaluation.fixture.image_ref.starts_with("nix-moat:"),
         "default fixture moat image should keep the nix-moat image reference; input: omitted image; expected: 'nix-moat:' prefix; actual: {:?}",
-        fixture.image_ref
+        evaluation.fixture.image_ref
     );
 }
 
