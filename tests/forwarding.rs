@@ -403,6 +403,183 @@ fn write_non_executable_script(directory: &Path, name: &str, body: &str) -> Path
     path
 }
 
+struct ProcessStat {
+    state: String,
+    ppid: u32,
+    pgrp: u32,
+}
+
+fn process_stat(pid: u32) -> Option<ProcessStat> {
+    let contents = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_name = contents.get(contents.rfind(')')? + 1..)?;
+    let mut fields = after_name.split_whitespace();
+    Some(ProcessStat {
+        state: fields.next()?.to_owned(),
+        ppid: fields.next()?.parse().ok()?,
+        pgrp: fields.next()?.parse().ok()?,
+    })
+}
+
+fn process_exists(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn zombie_children_of(parent_pid: u32) -> Vec<u32> {
+    let mut zombies = Vec::new();
+    let entries = fs::read_dir("/proc").expect("test should read /proc");
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(stat) = process_stat(pid)
+            && stat.ppid == parent_pid
+            && stat.state == "Z"
+        {
+            zombies.push(pid);
+        }
+    }
+    zombies
+}
+
+fn read_pid_file(path: &Path, context: &str) -> u32 {
+    let contents = fs::read_to_string(path).unwrap_or_else(|error| {
+        panic!("{context}; expected pid file {path:?}; actual error: {error}")
+    });
+    contents.trim().parse::<u32>().unwrap_or_else(|error| {
+        panic!("{context}; expected numeric pid in {path:?}; actual contents: {contents:?}; error: {error}")
+    })
+}
+
+fn signal_test_process(pid: u32, signal: &str) {
+    let _ = Command::new(shell_path())
+        .arg("-c")
+        .arg(format!("kill -{signal} -- {pid} >/dev/null 2>&1"))
+        .status();
+}
+
+struct ProcessGuard {
+    pid: u32,
+}
+
+impl ProcessGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid }
+    }
+}
+
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        if process_exists(self.pid) {
+            signal_test_process(self.pid, "KILL");
+        }
+    }
+}
+
+fn wait_until_process_gone(pid: u32, timeout: Duration, context: &str) {
+    let deadline = Instant::now() + timeout;
+    while process_exists(pid) {
+        if Instant::now() >= deadline {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+            panic!(
+                "{context}; expected process {pid} to be gone; actual /proc/{pid}/stat: {stat:?}"
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_process_gone(pid: u32, context: &str) {
+    if process_exists(pid) {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        panic!("{context}; expected process {pid} to be gone; actual /proc/{pid}/stat: {stat:?}");
+    }
+}
+
+fn run_client_with_timeout(command: &mut Command, timeout: Duration, context: &str) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| {
+            panic!("{context}; expected client spawn success; actual error: {error}")
+        });
+    let stdout = child.stdout.take().expect("client stdout should be piped");
+    let stderr = child.stderr.take().expect("client stderr should be piped");
+    let stdout_reader = thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap_or_else(|error| {
+            panic!("{context}; expected client status; actual error: {error}")
+        }) {
+            let stdout = stdout_reader
+                .join()
+                .unwrap_or_else(|_| panic!("{context}; client stdout reader panicked"));
+            let stderr = stderr_reader
+                .join()
+                .unwrap_or_else(|_| panic!("{context}; client stderr reader panicked"));
+            return Output {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let status = child.wait().unwrap_or_else(|error| {
+                panic!("{context}; expected killed client status; actual error: {error}")
+            });
+            let stdout = stdout_reader
+                .join()
+                .unwrap_or_else(|_| panic!("{context}; client stdout reader panicked"));
+            let stderr = stderr_reader
+                .join()
+                .unwrap_or_else(|_| panic!("{context}; client stderr reader panicked"));
+            panic!(
+                "{context}; expected client exit within {timeout:?}; actual timed out; after kill status: {status:?}, stdout: {:?}, stderr: {:?}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn parse_process_pair_line(line: &str, label: &str, context: &str) -> (u32, u32) {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(
+        fields.len(),
+        3,
+        "{context}; expected '<{label}> <pid> <pgrp>'; actual line: {line:?}"
+    );
+    assert_eq!(
+        fields[0], label,
+        "{context}; expected line label {label:?}; actual line: {line:?}"
+    );
+    let pid = fields[1].parse::<u32>().unwrap_or_else(|error| {
+        panic!("{context}; expected pid in line {line:?}; actual error: {error}")
+    });
+    let pgrp = fields[2].parse::<u32>().unwrap_or_else(|error| {
+        panic!("{context}; expected pgrp in line {line:?}; actual error: {error}")
+    });
+    (pid, pgrp)
+}
+
 fn assert_success(output: &Output, context: &str) {
     assert!(
         output.status.success(),
@@ -3194,6 +3371,226 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
         &output.stderr,
         "moat: cannot interpret frame from server:",
         &format!("{context}; expected structured protocol diagnostic"),
+    );
+}
+
+#[test]
+fn server_runs_command_in_own_process_group_and_reaps_background_members() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "inspect-process-group",
+        r#"read -r self_pid self_comm self_state self_ppid self_pgrp self_rest < /proc/self/stat
+printf 'self %s %s\n' "$self_pid" "$self_pgrp"
+sleep 30 >/dev/null 2>&1 &
+bg=$!
+read -r bg_pid bg_comm bg_state bg_ppid bg_pgrp bg_rest < "/proc/$bg/stat"
+printf 'bg %s %s\n' "$bg_pid" "$bg_pgrp"
+printf '%s\n' "$bg" > bg.pid"#,
+    );
+    let server = Server::start(&root);
+    let context = "input: command prints its own and background process group ids";
+
+    let output = run_client_with_timeout(
+        client(&root).current_dir(&root).arg(&script),
+        Duration::from_secs(5),
+        context,
+    );
+
+    assert_success(&output, context);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "{context}; expected two process identity lines; actual stdout: {stdout:?}"
+    );
+    let (self_pid, self_pgrp) = parse_process_pair_line(lines[0], "self", context);
+    let (_background_pid, background_pgrp) = parse_process_pair_line(lines[1], "bg", context);
+    let background_pid = read_pid_file(&root.join("bg.pid"), context);
+    let _guard = ProcessGuard::new(background_pid);
+
+    assert_eq!(
+        self_pgrp, self_pid,
+        "{context}; expected forwarded command pid {self_pid} to lead its own process group; actual pgid: {self_pgrp}"
+    );
+    assert_eq!(
+        background_pgrp, self_pgrp,
+        "{context}; expected background pid {background_pid} to share the forwarded command process group {self_pgrp}; actual pgid: {background_pgrp}"
+    );
+    assert_process_gone(
+        background_pid,
+        &format!(
+            "{context}; background group member must be terminated and reaped before client exits"
+        ),
+    );
+    assert_process_gone(
+        self_pid,
+        &format!("{context}; direct child must be reaped before client exits"),
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+}
+
+#[test]
+fn server_drains_background_output_and_completes_cleanup_before_exit_frame() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "ordered-background-cleanup",
+        r#"sh -c 'cleanup() { sleep 0.2; printf "late-background\n"; exit 0; }; trap cleanup TERM; : > bg.ready; i=0; while [ "$i" -lt 40 ]; do sleep 0.05; i=$((i+1)); done' &
+echo $! > bg.pid
+while [ ! -e bg.ready ]; do sleep 0.01; done
+printf 'parent-done\n'"#,
+    );
+    let server = Server::start(&root);
+    let context = "input: background group member writes output on SIGTERM before exiting";
+
+    let output = run_client_with_timeout(
+        client(&root).current_dir(&root).arg(&script),
+        Duration::from_secs(5),
+        context,
+    );
+
+    assert_success(&output, context);
+    let background_pid = read_pid_file(&root.join("bg.pid"), context);
+    let _guard = ProcessGuard::new(background_pid);
+    assert_eq!(
+        output.stdout, b"parent-done\nlate-background\n",
+        "{context}; expected background output to be drained before the exit frame reaches the client"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_process_gone(
+        background_pid,
+        &format!("{context}; background group member must be cleaned up before exit frame is sent"),
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+}
+
+#[test]
+fn server_escalates_process_group_cleanup_to_sigkill_after_grace_period() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "ignore-sigterm-background",
+        r#"sh -c 'trap "" TERM; : > bg.ready; while :; do sleep 1; done' >/dev/null 2>&1 &
+echo $! > bg.pid
+while [ ! -e bg.ready ]; do sleep 0.01; done"#,
+    );
+    let server = Server::start(&root);
+    let context = "input: background group member ignores SIGTERM";
+
+    let started = Instant::now();
+    let output = run_client_with_timeout(
+        client(&root).current_dir(&root).arg(&script),
+        Duration::from_secs(8),
+        context,
+    );
+    let elapsed = started.elapsed();
+
+    assert_success(&output, context);
+    let background_pid = read_pid_file(&root.join("bg.pid"), context);
+    let _guard = ProcessGuard::new(background_pid);
+    assert!(
+        elapsed >= Duration::from_millis(1_500),
+        "{context}; expected cleanup to wait about 2s after SIGTERM before SIGKILL; actual elapsed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "{context}; expected cleanup to finish promptly after SIGKILL; actual elapsed: {elapsed:?}"
+    );
+    assert_process_gone(
+        background_pid,
+        &format!(
+            "{context}; background group member must be SIGKILLed and reaped before client exits"
+        ),
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+}
+
+#[test]
+fn server_is_subreaper_and_escaped_setsid_daemon_does_not_block_output_drain() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "escaped-setsid-daemon",
+        r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 10' &
+i=0
+while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
+  sleep 0.01
+  i=$((i+1))
+done
+printf 'parent-done\n'"#,
+    );
+    let server = Server::start(&root);
+    let context = "input: setsid daemon inherits forwarded command output pipes";
+
+    let output = run_client_with_timeout(
+        client(&root).current_dir(&root).arg(&script),
+        Duration::from_secs(4),
+        context,
+    );
+
+    assert_success(&output, context);
+    let daemon_pid = read_pid_file(&root.join("daemon.pid"), context);
+    let _guard = ProcessGuard::new(daemon_pid);
+    assert_eq!(
+        output.stdout, b"parent-done\n",
+        "{context}; expected command exit without waiting for escaped daemon output pipe"
+    );
+    assert!(
+        process_exists(daemon_pid),
+        "{context}; expected escaped setsid daemon {daemon_pid} to survive per-command containment"
+    );
+    let stat = process_stat(daemon_pid).unwrap_or_else(|| {
+        panic!("{context}; expected /proc/{daemon_pid}/stat for escaped daemon")
+    });
+    assert_eq!(
+        stat.ppid,
+        server.child.id(),
+        "{context}; expected escaped daemon to be reparented to subreaper server pid {}; actual ppid: {}",
+        server.child.id(),
+        stat.ppid
+    );
+    assert_eq!(
+        stat.pgrp, daemon_pid,
+        "{context}; expected setsid daemon {daemon_pid} to leave the command process group and lead its own group; actual pgid: {}",
+        stat.pgrp
+    );
+
+    signal_test_process(daemon_pid, "TERM");
+    wait_until_process_gone(
+        daemon_pid,
+        Duration::from_secs(5),
+        &format!("{context}; server must reap escaped reparented descendant after it exits"),
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
     );
 }
 
