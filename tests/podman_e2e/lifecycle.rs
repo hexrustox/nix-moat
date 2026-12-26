@@ -794,6 +794,11 @@ pub(crate) fn assert_fixture_moat_invocations_logged(
         "{context}; fixture moat package must exit successfully once per forwarded command in the container logs; expected successful child exit count: {expected_invocations}; actual successful child exit count: {}; container logs: {logs:?}",
         counts.exits
     );
+    assert_eq!(
+        counts.output_lines, 0,
+        "{context}; forwarded fixture moat package output must not appear as standalone lines in container logs; expected standalone output line count: 0; actual standalone output line count: {}; container logs: {logs:?}",
+        counts.output_lines
+    );
 }
 
 pub(crate) struct MoatInvocation {
@@ -856,6 +861,7 @@ fn read_moat_capture(capture: &MoatCapture) -> MoatInvocation {
 struct FixtureInvocationCounts {
     commands: usize,
     exits: usize,
+    output_lines: usize,
 }
 
 impl FixtureInvocationCounts {
@@ -864,6 +870,7 @@ impl FixtureInvocationCounts {
         Self {
             commands: log_line_count(logs, &command_line),
             exits: log_line_count(logs, "child exited: exit status: 0"),
+            output_lines: log_line_count(logs, FIXTURE_MOAT_OUTPUT),
         }
     }
 
@@ -1081,12 +1088,17 @@ mod tests {
     use super::FixtureInvocationCounts;
 
     #[test]
-    fn fixture_invocation_log_counts_require_commands_and_exits_not_output() {
+    fn fixture_invocation_log_counts_require_commands_and_exits_and_detect_output_lines() {
         let logs = "command: moat-e2e-moat-tool\nchild exited: exit status: 0\n";
         let counts = FixtureInvocationCounts::from_logs(logs);
         assert!(
             counts.at_least(1),
-            "input logs: {logs:?}; expected command and exit observations without forwarded output to satisfy at_least(1); actual counts: {counts:?}"
+            "input logs: {logs:?}; expected command and exit observations without standalone forwarded output to satisfy at_least(1); actual counts: {counts:?}"
+        );
+        assert_eq!(
+            counts.output_lines, 0,
+            "input logs: {logs:?}; expected command line containing moat-e2e-moat-tool not to count as standalone moat-tool output; actual standalone output line count: {}",
+            counts.output_lines
         );
 
         let output_only_logs = "moat-tool\n";
@@ -1094,6 +1106,19 @@ mod tests {
         assert!(
             !output_only_counts.at_least(1),
             "input logs: {output_only_logs:?}; expected forwarded output alone not to count as a fixture invocation; actual counts: {output_only_counts:?}"
+        );
+        assert_eq!(
+            output_only_counts.output_lines, 1,
+            "input logs: {output_only_logs:?}; expected one standalone moat-tool output line; actual standalone output line count: {}",
+            output_only_counts.output_lines
+        );
+
+        let mixed_logs = "command: moat-e2e-moat-tool\nchild exited: exit status: 0\nmoat-tool\n";
+        let mixed_counts = FixtureInvocationCounts::from_logs(mixed_logs);
+        assert_eq!(
+            mixed_counts.output_lines, 1,
+            "input logs: {mixed_logs:?}; expected standalone moat-tool output line count 1 regardless of containing command line; actual standalone output line count: {}",
+            mixed_counts.output_lines
         );
     }
 }
