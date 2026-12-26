@@ -1156,16 +1156,21 @@ pub(crate) fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &Evaluated
     load_image_package(workspace, &fixture.image_ref, &image_path)
 }
 
-pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
-    let _phase = Phase::new(format!("build_package/{attribute}"));
+fn package_build_command(project: &Path, attributes: &[&str]) -> Command {
     let mut command = Command::new("nix");
     command.current_dir(project).args([
         "build",
         "--no-link",
         "--print-out-paths",
         "--no-write-lock-file",
-        attribute,
     ]);
+    command.args(attributes);
+    command
+}
+
+pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
+    let _phase = Phase::new(format!("build_package/{attribute}"));
+    let mut command = package_build_command(project, &[attribute]);
     let output = run_ok(
         &mut command,
         &format!(
@@ -1180,19 +1185,93 @@ pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
     path
 }
 
+pub(crate) fn build_package_images<const N: usize>(
+    project: &Path,
+    attributes: [&str; N],
+) -> [String; N] {
+    let _phase = Phase::new("build_packages");
+    let attribute_list = attributes
+        .iter()
+        .map(|attribute| format!("'{attribute}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut command = package_build_command(project, &attributes);
+    let context = format!(
+        "packages {attribute_list} should build; a cold build requires network access or configured substituters"
+    );
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+    if !output.status.success() {
+        // A batched Nix build reports only the group, losing the per-attribute
+        // build context and file-path diagnostics from `build_package_image`.
+        // Fall back to individual builds in submission order on the failure
+        // path only, so success stays a single multi-attribute build.
+        eprintln!(
+            "nix-moat e2e multi-attribute package build failed; falling back to per-attribute builds: status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        return std::array::from_fn(|index| build_package_image(project, attributes[index]));
+    }
+    let stdout = output_text(&output.stdout);
+    let paths = stdout
+        .lines()
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths.len(),
+        N,
+        "multi-attribute package build should print one output path per package; input: packages {attribute_list}; expected: {N} output paths in installable order; actual stdout: {stdout:?}"
+    );
+    let paths: [String; N] = paths.try_into().unwrap_or_else(|actual: Vec<String>| {
+        panic!(
+            "multi-attribute package build should map one output path per package; expected: {N} output paths in installable order; actual paths: {actual:?}"
+        )
+    });
+    for (attribute, path) in attributes.iter().zip(&paths) {
+        assert!(
+            PathBuf::from(path).is_file(),
+            "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
+        );
+    }
+    paths
+}
+
 pub(crate) fn load_image_package(
     workspace: &TestWorkspace,
     canonical_ref: &str,
     image_path: &str,
 ) -> String {
+    load_image_package_with(workspace, canonical_ref, image_path, false)
+}
+
+pub(crate) fn load_image_package_untraced(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+) -> String {
+    load_image_package_with(workspace, canonical_ref, image_path, true)
+}
+
+fn load_image_package_with(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+    untraced: bool,
+) -> String {
     let _phase = Phase::new("load_image");
     workspace.track_image_for_cleanup(canonical_ref);
-    workspace.podman_ok(
-        &["load", "-i", image_path],
-        &format!(
-            "pinned fixture moat image '{canonical_ref}' should load into Podman from '{image_path}'"
-        ),
+    let context = format!(
+        "pinned fixture moat image '{canonical_ref}' should load into Podman from '{image_path}'"
     );
+    if untraced {
+        workspace.raw_podman_ok(&["load", "-i", image_path], &context);
+    } else {
+        workspace.podman_ok(&["load", "-i", image_path], &context);
+    }
     let loaded = loaded_image_reference(workspace, canonical_ref);
     assert!(
         podman_image_loaded(workspace, canonical_ref),
