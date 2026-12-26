@@ -9,8 +9,21 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use crate::failure::{Failure, quote};
+
 /// Project-relative path of the startup handshake socket owned by `moat-ctl`.
 pub const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
+
+/// Creates a failure for an operation on the **startup handshake socket**.
+///
+/// The summary names `action` and [`STARTUP_SOCKET_PATH`].
+#[must_use]
+pub fn startup_socket_failure(action: &str) -> Failure {
+    Failure::cannot(
+        action,
+        format!("startup handshake socket {}", quote(STARTUP_SOCKET_PATH)),
+    )
+}
 
 /// Container label key advertising support for the server-start handshake.
 pub const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
