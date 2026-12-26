@@ -512,19 +512,130 @@ fn server_starts_when_startup_handshake_connect_is_undeliverable() {
 }
 
 #[test]
-fn client_without_command_reports_invalid_invocation_and_exits_two() {
+fn client_without_command_reports_clap_usage_error_and_exits_two() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
     let output = client(&root).output().expect("moat client should run");
 
-    assert_exit_code(&output, 2, "input: no command");
-    assert_empty_stdout(&output, "input: no command");
-    assert_eq!(
-        output.stderr,
-        b"moat: invalid invocation\nmoat: hint: usage: moat COMMAND [ARGS...]\n",
-        "input: no command; expected: structured invocation diagnostic with usage hint; actual: {:?}",
+    let context = "input: no command";
+    assert_exit_code(&output, 2, context);
+    assert_empty_stdout(&output, context);
+    assert_contains(
+        &output.stderr,
+        "error:",
+        &format!("{context}; expected: clap error prefix"),
+    );
+    assert_contains(
+        &output.stderr,
+        "Usage: moat",
+        &format!("{context}; expected: clap usage line"),
+    );
+    assert_contains(
+        &output.stderr,
+        "For more information, try '--help'.",
+        &format!("{context}; expected: clap help hint"),
+    );
+    assert_not_contains(
+        &output.stderr,
+        "moat: invalid invocation",
+        &format!("{context}; expected: no structured invocation diagnostic"),
+    );
+}
+
+#[test]
+fn client_rejects_unknown_option_before_command_with_clap_usage_and_exits_two() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+
+    let output = client(&root)
+        .arg("--not-a-client-option")
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: unknown client option --not-a-client-option";
+    assert_exit_code(&output, 2, context);
+    assert_empty_stdout(&output, context);
+    assert_contains(
+        &output.stderr,
+        "error: unexpected argument '--not-a-client-option' found",
+        &format!("{context}; expected: clap unknown-argument error"),
+    );
+    assert_contains(
+        &output.stderr,
+        "Usage: moat",
+        &format!("{context}; expected: clap usage line"),
+    );
+    assert_not_contains(
+        &output.stderr,
+        "moat: ",
+        &format!("{context}; expected: no structured runtime diagnostic"),
+    );
+}
+
+#[test]
+fn client_help_describes_the_client_and_exits_zero() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+
+    let output = client(&root)
+        .env_remove("NIX_MOAT_PROJECT_ROOT")
+        .arg("--help")
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: --help before any command";
+    assert_success(&output, context);
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected: empty stderr; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert_contains(
+        &output.stdout,
+        "Forward commands to the project's moat server",
+        &format!("{context}; expected: client description"),
+    );
+    assert_contains(
+        &output.stdout,
+        "Usage: moat",
+        &format!("{context}; expected: client usage line"),
+    );
+    assert_contains(
+        &output.stdout,
+        "--help",
+        &format!("{context}; expected: client help option"),
+    );
+    assert_contains(
+        &output.stdout,
+        "--version",
+        &format!("{context}; expected: client version option"),
+    );
+}
+
+#[test]
+fn client_version_reports_client_version_and_exits_zero() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+
+    let output = client(&root)
+        .env_remove("NIX_MOAT_PROJECT_ROOT")
+        .arg("--version")
+        .output()
+        .expect("moat client should run");
+
+    let context = "input: --version before any command";
+    assert_success(&output, context);
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected: empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = String::from_utf8_lossy(&output.stdout);
+    let expected = format!("moat {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        actual, expected,
+        "{context}; expected: {expected:?}; actual: {actual:?}"
     );
 }
 
@@ -683,68 +794,90 @@ fn client_delivers_command_and_exits_zero_when_child_exits_nonzero() {
 }
 
 #[test]
-fn client_forwards_help_argument_as_command() {
+fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
+    let script = write_script(
+        &root,
+        "dump-args",
+        "for arg do\n  printf '%s\\n' \"$arg\"\n done",
+    );
     let server = Server::start(&root);
 
+    let forwarded = [
+        "--env",
+        "MOAT_TEST_VALUE=child",
+        "--cwd",
+        "/tmp",
+        "--help",
+        "--version",
+        "--",
+        "-x",
+    ];
     let output = client(&root)
-        .arg("--help")
+        .arg(&script)
+        .args(forwarded)
         .output()
         .expect("moat client should run");
-    assert_success(
-        &output,
-        "input: --help; moat must forward it to the server as a command",
-    );
+
+    let context = "input: option-like arguments after command";
+    assert_success(&output, context);
     assert!(
         output.stdout.is_empty() && output.stderr.is_empty(),
-        "input: --help; client must not implement help itself; stdout: {:?}, stderr: {:?}",
+        "{context}; expected: client prints neither child output nor diagnostics; stdout: {:?}, stderr: {:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let server_stderr = server.stderr_bytes();
-    assert_contains(
-        &server_stderr,
-        "command: --help",
-        "input: --help; --help must be logged as a forwarded command",
-    );
-    assert_contains(
-        &server_stderr,
-        "failed to spawn command",
-        "input: --help; forwarded --help command must reach spawn",
+    let expected = format!("{}\n", forwarded.join("\n"));
+    let actual = server.stdout_bytes();
+    assert_eq!(
+        actual,
+        expected.as_bytes(),
+        "{context}; expected: server stdout {expected:?}; actual: {:?}",
+        String::from_utf8_lossy(&actual)
     );
 }
 
 #[test]
-fn client_forwards_version_argument_as_command() {
+fn client_accepts_double_dash_before_command_starting_with_hyphen() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
-    let server = Server::start(&root);
+    write_script(&root, "-dash-command", "printf 'dash-ran\\n'");
+    let path = {
+        let existing = env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![root.clone()];
+        paths.extend(env::split_paths(&existing));
+        env::join_paths(paths)
+            .expect("test PATH should join")
+            .to_string_lossy()
+            .into_owned()
+    };
+    let server = Server::start_with(&root, &[("PATH", &path)], Stdio::null());
 
     let output = client(&root)
-        .arg("--version")
+        .arg("--")
+        .arg("-dash-command")
+        .arg("--help")
         .output()
         .expect("moat client should run");
-    assert_success(
-        &output,
-        "input: --version; moat must forward it to the server as a command",
-    );
+
+    let context = "input: -- -dash-command --help";
+    assert_success(&output, context);
     assert!(
         output.stdout.is_empty() && output.stderr.is_empty(),
-        "input: --version; client must not implement version itself; stdout: {:?}, stderr: {:?}",
+        "{context}; expected: client prints neither child output nor diagnostics; stdout: {:?}, stderr: {:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let server_stderr = server.stderr_bytes();
     assert_contains(
-        &server_stderr,
-        "command: --version",
-        "input: --version; --version must be logged as a forwarded command",
+        &server.stdout_bytes(),
+        "dash-ran\n",
+        &format!("{context}; expected: forwarded command to run"),
     );
     assert_contains(
-        &server_stderr,
-        "failed to spawn command",
-        "input: --version; forwarded --version command must reach spawn",
+        &server.stderr_bytes(),
+        "command: -dash-command --help",
+        &format!("{context}; expected: server to receive command and trailing option verbatim"),
     );
 }
 
