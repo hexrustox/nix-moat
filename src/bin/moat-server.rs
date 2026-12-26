@@ -853,11 +853,14 @@ fn execute_forwarded_command(
     let input = spawn_input_forwarding(
         stream,
         child.stdin.take(),
-        writer,
-        &connection,
-        Arc::clone(&stop),
-        input_allowance,
-        Arc::clone(&output_credits),
+        InputForwardingContext {
+            writer: Arc::clone(writer),
+            connection: Arc::clone(&connection),
+            stop: Arc::clone(&stop),
+            input_allowance,
+            output_credits: Arc::clone(&output_credits),
+            child_pid,
+        },
     );
     drop(child);
 
@@ -1310,21 +1313,33 @@ impl InputForwarding {
     }
 }
 
-fn spawn_input_forwarding(
-    stream: UnixStream,
-    stdin: Option<ChildStdin>,
-    writer: &Arc<FrameWriter<UnixStream>>,
-    connection: &Arc<ConnectionState>,
+struct InputForwardingContext {
+    writer: Arc<FrameWriter<UnixStream>>,
+    connection: Arc<ConnectionState>,
     stop: Arc<AtomicBool>,
     input_allowance: Arc<CreditAllowance>,
     output_credits: Arc<CreditWindow>,
+    child_pid: u32,
+}
+
+fn spawn_input_forwarding(
+    stream: UnixStream,
+    stdin: Option<ChildStdin>,
+    context: InputForwardingContext,
 ) -> InputForwarding {
+    let InputForwardingContext {
+        writer,
+        connection,
+        stop,
+        input_allowance,
+        output_credits,
+        child_pid,
+    } = context;
     let queue = Arc::new(StdinQueue::new());
 
     let writer_handle = {
         let queue = Arc::clone(&queue);
-        let writer = Arc::clone(writer);
-        let connection = Arc::clone(connection);
+        let connection = Arc::clone(&connection);
         let stop = Arc::clone(&stop);
         let input_allowance = Arc::clone(&input_allowance);
         thread::Builder::new()
@@ -1338,7 +1353,7 @@ fn spawn_input_forwarding(
             .ok()
     };
 
-    let reader_connection = Arc::clone(connection);
+    let reader_connection = Arc::clone(&connection);
     let reader_result = {
         let queue = Arc::clone(&queue);
         thread::Builder::new()
@@ -1352,6 +1367,7 @@ fn spawn_input_forwarding(
                     &output_credits,
                     &reader_connection,
                     &stop,
+                    child_pid,
                 );
             })
     };
@@ -1434,6 +1450,7 @@ fn run_input_reader(
     output_credits: &CreditWindow,
     connection: &ConnectionState,
     stop: &AtomicBool,
+    child_pid: u32,
 ) {
     let mut stdin_eof = false;
     loop {
@@ -1508,10 +1525,7 @@ fn run_input_reader(
                 }
             }
             protocol::KIND_SIGNAL => {
-                if let Err(error) = protocol::decode_signal(&frame.payload) {
-                    log(format_args!("rejected frame during command: {error}"));
-                    connection.mark_disconnected();
-                    output_credits.close();
+                if !relay_signal_frame(&frame.payload, child_pid, output_credits, connection) {
                     return;
                 }
             }
@@ -1533,6 +1547,34 @@ fn run_input_reader(
                 output_credits.close();
                 return;
             }
+        }
+    }
+}
+
+fn relay_signal_frame(
+    payload: &[u8],
+    child_pid: u32,
+    output_credits: &CreditWindow,
+    connection: &ConnectionState,
+) -> bool {
+    match protocol::decode_signal(payload) {
+        Ok(signal) => {
+            match signal_process_group(child_pid, signal) {
+                Ok(()) => {}
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) => {
+                    log(format_args!(
+                        "failed to signal process group {child_pid} with {signal}: {error}"
+                    ));
+                }
+            }
+            true
+        }
+        Err(error) => {
+            log(format_args!("rejected frame during command: {error}"));
+            connection.mark_disconnected();
+            output_credits.close();
+            false
         }
     }
 }
