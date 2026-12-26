@@ -274,6 +274,19 @@ impl RunningClient {
         }
     }
 
+    fn kill(mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn wait(mut self, deadline: Instant, context: &str) -> Output {
         let status = loop {
             let child = self
@@ -3591,6 +3604,274 @@ printf 'parent-done\n'"#,
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
         server.child.id()
+    );
+}
+
+#[test]
+fn server_disconnect_terminates_process_group_promptly_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "wait-for-disconnect",
+        r#"printf '%s\n' "$$" > child.pid
+sh -c 'exec sleep 30' &
+printf '%s\n' "$!" > bg.pid
+: > started
+while [ ! -e release ]; do
+  sleep 0.05
+done"#,
+    );
+    let server = Server::start(&root);
+    let mut client_command = client(&root);
+    client_command.current_dir(&root).arg(&script);
+    let running_client = RunningClient::spawn(
+        client_command,
+        "input: long-running command before disconnect",
+    );
+
+    wait_for_path(
+        &root.join("started"),
+        "input: command before client disconnect",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let background_pid = read_pid_file(&root.join("bg.pid"), "input: background process pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _background_guard = ProcessGuard::new(background_pid);
+    let child_stat = process_stat(child_pid).unwrap_or_else(|| {
+        panic!("input: command before disconnect; expected /proc/{child_pid}/stat to exist")
+    });
+    assert_eq!(
+        child_stat.pgrp, child_pid,
+        "input: command process {child_pid}; expected it to lead its own process group; actual pgid: {}",
+        child_stat.pgrp
+    );
+    let background_stat = process_stat(background_pid).unwrap_or_else(|| {
+        panic!(
+            "input: background process {background_pid}; expected /proc/{background_pid}/stat to exist"
+        )
+    });
+    assert_eq!(
+        background_stat.pgrp, child_pid,
+        "input: background process {background_pid}; expected it to share command process group {child_pid}; actual pgid: {}",
+        background_stat.pgrp
+    );
+
+    let disconnect_started = Instant::now();
+    running_client.kill();
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: client disconnect; command process must be terminated and reaped promptly",
+    );
+    wait_until_process_gone(
+        background_pid,
+        Duration::from_secs(4),
+        "input: client disconnect; background process must be terminated and reaped promptly",
+    );
+    assert!(
+        disconnect_started.elapsed() < Duration::from_secs(4),
+        "input: client disconnect; expected cleanup to finish well before probe timeout; actual elapsed: {:?}",
+        disconnect_started.elapsed()
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: client disconnect; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+    let stderr = server.stderr_text();
+    assert!(
+        !stderr.contains("rejected") && !stderr.contains("failed") && !stderr.contains("error"),
+        "input: clean client disconnect; expected no spurious error logs; actual stderr: {stderr:?}"
+    );
+
+    let follow_up = write_script(&root, "after-disconnect", "printf 'still-serving\\n'");
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after disconnect");
+    assert_success(
+        &output,
+        "input: follow-up command after client disconnect; expected server still serving",
+    );
+    assert_eq!(
+        output.stdout, b"still-serving\n",
+        "input: follow-up command after client disconnect; expected its stdout on client stdout"
+    );
+}
+
+#[test]
+fn server_disconnect_cleanup_does_not_hang_on_escaped_pipe_holder() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "disconnect-with-pipe-holder",
+        r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
+printf '%s\n' "$$" > child.pid
+: > started
+while [ ! -e release ]; do
+  sleep 0.05
+done"#,
+    );
+    let server = Server::start(&root);
+    let mut client_command = client(&root);
+    client_command.current_dir(&root).arg(&script);
+    let running_client =
+        RunningClient::spawn(client_command, "input: command with escaped pipe holder");
+    wait_for_path(
+        &root.join("started"),
+        "input: command with escaped pipe holder before disconnect",
+    );
+    wait_for_path(
+        &root.join("daemon.pid"),
+        "input: escaped daemon before client disconnect",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let daemon_pid = read_pid_file(&root.join("daemon.pid"), "input: escaped daemon pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _daemon_guard = ProcessGuard::new(daemon_pid);
+    let daemon_stat = process_stat(daemon_pid).unwrap_or_else(|| {
+        panic!("input: escaped daemon {daemon_pid}; expected /proc/{daemon_pid}/stat to exist")
+    });
+    assert_eq!(
+        daemon_stat.pgrp, daemon_pid,
+        "input: escaped daemon {daemon_pid}; expected it to lead its own process group; actual pgid: {}",
+        daemon_stat.pgrp
+    );
+
+    running_client.kill();
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: client disconnect with escaped pipe holder; command group must be terminated promptly",
+    );
+    assert!(
+        process_exists(daemon_pid),
+        "input: escaped setsid daemon {daemon_pid}; expected it to survive per-command containment"
+    );
+    wait_for_stderr_contains(
+        &server,
+        "client disconnected; terminated process group",
+        "input: disconnect cleanup with escaped pipe holder; expected connection cleanup to finish without hanging on inherited output pipes",
+    );
+
+    let follow_up = write_script(&root, "after-pipe-holder", "printf 'served\\n'");
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after disconnected pipe holder");
+    assert_success(
+        &output,
+        "input: follow-up command after disconnect with escaped pipe holder",
+    );
+    assert_eq!(
+        output.stdout, b"served\n",
+        "input: follow-up command after disconnect with escaped pipe holder; expected stdout"
+    );
+
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: disconnect cleanup with escaped pipe holder; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+    signal_test_process(daemon_pid, "TERM");
+    wait_until_process_gone(
+        daemon_pid,
+        Duration::from_secs(4),
+        "input: escaped daemon after test; expected server to reap reparented descendant",
+    );
+}
+
+#[test]
+fn server_truncated_frame_during_command_terminates_group_and_keeps_serving() {
+    let workspace = TempWorkspace::new();
+    let root = workspace.project_root();
+    let release = root.join("release");
+    let _release_guard = PanicRelease::new(release);
+    let script = write_script(
+        &root,
+        "truncated-frame-command",
+        r#"printf '%s\n' "$$" > child.pid
+: > started
+while [ ! -e release ]; do
+  sleep 0.05
+done"#,
+    );
+    let server = Server::start(&root);
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "input: truncated command frame; expected server hello frame"
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("truncated command frame test should write command");
+    wait_for_path(
+        &root.join("started"),
+        "input: command running before truncated frame",
+    );
+    let child_pid = read_pid_file(&root.join("child.pid"), "input: child process pid");
+    let _child_guard = ProcessGuard::new(child_pid);
+
+    stream
+        .write_all(&frame_header(wire::KIND_STDIN_DATA, 10))
+        .expect("truncated frame header should be writable");
+    stream
+        .write_all(b"ab")
+        .expect("partial frame payload should be writable");
+    drop(stream);
+
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        "input: truncated frame during command; expected child group to be terminated and reaped promptly",
+    );
+    wait_for_stderr_contains(
+        &server,
+        "rejected frame during command: truncated frame",
+        "input: truncated frame during command; expected protocol rejection log",
+    );
+    let zombies = zombie_children_of(server.child.id());
+    assert!(
+        zombies.is_empty(),
+        "input: truncated frame during command; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
+        server.child.id()
+    );
+
+    let follow_up = write_script(
+        &root,
+        "after-truncated-frame",
+        "printf 'after-truncated\\n'",
+    );
+    let output = client(&root)
+        .current_dir(&root)
+        .arg(&follow_up)
+        .output()
+        .expect("moat client should run after truncated command frame");
+    assert_success(
+        &output,
+        "input: follow-up command after truncated frame during command",
+    );
+    assert_eq!(
+        output.stdout, b"after-truncated\n",
+        "input: follow-up command after truncated frame during command; expected stdout"
     );
 }
 
