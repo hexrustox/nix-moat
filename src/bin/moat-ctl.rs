@@ -573,7 +573,8 @@ impl StartupSocket {
                 ReceiveError::Read(error) => handshake_failure("read").cause(error),
             })?;
             match outcome {
-                HandshakeOutcome::Ignored => {}
+                // TODO(#87): relay launcher state phrases to stderr.
+                HandshakeOutcome::Ignored | HandshakeOutcome::State { .. } => {}
                 HandshakeOutcome::Ready => return Ok(()),
                 HandshakeOutcome::Invalid { reason } => {
                     return Err(handshake_failure("verify").cause(Detail::new(reason)));

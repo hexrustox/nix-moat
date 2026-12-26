@@ -18,14 +18,15 @@ mod ctl_support;
 use common::{expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name};
 use ctl_support::{
     CommandOutputTimeout, EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT,
-    FAKE_PODMAN_SCRIPT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN,
-    SERVER_READY_TOKEN, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
-    Workspace, assert_failure, assert_startup_socket_removed, assert_success,
-    assert_success_with_states, ctl_config_json, expected_container_name, expected_create_call,
+    FAKE_PODMAN_SCRIPT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, LAUNCHER_STATE_KIND,
+    MAX_HANDSHAKE_PAYLOAD, MOAT_CTL_BIN, SERVER_READY_FRAME, SERVER_READY_KIND,
+    STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH, Workspace,
+    assert_failure, assert_startup_socket_removed, assert_success, assert_success_with_states,
+    ctl_config_json, expected_container_name, expected_create_call,
     expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
-    expected_options_fingerprint, expected_stdout, invalid_ctl_config_cases, launcher_config_json,
-    project_id, seed_devshell_cache, shell_path, string_args, wait_for_child_output,
-    wait_for_startup_socket, write_script,
+    expected_options_fingerprint, expected_stdout, handshake_frame, invalid_ctl_config_cases,
+    launcher_config_json, launcher_state_frame, project_id, seed_devshell_cache, shell_path,
+    string_args, wait_for_child_output, wait_for_startup_socket, write_script,
 };
 
 fn spawn_ctl_waiting_for_startup_socket(
@@ -101,7 +102,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
     assert_eq!(
         workspace.container_label_for(&container, STARTUP_HANDSHAKE_LABEL),
         Some(STARTUP_HANDSHAKE_VERSION.to_owned()),
-        "fresh entry must label the container with the startup handshake version v1"
+        "fresh entry must label the container with the startup handshake version v2"
     );
     assert_eq!(
         workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
@@ -1000,7 +1001,7 @@ fn existing_stopped_container_is_started_without_image_work() {
 }
 
 #[test]
-fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
+fn ctl_waits_for_server_ready_frame_and_ignores_empty_probe_connections() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -1026,7 +1027,7 @@ fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
         "empty probe connections must not satisfy the handshake; actual status: {status_after_probe:?}"
     );
 
-    workspace.step_handshake(&project, HandshakeReaction::Ready, "server ready token");
+    workspace.step_handshake(&project, HandshakeReaction::Ready, "server ready frame");
     let output = wait_for_child_output(child, "handshake completion");
     assert_success_with_states(
         &output,
@@ -1034,7 +1035,7 @@ fn ctl_waits_for_server_token_and_ignores_empty_probe_connections() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "server token should complete the handshake",
+        "server ready frame should complete the handshake",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -1080,7 +1081,7 @@ fn ctl_processes_queued_probe_and_readiness_reactions_in_order() {
 }
 
 #[test]
-fn ctl_accepts_exact_token_even_when_peer_stays_open() {
+fn ctl_accepts_ready_frame_even_when_peer_stays_open() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -1091,8 +1092,8 @@ fn ctl_accepts_exact_token_even_when_peer_stays_open() {
     );
     workspace.step_handshake(
         &project,
-        HandshakeReaction::send_and_hold(SERVER_READY_TOKEN),
-        "open-peer readiness token",
+        HandshakeReaction::send_and_hold(SERVER_READY_FRAME),
+        "open-peer readiness frame",
     );
     let output = wait_for_child_output(child, "open-peer handshake completion");
     assert_success_with_states(
@@ -1101,35 +1102,35 @@ fn ctl_accepts_exact_token_even_when_peer_stays_open() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "exact token should complete handshake without waiting for peer close",
+        "ready frame should complete handshake without waiting for peer close",
     );
     assert_startup_socket_removed(&project, "open-peer handshake");
 }
 
 #[test]
-fn ctl_rejects_unexpected_startup_handshake_message() {
+fn ctl_rejects_unknown_startup_handshake_frame_kind() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     let child = spawn_ctl_waiting_for_startup_socket(
         workspace.command(&project),
         &project,
-        "unexpected handshake",
+        "unknown handshake kind",
     );
     workspace.step_handshake(
         &project,
-        HandshakeReaction::send(b"nope"),
-        "unexpected token",
+        HandshakeReaction::send(vec![0x03]),
+        "unknown frame kind",
     );
-    let output = wait_for_child_output(child, "unexpected handshake failure");
+    let output = wait_for_child_output(child, "unknown handshake kind failure");
 
-    assert_failure(&output, "unexpected handshake message must fail setup");
+    assert_failure(&output, "unknown handshake frame kind must fail setup");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nope'\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unknown frame kind 0x03\n"
         ),
-        "unexpected handshake must report the preceding state messages and protocol mismatch"
+        "unknown handshake frame kind must report the preceding state messages and protocol mismatch"
     );
     assert_startup_socket_removed(&project, "failed handshake cleanup");
 }
@@ -1160,7 +1161,7 @@ fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
     workspace.step_handshake(
         &project,
         HandshakeReaction::Ready,
-        "token after silent timeout",
+        "ready frame after silent timeout",
     );
     let output = wait_for_child_output(child, "silent timeout then handshake completion");
     assert_success_with_states(
@@ -1175,31 +1176,31 @@ fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
 }
 
 #[test]
-fn ctl_rejects_truncated_startup_handshake() {
+fn ctl_rejects_truncated_startup_handshake_header() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     let child = spawn_ctl_waiting_for_startup_socket(
         workspace.command(&project),
         &project,
-        "truncated handshake",
+        "truncated handshake header",
     );
     workspace.step_handshake(
         &project,
-        HandshakeReaction::send(b"nix-moat:server-ready:v1".to_vec()),
-        "truncated server ready token",
+        HandshakeReaction::send(vec![SERVER_READY_KIND, 0x00, 0x00]),
+        "truncated frame header",
     );
-    let output = wait_for_child_output(child, "truncated handshake failure");
+    let output = wait_for_child_output(child, "truncated header handshake failure");
 
-    assert_failure(&output, "truncated handshake must fail setup");
+    assert_failure(&output, "truncated handshake header must fail setup");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nix-moat:server-ready:v1'\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': truncated frame header\n"
         ),
-        "truncated handshake must report a protocol mismatch"
+        "truncated handshake header must report a protocol mismatch"
     );
-    assert_startup_socket_removed(&project, "truncated handshake cleanup");
+    assert_startup_socket_removed(&project, "truncated handshake header cleanup");
 }
 
 #[test]
@@ -1215,7 +1216,7 @@ fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
     // Keep the peer open so the read times out after handshake bytes have arrived.
     workspace.step_handshake(
         &project,
-        HandshakeReaction::send_and_hold(b"nix-moat:server-ready".to_vec()),
+        HandshakeReaction::send_and_hold(vec![SERVER_READY_KIND]),
         "partial handshake held open",
     );
     let output = wait_for_child_output(child, "partial timeout handshake failure");
@@ -1224,7 +1225,7 @@ fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'nix-moat:server-ready'\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': timed out reading handshake frame\n"
         ),
         "timeout after handshake bytes must report a protocol mismatch"
     );
@@ -1232,34 +1233,330 @@ fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
 }
 
 #[test]
-fn ctl_rejects_startup_handshake_with_control_bytes_using_safe_reason() {
+fn ctl_rejects_oversized_startup_handshake_frame() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     let child = spawn_ctl_waiting_for_startup_socket(
         workspace.command(&project),
         &project,
-        "control-byte handshake",
+        "oversized handshake frame",
+    );
+    let mut header = vec![SERVER_READY_KIND];
+    header.extend_from_slice(
+        &u32::try_from(MAX_HANDSHAKE_PAYLOAD + 1)
+            .expect("oversized test length should fit in u32")
+            .to_le_bytes(),
     );
     workspace.step_handshake(
         &project,
-        HandshakeReaction::send(b"bad\x1b\nnext".to_vec()),
-        "control-byte token",
+        HandshakeReaction::send(header),
+        "oversized frame header",
     );
-    let output = wait_for_child_output(child, "control-byte handshake failure");
+    let output = wait_for_child_output(child, "oversized handshake failure");
 
-    assert_failure(
-        &output,
-        "invalid handshake with control bytes must fail setup safely",
-    );
+    assert_failure(&output, "oversized handshake frame must fail setup");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': unexpected message 'bad\\u{{1b}}\\nnext'\n"
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': frame payload length 4097 exceeds maximum 4096\n"
         ),
-        "invalid handshake must escape control bytes in its diagnostic reason"
+        "oversized handshake frame must report the bounded payload contract"
     );
-    assert_startup_socket_removed(&project, "control-byte handshake cleanup");
+    assert_startup_socket_removed(&project, "oversized handshake cleanup");
+}
+
+#[test]
+fn ctl_rejects_non_empty_server_ready_frame() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "non-empty ready frame",
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(handshake_frame(SERVER_READY_KIND, b"ready")),
+        "non-empty server ready frame",
+    );
+    let output = wait_for_child_output(child, "non-empty ready frame failure");
+
+    assert_failure(&output, "non-empty ready frame must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': server ready frame has non-empty payload\n"
+        ),
+        "non-empty ready frame must report the payload contract without echoing payload bytes"
+    );
+    assert_startup_socket_removed(&project, "non-empty ready frame cleanup");
+}
+
+#[test]
+fn ctl_rejects_truncated_startup_handshake_payload() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "truncated handshake payload",
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(vec![
+            LAUNCHER_STATE_KIND,
+            0x05,
+            0x00,
+            0x00,
+            0x00,
+            b'a',
+            b'b',
+        ]),
+        "truncated launcher state payload",
+    );
+    let output = wait_for_child_output(child, "truncated payload handshake failure");
+
+    assert_failure(&output, "truncated handshake payload must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': truncated frame payload\n"
+        ),
+        "truncated handshake payload must report a protocol mismatch"
+    );
+    assert_startup_socket_removed(&project, "truncated handshake payload cleanup");
+}
+
+#[test]
+fn ctl_rejects_empty_launcher_state_frame() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "empty launcher state frame",
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, b"")),
+        "empty launcher state payload",
+    );
+    let output = wait_for_child_output(child, "empty launcher state failure");
+
+    assert_failure(&output, "empty launcher state frame must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload is empty\n"
+        ),
+        "empty launcher state frame must report the non-empty payload contract"
+    );
+    assert_startup_socket_removed(&project, "empty launcher state cleanup");
+}
+
+#[test]
+fn ctl_rejects_non_utf8_launcher_state_frame() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "non-UTF-8 launcher state frame",
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, &[0xff])),
+        "non-UTF-8 launcher state payload",
+    );
+    let output = wait_for_child_output(child, "non-UTF-8 launcher state failure");
+
+    assert_failure(&output, "non-UTF-8 launcher state frame must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload is not valid UTF-8\n"
+        ),
+        "non-UTF-8 launcher state frame must report the UTF-8 contract without echoing bytes"
+    );
+    assert_startup_socket_removed(&project, "non-UTF-8 launcher state cleanup");
+}
+
+#[test]
+fn ctl_rejects_multiline_launcher_state_frames_without_echoing_bytes() {
+    for (label, payload) in [
+        ("line feed", b"bad\x1b\nnext".as_slice()),
+        ("carriage return", b"bad\x1b\rnext".as_slice()),
+    ] {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let container = expected_container_name("project", &project);
+        let context = format!("multiline launcher state frame with {label}");
+        let child =
+            spawn_ctl_waiting_for_startup_socket(workspace.command(&project), &project, &context);
+        workspace.step_handshake(
+            &project,
+            HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, payload)),
+            &format!("{context} payload with control bytes"),
+        );
+        let output = wait_for_child_output(child, &format!("{context} failure"));
+
+        assert_failure(&output, &format!("{context} must fail setup"));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': launcher state frame payload contains a line break\n"
+            ),
+            "{context} must report a safe reason without echoing raw or control bytes"
+        );
+        assert!(
+            !output.stderr.contains(&0x1b),
+            "{context} diagnostic must not echo control bytes; actual: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_startup_socket_removed(&project, &format!("{context} cleanup"));
+    }
+}
+
+#[test]
+fn ctl_rejects_startup_handshake_that_times_out_during_payload() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "partial payload timeout handshake",
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send_and_hold(vec![
+            LAUNCHER_STATE_KIND,
+            0x05,
+            0x00,
+            0x00,
+            0x00,
+            b'a',
+            b'b',
+        ]),
+        "partial launcher state payload held open",
+    );
+    let output = wait_for_child_output(child, "partial payload timeout handshake failure");
+
+    assert_failure(&output, "timeout during handshake payload must fail setup");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: creating moat container '{container}'\nmoat-ctl: waiting for moat server\nmoat-ctl: cannot verify server-start handshake from socket '.nix-moat/startup.sock': timed out reading handshake frame\n"
+        ),
+        "timeout during handshake payload must report a protocol mismatch"
+    );
+    assert_startup_socket_removed(&project, "partial payload timeout handshake cleanup");
+}
+
+#[test]
+fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let mut child = spawn_ctl_waiting_for_startup_socket(
+        workspace.command(&project),
+        &project,
+        "valid launcher state frame",
+    );
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::send(launcher_state_frame("generating moat devshell cache")),
+        "valid launcher state frame",
+    );
+    let early_status = child
+        .try_wait()
+        .expect("moat-ctl status should be readable");
+    assert!(
+        early_status.is_none(),
+        "launcher state frames must not satisfy the handshake; actual status: {early_status:?}"
+    );
+
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::Ready,
+        "ready frame after launcher state",
+    );
+    let output = wait_for_child_output(child, "state then ready handshake");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "launcher state frame must be accepted and followed by readiness",
+    );
+    assert_startup_socket_removed(&project, "state then ready handshake");
+}
+
+#[test]
+fn existing_stopped_v1_container_starts_without_waiting() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
+    workspace.set_container_label_for(&container, STARTUP_HANDSHAKE_LABEL, "v1");
+
+    let child = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("moat-ctl should spawn");
+    let output = wait_for_child_output(child, "v1 stopped container start");
+
+    assert_success_with_states(
+        &output,
+        &[&format!("starting moat container '{container}'")],
+        "v1 stopped container start should succeed without waiting",
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "v1 stopped containers must not create a startup handshake socket"
+    );
+}
+
+#[test]
+fn existing_running_v2_container_returns_immediately_without_waiting() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, true, &fingerprint);
+    workspace.set_container_label_for(
+        &container,
+        STARTUP_HANDSHAKE_LABEL,
+        STARTUP_HANDSHAKE_VERSION,
+    );
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_success_with_states(
+        &output,
+        &[],
+        "running v2 container reuse should return immediately",
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "running v2 containers must not create a startup handshake socket"
+    );
 }
 
 #[test]
@@ -1408,7 +1705,7 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
     workspace.step_handshake(
         &project,
         HandshakeReaction::Ready,
-        "labeled stopped start token",
+        "labeled stopped start ready frame",
     );
     let output = wait_for_child_output(child, "labeled stopped container start");
     assert_success_with_states(
