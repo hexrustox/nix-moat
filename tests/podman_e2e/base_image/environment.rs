@@ -6,18 +6,136 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::harness::{Phase, TestWorkspace, output_text, shell_quote};
-use crate::layers::{build_package_image, load_image_package};
+use crate::layers::load_image_package_untraced;
 
-use super::{
-    BASE_IMAGE_MARKER, BASE_STORE_SENTINEL, DEFAULT_IMAGE_ENV, MOAT_SSL_CERT_FILE, eval_raw,
-};
+use super::evaluation::{BaseImagePackages, BaseImageTags};
+use super::{BASE_IMAGE_MARKER, BASE_STORE_SENTINEL, DEFAULT_IMAGE_ENV, MOAT_SSL_CERT_FILE};
 
-pub(super) fn verify_default_image_environment(workspace: &TestWorkspace) {
+const MANAGED_ENV: &[(&str, &str)] = &[
+    ("HOME", "/root"),
+    ("PATH", "/bin"),
+    ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+];
+
+fn missing_env_key_tag(tags: &BaseImageTags) -> &str {
+    tags.missing_env_key.as_str()
+}
+
+fn missing_env_keys_tag(tags: &BaseImageTags) -> &str {
+    tags.missing_env_keys.as_str()
+}
+
+fn empty_env_tag(tags: &BaseImageTags) -> &str {
+    tags.empty_env.as_str()
+}
+
+fn empty_env_values_tag(tags: &BaseImageTags) -> &str {
+    tags.empty_env_values.as_str()
+}
+
+fn literal_path_tag(tags: &BaseImageTags) -> &str {
+    tags.literal_path.as_str()
+}
+
+fn missing_env_key_package(packages: &BaseImagePackages) -> &str {
+    packages.image_with_base_missing_env_key.as_str()
+}
+
+fn missing_env_keys_package(packages: &BaseImagePackages) -> &str {
+    packages.image_with_base_missing_env_keys.as_str()
+}
+
+fn empty_env_package(packages: &BaseImagePackages) -> &str {
+    packages.image_with_base_empty_env.as_str()
+}
+
+fn empty_env_values_package(packages: &BaseImagePackages) -> &str {
+    packages.image_with_base_empty_env_values.as_str()
+}
+
+fn literal_path_package(packages: &BaseImagePackages) -> &str {
+    packages.image_with_base_literal_path.as_str()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BaseImageEnvVariant {
+    label: &'static str,
+    tag_selector: fn(&BaseImageTags) -> &str,
+    package_selector: fn(&BaseImagePackages) -> &str,
+    expected_env: &'static [(&'static str, &'static str)],
+    verifies_config_and_tags: bool,
+}
+
+impl BaseImageEnvVariant {
+    pub(super) fn tag(self, tags: &BaseImageTags) -> &str {
+        (self.tag_selector)(tags)
+    }
+
+    pub(super) fn package(self, packages: &BaseImagePackages) -> &str {
+        (self.package_selector)(packages)
+    }
+}
+
+pub(super) const BASE_IMAGE_ENV_VARIANTS: [BaseImageEnvVariant; 5] = [
+    BaseImageEnvVariant {
+        label: "missing-env-key",
+        tag_selector: missing_env_key_tag,
+        package_selector: missing_env_key_package,
+        expected_env: MANAGED_ENV,
+        verifies_config_and_tags: true,
+    },
+    BaseImageEnvVariant {
+        label: "missing-env-keys",
+        tag_selector: missing_env_keys_tag,
+        package_selector: missing_env_keys_package,
+        expected_env: &[
+            ("BASE_ONLY", "missing-env-keys"),
+            ("HOME", "/root"),
+            ("PATH", "/bin"),
+            ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+        ],
+        verifies_config_and_tags: false,
+    },
+    BaseImageEnvVariant {
+        label: "empty-env",
+        tag_selector: empty_env_tag,
+        package_selector: empty_env_package,
+        expected_env: MANAGED_ENV,
+        verifies_config_and_tags: false,
+    },
+    BaseImageEnvVariant {
+        label: "empty-env-values",
+        tag_selector: empty_env_values_tag,
+        package_selector: empty_env_values_package,
+        expected_env: &[
+            ("BASE_ONLY", "empty-env-values"),
+            ("HOME", "/root"),
+            ("PATH", "/bin"),
+            ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+        ],
+        verifies_config_and_tags: false,
+    },
+    BaseImageEnvVariant {
+        label: "literal-path",
+        tag_selector: literal_path_tag,
+        package_selector: literal_path_package,
+        expected_env: &[
+            ("BASE_ONLY", "literal-path"),
+            ("HOME", "/literal-home"),
+            ("PATH", "/bin::/bin"),
+            ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
+        ],
+        verifies_config_and_tags: false,
+    },
+];
+
+pub(super) fn verify_default_image_environment(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    image_path: &str,
+) {
     let _phase = Phase::new("verify_default_image_environment");
-    let image_path = build_package_image(&workspace.project, ".#packages.x86_64-linux.image");
-    let image_tag = eval_raw(&workspace.project, ".#packages.x86_64-linux.image.imageTag");
-    let image_ref = format!("nix-moat:{image_tag}");
-    let loaded_ref = load_image_package(workspace, &image_ref, &image_path);
+    let loaded_ref = load_image_package_untraced(workspace, image_ref, image_path);
     verify_image_env_config(
         workspace,
         &loaded_ref,
@@ -36,77 +154,25 @@ pub(super) fn verify_default_image_environment(workspace: &TestWorkspace) {
     );
 }
 
-pub(super) fn verify_base_image_env_variants(workspace: &TestWorkspace) {
-    let _phase = Phase::new("verify_base_image_env_variants");
-    for (label, tag_attr, package_attr, expected) in [
-        (
-            "missing-env-key",
-            ".#baseImageTags.x86_64-linux.withMissingEnvKey",
-            ".#packages.x86_64-linux.image-with-base-missing-env-key",
-            &[
-                ("HOME", "/root"),
-                ("PATH", "/bin"),
-                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
-            ][..],
-        ),
-        (
-            "missing-env-keys",
-            ".#baseImageTags.x86_64-linux.withMissingEnvKeys",
-            ".#packages.x86_64-linux.image-with-base-missing-env-keys",
-            &[
-                ("BASE_ONLY", "missing-env-keys"),
-                ("HOME", "/root"),
-                ("PATH", "/bin"),
-                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
-            ][..],
-        ),
-        (
-            "empty-env",
-            ".#baseImageTags.x86_64-linux.withEmptyEnv",
-            ".#packages.x86_64-linux.image-with-base-empty-env",
-            &[
-                ("HOME", "/root"),
-                ("PATH", "/bin"),
-                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
-            ][..],
-        ),
-        (
-            "empty-env-values",
-            ".#baseImageTags.x86_64-linux.withEmptyEnvValues",
-            ".#packages.x86_64-linux.image-with-base-empty-env-values",
-            &[
-                ("BASE_ONLY", "empty-env-values"),
-                ("HOME", "/root"),
-                ("PATH", "/bin"),
-                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
-            ][..],
-        ),
-        (
-            "literal-path",
-            ".#baseImageTags.x86_64-linux.withLiteralPath",
-            ".#packages.x86_64-linux.image-with-base-literal-path",
-            &[
-                ("BASE_ONLY", "literal-path"),
-                ("HOME", "/literal-home"),
-                ("PATH", "/bin::/bin"),
-                ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
-            ][..],
-        ),
-    ] {
-        let tag = eval_raw(&workspace.project, tag_attr);
-        let image_path = build_package_image(&workspace.project, package_attr);
-        let image_ref = format!("nix-moat:{tag}");
-        let loaded_ref = load_image_package(workspace, &image_ref, &image_path);
-        verify_container_environment(workspace, &loaded_ref, label, expected);
-        if label == "missing-env-key" {
-            verify_image_config_and_tags(
-                workspace,
-                &loaded_ref,
-                &tag,
-                &DEFAULT_IMAGE_ENV,
-                "raw base archive with a missing Env key and top-level container_config should produce the managed moat image configuration",
-            );
-        }
+pub(super) fn verify_base_image_env_variant(
+    workspace: &TestWorkspace,
+    variant: BaseImageEnvVariant,
+    tag: &str,
+    image_path: &str,
+) {
+    let label = variant.label;
+    let _phase = Phase::new(format!("verify_base_image_env_variants/{label}"));
+    let image_ref = format!("nix-moat:{tag}");
+    let loaded_ref = load_image_package_untraced(workspace, &image_ref, image_path);
+    verify_container_environment(workspace, &loaded_ref, label, variant.expected_env);
+    if variant.verifies_config_and_tags {
+        verify_image_config_and_tags(
+            workspace,
+            &loaded_ref,
+            tag,
+            &DEFAULT_IMAGE_ENV,
+            "raw base archive with a missing Env key and top-level container_config should produce the managed moat image configuration",
+        );
     }
 }
 
@@ -129,7 +195,7 @@ pub(super) fn verify_container_environment(
         )
         .expect("writing container environment assertion script to String should succeed");
     }
-    workspace.podman_ok(
+    workspace.raw_podman_ok(
         &[
             "run",
             "--rm",
@@ -146,6 +212,57 @@ pub(super) fn verify_container_environment(
     );
 }
 
+struct ImageInspection {
+    image_ref: String,
+    document: Value,
+}
+
+impl ImageInspection {
+    fn inspect(
+        workspace: &TestWorkspace,
+        image_ref: &str,
+        inspect_context: &str,
+        decode_summary: &str,
+        decode_expected: &str,
+    ) -> Self {
+        let output = workspace.raw_podman_ok(
+            &["image", "inspect", "--format", "{{json .}}", image_ref],
+            inspect_context,
+        );
+        let stdout = output_text(&output.stdout);
+        let document: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+            panic!(
+                "{decode_summary}; input: image '{image_ref}'; expected: {decode_expected}; actual stdout: {stdout:?}; error: {error}"
+            )
+        });
+        Self {
+            image_ref: image_ref.to_owned(),
+            document,
+        }
+    }
+
+    fn config(&self) -> &serde_json::Map<String, Value> {
+        let config = self.document.get("Config").unwrap_or(&Value::Null);
+        config.as_object().unwrap_or_else(|| {
+            panic!(
+                "resulting moat image config should be a JSON object; input: image '{}'; expected: JSON object; actual: {config:?}",
+                self.image_ref
+            )
+        })
+    }
+
+    fn config_field(&self, field: &str) -> &Value {
+        self.document
+            .get("Config")
+            .and_then(|config| config.get(field))
+            .unwrap_or(&Value::Null)
+    }
+
+    fn repo_tags_field(&self) -> &Value {
+        self.document.get("RepoTags").unwrap_or(&Value::Null)
+    }
+}
+
 fn verify_image_env_config(
     workspace: &TestWorkspace,
     image_ref: &str,
@@ -153,23 +270,20 @@ fn verify_image_env_config(
     context: &str,
 ) {
     let _phase = Phase::new(format!("verify_image_env_config/{image_ref}"));
-    let output = workspace.podman_ok(
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .Config.Env}}",
-            image_ref,
-        ],
+    let inspection = ImageInspection::inspect(
+        workspace,
+        image_ref,
         "image environment should be inspectable",
+        "image Env should be valid JSON",
+        "valid JSON Env array",
     );
-    let env: Vec<String> =
-        serde_json::from_str(output_text(&output.stdout).trim()).unwrap_or_else(|error| {
-            panic!(
-                "image Env should be valid JSON; input: image '{image_ref}'; expected: valid JSON Env array; actual stdout: {:?}; error: {error}",
-                output_text(&output.stdout)
-            )
-        });
+    let env_field = inspection.config_field("Env");
+    let env: Vec<String> = serde_json::from_value(env_field.clone()).unwrap_or_else(|error| {
+        panic!(
+            "image Env should be valid JSON; input: image '{image_ref}'; expected: valid JSON Env array; actual stdout: {:?}; error: {error}",
+            env_field.to_string()
+        )
+    });
     let actual: Vec<&str> = env.iter().map(String::as_str).collect();
     assert_eq!(
         actual, expected,
@@ -184,39 +298,24 @@ pub(super) fn verify_image_config_and_tags(
     expected_env: &[&str],
     context: &str,
 ) {
-    verify_image_config_fields(workspace, image_ref, expected_env, context);
-    verify_image_tags(workspace, image_ref, image_tag, context);
+    let inspection = {
+        let _phase = Phase::new("verify_image_inspect");
+        ImageInspection::inspect(
+            workspace,
+            image_ref,
+            "resulting moat image config should be inspectable",
+            "resulting moat image config should be valid JSON",
+            "valid JSON config",
+        )
+    };
+    verify_image_config_fields(&inspection, expected_env, context);
+    verify_image_tags(&inspection, image_tag, context);
 }
 
-fn verify_image_config_fields(
-    workspace: &TestWorkspace,
-    image_ref: &str,
-    expected_env: &[&str],
-    context: &str,
-) {
+fn verify_image_config_fields(inspection: &ImageInspection, expected_env: &[&str], context: &str) {
     let _phase = Phase::new("verify_image_config");
-    let config_output = workspace.podman_ok(
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .Config}}",
-            image_ref,
-        ],
-        "resulting moat image config should be inspectable",
-    );
-    let config: Value = serde_json::from_str(output_text(&config_output.stdout).trim())
-        .unwrap_or_else(|error| {
-            panic!(
-                "resulting moat image config should be valid JSON; input: image '{image_ref}'; expected: valid JSON config; actual stdout: {:?}; error: {error}",
-                output_text(&config_output.stdout)
-            )
-        });
-    let config = config.as_object().unwrap_or_else(|| {
-        panic!(
-            "resulting moat image config should be a JSON object; input: image '{image_ref}'; expected: JSON object; actual: {config:?}"
-        )
-    });
+    let image_ref = inspection.image_ref.as_str();
+    let config = inspection.config();
     let expected_cmd = serde_json::json!(["/bin/moat-launcher"]);
     assert_eq!(
         config.get("Cmd"),
@@ -270,25 +369,16 @@ fn verify_image_config_fields(
     }
 }
 
-fn verify_image_tags(workspace: &TestWorkspace, image_ref: &str, image_tag: &str, context: &str) {
+fn verify_image_tags(inspection: &ImageInspection, image_tag: &str, context: &str) {
     let _phase = Phase::new("verify_image_tags");
-    let tags_output = workspace.podman_ok(
-        &[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .RepoTags}}",
-            image_ref,
-        ],
-        "resulting moat image tags should be inspectable",
-    );
-    let tags: Vec<String> = serde_json::from_str(output_text(&tags_output.stdout).trim())
-        .unwrap_or_else(|error| {
-            panic!(
-                "resulting moat image tags should be valid JSON; input: image '{image_ref}'; expected: JSON string array; actual stdout: {:?}; error: {error}",
-                output_text(&tags_output.stdout)
-            )
-        });
+    let image_ref = inspection.image_ref.as_str();
+    let tags_field = inspection.repo_tags_field();
+    let tags: Vec<String> = serde_json::from_value(tags_field.clone()).unwrap_or_else(|error| {
+        panic!(
+            "resulting moat image tags should be valid JSON; input: image '{image_ref}'; expected: JSON string array; actual stdout: {:?}; error: {error}",
+            tags_field.to_string()
+        )
+    });
     assert!(
         !tags.is_empty(),
         "resulting moat image should have a loaded tag; input: image '{image_ref}'; expected: non-empty tags; actual tags: {tags:?}"
@@ -355,7 +445,7 @@ done < /tmp/nix-db-dump
 if nix-store --check-validity {BASE_STORE_SENTINEL} >/dev/null 2>&1; then echo 'base store path is registered in the managed validity database' >&2; exit 1; fi
 "#
     );
-    workspace.podman_ok(
+    workspace.raw_podman_ok(
         &[
             "run",
             "--rm",
