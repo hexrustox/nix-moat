@@ -2,8 +2,8 @@
 //!
 //! The session owns frame dispatch, input and output credit accounting, the
 //! stop flag, output queues, broken-pipe detection, worker draining, and
-//! session teardown. Local input, output, EOF, and resize behavior come from
-//! the session-I/O seam, and the session composes the shared local-terminal
+//! session teardown. Local input, output, and EOF behavior come from the
+//! session-I/O seam, and the session composes the shared local-terminal
 //! lifecycle used by signal forwarding.
 
 use std::io::{self, Read};
@@ -31,10 +31,20 @@ const RAW_SIGNAL_POLL_TIMEOUT_MS: libc::c_int = 25;
 
 static RAW_SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
+/// Whether a session forwards separate streams or a merged PTY stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMode {
+    /// Non-TTY byte-stream mode with separate stdout and stderr.
+    Stream,
+    /// TTY mode with merged terminal output delivered on stdout.
+    Tty,
+}
+
 /// Owns one moat client session from worker startup through teardown.
 pub(crate) struct Session {
     stream: UnixStream,
     writer: Arc<ClientFrameWriter<UnixStream>>,
+    mode: SessionMode,
     input_credits: Arc<CreditWindow>,
     output_allowance: Arc<CreditAllowance>,
     stdout_queue: Arc<ByteQueue>,
@@ -61,10 +71,13 @@ impl Session {
         writer: Arc<ClientFrameWriter<UnixStream>>,
         signal_watchers: SignalWatchers,
         io: Arc<dyn SessionIo>,
+        mode: SessionMode,
+        local_terminal: Arc<LocalTerminal>,
     ) -> Result<Self, Failure> {
         let mut session = Self {
             stream,
             writer,
+            mode,
             input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
             output_allowance: Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES)),
             stdout_queue: Arc::new(ByteQueue::new()),
@@ -73,7 +86,7 @@ impl Session {
             broken_pipe: Arc::new(AtomicBool::new(false)),
             stdin_failure: Arc::new(Mutex::new(None)),
             io,
-            local_terminal: Arc::new(LocalTerminal::new()),
+            local_terminal,
             signal_forwarding: None,
             stdout_thread: None,
             stderr_thread: None,
@@ -88,6 +101,7 @@ impl Session {
             Arc::clone(&self.writer),
             Arc::clone(&self.stop),
             Arc::clone(&self.local_terminal),
+            self.mode,
         )?);
         let stdout_queue = Arc::clone(&self.stdout_queue);
         self.stdout_thread = Some(self.spawn_output_stream(OutputStream::Stdout, stdout_queue)?);
@@ -180,6 +194,10 @@ impl Session {
                     receive_output(&payload, &self.output_allowance, &self.stdout_queue)?;
                 }
                 ServerFrame::StderrData(payload) => {
+                    if self.mode == SessionMode::Tty {
+                        self.stop.store(true, Ordering::Release);
+                        return Err(unexpected_stderr_in_tty_failure());
+                    }
                     receive_output(&payload, &self.output_allowance, &self.stderr_queue)?;
                 }
                 ServerFrame::Credit(credit) => {
@@ -226,14 +244,14 @@ impl Session {
             signal_forwarding.close();
         }
 
+        // Drain both output writers before returning so queued terminal output
+        // is written while the local terminal is still in raw mode. The
+        // outer local-terminal guard restores the terminal after this returns.
         let mut output_results = Vec::with_capacity(2);
         for (stream, thread) in [
             (OutputStream::Stdout, self.stdout_thread.take()),
             (OutputStream::Stderr, self.stderr_thread.take()),
         ] {
-            if self.broken_pipe.load(Ordering::Acquire) {
-                return Ok(ClientOutcome::BrokenPipe);
-            }
             if let Some(handle) = thread {
                 output_results.push(join_output_writer(handle.join(), stream.as_str()));
             }
@@ -370,6 +388,7 @@ fn spawn_signal_forwarding(
     writer: Arc<ClientFrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
     local_terminal: Arc<LocalTerminal>,
+    mode: SessionMode,
 ) -> Result<SignalForwarding, Failure> {
     let SignalWatchers {
         mut signals,
@@ -383,7 +402,13 @@ fn spawn_signal_forwarding(
     let thread = thread::Builder::new()
         .name("moat-signals".to_owned())
         .spawn(move || {
-            run_signal_forwarding(&mut signals, &signal_writer, &signal_stop, &local_terminal);
+            run_signal_forwarding(
+                &mut signals,
+                &signal_writer,
+                &signal_stop,
+                &local_terminal,
+                mode,
+            );
         })
         .map_err(|error| {
             RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
@@ -455,10 +480,19 @@ fn run_signal_forwarding(
     writer: &ClientFrameWriter<UnixStream>,
     stop: &AtomicBool,
     local_terminal: &LocalTerminal,
+    mode: SessionMode,
 ) {
     for signal in signals.forever() {
         if stop.load(Ordering::Acquire) {
             break;
+        }
+        if mode == SessionMode::Tty && signal == libc::SIGWINCH {
+            if let Some(size) = LocalTerminal::window_size()
+                && writer.send(&ClientFrame::WindowSize(size)).is_err()
+            {
+                break;
+            }
+            continue;
         }
         if writer.send(&ClientFrame::Signal(signal)).is_err() {
             break;
@@ -468,12 +502,11 @@ fn run_signal_forwarding(
                 break;
             }
             local_terminal.before_self_stop();
-            // SAFETY: `getpid` takes no arguments and returns the current pid.
-            let pid = unsafe { libc::getpid() };
-            // SAFETY: `pid` is this process and `SIGSTOP` stops it after the
+            // SAFETY: `raise(SIGSTOP)` delivers `SIGSTOP` to the calling
+            // thread and stops the process before it returns, after the
             // job-control signal frame has been written and flushed and the
-            // local-terminal lifecycle has prepared for suspension.
-            let result = unsafe { libc::kill(pid, libc::SIGSTOP) };
+            // local-terminal lifecycle has restored the terminal.
+            let result = unsafe { libc::raise(libc::SIGSTOP) };
             if result != 0 {
                 break;
             }
@@ -657,6 +690,11 @@ fn unexpected_server_frame_failure(kind: FrameKind) -> Failure {
         "unexpected frame kind 0x{:02x}",
         kind.wire_kind()
     )))
+}
+
+fn unexpected_stderr_in_tty_failure() -> Failure {
+    Failure::cannot("interpret", "stderr frame from moat server")
+        .cause(Detail::new("stderr frames are not valid in TTY mode"))
 }
 
 fn failure_from_server(error: ErrorFrame, program: &[u8], requested_cwd: &Path) -> Failure {

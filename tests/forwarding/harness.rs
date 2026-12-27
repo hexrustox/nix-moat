@@ -537,6 +537,12 @@ pub(crate) fn frame_header(kind: u8, payload_length: u32) -> Vec<u8> {
     bytes
 }
 
+pub(crate) fn error_payload(kind: u8, message: &str) -> Vec<u8> {
+    let mut payload = vec![kind];
+    payload.extend_from_slice(message.as_bytes());
+    payload
+}
+
 pub(crate) fn client_hello_payload(version: u32) -> Vec<u8> {
     let mut payload = wire::MAGIC.to_vec();
     payload.extend_from_slice(&version.to_le_bytes());
@@ -548,6 +554,27 @@ pub(crate) fn server_hello_payload(version: u32) -> Vec<u8> {
 }
 
 pub(crate) fn command_payload(argv: &[&[u8]], cwd: &[u8], env: &[(&[u8], &[u8])]) -> Vec<u8> {
+    command_payload_with_terminal(argv, cwd, env, 0, 0, 0)
+}
+
+pub(crate) fn tty_command_payload(
+    argv: &[&[u8]],
+    cwd: &[u8],
+    env: &[(&[u8], &[u8])],
+    rows: u16,
+    cols: u16,
+) -> Vec<u8> {
+    command_payload_with_terminal(argv, cwd, env, 1, rows, cols)
+}
+
+fn command_payload_with_terminal(
+    argv: &[&[u8]],
+    cwd: &[u8],
+    env: &[(&[u8], &[u8])],
+    tty: u8,
+    rows: u16,
+    cols: u16,
+) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(
         &u32::try_from(argv.len())
@@ -587,6 +614,15 @@ pub(crate) fn command_payload(argv: &[&[u8]], cwd: &[u8], env: &[(&[u8], &[u8])]
         );
         payload.extend_from_slice(value);
     }
+    payload.push(tty);
+    payload.extend_from_slice(&rows.to_le_bytes());
+    payload.extend_from_slice(&cols.to_le_bytes());
+    payload
+}
+
+pub(crate) fn window_size_payload(rows: u16, cols: u16) -> Vec<u8> {
+    let mut payload = rows.to_le_bytes().to_vec();
+    payload.extend_from_slice(&cols.to_le_bytes());
     payload
 }
 

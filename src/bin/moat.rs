@@ -26,7 +26,8 @@ use nix_moat::protocol::{
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 
-use session::Session;
+use local_terminal::{LocalTerminal, LocalTerminalGuard};
+use session::{Session, SessionMode};
 use session_io::{PipeSessionIo, SessionIo};
 
 #[derive(Debug, Parser)]
@@ -48,6 +49,14 @@ struct Cli {
     /// Working directory for the forwarded command (defaults to the current directory)
     #[arg(long, value_name = "PATH")]
     cwd: Option<PathBuf>,
+
+    /// Force TTY mode even when standard streams are redirected
+    #[arg(short = 't', long = "tty", conflicts_with = "no_tty")]
+    tty: bool,
+
+    /// Disable TTY mode even when standard streams are terminals
+    #[arg(short = 'T', long = "no-tty")]
+    no_tty: bool,
 
     /// Command and arguments to forward verbatim
     #[arg(
@@ -78,8 +87,18 @@ fn main() -> ExitCode {
                 .exit();
         }
     };
-    let env = resolve_env(&env_specs);
-    match forward(&cli.command, cli.cwd.as_deref(), env) {
+    let tty = if cli.tty {
+        true
+    } else if cli.no_tty {
+        false
+    } else {
+        LocalTerminal::interactive()
+    };
+    let mut env = resolve_env(&env_specs);
+    if tty {
+        add_implicit_term(&mut env);
+    }
+    match forward(&cli.command, cli.cwd.as_deref(), env, tty) {
         Ok(ClientOutcome::Status(status)) => finish_with_status(status),
         Ok(ClientOutcome::BrokenPipe) => finish_with_broken_pipe(),
         Err(failure) => {
@@ -182,10 +201,24 @@ fn set_env_override(overrides: &mut Vec<EnvOverride>, key: Vec<u8>, value: Vec<u
     }
 }
 
+fn add_implicit_term(overrides: &mut Vec<EnvOverride>) {
+    if overrides.iter().any(|entry| entry.key == b"TERM") {
+        return;
+    }
+    let Some(value) = env::var_os("TERM") else {
+        return;
+    };
+    overrides.push(EnvOverride {
+        key: b"TERM".to_vec(),
+        value: value.as_bytes().to_vec(),
+    });
+}
+
 fn forward(
     command: &[OsString],
     requested_cwd: Option<&Path>,
     env: Vec<EnvOverride>,
+    tty: bool,
 ) -> Result<ClientOutcome, Failure> {
     let host_cwd = env::current_dir()
         .map_err(|error| Failure::cannot("read", "current working directory").cause(error))?;
@@ -198,6 +231,11 @@ fn forward(
     let program = command
         .first()
         .map_or(&[][..], |argument| argument.as_bytes());
+    let initial_size = if tty {
+        LocalTerminal::window_size().unwrap_or_default()
+    } else {
+        protocol::WindowSize::default()
+    };
     let command_frame = ClientFrame::Command(CommandFrame {
         argv: command
             .iter()
@@ -205,6 +243,8 @@ fn forward(
             .collect(),
         cwd: command_cwd.as_os_str().as_bytes().to_vec(),
         env,
+        tty,
+        initial_size,
     });
     command_frame
         .validate()
@@ -233,8 +273,29 @@ fn forward(
         return Err(protocol_failure("send", "command frame", error));
     }
 
+    let local_terminal = Arc::new(LocalTerminal::new());
+    // Keep the guard in this scope so restoration happens after the session
+    // drains its output writers and before diagnostics or signal re-raise.
+    let _terminal_guard = LocalTerminalGuard::new(Arc::clone(&local_terminal));
+    if tty && let Err(error) = local_terminal.enter_raw() {
+        signal_watchers.deactivate();
+        return Err(Failure::cannot("configure", "local terminal").cause(error));
+    }
+
     let io: Arc<dyn SessionIo> = Arc::new(PipeSessionIo::new());
-    let session = Session::start(stream, writer, signal_watchers, io)?;
+    let mode = if tty {
+        SessionMode::Tty
+    } else {
+        SessionMode::Stream
+    };
+    let session = Session::start(
+        stream,
+        writer,
+        signal_watchers,
+        io,
+        mode,
+        Arc::clone(&local_terminal),
+    )?;
     session.run(program, &command_cwd)
 }
 

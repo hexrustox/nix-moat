@@ -78,7 +78,7 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
 
     wait_for_stderr_contains(
         &server,
-        "client protocol version 2 does not match server version 1",
+        "client protocol version 3 does not match server version 2",
         "server must log client version mismatch",
     );
     wait_for_stderr_contains(

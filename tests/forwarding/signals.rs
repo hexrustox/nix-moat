@@ -186,6 +186,48 @@ while :; do sleep 0.05; done"#,
 }
 
 #[test]
+fn client_forwards_sigwinch_as_signal_in_non_tty_mode() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "stream-sigwinch",
+        &host_shell(),
+        r#"trap 'printf "winch\n" >> winch.log' WINCH
+trap 'printf "term\n" >> winch.log; exit 0' TERM
+: > ready
+while :; do sleep 0.05; done"#,
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: SIGWINCH then SIGTERM sent to non-TTY moat client";
+    let running = RunningClient::spawn(
+        {
+            let mut command = client(&workspace, &root);
+            command.current_dir(&root).arg(&script);
+            command
+        },
+        context,
+    );
+    wait_for_path(&root.join("ready"), context);
+    let winch_log = root.join("winch.log");
+
+    signal_test_process(running.pid(), "WINCH");
+    let contents = wait_for_file_contains(
+        &winch_log,
+        "winch",
+        &format!("{context}; non-TTY SIGWINCH must remain a forwarded signal"),
+    );
+    assert!(
+        contents.contains("winch"),
+        "{context}; expected child log to record forwarded SIGWINCH; actual: {contents:?}"
+    );
+
+    signal_test_process(running.pid(), "TERM");
+    let output = running.wait(Instant::now() + Duration::from_secs(10), context);
+    assert_success(&output, context);
+}
+
+#[test]
 fn client_forwards_job_control_signals_before_stopping_and_forwards_cont_on_resume() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
