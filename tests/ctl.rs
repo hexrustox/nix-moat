@@ -3960,26 +3960,19 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
 }
 
 #[test]
-fn missing_ctl_config_fails_even_with_command_line_arguments() {
+fn missing_ctl_config_fails_for_shell_hook_without_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
     let output = workspace
         .base_command(&project)
-        .args([
-            "--image-ref",
-            IMAGE_REF,
-            "--image-path",
-            IMAGE_PATH,
-            "--image-drv",
-            IMAGE_DRV,
-        ])
+        .arg("shell-hook")
         .output_with_timeout()
         .expect("moat-ctl should run");
 
     assert_failure(
         &output,
-        "missing NIX_MOAT_CTL_CONFIG must fail even when old flags are passed",
+        "missing NIX_MOAT_CTL_CONFIG must fail for shell-hook",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
@@ -4008,6 +4001,7 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
         let project = workspace.create_project("project");
         let output = workspace
             .base_command(&project)
+            .arg("shell-hook")
             .env("NIX_MOAT_CTL_CONFIG", &value)
             .output_with_timeout()
             .expect("moat-ctl should run");
@@ -4050,6 +4044,7 @@ fn invalid_ctl_config_preserves_existing_cache() {
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
     let output = workspace
         .base_command(&project)
+        .arg("shell-hook")
         .env("NIX_MOAT_CTL_CONFIG", "{")
         .output_with_timeout()
         .expect("moat-ctl should run");
@@ -4069,65 +4064,198 @@ fn invalid_ctl_config_preserves_existing_cache() {
 }
 
 #[test]
-fn moat_ctl_ignores_command_line_arguments() {
+fn bare_invocation_requires_a_subcommand_and_exits_2_with_clap_usage() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
-    workspace.arm_ready_once(&project);
+
     let output = workspace
-        .command(&project)
-        .args([
-            "--image-ref",
-            "ignored-image",
-            "--image-path",
-            "/ignored/image",
-            "--image-drv",
-            "/ignored/image.drv",
-            "--watch-file",
-            "missing-watch-file",
-            "--podman-create-option",
-            "--rm",
-            "positional",
-        ])
+        .base_command(&project)
         .output_with_timeout()
         .expect("moat-ctl should run");
 
-    assert_success_with_states(
-        &output,
-        &[
-            &format!("creating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "moat-ctl must ignore command-line arguments and use environment configuration",
-    );
     assert_eq!(
-        workspace.nix_store_calls(),
-        vec![string_args(&["--realise", IMAGE_DRV])],
-        "ignored arguments must not replace the configured image derivation"
+        output.status.code(),
+        Some(2),
+        "bare moat-ctl must exit 2; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-    let create = workspace
-        .podman_lifecycle_calls()
-        .into_iter()
-        .find(|call| call.first().is_some_and(|arg| arg == "create"))
-        .expect("fresh entry must create a container");
     assert!(
-        create.contains(&IMAGE_REF.to_owned()) && !create.contains(&"ignored-image".to_owned()),
-        "create must use the image reference from NIX_MOAT_CTL_CONFIG; actual: {create:?}"
+        output.stdout.is_empty(),
+        "bare moat-ctl must not write to stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Usage: moat-ctl <COMMAND>")
+            && stderr.contains("Commands:")
+            && stderr.contains("shell-hook")
+            && !stderr.starts_with("moat-ctl: "),
+        "bare moat-ctl must print standard clap usage output to stderr; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "bare moat-ctl must not invoke tools; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "bare moat-ctl must fail before any filesystem or cache action"
+    );
+}
+
+#[test]
+fn help_prints_shell_hook_subcommand_to_stdout_and_exits_0() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .base_command(&project)
+        .arg("--help")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--help must exit 0; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "--help must keep stderr empty; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Usage: moat-ctl")
+            && stdout.contains("Commands:")
+            && stdout.contains("shell-hook"),
+        "--help must list the shell-hook subcommand; actual: {stdout:?}"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "--help must not invoke tools; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
+fn version_prints_to_stdout_and_exits_0() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .base_command(&project)
+        .arg("--version")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "--version must exit 0; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "--version must keep stderr empty; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        workspace.container_label(&container),
-        None,
-        "ignored --watch-file arguments must not create a moat devshell fingerprint"
+        String::from_utf8_lossy(&output.stdout),
+        format!("moat-ctl {}\n", env!("CARGO_PKG_VERSION")),
+        "--version must print the binary name and version to stdout"
     );
-    assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(launcher_config_json(None, &[])),
-        "ignored --watch-file arguments must not enter the launcher configuration"
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "--version must not invoke tools; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
     );
+}
+
+#[test]
+fn unknown_subcommand_prints_clap_usage_error_and_exits_2() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .base_command(&project)
+        .arg("unknown-command")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
     assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
-        "ignored --podman-create-option arguments must not enter the options fingerprint"
+        output.status.code(),
+        Some(2),
+        "unknown subcommand must exit 2; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "unknown subcommand must not write to stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("error: ")
+            && stderr.contains("unrecognized subcommand")
+            && stderr.contains("Usage: moat-ctl"),
+        "unknown subcommand must print standard clap usage error to stderr; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "unknown subcommand must not invoke tools; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
+fn shell_hook_rejects_unknown_options_with_clap_usage_error_before_config_or_tools() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .base_command(&project)
+        .args(["shell-hook", "--image-ref", "ignored-image"])
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "unknown shell-hook option must exit 2 before configuration validation; stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "unknown shell-hook option must not write to stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("error: ")
+            && stderr.contains("unexpected argument")
+            && stderr.contains("Usage: moat-ctl shell-hook"),
+        "unknown shell-hook option must print standard clap usage error to stderr; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "unknown shell-hook option must not invoke tools; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "unknown shell-hook option must fail before any filesystem or cache action"
     );
 }
 
@@ -4240,6 +4368,7 @@ fn configuration_error_takes_precedence_over_inherited_project_identity() {
 
     let output = workspace
         .base_command(&project)
+        .arg("shell-hook")
         .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
         .env("NIX_MOAT_CONTAINER", "-invalid-container")
         .output_with_timeout()
@@ -4281,13 +4410,13 @@ moat_ctl=$1
 first=$2
 second=$3
 export NIX_MOAT_CTL_CONFIG="$first"
-"$moat_ctl" >/dev/null
+"$moat_ctl" shell-hook >/dev/null
 if [ "$NIX_MOAT_CTL_CONFIG" != "$first" ]; then
   printf 'parent config changed after first invocation\n' >&2
   exit 1
 fi
 export NIX_MOAT_CTL_CONFIG="$second"
-"$moat_ctl" >/dev/null
+"$moat_ctl" shell-hook >/dev/null
 if [ "$NIX_MOAT_CTL_CONFIG" != "$second" ]; then
   printf 'parent config changed after second invocation\n' >&2
   exit 1
