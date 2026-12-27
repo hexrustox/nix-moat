@@ -15,10 +15,10 @@ use std::thread::{self, JoinHandle};
 
 use clap::{CommandFactory, Parser};
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
-use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
+use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::protocol::{
-    self, CommandFrame, CreditAllowance, CreditWindow, EnvOverride, ErrorFrame, ExitStatusFrame,
-    ForwardErrorKind, FrameWriter, ProtocolError,
+    self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame,
+    ForwardErrorKind, FrameKind, FrameReadError, ProtocolError, ServerFrame,
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
@@ -201,8 +201,9 @@ fn forward(
         cwd: command_cwd.as_os_str().as_bytes().to_vec(),
         env,
     };
-    let command_payload = command_frame
-        .encode()
+    let command = ClientFrame::Command(command_frame.clone());
+    command
+        .validate()
         .map_err(|error| Failure::cannot("encode", "command frame").cause(error))?;
 
     let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|error| {
@@ -213,18 +214,17 @@ fn forward(
     let write_stream = stream
         .try_clone()
         .map_err(|error| Failure::cannot("prepare", "moat server connection").cause(error))?;
-    let writer = Arc::new(FrameWriter::new(write_stream));
+    let writer = Arc::new(ClientFrameWriter::new(write_stream));
 
     writer
-        .send(
-            protocol::KIND_CLIENT_HELLO,
-            &protocol::encode_client_hello(protocol::PROTOCOL_VERSION),
-        )
+        .send(&ClientFrame::Hello {
+            version: protocol::PROTOCOL_VERSION,
+        })
         .map_err(|error| protocol_failure("send", "moat client hello", error))?;
     perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
 
     let signal_watchers = install_signal_watchers()?;
-    if let Err(error) = writer.send(protocol::KIND_COMMAND, &command_payload) {
+    if let Err(error) = writer.send(&command) {
         signal_watchers.deactivate();
         return Err(protocol_failure("send", "command frame", error));
     }
@@ -311,7 +311,7 @@ fn finish_session(
 }
 
 struct SessionState {
-    writer: Arc<FrameWriter<UnixStream>>,
+    writer: Arc<ClientFrameWriter<UnixStream>>,
     input_credits: Arc<CreditWindow>,
     output_allowance: Arc<CreditAllowance>,
     stdout_queue: Arc<ByteQueue>,
@@ -346,7 +346,7 @@ impl SessionState {
 struct OutputWriterContext {
     queue: Arc<ByteQueue>,
     allowance: Arc<CreditAllowance>,
-    writer: Arc<FrameWriter<UnixStream>>,
+    writer: Arc<ClientFrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
     broken_pipe: Arc<AtomicBool>,
 }
@@ -451,7 +451,7 @@ fn create_signal_watcher() -> Result<Signals, Failure> {
 
 fn spawn_signal_forwarding(
     watchers: SignalWatchers,
-    writer: Arc<FrameWriter<UnixStream>>,
+    writer: Arc<ClientFrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
 ) -> Result<SignalForwarding, Failure> {
     let SignalWatchers {
@@ -497,7 +497,7 @@ fn spawn_signal_forwarding(
 
 fn run_raw_signal_forwarding(
     read: &mut UnixStream,
-    writer: &FrameWriter<UnixStream>,
+    writer: &ClientFrameWriter<UnixStream>,
     stop: &AtomicBool,
 ) {
     let mut buffer = [0_u8; 64];
@@ -513,10 +513,7 @@ fn run_raw_signal_forwarding(
                         return;
                     }
                     let signal = i32::from(byte);
-                    if writer
-                        .send(protocol::KIND_SIGNAL, &protocol::encode_signal(signal))
-                        .is_err()
-                    {
+                    if writer.send(&ClientFrame::Signal(signal)).is_err() {
                         return;
                     }
                 }
@@ -536,17 +533,14 @@ fn run_raw_signal_forwarding(
 
 fn run_signal_forwarding(
     signals: &mut Signals,
-    writer: &FrameWriter<UnixStream>,
+    writer: &ClientFrameWriter<UnixStream>,
     stop: &AtomicBool,
 ) {
     for signal in signals.forever() {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if writer
-            .send(protocol::KIND_SIGNAL, &protocol::encode_signal(signal))
-            .is_err()
-        {
+        if writer.send(&ClientFrame::Signal(signal)).is_err() {
             break;
         }
         if matches!(signal, libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU) {
@@ -607,7 +601,7 @@ fn run_output_writer<W: Write>(
     stream: &mut W,
     queue: &ByteQueue,
     allowance: &CreditAllowance,
-    writer: &FrameWriter<UnixStream>,
+    writer: &ClientFrameWriter<UnixStream>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     loop {
@@ -621,7 +615,7 @@ fn run_output_writer<W: Write>(
             continue;
         }
         if let Some(grant) = allowance.consume(chunk.len()) {
-            let _ = writer.send(protocol::KIND_CREDIT, &protocol::encode_credit(grant));
+            let _ = writer.send(&ClientFrame::Credit(grant));
         }
     }
 }
@@ -657,28 +651,39 @@ fn resolve_command_cwd(host_cwd: &Path, requested: Option<&Path>) -> PathBuf {
 }
 
 fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(), Failure> {
-    let frame = match protocol::read_frame(stream) {
+    let frame = match protocol::read_server_frame_with_context(stream) {
         Ok(Some(frame)) => frame,
         Ok(None) => {
             return Err(incompatible_server(
                 "moat server closed without a valid protocol hello".to_owned(),
             ));
         }
-        Err(ProtocolError::Io(error)) => {
+        Err(FrameReadError::Framing(ProtocolError::Io(error))) => {
             return Err(Failure::cannot("receive", "moat server hello").cause(error));
         }
-        Err(error) => {
+        Err(FrameReadError::Framing(error)) => {
             return Err(incompatible_server(format!(
                 "moat server protocol hello is invalid: {error}"
             )));
         }
+        Err(FrameReadError::InvalidFrame { kind, error }) => {
+            let cause = match kind {
+                FrameKind::ServerHello => {
+                    format!("moat server protocol hello is invalid: {error}")
+                }
+                FrameKind::Error => format!("moat server handshake error is invalid: {error}"),
+                kind => format!(
+                    "unexpected frame kind 0x{:02x} during handshake",
+                    kind.wire_kind()
+                ),
+            };
+            return Err(incompatible_server(cause));
+        }
     };
-    match frame.kind {
-        protocol::KIND_SERVER_HELLO => {
-            let server_version =
-                protocol::decode_server_hello(&frame.payload).map_err(|error| {
-                    incompatible_server(format!("moat server protocol hello is invalid: {error}"))
-                })?;
+    match frame {
+        ServerFrame::Hello {
+            version: server_version,
+        } => {
             if server_version != client_version {
                 return Err(incompatible_server(format!(
                     "moat server protocol version {server_version} does not match moat client version {client_version}"
@@ -686,17 +691,13 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
             }
             Ok(())
         }
-        protocol::KIND_ERROR => {
-            let error = ErrorFrame::decode(&frame.payload).map_err(|error| {
-                incompatible_server(format!("moat server handshake error is invalid: {error}"))
-            })?;
-            Err(incompatible_server(format!(
-                "moat server rejected handshake: {}",
-                error.message
-            )))
-        }
-        kind => Err(incompatible_server(format!(
-            "unexpected frame kind 0x{kind:02x} during handshake"
+        ServerFrame::Error(error) => Err(incompatible_server(format!(
+            "moat server rejected handshake: {}",
+            error.message
+        ))),
+        frame => Err(incompatible_server(format!(
+            "unexpected frame kind 0x{:02x} during handshake",
+            frame.kind().wire_kind()
         ))),
     }
 }
@@ -722,7 +723,7 @@ fn protocol_failure(action: &str, object: impl Into<String>, error: ProtocolErro
 }
 
 fn spawn_stdin_forwarder(
-    writer: Arc<FrameWriter<UnixStream>>,
+    writer: Arc<ClientFrameWriter<UnixStream>>,
     credits: Arc<CreditWindow>,
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<io::Error>>>,
@@ -741,7 +742,7 @@ fn spawn_stdin_forwarder(
                 match stdin.read(&mut buffer) {
                     Ok(0) => {
                         if !stop.load(Ordering::Acquire) {
-                            let _ = writer.send(protocol::KIND_STDIN_EOF, &[]);
+                            let _ = writer.send(&ClientFrame::StdinEof);
                         }
                         return;
                     }
@@ -758,7 +759,10 @@ fn spawn_stdin_forwarder(
                                 return;
                             };
                             let (chunk, rest) = remaining.split_at(credit);
-                            if writer.send(protocol::KIND_STDIN_DATA, chunk).is_err() {
+                            if writer
+                                .send(&ClientFrame::StdinData(chunk.to_vec()))
+                                .is_err()
+                            {
                                 return;
                             }
                             remaining = rest;
@@ -766,7 +770,7 @@ fn spawn_stdin_forwarder(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {
-                        let _ = writer.send(protocol::KIND_STDIN_EOF, &[]);
+                        let _ = writer.send(&ClientFrame::StdinEof);
                         let mut slot = failure.lock().unwrap_or_else(PoisonError::into_inner);
                         if slot.is_none() {
                             *slot = Some(error);
@@ -789,7 +793,7 @@ fn read_session(
     requested_cwd: &Path,
 ) -> Result<ExitStatusFrame, Failure> {
     loop {
-        let frame = match protocol::read_frame(stream) {
+        let frame = match protocol::read_server_frame_with_context(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 session.stop.store(true, Ordering::Release);
@@ -799,69 +803,82 @@ fn read_session(
                 return Err(Failure::cannot("receive", "exit status from moat server")
                     .cause(Detail::new("connection closed before exit status")));
             }
-            Err(ProtocolError::Io(error)) => {
+            Err(FrameReadError::Framing(ProtocolError::Io(error))) => {
                 session.stop.store(true, Ordering::Release);
                 if let Some(failure) = session.take_stdin_failure() {
                     return Err(failure);
                 }
                 return Err(Failure::cannot("receive", "response from moat server").cause(error));
             }
-            Err(error) => {
+            Err(FrameReadError::Framing(error)) => {
                 session.stop.store(true, Ordering::Release);
                 return Err(Failure::cannot("interpret", "moat server response").cause(error));
             }
+            Err(FrameReadError::InvalidFrame { kind, error }) => {
+                session.stop.store(true, Ordering::Release);
+                return Err(invalid_server_frame_failure(kind, error));
+            }
         };
 
-        match frame.kind {
-            protocol::KIND_STDOUT_DATA => {
-                receive_output(
-                    &frame.payload,
-                    &session.output_allowance,
-                    &session.stdout_queue,
-                )?;
+        match frame {
+            ServerFrame::StdoutData(payload) => {
+                receive_output(&payload, &session.output_allowance, &session.stdout_queue)?;
             }
-            protocol::KIND_STDERR_DATA => {
-                receive_output(
-                    &frame.payload,
-                    &session.output_allowance,
-                    &session.stderr_queue,
-                )?;
+            ServerFrame::StderrData(payload) => {
+                receive_output(&payload, &session.output_allowance, &session.stderr_queue)?;
             }
-            protocol::KIND_CREDIT => {
-                let credit = protocol::decode_credit(&frame.payload).map_err(|error| {
-                    session.stop.store(true, Ordering::Release);
-                    Failure::cannot("interpret", "credit frame from moat server").cause(error)
-                })?;
+            ServerFrame::Credit(credit) => {
                 session.input_credits.grant(credit);
             }
-            protocol::KIND_EXIT_STATUS => {
+            ServerFrame::ExitStatus(status) => {
                 session.stop.store(true, Ordering::Release);
-                return ExitStatusFrame::decode(&frame.payload).map_err(|error| {
-                    Failure::cannot("interpret", "exit status from moat server").cause(error)
-                });
+                return Ok(status);
             }
-            protocol::KIND_ERROR => {
+            ServerFrame::Error(error) => {
                 session.stop.store(true, Ordering::Release);
-                let error = ErrorFrame::decode(&frame.payload).map_err(|error| {
-                    Failure::cannot("interpret", "error response from moat server").cause(error)
-                })?;
                 return Err(failure_from_server(error, argv, requested_cwd));
             }
-            protocol::KIND_PROBE => {
-                if !frame.payload.is_empty() {
-                    session.stop.store(true, Ordering::Release);
-                    return Err(Failure::cannot("interpret", "probe from moat server")
-                        .cause(Detail::new("probe frame payload is not empty")));
-                }
-                let _ = session.writer.send(protocol::KIND_PONG, &[]);
+            ServerFrame::Probe => {
+                let _ = session.writer.send(&ClientFrame::Pong);
             }
-            kind => {
+            ServerFrame::Hello { .. } => {
                 session.stop.store(true, Ordering::Release);
-                return Err(Failure::cannot("interpret", "frame from moat server")
-                    .cause(Detail::new(format!("unexpected frame kind 0x{kind:02x}"))));
+                return Err(unexpected_server_frame_failure(FrameKind::ServerHello));
             }
         }
     }
+}
+
+fn invalid_server_frame_failure(kind: FrameKind, error: ProtocolError) -> Failure {
+    match kind {
+        FrameKind::Credit => {
+            Failure::cannot("interpret", "credit frame from moat server").cause(error)
+        }
+        FrameKind::ExitStatus => {
+            Failure::cannot("interpret", "exit status from moat server").cause(error)
+        }
+        FrameKind::Error => {
+            Failure::cannot("interpret", "error response from moat server").cause(error)
+        }
+        FrameKind::Probe => {
+            let detail = match error {
+                ProtocolError::Malformed(reason) => reason,
+                error => error.to_string(),
+            };
+            Failure::cannot("interpret", "probe from moat server").cause(Detail::new(detail))
+        }
+        FrameKind::StdoutData | FrameKind::StderrData => {
+            Failure::cannot("interpret", "moat server response").cause(error)
+        }
+        kind => unexpected_server_frame_failure(kind),
+    }
+}
+
+fn unexpected_server_frame_failure(kind: FrameKind) -> Failure {
+    Failure::cannot("interpret", "frame from moat server").cause(Detail::new(format!(
+        "unexpected frame kind 0x{:02x}",
+        kind.wire_kind()
+    )))
 }
 
 fn receive_output(
