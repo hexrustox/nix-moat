@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,7 +21,7 @@ use crate::common::{
     launcher_config_json_with_devshell_name, sha256_hex,
 };
 
-/// Maximum time a handshake test waits for a socket, connection, or child.
+/// Maximum time a handshake test waits for a socket or connection.
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
@@ -214,6 +214,29 @@ impl Workspace {
             "PATH",
             env::join_paths(paths).expect("test PATH should be joinable"),
         );
+        command
+    }
+
+    /// Builds the default `shell-hook` command wrapped in a shell that redirects
+    /// its stdout and stderr to files so a test can observe live stream output.
+    pub(crate) fn command_with_file_streams(
+        &self,
+        cwd: &Path,
+        stdout_path: &Path,
+        stderr_path: &Path,
+    ) -> Command {
+        let script = r#"stdout=$1; stderr=$2; shift 2; exec "$@" > "$stdout" 2> "$stderr""#;
+        let mut command = self.base_command_with_program(&shell_path(), cwd);
+        command
+            .args(["-c", script, "sh"])
+            .arg(stdout_path)
+            .arg(stderr_path)
+            .arg(MOAT_CTL_BIN)
+            .arg("shell-hook")
+            .env(
+                "NIX_MOAT_CTL_CONFIG",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]),
+            );
         command
     }
 
@@ -989,58 +1012,6 @@ pub(crate) fn wait_for_process_exit(pid: u32, context: &str) {
             "{context}: input: process {pid}; expected: terminated and reaped within 5s; actual: /proc/{pid} still exists"
         );
         thread::sleep(Duration::from_millis(5));
-    }
-}
-
-pub(crate) fn wait_for_child_output(child: Child, context: &str) -> Output {
-    collect_child_output(child, context)
-        .unwrap_or_else(|error| panic!("{context}: failed to collect child output: {error}"))
-}
-
-pub(crate) fn collect_child_output(mut child: Child, context: &str) -> io::Result<Output> {
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output(),
-            Ok(None) => {}
-            Err(error) => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("{context}: failed to poll child: {error}"),
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "{context}: child did not exit within {} seconds",
-                    WAIT_TIMEOUT.as_secs()
-                ),
-            ));
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-pub(crate) trait CommandOutputTimeout {
-    fn output_with_timeout(&mut self) -> io::Result<Output>;
-}
-
-impl CommandOutputTimeout for Command {
-    fn output_with_timeout(&mut self) -> io::Result<Output> {
-        let description = format!(
-            "{:?} {:?}",
-            self.get_program(),
-            self.get_args().collect::<Vec<_>>()
-        );
-        self.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = self.spawn()?;
-        collect_child_output(child, &description)
     }
 }
 
