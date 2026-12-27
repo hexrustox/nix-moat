@@ -70,6 +70,10 @@ _Avoid_: Request, job, task
 
 ### Project identity
 
+**Project identity**:
+The pair of a **project root** and **moat container** name identifying which moat a host-side invocation targets. A **host devshell** exports it, and `moat-ctl` resolves it from the current directory when it is not exported.
+_Avoid_: Project key, container tuple, moat selection
+
 **Project root**:
 The canonical absolute path of the nearest ancestor directory containing `flake.nix`, resolved upward from the current directory with symlinks followed. It determines a project's **project id** and is the only host path mounted into the **moat container**.
 _Avoid_: Workspace, repo root, project directory
