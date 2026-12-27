@@ -22,7 +22,9 @@ use crate::harness::{
 };
 use crate::pty_harness::{Pty, spawn_with_pty};
 use crate::support::polling::wait_until;
-use crate::support::process::{ChildIo, OutputTarget, RunningChild, StdinInput, run_command};
+use crate::support::process::{
+    ChildIo, OutputTarget, RunningChild, StdinInput, run_command, run_command_with_stdin_timeout,
+};
 use crate::support::workspace::Workspace;
 use crate::wire;
 
@@ -1960,4 +1962,920 @@ fn server_reports_pty_allocation_failure_and_keeps_serving() {
         "{context}; follow-up handshake must carry current protocol version; actual: {hello_payload:?}"
     );
     drop(stream);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "workflow checks automatic, forced, explicit, non-TTY, and unset host TERM cases"
+)]
+fn tty_mode_implicitly_forwards_host_term_unless_overridden() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script =
+        workspace.install_script_in(&root, "show-term", &host_shell(), "printf '%s' \"$TERM\"");
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("TERM", "MOAT-147-SERVER-TERM")],
+        Stdio::null(),
+    );
+    let context = "input: host TERM in automatic, forced, explicit, and non-TTY modes";
+
+    let pty = Pty::open(context);
+    let mut command = client(&workspace, &root);
+    command
+        .current_dir(&root)
+        .env("TERM", "MOAT-147-HOST-TERM")
+        .arg(&script);
+    let child = spawn_with_pty(command, &pty, context);
+    let mut pty = pty;
+    let mut transcript = Vec::new();
+    pty.read_until_contains(&mut transcript, b"MOAT-147-HOST-TERM", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_success(&output, &format!("{context}; automatic TTY"));
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; automatic TTY expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .env("TERM", "MOAT-147-HOST-TERM")
+            .arg("--tty")
+            .arg(&script),
+        "moat client should run",
+    );
+    assert_success(&output, &format!("{context}; forced TTY"));
+    assert_eq!(
+        output.stdout,
+        b"MOAT-147-HOST-TERM",
+        "{context}; forced TTY expected host TERM in child environment; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; forced TTY expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .env("TERM", "MOAT-147-HOST-TERM")
+            .arg("-t")
+            .arg("-e")
+            .arg("TERM=MOAT-147-EXPLICIT-TERM")
+            .arg(&script),
+        "moat client should run",
+    );
+    assert_success(&output, &format!("{context}; explicit override"));
+    assert_eq!(
+        output.stdout,
+        b"MOAT-147-EXPLICIT-TERM",
+        "{context}; explicit -e TERM must take precedence over implicit host TERM; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; explicit override expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .env("TERM", "MOAT-147-HOST-TERM")
+            .arg(&script),
+        "moat client should run",
+    );
+    assert_success(&output, &format!("{context}; non-TTY"));
+    assert_eq!(
+        output.stdout,
+        b"MOAT-147-SERVER-TERM",
+        "{context}; non-TTY mode must not implicitly forward host TERM; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; non-TTY expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .env_remove("TERM")
+            .arg("-t")
+            .arg(&script),
+        "moat client should run",
+    );
+    assert_success(&output, &format!("{context}; unset host TERM"));
+    assert_eq!(
+        output.stdout,
+        b"MOAT-147-SERVER-TERM",
+        "{context}; unset host TERM must not add a TERM override; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; unset host TERM expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let server_stderr = server.stderr_bytes();
+    for token in [
+        b"MOAT-147-HOST-TERM".as_slice(),
+        b"MOAT-147-EXPLICIT-TERM".as_slice(),
+        b"MOAT-147-SERVER-TERM".as_slice(),
+    ] {
+        assert_not_contains(
+            &server_stderr,
+            token,
+            &format!(
+                "{context}; server logs must not include TERM value {:?}",
+                String::from_utf8_lossy(token)
+            ),
+        );
+    }
+}
+
+#[test]
+fn client_forced_tty_with_piped_stdin_delivers_eof_once_and_drains_output() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "inspect-stdin-eof",
+        &host_shell(),
+        concat!(
+            "if [ -t 0 ]; then printf 'TTY-IN '; fi\n",
+            "cat\n",
+            "printf 'AFTER-EOF'",
+        ),
+    );
+    let server = Server::start(&workspace, &root);
+    let context = "input: -t with piped stdin then client stdin EOF";
+
+    let output = run_command_with_stdin_timeout(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("-t")
+            .arg(&script),
+        StdinInput::Bytes(b"piped-line\n".to_vec()),
+        WAIT_TIMEOUT,
+        context,
+    );
+
+    assert_success(&output, context);
+    assert_contains(
+        &output.stdout,
+        "TTY-IN ",
+        &format!("{context}; forced TTY must run the child on a PTY"),
+    );
+    assert_contains(
+        &output.stdout,
+        "piped-line",
+        &format!("{context}; child must receive piped stdin before EOF"),
+    );
+    assert_contains(
+        &output.stdout,
+        "AFTER-EOF",
+        &format!("{context}; child must observe EOF and drain output after it"),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let server_stderr = server.stderr_bytes();
+    assert_not_contains(
+        &server_stderr,
+        b"piped-line",
+        &format!("{context}; terminal input must not reach server logs"),
+    );
+    assert_not_contains(
+        &server_stderr,
+        b"AFTER-EOF",
+        &format!("{context}; terminal output must not reach server logs"),
+    );
+}
+
+#[test]
+fn client_forced_tty_with_piped_stdin_uses_remote_current_veof() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "change-veof",
+        &host_shell(),
+        concat!(
+            "stty eof '^X'\n",
+            ": > \"$1\"\n",
+            "cat > \"$2\"\n",
+            "printf 'AFTER-CURRENT-VEOF'",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: -t with piped stdin after child changes remote VEOF to ^X";
+    let ready = root.join("veof-ready");
+    let recorded = root.join("veof-recorded");
+    let pipe = controlled_pipe(context);
+    let mut stdin_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command
+        .current_dir(&root)
+        .arg("-t")
+        .arg(&script)
+        .arg(&ready)
+        .arg(&recorded);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(Stdio::from(pipe.reader)),
+            stdout: OutputTarget::Capture,
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    );
+    drop(command);
+    wait_for_path(&ready, context);
+    stdin_writer
+        .write_all(b"first-chunk\n")
+        .unwrap_or_else(|error| panic!("{context}; failed to write piped stdin: {error}"));
+    drop(stdin_writer);
+
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_success(&output, context);
+    assert_contains(
+        &output.stdout,
+        "AFTER-CURRENT-VEOF",
+        &format!("{context}; client stdin EOF must use the PTY's current VEOF character"),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual = fs::read(&recorded).expect("test should read recorded TTY stdin");
+    assert_eq!(
+        actual,
+        b"first-chunk\n",
+        "{context}; child must receive piped bytes before EOF; actual: {:?}",
+        String::from_utf8_lossy(&actual)
+    );
+}
+
+#[test]
+fn server_ignores_tty_stdin_frames_after_eof_and_drains_output() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "record-tty-stdin",
+        &host_shell(),
+        concat!("cat > \"$1\"\n", "printf 'AFTER-IGNORED-FRAMES'"),
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: raw TTY command with stdin data after EOF frame";
+    let recorded = root.join("recorded-stdin");
+    let payload = tty_command_payload(
+        &[
+            script.as_os_str().as_bytes(),
+            recorded.as_os_str().as_bytes(),
+        ],
+        root.as_os_str().as_bytes(),
+        &[],
+        24,
+        80,
+    );
+
+    let responses = raw_session(
+        &root,
+        &[
+            frame(wire::KIND_COMMAND, &payload),
+            frame(wire::KIND_STDIN_DATA, b"first\n"),
+            frame(wire::KIND_STDIN_EOF, &[]),
+            frame(wire::KIND_STDIN_DATA, b"later\n"),
+        ],
+    );
+
+    assert_eq!(
+        raw_exit_code(&responses),
+        Some(0),
+        "{context}; expected exit status 0 after EOF and drained output; actual: {:?}",
+        raw_exit_code(&responses)
+    );
+    let output = collect_data(&responses, wire::KIND_STDOUT_DATA);
+    assert_contains(
+        &output,
+        "AFTER-IGNORED-FRAMES",
+        &format!("{context}; output must still drain after stdin EOF"),
+    );
+    assert_not_contains(
+        &output,
+        b"later",
+        &format!("{context}; stdin frames after EOF must be ignored"),
+    );
+    assert!(
+        responses
+            .iter()
+            .all(|(kind, _)| *kind != wire::KIND_STDERR_DATA),
+        "{context}; TTY session must not emit stderr data frames; actual frames: {responses:?}"
+    );
+    let actual = fs::read(&recorded).expect("test should read recorded TTY stdin");
+    assert_eq!(
+        actual,
+        b"first\n",
+        "{context}; child must receive only data before EOF; actual: {:?}",
+        String::from_utf8_lossy(&actual)
+    );
+}
+
+#[test]
+fn client_tty_option_forces_pty_with_redirected_streams_and_merges_output() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "inspect-forced-tty",
+        &host_shell(),
+        concat!(
+            "for fd in 0 1 2; do\n",
+            "  if [ -t \"$fd\" ]; then printf 'tty%s ' \"$fd\"; else printf 'notty%s ' \"$fd\"; fi\n",
+            "done\n",
+            "printf 'out-marker'\n",
+            "printf 'err-marker' >&2",
+        ),
+    );
+    let server = Server::start(&workspace, &root);
+    let context = "input: --tty forces TTY mode with piped stdin and captured stdout/stderr";
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("--tty")
+            .arg(&script),
+        "moat client should run",
+    );
+
+    assert_success(&output, context);
+    assert_contains(
+        &output.stdout,
+        "tty0 tty1 tty2 ",
+        &format!("{context}; forced TTY must run the child with all streams on a PTY"),
+    );
+    assert_contains(
+        &output.stdout,
+        "out-marker",
+        &format!("{context}; child stdout must reach client stdout"),
+    );
+    assert_contains(
+        &output.stdout,
+        "err-marker",
+        &format!("{context}; child stderr must merge into client stdout"),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr in TTY mode; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        server.stdout_bytes().is_empty(),
+        "{context}; expected empty server stdout; actual: {:?}",
+        String::from_utf8_lossy(&server.stdout_bytes())
+    );
+    let server_stderr = server.stderr_bytes();
+    assert_not_contains(
+        &server_stderr,
+        b"out-marker",
+        &format!("{context}; terminal output must not reach server logs"),
+    );
+    assert_not_contains(
+        &server_stderr,
+        b"err-marker",
+        &format!("{context}; merged terminal stderr must not reach server logs"),
+    );
+}
+
+#[test]
+fn client_forced_tty_with_terminal_stdin_and_redirected_stdout_enters_and_restores_raw() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-redirected-stdout",
+        &host_shell(),
+        concat!(
+            ": > \"$1\"\n",
+            "while [ ! -e \"$2\" ]; do sleep 0.01; done\n",
+            "printf 'VERBATIM-STDOUT-BYTES'",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: -t with terminal stdin and redirected stdout";
+    let ready = root.join("ready");
+    let go = root.join("go");
+    let _release_guard = PanicRelease::new(go.clone());
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command
+        .current_dir(&root)
+        .arg("-t")
+        .arg(&script)
+        .arg(&ready)
+        .arg(&go);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(pty.slave_stdio(context)),
+            stdout: OutputTarget::Capture,
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    );
+    drop(command);
+
+    wait_for_path(&ready, context);
+    wait_for_terminal_raw(&pty, context);
+    fs::write(&go, b"").expect("test should release redirected-stdout child");
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout,
+        b"VERBATIM-STDOUT-BYTES",
+        "{context}; expected verbatim terminal bytes on redirected stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after normal exit"),
+    );
+}
+
+#[test]
+fn client_forced_tty_with_piped_stdin_and_terminal_stdout_leaves_terminal_unchanged() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-piped-stdin-terminal-stdout",
+        &host_shell(),
+        concat!(
+            ": > \"$1\"\n",
+            "while [ ! -e \"$2\" ]; do sleep 0.01; done\n",
+            "if [ -t 0 ]; then printf 'TTY0 '; fi\n",
+            "printf 'STDOUT-MARKER'",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: -t with piped stdin and terminal stdout";
+    let ready = root.join("ready");
+    let go = root.join("go");
+    let _release_guard = PanicRelease::new(go.clone());
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let pipe = controlled_pipe(context);
+    let _stdin_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command
+        .current_dir(&root)
+        .arg("-t")
+        .arg(&script)
+        .arg(&ready)
+        .arg(&go);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(Stdio::from(pipe.reader)),
+            stdout: OutputTarget::Stdio(pty.slave_stdio(context)),
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    );
+    drop(command);
+
+    wait_for_path(&ready, context);
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; while piped-stdin session is running"),
+    );
+    fs::write(&go, b"").expect("test should release piped-stdin child");
+    let mut pty = pty;
+    let mut transcript = Vec::new();
+    pty.read_until_contains(&mut transcript, b"STDOUT-MARKER", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+
+    assert_success(&output, context);
+    assert_contains(
+        &transcript,
+        "TTY0 STDOUT-MARKER",
+        &format!("{context}; forced TTY must run child on a PTY and deliver output to stdout"),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after normal exit"),
+    );
+}
+
+#[test]
+fn client_forced_tty_writes_fake_server_output_verbatim_to_redirected_stdout() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let expected = b"raw-stdout\r\n\x00\xff-tail".to_vec();
+    let frame_bytes = expected.clone();
+    let fake = bind_fake_server(&root, move |mut stream| {
+        server_handshake_on_stream(&mut stream);
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("fake verbatim TTY server should read command")
+            .expect("command frame must arrive");
+        assert_eq!(
+            kind,
+            wire::KIND_COMMAND,
+            "fake verbatim TTY server expected command frame kind 0x{:02x}; actual kind: 0x{kind:02x}",
+            wire::KIND_COMMAND
+        );
+        assert!(
+            payload.len() >= 5,
+            "input: forced TTY command payload; expected at least 5 terminal bytes; actual length: {}",
+            payload.len()
+        );
+        let terminal = &payload[payload.len() - 5..];
+        assert_eq!(
+            terminal,
+            &[1, 0, 0, 0, 0],
+            "input: -t with redirected streams; expected TTY flag 1 and unspecified size 0x0; actual terminal bytes: {terminal:?}"
+        );
+        stream
+            .write_all(&frame(wire::KIND_STDOUT_DATA, &frame_bytes))
+            .expect("fake verbatim TTY server should send raw stdout bytes");
+        stream
+            .write_all(&frame(wire::KIND_EXIT_STATUS, &exit_status_payload(0)))
+            .expect("fake verbatim TTY server should send exit status");
+    });
+    let context = "input: -t with redirected stdout receives arbitrary server bytes";
+
+    let output = run_command_with_stdin_timeout(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("-t")
+            .arg("/bin/true"),
+        StdinInput::Bytes(Vec::new()),
+        WAIT_TIMEOUT,
+        context,
+    );
+    fake.join()
+        .expect("fake verbatim TTY server should finish without panicking");
+
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, expected,
+        "{context}; expected verbatim bytes on redirected stdout; actual: {:?}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_no_tty_option_suppresses_pty_and_raw_mode_when_attached_to_terminal() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-no-tty-attached",
+        &host_shell(),
+        concat!(
+            ": > \"$1\"\n",
+            "while [ ! -e \"$2\" ]; do sleep 0.01; done\n",
+            "for fd in 0 1 2; do\n",
+            "  if [ -t \"$fd\" ]; then printf 'tty%s ' \"$fd\"; else printf 'notty%s ' \"$fd\"; fi\n",
+            "done\n",
+            "printf 'out-marker'\n",
+            "printf 'err-marker' >&2",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: --no-tty with stdin and stdout attached to a terminal";
+    let ready = root.join("ready");
+    let go = root.join("go");
+    let _release_guard = PanicRelease::new(go.clone());
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command
+        .current_dir(&root)
+        .arg("--no-tty")
+        .arg(&script)
+        .arg(&ready)
+        .arg(&go);
+    let child = spawn_with_pty(command, &pty, context);
+    let mut pty = pty;
+
+    wait_for_path(&ready, context);
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; while --no-tty session is running"),
+    );
+    fs::write(&go, b"").expect("test should release --no-tty child");
+    let mut transcript = Vec::new();
+    pty.read_until_contains(&mut transcript, b"notty0 notty1 notty2 out-marker", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+
+    assert_success(&output, context);
+    assert_eq!(
+        output.stderr,
+        b"err-marker",
+        "{context}; --no-tty must keep separate stderr stream; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_not_contains(
+        &transcript,
+        b"err-marker",
+        &format!("{context}; stderr must not merge into stdout in --no-tty mode"),
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after normal exit"),
+    );
+}
+
+#[test]
+fn client_conflicting_tty_flags_fail_with_usage_error_exit_two() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let marker = root.join("conflict-marker");
+    let script = workspace.install_script_in(
+        &root,
+        "must-not-run-conflicting-tty",
+        &host_shell(),
+        ": > \"$1\"",
+    );
+    let cases: [(&str, &[&str]); 3] = [
+        ("short force then suppress", &["-t", "-T"]),
+        ("short suppress then force", &["-T", "-t"]),
+        ("long force and suppress", &["--tty", "--no-tty"]),
+    ];
+
+    for (label, flags) in cases {
+        let context = format!("input: {label} ({})", flags.join(" "));
+        let output = run_command(
+            client(&workspace, &root)
+                .current_dir(&root)
+                .args(flags)
+                .arg(&script)
+                .arg(&marker),
+            "moat client should run",
+        );
+        assert_exit_code(&output, 2, &context);
+        assert_empty_stdout(&output, &context);
+        assert_contains(
+            &output.stderr,
+            "error:",
+            &format!("{context}; expected clap error prefix"),
+        );
+        assert_contains(
+            &output.stderr,
+            "cannot be used with",
+            &format!("{context}; expected conflicting-option diagnostic"),
+        );
+        assert_contains(
+            &output.stderr,
+            "--tty",
+            &format!("{context}; expected long --tty option in conflict diagnostic"),
+        );
+        assert_contains(
+            &output.stderr,
+            "--no-tty",
+            &format!("{context}; expected long --no-tty option in conflict diagnostic"),
+        );
+        assert_contains(
+            &output.stderr,
+            "Usage: moat",
+            &format!("{context}; expected clap usage line"),
+        );
+        assert_contains(
+            &output.stderr,
+            "For more information, try '--help'.",
+            &format!("{context}; expected clap help hint"),
+        );
+        assert_not_contains(
+            &output.stderr,
+            b"moat: ",
+            &format!("{context}; expected no structured runtime diagnostic"),
+        );
+        assert!(
+            !marker.exists(),
+            "{context}; expected command not to run before conflict rejection; actual marker exists: {}",
+            marker.exists()
+        );
+    }
+}
+
+#[test]
+fn client_parses_tty_options_only_before_command() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "inspect-tty-args",
+        &host_shell(),
+        concat!(
+            "for fd in 0 1 2; do\n",
+            "  if [ -t \"$fd\" ]; then printf 'tty%s ' \"$fd\"; else printf 'notty%s ' \"$fd\"; fi\n",
+            "done\n",
+            "for arg do printf '[%s]' \"$arg\"; done",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+
+    let context = "input: --tty before command with -T and --no-tty after command";
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("--tty")
+            .arg(&script)
+            .arg("-T")
+            .arg("--no-tty"),
+        "moat client should run",
+    );
+    assert_success(&output, context);
+    assert_contains(
+        &output.stdout,
+        "tty0 tty1 tty2 ",
+        &format!("{context}; expected --tty before command to force TTY mode"),
+    );
+    assert_contains(
+        &output.stdout,
+        "[-T][--no-tty]",
+        &format!("{context}; expected TTY-like arguments after command forwarded verbatim"),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let context = "input: -T before command with -t and --tty after command";
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("-T")
+            .arg(&script)
+            .arg("-t")
+            .arg("--tty"),
+        "moat client should run",
+    );
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout,
+        b"notty0 notty1 notty2 [-t][--tty]",
+        "{context}; expected -T before command to suppress TTY while forwarding later flags; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "workflow verifies automatic TTY requires both terminal streams for stdin-terminal and stdout-terminal cases"
+)]
+fn client_automatic_tty_requires_both_stdin_and_stdout_terminals() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "inspect-auto-tty-streams",
+        &host_shell(),
+        concat!(
+            ": > \"$1\"\n",
+            "while [ ! -e \"$2\" ]; do sleep 0.01; done\n",
+            "for fd in 0 1 2; do\n",
+            "  if [ -t \"$fd\" ]; then printf 'tty%s ' \"$fd\"; else printf 'notty%s ' \"$fd\"; fi\n",
+            "done\n",
+            "printf 'out-marker'\n",
+            "printf 'err-marker' >&2",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: automatic TTY selection with only one terminal stream";
+
+    let ready = root.join("stdin-terminal-ready");
+    let go = root.join("stdin-terminal-go");
+    let _release_guard = PanicRelease::new(go.clone());
+    let stdin_pty = Pty::open(context);
+    let saved_termios = stdin_pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script).arg(&ready).arg(&go);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(stdin_pty.slave_stdio(context)),
+            stdout: OutputTarget::Capture,
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    );
+    drop(command);
+    wait_for_path(&ready, context);
+    assert_termios_matches(
+        &stdin_pty.termios(context),
+        &saved_termios,
+        &format!("{context}; stdin terminal with redirected stdout must not enter raw mode"),
+    );
+    fs::write(&go, b"").expect("test should release stdin-terminal command");
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout,
+        b"notty0 notty1 notty2 out-marker",
+        "{context}; stdin-only terminal must stay in stream mode; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        output.stderr,
+        b"err-marker",
+        "{context}; stream mode must keep separate stderr; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_termios_matches(
+        &stdin_pty.termios(context),
+        &saved_termios,
+        &format!("{context}; stdin terminal after stream-mode exit"),
+    );
+
+    let ready = root.join("stdout-terminal-ready");
+    let go = root.join("stdout-terminal-go");
+    let _release_guard = PanicRelease::new(go.clone());
+    let stdout_pty = Pty::open(context);
+    let saved_termios = stdout_pty.termios(context);
+    let pipe = controlled_pipe(context);
+    let _stdin_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script).arg(&ready).arg(&go);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(Stdio::from(pipe.reader)),
+            stdout: OutputTarget::Stdio(stdout_pty.slave_stdio(context)),
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    );
+    drop(command);
+    wait_for_path(&ready, context);
+    assert_termios_matches(
+        &stdout_pty.termios(context),
+        &saved_termios,
+        &format!("{context}; stdout terminal with piped stdin must not change local termios"),
+    );
+    fs::write(&go, b"").expect("test should release stdout-terminal command");
+    let mut stdout_pty = stdout_pty;
+    let mut transcript = Vec::new();
+    stdout_pty.read_until_contains(&mut transcript, b"notty0 notty1 notty2 out-marker", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_success(&output, context);
+    assert_eq!(
+        output.stderr,
+        b"err-marker",
+        "{context}; stdout-only terminal must stay in stream mode with separate stderr; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_not_contains(
+        &transcript,
+        b"err-marker",
+        &format!("{context}; stream-mode stderr must not merge into terminal stdout"),
+    );
+    assert_termios_matches(
+        &stdout_pty.termios(context),
+        &saved_termios,
+        &format!("{context}; stdout terminal after stream-mode exit"),
+    );
 }
