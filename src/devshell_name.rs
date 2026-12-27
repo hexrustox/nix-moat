@@ -25,7 +25,7 @@ fn is_valid_devshell_name(name: &str) -> bool {
 /// Returns the validation detail for any malformed moat devshell selector.
 fn invalid_selector() -> Detail {
     Detail::new(format!(
-        "moatDevShellName must be a devshell name matching {} or the project-root selector './' or './#<name>' where <name> matches the same pattern",
+        "moatDevShellName must be a devshell name matching {} or a project-root-relative selector starting with './' and optionally ending with '#<name>', where <name> matches the same pattern",
         quote(MOAT_DEVSHELL_NAME_PATTERN)
     ))
 }
@@ -41,7 +41,12 @@ fn normalize_relative_path(path: &str) -> Result<Vec<String>, Detail> {
                     return Err(invalid_selector());
                 }
             }
-            other => components.push(other.to_owned()),
+            other => {
+                if other.contains('\0') {
+                    return Err(invalid_selector());
+                }
+                components.push(other.to_owned());
+            }
         }
     }
     Ok(components)
@@ -50,12 +55,15 @@ fn normalize_relative_path(path: &str) -> Result<Vec<String>, Detail> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectorTarget {
     Root { name: String },
+    Nested { path: String, name: Option<String> },
 }
 
 /// A validated, canonicalized moat devshell selector.
 ///
-/// Bare names and project-root selectors normalize to canonical bare-name
-/// form. The canonical value is used for fingerprints and launcher
+/// Bare names and selectors resolving to the project root normalize to
+/// canonical bare-name form. Nested path selectors normalize to `./<path>`,
+/// optionally followed by `#<name>` when a non-default named devshell is
+/// selected. The canonical value is used for fingerprints and launcher
 /// configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoatDevShellSelector {
@@ -70,11 +78,11 @@ impl MoatDevShellSelector {
     ///
     /// Returns a detail naming `moatDevShellName` when `value` is neither a
     /// devshell name matching `[A-Za-z_][A-Za-z0-9_'-]*` nor an accepted
-    /// project-root selector.
+    /// project-root-relative path selector.
     pub fn parse(value: impl Into<String>) -> Result<Self, Detail> {
         let value = value.into();
         if let Some(rest) = value.strip_prefix("./") {
-            Self::parse_root_path_selector(rest)
+            Self::parse_path_selector(rest)
         } else if is_valid_devshell_name(&value) {
             Ok(Self::root(value))
         } else {
@@ -82,25 +90,33 @@ impl MoatDevShellSelector {
         }
     }
 
-    fn parse_root_path_selector(rest: &str) -> Result<Self, Detail> {
+    fn parse_path_selector(rest: &str) -> Result<Self, Detail> {
         let (path, name) = match rest.split_once('#') {
-            Some((path, name)) => (path, Some(name)),
-            None => (rest, None),
-        };
-        let normalized = normalize_relative_path(path)?;
-        let name = match name {
-            Some(name) => {
+            Some((path, name)) => {
                 if !is_valid_devshell_name(name) {
                     return Err(invalid_selector());
                 }
-                Some(name)
+                (path, Some(name))
             }
-            None => None,
+            None => (rest, None),
         };
-        if !normalized.is_empty() {
-            return Err(invalid_selector());
+        let components = normalize_relative_path(path)?;
+        if components.is_empty() {
+            return Ok(Self::root(name.unwrap_or("default").to_owned()));
         }
-        Ok(Self::root(name.unwrap_or("default").to_owned()))
+        let path = components.join("/");
+        let nested_name = name.filter(|name| *name != "default").map(str::to_owned);
+        let canonical = match &nested_name {
+            Some(name) => format!("./{path}#{name}"),
+            None => format!("./{path}"),
+        };
+        Ok(Self {
+            canonical,
+            target: SelectorTarget::Nested {
+                path,
+                name: nested_name,
+            },
+        })
     }
 
     fn root(name: String) -> Self {
@@ -119,10 +135,21 @@ impl MoatDevShellSelector {
     /// Builds the Nix installable selecting this devshell from `snapshot`.
     #[must_use]
     pub fn installable(&self, snapshot: &Path) -> OsString {
-        let SelectorTarget::Root { name } = &self.target;
         let mut installable = snapshot.as_os_str().to_owned();
-        installable.push("#");
-        installable.push(name);
+        match &self.target {
+            SelectorTarget::Root { name } => {
+                installable.push("#");
+                installable.push(name);
+            }
+            SelectorTarget::Nested { path, name } => {
+                installable.push("/");
+                installable.push(path);
+                if let Some(name) = name {
+                    installable.push("#");
+                    installable.push(name);
+                }
+            }
+        }
         installable
     }
 }
@@ -172,6 +199,7 @@ mod tests {
             ("./#moat", "moat"),
             ("./#my-moat", "my-moat"),
             ("././", "default"),
+            ("./sub/../", "default"),
         ] {
             let selector = MoatDevShellSelector::parse(value)
                 .unwrap_or_else(|error| panic!("selector {value:?} must be accepted: {error}"));
@@ -184,6 +212,43 @@ mod tests {
                 selector.installable(Path::new("/snapshot")),
                 std::ffi::OsString::from(format!("/snapshot#{canonical}")),
                 "root selector {value:?} must build the canonical installable"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_selector_spellings_canonicalize_and_build_installables() {
+        for (value, canonical, installable) in [
+            ("./sub", "./sub", "/snapshot/sub"),
+            ("./sub#default", "./sub", "/snapshot/sub"),
+            ("./sub/", "./sub", "/snapshot/sub"),
+            ("./sub/.", "./sub", "/snapshot/sub"),
+            ("./a/../sub", "./sub", "/snapshot/sub"),
+            ("./a/b/../../sub", "./sub", "/snapshot/sub"),
+            ("./sub#moat", "./sub#moat", "/snapshot/sub#moat"),
+            (
+                "./a/../sub/#my-moat",
+                "./sub#my-moat",
+                "/snapshot/sub#my-moat",
+            ),
+            ("./spaced dir", "./spaced dir", "/snapshot/spaced dir"),
+            (
+                "./spaced dir#moat",
+                "./spaced dir#moat",
+                "/snapshot/spaced dir#moat",
+            ),
+        ] {
+            let selector = MoatDevShellSelector::parse(value)
+                .unwrap_or_else(|error| panic!("selector {value:?} must be accepted: {error}"));
+            assert_eq!(
+                selector.as_str(),
+                canonical,
+                "nested selector {value:?} must canonicalize to {canonical:?}"
+            );
+            assert_eq!(
+                selector.installable(Path::new("/snapshot")),
+                std::ffi::OsString::from(installable),
+                "nested selector {value:?} must build installable {installable:?}"
             );
         }
     }
@@ -209,9 +274,15 @@ mod tests {
             "./#my.moat",
             "./..",
             "./nested/../../escape",
+            "./sub#",
+            "./sub#1moat",
+            "./sub#my.moat",
+            "./sub#moat#extra",
+            "./sub\u{0}",
+            "./sub\u{0}#moat",
             "/absolute",
             "../outside",
-            "./sub",
+            "./../outside",
         ] {
             assert!(
                 MoatDevShellSelector::parse(value).is_err(),
@@ -227,7 +298,7 @@ mod tests {
 
         assert_eq!(
             detail.to_string(),
-            "moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or the project-root selector './' or './#<name>' where <name> matches the same pattern",
+            "moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or a project-root-relative selector starting with './' and optionally ending with '#<name>', where <name> matches the same pattern",
             "validation detail must name the field and accepted selector forms"
         );
     }

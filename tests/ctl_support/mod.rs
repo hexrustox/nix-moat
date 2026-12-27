@@ -1401,7 +1401,14 @@ pub(crate) fn invalid_ctl_config_moat_devshell_name_cases() -> Vec<InvalidCtlCon
         ("empty fragment moatDevShellName", "./#"),
         ("dotted fragment moatDevShellName", "./#my.moat"),
         ("leading-digit fragment moatDevShellName", "./#1moat"),
-        ("nested moatDevShellName", "./sub"),
+        ("empty nested fragment moatDevShellName", "./sub#"),
+        ("dotted nested fragment moatDevShellName", "./sub#my.moat"),
+        (
+            "leading-digit nested fragment moatDevShellName",
+            "./sub#1moat",
+        ),
+        ("extra nested fragment moatDevShellName", "./sub#moat#extra"),
+        ("escaping nested moatDevShellName", "./sub/../../escape"),
     ] {
         let mut value = base_ctl_config_value();
         value["moatDevShellName"] = serde_json::json!(invalid_value);
