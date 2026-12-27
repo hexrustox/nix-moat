@@ -87,7 +87,6 @@ fn main() -> ExitCode {
                 .exit();
         }
     };
-    let env = resolve_env(&env_specs);
     let tty = if cli.tty {
         true
     } else if cli.no_tty {
@@ -95,6 +94,10 @@ fn main() -> ExitCode {
     } else {
         LocalTerminal::interactive()
     };
+    let mut env = resolve_env(&env_specs);
+    if tty {
+        add_implicit_term(&mut env);
+    }
     match forward(&cli.command, cli.cwd.as_deref(), env, tty) {
         Ok(ClientOutcome::Status(status)) => finish_with_status(status),
         Ok(ClientOutcome::BrokenPipe) => finish_with_broken_pipe(),
@@ -196,6 +199,19 @@ fn set_env_override(overrides: &mut Vec<EnvOverride>, key: Vec<u8>, value: Vec<u
     } else {
         overrides.push(EnvOverride { key, value });
     }
+}
+
+fn add_implicit_term(overrides: &mut Vec<EnvOverride>) {
+    if overrides.iter().any(|entry| entry.key == b"TERM") {
+        return;
+    }
+    let Some(value) = env::var_os("TERM") else {
+        return;
+    };
+    overrides.push(EnvOverride {
+        key: b"TERM".to_vec(),
+        value: value.as_bytes().to_vec(),
+    });
 }
 
 fn forward(

@@ -92,8 +92,9 @@ pub(crate) trait ChildInput: Send {
     /// Writes all of `bytes`, observing `stop` between partial writes.
     fn write(&mut self, bytes: &[u8], stop: &AtomicBool) -> InputWrite;
 
-    /// Signals EOF to the child input endpoint.
-    fn finish(&mut self);
+    /// Signals EOF to the child input endpoint, observing `stop` while waiting
+    /// for writability.
+    fn finish(&mut self, stop: &AtomicBool);
 
     /// Closes the child input endpoint during teardown.
     fn close(&mut self);
@@ -358,6 +359,7 @@ fn attach_pty(pty: PtyPrepared) -> io::Result<ChildIo> {
     Ok(ChildIo {
         input: Box::new(PtyInput {
             master: Some(input_master),
+            eof_sent: false,
         }),
         outputs: vec![Box::new(PtyOutput {
             master: Some(output_master),
@@ -388,7 +390,7 @@ impl ChildInput for PipeInput {
         write_stdin_all(stdin.as_raw_fd(), bytes, stop)
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, _stop: &AtomicBool) {
         self.stdin = None;
     }
 
@@ -436,6 +438,7 @@ impl ChildIoControl for PipeControl {
 
 struct PtyInput {
     master: Option<OwnedFd>,
+    eof_sent: bool,
 }
 
 impl ChildInput for PtyInput {
@@ -450,13 +453,36 @@ impl ChildInput for PtyInput {
         write_stdin_all(master.as_raw_fd(), bytes, stop)
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, stop: &AtomicBool) {
+        if self.eof_sent {
+            return;
+        }
+        self.eof_sent = true;
         // The PTY master is shared with output forwarding and cannot be closed
-        // here; TTY-mode EOF translation is handled by the TTY stream layer.
+        // here, so deliver the terminal's current EOF character once instead.
+        let Some(master) = self.master.as_ref() else {
+            return;
+        };
+        let veof = current_veof(master.as_raw_fd());
+        let _ = write_stdin_all(master.as_raw_fd(), &[veof], stop);
     }
 
     fn close(&mut self) {
         self.master = None;
+    }
+}
+
+const DEFAULT_VEOF: u8 = 0x04;
+
+fn current_veof(fd: RawFd) -> u8 {
+    // SAFETY: an all-zero `termios` is a valid destination for `tcgetattr`.
+    let mut attributes: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open PTY master descriptor and `attributes` is a
+    // valid writable `termios` structure.
+    if unsafe { libc::tcgetattr(fd, &raw mut attributes) } == 0 {
+        attributes.c_cc[libc::VEOF]
+    } else {
+        DEFAULT_VEOF
     }
 }
 
