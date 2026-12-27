@@ -4,6 +4,8 @@
 //! default test pass needs no Nix, Podman, network, or rootless setup.
 
 mod support;
+#[path = "support_selftest/workspace.rs"]
+mod workspace_tests;
 
 use std::cell::Cell;
 use std::env;
