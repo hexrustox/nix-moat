@@ -1,13 +1,14 @@
-//! Captured-output adapter for one-shot `podman` invocations.
+//! Adapter for one-shot `podman` invocations.
 //!
-//! The adapter owns `podman` argv construction, inspect templates, and exit
-//! status conventions. Callers convert adapter errors with their own action
-//! and object wording through [`Error::into_failure`].
+//! The adapter owns `podman` argv construction, inspect templates, exit status
+//! conventions, and captured versus streaming I/O. Callers convert adapter
+//! errors with their own action and object wording through
+//! [`Error::into_failure`].
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 use crate::failure::{Failure, spawn_failure};
 
@@ -37,6 +38,43 @@ impl Error {
             }
         }
     }
+}
+
+/// Options controlling streamed container log output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogsOptions {
+    /// Whether to follow log output as new lines are produced.
+    pub follow: bool,
+    /// Maximum number of trailing lines to show, or all lines when `None`.
+    pub tail: Option<u32>,
+}
+
+/// Streams a container's logs to inherited stdout and stderr.
+///
+/// Uses null stdin and performs no container existence pre-check. Podman's exit
+/// status is returned unchanged, including nonzero statuses.
+///
+/// # Errors
+///
+/// Returns [`Error::Spawn`] when `podman` cannot be spawned. Nonzero Podman exit
+/// statuses are not adapter errors.
+pub fn logs(container: &str, options: &LogsOptions) -> Result<ExitStatus, Error> {
+    let mut arguments = vec![OsString::from("logs")];
+    if options.follow {
+        arguments.push(OsString::from("--follow"));
+    }
+    if let Some(tail) = options.tail {
+        arguments.push(OsString::from("--tail"));
+        arguments.push(OsString::from(tail.to_string()));
+    }
+    arguments.push(OsString::from(container));
+    Command::new("podman")
+        .args(&arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(Error::Spawn)
 }
 
 /// Request to create a managed moat container.
