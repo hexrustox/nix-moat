@@ -4155,6 +4155,113 @@ fn child_processes_never_inherit_ctl_config() {
 }
 
 #[test]
+fn nested_host_devshell_entry_ignores_inherited_project_identity_overrides() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let other_project = workspace.create_project("other-project");
+    let container = expected_container_name("project", &project);
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command(&project)
+        .env("NIX_MOAT_PROJECT_ROOT", &other_project)
+        .env("NIX_MOAT_CONTAINER", "inherited-container")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "nested host devshell entry should ignore inherited project identity overrides",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "nested host devshell entry must export identity derived from the current directory, not inherited overrides"
+    );
+    assert!(
+        workspace.container_exists(&container),
+        "nested host devshell entry must create the current project's moat container '{container}'; actual containers: {:?}",
+        fs::read_dir(&workspace.state_dir)
+            .expect("state directory should be readable")
+            .map(|entry| entry.expect("state entry should be readable").file_name())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !workspace.container_exists("inherited-container"),
+        "nested host devshell entry must not create the inherited NIX_MOAT_CONTAINER override"
+    );
+    workspace.assert_children_did_not_inherit_consumed_environment("nested host devshell entry");
+}
+
+#[test]
+fn host_devshell_entry_ignores_empty_inherited_project_identity_overrides() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command(&project)
+        .env("NIX_MOAT_PROJECT_ROOT", "")
+        .env("NIX_MOAT_CONTAINER", "")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "host devshell entry should ignore empty inherited project identity overrides",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "host devshell entry must export identity derived from the current directory when inherited overrides are empty"
+    );
+    workspace.assert_children_did_not_inherit_consumed_environment(
+        "host devshell entry with empty inherited identity",
+    );
+}
+
+#[test]
+fn configuration_error_takes_precedence_over_inherited_project_identity() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+
+    let output = workspace
+        .base_command(&project)
+        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+        .env("NIX_MOAT_CONTAINER", "-invalid-container")
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "missing configuration must fail before identity resolution",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: value is not set\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "missing NIX_MOAT_CTL_CONFIG must keep its error wording when invalid identity overrides are inherited"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "missing configuration must fail before invoking tools even with invalid identity overrides; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
 fn manual_invocations_reuse_exported_config_and_refresh_on_reentry() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
