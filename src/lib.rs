@@ -3,6 +3,8 @@
 //! The binaries communicate with a versioned, bidirectional framed protocol over
 //! a project-local Unix domain socket.
 
+use std::env;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -87,6 +89,20 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex_encode(&digest)
+}
+
+/// Reads and removes an environment variable from the process environment.
+///
+/// Call this during single-threaded startup before spawning any child process.
+#[must_use]
+pub fn take_env_var(name: &str) -> Option<OsString> {
+    let value = env::var_os(name);
+    // SAFETY: Binaries call this during single-threaded startup before spawning
+    // any child process, so no other thread accesses the process environment.
+    unsafe {
+        env::remove_var(name);
+    }
+    value
 }
 
 mod config_json;

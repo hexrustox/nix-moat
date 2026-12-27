@@ -18,6 +18,7 @@ use nix_moat::{
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     quote, spawn_failure,
     startup_handshake::notify_launcher_state,
+    take_env_var,
     watch_files::WatchFiles,
 };
 
@@ -84,16 +85,6 @@ fn run() -> Result<(), Failure> {
 
 fn configured_server_path() -> OsString {
     select_server_path(take_env_var(SERVER_PATH_ENV))
-}
-
-fn take_env_var(name: &str) -> Option<OsString> {
-    let value = env::var_os(name);
-    // SAFETY: The launcher is single-threaded during startup, so no other code
-    // accesses the process environment concurrently.
-    unsafe {
-        env::remove_var(name);
-    }
-    value
 }
 
 fn select_server_path(configured: Option<OsString>) -> OsString {

@@ -1,9 +1,10 @@
 //! Adapter for one-shot `podman` invocations.
 //!
 //! The adapter owns `podman` argv construction, inspect templates, exit status
-//! conventions, and captured versus streaming I/O. Callers convert adapter
-//! errors with their own action and object wording through
-//! [`Error::into_failure`].
+//! conventions, and captured versus streaming I/O. Callers convert captured
+//! adapter errors with their own action and object wording through
+//! [`Error::into_failure`]. Streaming [`logs`] converts only spawn failures to
+//! the structured failure and returns Podman's exit status otherwise.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -15,7 +16,7 @@ use crate::failure::{Failure, spawn_failure};
 /// Failure from a `podman` invocation expected to succeed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Spawning `podman` or collecting its output failed.
+    /// Spawning `podman` or capturing its output failed.
     #[error("could not run 'podman'")]
     Spawn(#[source] io::Error),
     /// `podman` exited unsuccessfully and its captured output is retained.
@@ -56,9 +57,9 @@ pub struct LogsOptions {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Spawn`] when `podman` cannot be spawned. Nonzero Podman exit
-/// statuses are not adapter errors.
-pub fn logs(container: &str, options: &LogsOptions) -> Result<ExitStatus, Error> {
+/// Returns a structured `cannot run 'podman'` failure when `podman` cannot be
+/// spawned. Nonzero Podman exit statuses are returned unchanged.
+pub fn logs(container: &str, options: &LogsOptions) -> Result<ExitStatus, Failure> {
     let mut arguments = vec![OsString::from("logs")];
     if options.follow {
         arguments.push(OsString::from("--follow"));
@@ -74,7 +75,7 @@ pub fn logs(container: &str, options: &LogsOptions) -> Result<ExitStatus, Error>
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .map_err(Error::Spawn)
+        .map_err(|error| spawn_failure("podman", error))
 }
 
 /// Request to create a managed moat container.
@@ -184,17 +185,22 @@ pub fn create(request: &CreateRequest<'_>) -> Result<(), Error> {
         OsString::from(volume),
     ];
     arguments.extend(request.extra_options.iter().cloned());
-    for (key, value) in request.labels {
-        arguments.push(OsString::from("--label"));
-        arguments.push(OsString::from(format!("{key}={value}")));
-    }
-    for (key, value) in request.environment {
-        arguments.push(OsString::from("--env"));
-        arguments.push(OsString::from(format!("{key}={value}")));
-    }
+    push_key_value_arguments(&mut arguments, "--label", request.labels);
+    push_key_value_arguments(&mut arguments, "--env", request.environment);
     arguments.push(request.image.to_os_string());
     arguments.push(request.launcher.to_os_string());
     run_checked(&arguments)
+}
+
+fn push_key_value_arguments(
+    arguments: &mut Vec<OsString>,
+    flag: &str,
+    entries: &[(String, String)],
+) {
+    for (key, value) in entries {
+        arguments.push(OsString::from(flag));
+        arguments.push(OsString::from(format!("{key}={value}")));
+    }
 }
 
 /// Starts a container.

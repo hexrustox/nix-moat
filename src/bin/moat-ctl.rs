@@ -26,6 +26,7 @@ use nix_moat::{
     startup_handshake::{
         STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
     },
+    take_env_var,
     watch_files::WatchFiles,
 };
 
@@ -54,8 +55,11 @@ impl Config {
 }
 
 fn main() -> ExitCode {
+    // Discharge host lifecycle configuration once at entry, before any
+    // subcommand work or child process, so no child inherits it. Future
+    // lifecycle subcommands dispatch from here with the discharged environment.
     let ctl_config = take_env_var(CTL_CONFIG_ENV);
-    match dispatch(ctl_config) {
+    match run_host_devshell(ctl_config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
@@ -63,22 +67,6 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
-}
-
-fn take_env_var(name: &str) -> Option<OsString> {
-    let value = env::var_os(name);
-    // SAFETY: `moat-ctl` captures its startup environment once at entry while
-    // single-threaded, before any subcommand or child process exists.
-    unsafe {
-        env::remove_var(name);
-    }
-    value
-}
-
-fn dispatch(ctl_config: Option<OsString>) -> Result<(), Failure> {
-    // Future lifecycle subcommands dispatch here with the already-discharged
-    // process environment so no child inherits host lifecycle configuration.
-    run_host_devshell(ctl_config)
 }
 
 fn print_state_message(phrase: &str) {
@@ -694,27 +682,4 @@ fn shell_quote(bytes: &[u8]) -> Vec<u8> {
     }
     quoted.push(b'\'');
     quoted
-}
-
-#[cfg(test)]
-mod tests {
-    use std::env;
-    use std::ffi::OsString;
-
-    use super::take_env_var;
-
-    #[test]
-    fn take_env_var_reads_and_removes_the_variable_once() {
-        let name = "NIX_MOAT_TEST_TAKE_ENV_VAR";
-        // SAFETY: This is the only test in this binary that touches this
-        // process-wide variable, and the helper removes it before returning.
-        unsafe {
-            env::set_var(name, "value");
-        }
-
-        assert_eq!(take_env_var(name), Some(OsString::from("value")));
-        assert_eq!(env::var_os(name), None);
-        assert_eq!(take_env_var(name), None);
-        assert_eq!(env::var_os(name), None);
-    }
 }
