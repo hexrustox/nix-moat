@@ -197,10 +197,7 @@ pub fn resolve_management(
     root_requirement: RootRequirement,
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ManagementTarget, Failure> {
-    reject_empty(PROJECT_ROOT_ENV, project_root)?;
-    reject_empty(CONTAINER_ENV, container)?;
-
-    let container_override = container.map(parse_container_env).transpose()?;
+    let container_override = parse_management_inputs(project_root, container)?;
     if root_requirement == RootRequirement::NotRequired
         && let Some(container) = container_override
     {
@@ -208,6 +205,34 @@ pub fn resolve_management(
     }
 
     resolve_identity(project_root, container_override, current_dir).map(ManagementTarget::Project)
+}
+
+/// Resolves the full project identity for a management command that requires a
+/// project root.
+///
+/// Behaves like [`resolve_management`] with [`RootRequirement::Required`] but
+/// returns the resolved project identity directly.
+///
+/// # Errors
+///
+/// Returns a structured failure under the same conditions as
+/// [`resolve_management`] when a project root is required.
+pub fn resolve_management_identity(
+    project_root: Option<&OsStr>,
+    container: Option<&OsStr>,
+    current_dir: impl FnOnce() -> io::Result<PathBuf>,
+) -> Result<ProjectIdentity, Failure> {
+    let container_override = parse_management_inputs(project_root, container)?;
+    resolve_identity(project_root, container_override, current_dir)
+}
+
+fn parse_management_inputs(
+    project_root: Option<&OsStr>,
+    container: Option<&OsStr>,
+) -> Result<Option<ContainerName>, Failure> {
+    reject_empty(PROJECT_ROOT_ENV, project_root)?;
+    reject_empty(CONTAINER_ENV, container)?;
+    container.map(parse_container_env).transpose()
 }
 
 fn resolve_identity(

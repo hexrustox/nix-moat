@@ -9,7 +9,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,13 +18,14 @@ use nix_moat::{
     Detail, Failure, MOAT_DIR,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
     ensure_gitignore, ensure_moat_dir,
+    exit::exit_code_from_status,
     fingerprint::Fingerprint,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     podman,
     project_identity::{
         CONTAINER_ENV, ContainerName, ManagementTarget, PROJECT_ROOT_ENV, ProjectIdentity,
-        RootRequirement, resolve_management, resolve_shell_hook,
+        RootRequirement, resolve_management, resolve_management_identity, resolve_shell_hook,
     },
     quote, server_start_wait, spawn_failure,
     startup_handshake::{
@@ -129,20 +129,20 @@ fn main() -> ExitCode {
     let invocation_env = InvocationEnv::capture();
     let cli = Cli::parse();
     match cli.command {
-        CliCommand::ShellHook => finish_failure(run_host_devshell(invocation_env)),
-        CliCommand::Start => finish_failure(run_start(&invocation_env)),
-        CliCommand::Status => finish_failure(run_status(&invocation_env)),
-        CliCommand::Stop => finish_failure(run_stop(&invocation_env)),
-        CliCommand::Restart => finish_failure(run_restart(&invocation_env)),
+        CliCommand::ShellHook => finish_command(run_host_devshell(invocation_env)),
+        CliCommand::Start => finish_command(run_start(&invocation_env)),
+        CliCommand::Status => finish_command(run_status(&invocation_env)),
+        CliCommand::Stop => finish_command(run_stop(&invocation_env)),
+        CliCommand::Restart => finish_command(run_restart(&invocation_env)),
         CliCommand::Log(args) => match run_log(&invocation_env, &args) {
             Ok(status) => exit_code_from_status(status),
             Err(failure) => render_failure(&failure),
         },
-        CliCommand::Teardown => finish_failure(run_teardown(&invocation_env)),
+        CliCommand::Teardown => finish_command(run_teardown(&invocation_env)),
     }
 }
 
-fn finish_failure(result: Result<(), Failure>) -> ExitCode {
+fn finish_command(result: Result<(), Failure>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => render_failure(&failure),
@@ -153,32 +153,6 @@ fn render_failure(failure: &Failure) -> ExitCode {
     let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
     let _ = io::stderr().lock().write_all(&rendered);
     ExitCode::from(failure.exit_code())
-}
-
-fn exit_code_from_status(status: ExitStatus) -> ExitCode {
-    if let Some(code) = status.code() {
-        return u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from);
-    }
-    if let Some(signal) = status.signal() {
-        mirror_signal(signal);
-    }
-    ExitCode::FAILURE
-}
-
-fn mirror_signal(signal: i32) {
-    if signal <= 0 {
-        return;
-    }
-    // SAFETY: `signal` is a valid positive signal number restored to its
-    // default disposition before it is raised again.
-    unsafe {
-        libc::signal(signal, libc::SIG_DFL);
-    }
-    // SAFETY: `signal` is the same valid positive signal number raised in the
-    // current process to mirror termination.
-    unsafe {
-        libc::raise(signal);
-    }
 }
 
 fn print_state_message(phrase: &str) {
@@ -194,14 +168,11 @@ fn print_message(tool: &str, phrase: &str) {
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
-fn resolve_management_target(
-    invocation_env: &InvocationEnv,
-    root_requirement: RootRequirement,
-) -> Result<ManagementTarget, Failure> {
+fn resolve_management_target(invocation_env: &InvocationEnv) -> Result<ManagementTarget, Failure> {
     resolve_management(
         invocation_env.project_root.as_deref(),
         invocation_env.container.as_deref(),
-        root_requirement,
+        RootRequirement::NotRequired,
         env::current_dir,
     )
 }
@@ -224,7 +195,7 @@ impl ManagementContainerState {
 }
 
 fn run_log(invocation_env: &InvocationEnv, args: &LogArgs) -> Result<ExitStatus, Failure> {
-    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    let target = resolve_management_target(invocation_env)?;
     podman::logs(
         target.container().as_str(),
         &podman::LogsOptions {
@@ -256,7 +227,7 @@ fn inspect_management_container(
 }
 
 fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    let target = resolve_management_target(invocation_env)?;
     match inspect_management_container(target.container())? {
         ManagementContainerState::Absent | ManagementContainerState::Stopped => Ok(()),
         ManagementContainerState::Running => stop_management_container(target.container()),
@@ -264,7 +235,7 @@ fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
 }
 
 fn run_teardown(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    let target = resolve_management_target(invocation_env)?;
     match inspect_management_container(target.container())? {
         ManagementContainerState::Absent => Ok(()),
         ManagementContainerState::Stopped => remove_management_container(target.container()),
@@ -275,17 +246,39 @@ fn run_teardown(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ContainerKind {
+    Managed,
+    Outdated,
+}
+
+impl ContainerKind {
+    fn describe(self, container: &ContainerName) -> String {
+        match self {
+            Self::Managed => format!("moat container {}", quote(container)),
+            Self::Outdated => format!("outdated moat container {}", quote(container)),
+        }
+    }
+}
+
 fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
     print_state_message(&format!("stopping moat container {}", quote(container)));
-    podman::stop(container.as_str())
-        .map_err(|error| error.into_failure("stop", format!("moat container {}", quote(container))))
+    stop_container(container, ContainerKind::Managed)
 }
 
 fn remove_management_container(container: &ContainerName) -> Result<(), Failure> {
     print_state_message(&format!("removing moat container {}", quote(container)));
-    podman::remove(container.as_str()).map_err(|error| {
-        error.into_failure("remove", format!("moat container {}", quote(container)))
-    })
+    remove_container(container, ContainerKind::Managed)
+}
+
+fn stop_container(container: &ContainerName, kind: ContainerKind) -> Result<(), Failure> {
+    podman::stop(container.as_str())
+        .map_err(|error| error.into_failure("stop", kind.describe(container)))
+}
+
+fn remove_container(container: &ContainerName, kind: ContainerKind) -> Result<(), Failure> {
+    podman::remove(container.as_str())
+        .map_err(|error| error.into_failure("remove", kind.describe(container)))
 }
 
 fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
@@ -303,11 +296,11 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
 }
 
 fn resolve_required_identity(invocation_env: &InvocationEnv) -> Result<ProjectIdentity, Failure> {
-    match resolve_management_target(invocation_env, RootRequirement::Required)? {
-        ManagementTarget::Project(identity) => Ok(identity),
-        ManagementTarget::ContainerOnly(_) => Err(Failure::cannot("resolve", "project root")
-            .cause(Detail::new("project root is required"))),
-    }
+    resolve_management_identity(
+        invocation_env.project_root.as_deref(),
+        invocation_env.container.as_deref(),
+        env::current_dir,
+    )
 }
 
 fn run_start(invocation_env: &InvocationEnv) -> Result<(), Failure> {
@@ -487,11 +480,33 @@ fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, Fai
 }
 
 #[derive(Clone, Copy)]
-enum LifecycleDecision {
+struct LifecycleDecision {
+    stop_running_first: bool,
+    action: LifecycleAction,
+}
+
+impl LifecycleDecision {
+    fn handshake(self) -> HandshakeMode {
+        self.action.handshake()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LifecycleAction {
     Create,
     Recreate { running: bool },
     Start { handshake: HandshakeMode },
     NoAction,
+}
+
+impl LifecycleAction {
+    fn handshake(self) -> HandshakeMode {
+        match self {
+            Self::Create | Self::Recreate { .. } => HandshakeMode::Required,
+            Self::Start { handshake } => handshake,
+            Self::NoAction => HandshakeMode::None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -542,13 +557,18 @@ fn decide_lifecycle(
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
     match inspect_management_container(container)? {
-        ManagementContainerState::Absent => Ok(LifecycleDecision::Create),
-        ManagementContainerState::Stopped => {
-            decide_existing_container(container, fingerprints, false)
-        }
-        ManagementContainerState::Running => {
-            decide_existing_container(container, fingerprints, true)
-        }
+        ManagementContainerState::Absent => Ok(LifecycleDecision {
+            stop_running_first: false,
+            action: LifecycleAction::Create,
+        }),
+        ManagementContainerState::Stopped => Ok(LifecycleDecision {
+            stop_running_first: false,
+            action: decide_existing_container(container, fingerprints, false)?,
+        }),
+        ManagementContainerState::Running => Ok(LifecycleDecision {
+            stop_running_first: false,
+            action: decide_existing_container(container, fingerprints, true)?,
+        }),
     }
 }
 
@@ -557,14 +577,18 @@ fn decide_restart_lifecycle(
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
     match inspect_management_container(container)? {
-        ManagementContainerState::Absent => Ok(LifecycleDecision::Create),
-        ManagementContainerState::Stopped => {
-            decide_existing_container(container, fingerprints, false)
-        }
-        ManagementContainerState::Running => {
-            stop_management_container(container)?;
-            decide_existing_container(container, fingerprints, false)
-        }
+        ManagementContainerState::Absent => Ok(LifecycleDecision {
+            stop_running_first: false,
+            action: LifecycleAction::Create,
+        }),
+        ManagementContainerState::Stopped => Ok(LifecycleDecision {
+            stop_running_first: false,
+            action: decide_existing_container(container, fingerprints, false)?,
+        }),
+        ManagementContainerState::Running => Ok(LifecycleDecision {
+            stop_running_first: true,
+            action: decide_existing_container(container, fingerprints, false)?,
+        }),
     }
 }
 
@@ -572,12 +596,12 @@ fn decide_existing_container(
     container: &ContainerName,
     fingerprints: &Fingerprints,
     running: bool,
-) -> Result<LifecycleDecision, Failure> {
+) -> Result<LifecycleAction, Failure> {
     if !container_is_current(container, fingerprints)? {
-        return Ok(LifecycleDecision::Recreate { running });
+        return Ok(LifecycleAction::Recreate { running });
     }
     if running {
-        return Ok(LifecycleDecision::NoAction);
+        return Ok(LifecycleAction::NoAction);
     }
     let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
     let handshake = if handshake_version.as_deref() == Some(STARTUP_HANDSHAKE_VERSION) {
@@ -585,7 +609,7 @@ fn decide_existing_container(
     } else {
         HandshakeMode::None
     };
-    Ok(LifecycleDecision::Start { handshake })
+    Ok(LifecycleAction::Start { handshake })
 }
 
 fn container_is_current(
@@ -625,43 +649,47 @@ struct StartTransaction<'a> {
 
 impl StartTransaction<'_> {
     fn run(&self, decision: LifecycleDecision) -> Result<(), Failure> {
-        match decision {
-            LifecycleDecision::NoAction => Ok(()),
-            LifecycleDecision::Create => self.start_and_wait(
+        let startup = match decision.handshake() {
+            HandshakeMode::Required => Some(StartupSocket::acquire(self.root)?),
+            HandshakeMode::None => None,
+        };
+        if decision.stop_running_first {
+            stop_management_container(self.container)?;
+        }
+
+        match decision.action {
+            LifecycleAction::NoAction => Ok(()),
+            LifecycleAction::Create => self.mutate_and_wait(
                 &format!("creating moat container {}", quote(self.container)),
-                HandshakeMode::Required,
+                startup.as_ref(),
                 || self.create(),
             ),
-            LifecycleDecision::Recreate { running } => self.start_and_wait(
+            LifecycleAction::Recreate { running } => self.mutate_and_wait(
                 &format!("recreating moat container {}", quote(self.container)),
-                HandshakeMode::Required,
+                startup.as_ref(),
                 || self.recreate(running),
             ),
-            LifecycleDecision::Start { handshake } => self.start_and_wait(
+            LifecycleAction::Start { .. } => self.mutate_and_wait(
                 &format!("starting moat container {}", quote(self.container)),
-                handshake,
+                startup.as_ref(),
                 || self.start_existing(),
             ),
         }
     }
 
-    fn start_and_wait(
+    fn mutate_and_wait(
         &self,
         state_message: &str,
-        handshake: HandshakeMode,
+        startup: Option<&StartupSocket>,
         mutate: impl FnOnce() -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let startup = match handshake {
-            HandshakeMode::Required => Some(StartupSocket::acquire(self.root)?),
-            HandshakeMode::None => None,
-        };
         print_state_message(state_message);
         mutate()?;
 
         let Some(startup) = startup else {
             return Ok(());
         };
-        self.wait_for_server(&startup)
+        self.wait_for_server(startup)
     }
 
     fn wait_for_server(&self, startup: &StartupSocket) -> Result<(), Failure> {
@@ -737,9 +765,9 @@ impl StartTransaction<'_> {
 
     fn recreate(&self, running: bool) -> Result<(), Failure> {
         if running {
-            stop_container(self.container)?;
+            stop_container(self.container, ContainerKind::Outdated)?;
         }
-        remove_container(self.container)?;
+        remove_container(self.container, ContainerKind::Outdated)?;
         self.create()
     }
 
@@ -890,24 +918,6 @@ fn probe_existing_socket(socket_path: &Path) -> Result<ExistingSocket, Failure> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ExistingSocket::Absent),
         Err(error) => Err(startup_socket_failure("probe").cause(error)),
     }
-}
-
-fn stop_container(container: &ContainerName) -> Result<(), Failure> {
-    podman::stop(container.as_str()).map_err(|error| {
-        error.into_failure(
-            "stop",
-            format!("outdated moat container {}", quote(container)),
-        )
-    })
-}
-
-fn remove_container(container: &ContainerName) -> Result<(), Failure> {
-    podman::remove(container.as_str()).map_err(|error| {
-        error.into_failure(
-            "remove",
-            format!("outdated moat container {}", quote(container)),
-        )
-    })
 }
 
 fn realize_image(config: &Config) -> Result<(), Failure> {
