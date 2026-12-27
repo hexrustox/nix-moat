@@ -2060,7 +2060,11 @@ fn run_stdin_writer(
                 return;
             }
             Some(ByteQueueItem::Eof) => {
-                input.finish();
+                if stop.load(Ordering::Acquire) {
+                    input.close();
+                } else {
+                    input.finish(stop);
+                }
                 return;
             }
             Some(ByteQueueItem::Data(bytes)) => {
