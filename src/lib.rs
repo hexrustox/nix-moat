@@ -111,6 +111,7 @@ pub mod ctl_config;
 pub mod devshell_cache;
 pub mod devshell_name;
 pub mod evaluation_snapshot;
+pub mod exit;
 pub mod failure;
 pub mod fingerprint;
 pub mod forwarding;

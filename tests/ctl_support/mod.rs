@@ -129,9 +129,9 @@ impl Workspace {
         watch_files: &[&str],
         podman_create_options: &[&str],
     ) -> Command {
-        let mut command = self.base_command(cwd);
-        command.arg("shell-hook").env(
-            "NIX_MOAT_CTL_CONFIG",
+        self.command_with_config_json(
+            "shell-hook",
+            cwd,
             ctl_config_json(
                 image_ref,
                 image_path,
@@ -139,7 +139,25 @@ impl Workspace {
                 watch_files,
                 podman_create_options,
             ),
-        );
+        )
+    }
+
+    pub(crate) fn command_for(
+        &self,
+        subcommand: &str,
+        cwd: &Path,
+        watch_files: &[&str],
+    ) -> Command {
+        self.command_with_config_json(
+            subcommand,
+            cwd,
+            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[]),
+        )
+    }
+
+    fn command_with_config_json(&self, subcommand: &str, cwd: &Path, config: String) -> Command {
+        let mut command = self.base_command(cwd);
+        command.arg(subcommand).env("NIX_MOAT_CTL_CONFIG", config);
         command
     }
 
@@ -157,9 +175,9 @@ impl Workspace {
         moat_dev_shell_name: &str,
         watch_files: &[&str],
     ) -> Command {
-        let mut command = self.base_command(cwd);
-        command.arg("shell-hook").env(
-            "NIX_MOAT_CTL_CONFIG",
+        self.command_with_config_json(
+            "shell-hook",
+            cwd,
             ctl_config_json_with_name(
                 moat_dev_shell_name,
                 IMAGE_REF,
@@ -168,8 +186,7 @@ impl Workspace {
                 watch_files,
                 &[],
             ),
-        );
-        command
+        )
     }
 
     pub(crate) fn base_command(&self, cwd: &Path) -> Command {
@@ -1079,6 +1096,14 @@ pub(crate) fn assert_failure(output: &Output, context: &str) {
     assert!(
         output.stdout.is_empty(),
         "{context}; failure must not print assignments to stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+pub(crate) fn assert_stdout_empty(output: &Output, context: &str) {
+    assert!(
+        output.stdout.is_empty(),
+        "{context}; expected empty stdout; actual: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );
 }
