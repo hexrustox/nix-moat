@@ -60,6 +60,8 @@ enum CliCommand {
     Status,
     /// Stop a running moat container while preserving it and the moat devshell cache
     Stop,
+    /// Stop a running moat container and reconcile it toward the configured desired state
+    Restart,
     /// Stream logs from the moat container
     #[command(alias = "logs")]
     Log(LogArgs),
@@ -131,6 +133,7 @@ fn main() -> ExitCode {
         CliCommand::Start => finish_failure(run_start(&invocation_env)),
         CliCommand::Status => finish_failure(run_status(&invocation_env)),
         CliCommand::Stop => finish_failure(run_stop(&invocation_env)),
+        CliCommand::Restart => finish_failure(run_restart(&invocation_env)),
         CliCommand::Log(args) => match run_log(&invocation_env, &args) {
             Ok(status) => exit_code_from_status(status),
             Err(failure) => render_failure(&failure),
@@ -313,6 +316,18 @@ fn run_start(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     ensure_prepared_container(&config, identity.project_root(), identity.container())
 }
 
+fn run_restart(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
+    let identity = resolve_required_identity(invocation_env)?;
+    let prepared = prepare_container(&config, identity.project_root())?;
+    restart_container(
+        &config,
+        identity.project_root(),
+        identity.container(),
+        &prepared,
+    )
+}
+
 fn run_status(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
     let identity = resolve_required_identity(invocation_env)?;
@@ -361,18 +376,31 @@ fn compute_fingerprints(config: &Config, root: &Path) -> Result<Fingerprints, Fa
     })
 }
 
-fn ensure_prepared_container(
-    config: &Config,
-    root: &Path,
-    container: &ContainerName,
-) -> Result<(), Failure> {
+struct PreparedContainer {
+    fingerprints: Fingerprints,
+    launcher_config: LauncherConfig,
+}
+
+fn prepare_container(config: &Config, root: &Path) -> Result<PreparedContainer, Failure> {
     let fingerprints = compute_fingerprints(config, root)?;
     let launcher_config = build_launcher_config(
         &config.moat_dev_shell_name,
         &config.watch_files,
         &fingerprints.moat_dev_shell_fingerprint,
     )?;
-    ensure_container(config, root, container, &fingerprints, &launcher_config)
+    Ok(PreparedContainer {
+        fingerprints,
+        launcher_config,
+    })
+}
+
+fn ensure_prepared_container(
+    config: &Config,
+    root: &Path,
+    container: &ContainerName,
+) -> Result<(), Failure> {
+    let prepared = prepare_container(config, root)?;
+    ensure_container(config, root, container, &prepared)
 }
 
 fn build_launcher_config(
@@ -476,16 +504,35 @@ fn ensure_container(
     config: &Config,
     root: &Path,
     container: &ContainerName,
-    fingerprints: &Fingerprints,
-    launcher_config: &LauncherConfig,
+    prepared: &PreparedContainer,
 ) -> Result<(), Failure> {
-    let decision = decide_lifecycle(container, fingerprints)?;
+    let decision = decide_lifecycle(container, &prepared.fingerprints)?;
+    run_lifecycle(config, root, container, prepared, decision)
+}
+
+fn restart_container(
+    config: &Config,
+    root: &Path,
+    container: &ContainerName,
+    prepared: &PreparedContainer,
+) -> Result<(), Failure> {
+    let decision = decide_restart_lifecycle(container, &prepared.fingerprints)?;
+    run_lifecycle(config, root, container, prepared, decision)
+}
+
+fn run_lifecycle(
+    config: &Config,
+    root: &Path,
+    container: &ContainerName,
+    prepared: &PreparedContainer,
+    decision: LifecycleDecision,
+) -> Result<(), Failure> {
     StartTransaction {
         config,
         root,
         container,
-        fingerprints,
-        launcher_config,
+        fingerprints: &prepared.fingerprints,
+        launcher_config: &prepared.launcher_config,
     }
     .run(decision)
 }
@@ -494,24 +541,38 @@ fn decide_lifecycle(
     container: &ContainerName,
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
-    let exists = podman::container_exists(container.as_str()).map_err(|error| {
-        error.into_failure(
-            "check",
-            format!("whether moat container {} exists", quote(container)),
-        )
-    })?;
-    if exists {
-        return decide_existing_container(container, fingerprints);
+    match inspect_management_container(container)? {
+        ManagementContainerState::Absent => Ok(LifecycleDecision::Create),
+        ManagementContainerState::Stopped => {
+            decide_existing_container(container, fingerprints, false)
+        }
+        ManagementContainerState::Running => {
+            decide_existing_container(container, fingerprints, true)
+        }
     }
-    Ok(LifecycleDecision::Create)
+}
+
+fn decide_restart_lifecycle(
+    container: &ContainerName,
+    fingerprints: &Fingerprints,
+) -> Result<LifecycleDecision, Failure> {
+    match inspect_management_container(container)? {
+        ManagementContainerState::Absent => Ok(LifecycleDecision::Create),
+        ManagementContainerState::Stopped => {
+            decide_existing_container(container, fingerprints, false)
+        }
+        ManagementContainerState::Running => {
+            stop_management_container(container)?;
+            decide_existing_container(container, fingerprints, false)
+        }
+    }
 }
 
 fn decide_existing_container(
     container: &ContainerName,
     fingerprints: &Fingerprints,
+    running: bool,
 ) -> Result<LifecycleDecision, Failure> {
-    let running = podman::container_running(container.as_str())
-        .map_err(|error| inspect_failure(container, error))?;
     if !container_is_current(container, fingerprints)? {
         return Ok(LifecycleDecision::Recreate { running });
     }
