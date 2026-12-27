@@ -1,28 +1,202 @@
 //! `tty` forwarding integration tests.
 
 use std::fs;
-use std::io;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::harness::{
-    POLL_INTERVAL, SERVER_READ_TIMEOUT, Server, WAIT_TIMEOUT, assert_contains, assert_empty_stdout,
-    assert_exit_code, assert_not_contains, assert_success, bind_fake_server, client, collect_data,
-    credit_payload, exit_status_payload, frame, host_shell, raw_exit_code, raw_handshake,
-    raw_session, read_test_frame, server_handshake_on_stream, server_hello_payload,
-    signal_test_process, tty_command_payload, wait_for_path, wait_for_stderr_contains,
-    window_size_payload,
+    POLL_INTERVAL, PanicRelease, SERVER_READ_TIMEOUT, Server, WAIT_TIMEOUT, assert_contains,
+    assert_empty_stdout, assert_exit_code, assert_not_contains, assert_success, bind_fake_server,
+    client, collect_data, controlled_pipe, count_occurrences, credit_payload, exit_status_payload,
+    frame, host_shell, ignore_job_control_signals, process_stat, raw_exit_code, raw_handshake,
+    raw_session, read_command_on_stream, read_test_frame, server_handshake_on_stream,
+    server_hello_payload, signal_test_process, tty_command_payload, wait_for_path,
+    wait_for_stderr_contains, window_size_payload,
 };
 use crate::pty_harness::{Pty, spawn_with_pty};
 use crate::support::polling::wait_until;
-use crate::support::process::{RunningChild, run_command};
+use crate::support::process::{ChildIo, OutputTarget, RunningChild, StdinInput, run_command};
 use crate::support::workspace::Workspace;
 use crate::wire;
+
+fn terminal_is_raw(termios: &libc::termios) -> bool {
+    let lflag = termios.c_lflag;
+    lflag & (libc::ECHO | libc::ICANON | libc::ISIG | libc::IEXTEN) == 0
+}
+
+fn termios_matches(left: &libc::termios, right: &libc::termios) -> bool {
+    left.c_iflag == right.c_iflag
+        && left.c_oflag == right.c_oflag
+        && left.c_cflag == right.c_cflag
+        && left.c_lflag == right.c_lflag
+        && left.c_cc == right.c_cc
+}
+
+fn assert_termios_matches(actual: &libc::termios, expected: &libc::termios, context: &str) {
+    assert_eq!(
+        actual.c_iflag, expected.c_iflag,
+        "{context}; expected saved iflag 0x{:x}; actual: 0x{:x}",
+        expected.c_iflag, actual.c_iflag
+    );
+    assert_eq!(
+        actual.c_oflag, expected.c_oflag,
+        "{context}; expected saved oflag 0x{:x}; actual: 0x{:x}",
+        expected.c_oflag, actual.c_oflag
+    );
+    assert_eq!(
+        actual.c_cflag, expected.c_cflag,
+        "{context}; expected saved cflag 0x{:x}; actual: 0x{:x}",
+        expected.c_cflag, actual.c_cflag
+    );
+    assert_eq!(
+        actual.c_lflag, expected.c_lflag,
+        "{context}; expected saved lflag 0x{:x}; actual: 0x{:x}",
+        expected.c_lflag, actual.c_lflag
+    );
+    assert_eq!(
+        actual.c_cc, expected.c_cc,
+        "{context}; expected saved control characters; actual: {:?}",
+        actual.c_cc
+    );
+}
+
+fn wait_for_terminal_raw(pty: &Pty, context: &str) {
+    let wait_context =
+        format!("{context}; expected local PTY to enter raw mode within {WAIT_TIMEOUT:?}");
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        let current = pty.termios(context);
+        if terminal_is_raw(&current) {
+            Ok(())
+        } else {
+            Err(format!("actual lflag: 0x{:x}", current.c_lflag))
+        }
+    });
+}
+
+fn wait_for_terminal_restored(pty: &Pty, saved: &libc::termios, context: &str) {
+    let wait_context =
+        format!("{context}; expected local PTY to restore saved termios within {WAIT_TIMEOUT:?}");
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        let current = pty.termios(context);
+        if termios_matches(&current, saved) {
+            Ok(())
+        } else {
+            Err(format!(
+                "actual iflag: 0x{:x}, oflag: 0x{:x}, cflag: 0x{:x}, lflag: 0x{:x}",
+                current.c_iflag, current.c_oflag, current.c_cflag, current.c_lflag
+            ))
+        }
+    });
+}
+
+fn error_payload(kind: u8, message: &str) -> Vec<u8> {
+    let mut payload = vec![kind];
+    payload.extend_from_slice(message.as_bytes());
+    payload
+}
+
+fn filled_pipe(context: &str) -> (std::fs::File, std::fs::File) {
+    let pipe = controlled_pipe(context);
+    let fd = pipe.writer.as_raw_fd();
+    // SAFETY: `fd` is an open pipe descriptor and `F_GETFL` only reads its
+    // status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(
+        flags >= 0,
+        "{context}; expected F_GETFL success; actual error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `fd` is open and `flags` came from `F_GETFL`; `F_SETFL` adds
+    // `O_NONBLOCK` so the test can fill the pipe to capacity.
+    let nonblocking = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(
+        nonblocking,
+        0,
+        "{context}; expected nonblocking pipe setup success; actual result: {nonblocking}, error: {}",
+        io::Error::last_os_error()
+    );
+    let filler = [b'x'; 4096];
+    let mut filled_bytes = 0_usize;
+    loop {
+        // SAFETY: `fd` is an open pipe write descriptor and `filler` is a
+        // valid readable slice for the supplied length.
+        let result = unsafe { libc::write(fd, filler.as_ptr().cast(), filler.len()) };
+        if result > 0 {
+            filled_bytes +=
+                usize::try_from(result).expect("filled pipe byte count should fit in usize");
+            continue;
+        }
+        assert!(
+            result != 0,
+            "{context}; expected pipe fill progress; actual wrote 0 bytes"
+        );
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => break,
+            _ => panic!(
+                "{context}; expected pipe fill success after {filled_bytes} bytes; actual error: {error}"
+            ),
+        }
+    }
+    assert!(
+        filled_bytes > 0,
+        "{context}; expected filled pipe to contain bytes; actual filled: {filled_bytes}"
+    );
+    // SAFETY: `fd` is open and `flags` was returned by `F_GETFL`; `F_SETFL`
+    // restores the original blocking mode for the spawned client.
+    let blocking = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    assert_eq!(
+        blocking,
+        0,
+        "{context}; expected blocking pipe restore success; actual result: {blocking}, error: {}",
+        io::Error::last_os_error()
+    );
+    (pipe.reader, pipe.writer)
+}
+
+fn wait_for_client_state(
+    pid: u32,
+    description: &str,
+    predicate: impl Fn(&str) -> bool,
+    context: &str,
+) {
+    let wait_context = format!(
+        "{context}; input: process {pid}; expected state: {description} within {WAIT_TIMEOUT:?}"
+    );
+    wait_until(
+        WAIT_TIMEOUT,
+        POLL_INTERVAL,
+        &wait_context,
+        || match process_stat(pid).map(|stat| stat.state) {
+            Some(state) if predicate(&state) => Ok(()),
+            actual => Err(format!("actual process state: {actual:?}")),
+        },
+    );
+}
+
+fn wait_for_file_contains(path: &Path, needle: &str, context: &str) -> String {
+    let wait_context = format!(
+        "{context}; input: file {path:?}; expected: contains {needle:?} within {WAIT_TIMEOUT:?}"
+    );
+    wait_until(
+        WAIT_TIMEOUT,
+        POLL_INTERVAL,
+        &wait_context,
+        || match fs::read_to_string(path) {
+            Ok(contents) if contents.contains(needle) => Ok(contents),
+            Ok(contents) => Err(format!("file contents: {contents:?}")),
+            Err(error) => Err(format!("file read error: {error}")),
+        },
+    )
+}
 
 fn configure_controlling_terminal(command: &mut Command) {
     let configure_session = || {
@@ -71,6 +245,438 @@ fn apply_open_file_limit(command: &mut Command, limit: libc::rlim_t) {
     unsafe {
         command.pre_exec(configure_limit);
     }
+}
+
+#[test]
+fn tty_session_enters_raw_mode_for_remote_echo_and_restores_on_normal_exit() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "read-line-raw",
+        &host_shell(),
+        "IFS= read -r line\nprintf 'GOT:%s\\n' \"$line\"",
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: cooked local PTY attached to interactive client";
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    assert_eq!(
+        saved_termios.c_lflag & (libc::ECHO | libc::ICANON | libc::ISIG),
+        libc::ECHO | libc::ICANON | libc::ISIG,
+        "{context}; precondition expected cooked local PTY with ECHO, ICANON, and ISIG; actual lflag: 0x{:x}",
+        saved_termios.c_lflag
+    );
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    let child = spawn_with_pty(command, &pty, context);
+    let mut pty = pty;
+
+    wait_for_terminal_raw(&pty, context);
+    pty.write_all(b"typed-line\n", context);
+    let mut transcript = Vec::new();
+    pty.read_until_contains(&mut transcript, b"GOT:typed-line", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    pty.read_available(&mut transcript, context);
+
+    assert_success(&output, context);
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        count_occurrences(&transcript, b"typed-line"),
+        2,
+        "{context}; expected one remote echo plus one command-output occurrence with no local echo; actual transcript: {:?}",
+        String::from_utf8_lossy(&transcript)
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after normal exit"),
+    );
+}
+
+#[test]
+fn tty_session_restores_terminal_before_runtime_failure_diagnostic() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let (command_seen_tx, command_seen_rx) = mpsc::channel::<()>();
+    let (send_error_tx, send_error_rx) = mpsc::channel::<()>();
+    let fake = bind_fake_server(&root, move |mut stream| {
+        server_handshake_on_stream(&mut stream);
+        read_command_on_stream(&mut stream);
+        command_seen_tx
+            .send(())
+            .expect("fake server should report command receipt");
+        send_error_rx
+            .recv_timeout(WAIT_TIMEOUT)
+            .expect("fake server should receive error-frame release");
+        stream
+            .write_all(&frame(
+                wire::KIND_ERROR,
+                &error_payload(0, "runtime failure"),
+            ))
+            .expect("fake server should send runtime error frame");
+        let mut discarded = Vec::new();
+        let _ = stream.read_to_end(&mut discarded);
+    });
+    let context = "input: TTY session runtime failure while client stderr pipe is full";
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let (mut stderr_reader, stderr_writer) = filled_pipe(context);
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg("/bin/true");
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(pty.slave_stdio(context)),
+            stdout: OutputTarget::Stdio(pty.slave_stdio(context)),
+            stderr: OutputTarget::Stdio(Stdio::from(stderr_writer)),
+        },
+        context,
+    );
+    drop(command);
+
+    command_seen_rx
+        .recv_timeout(WAIT_TIMEOUT)
+        .expect("client should send command frame");
+    wait_for_terminal_raw(&pty, context);
+    send_error_tx
+        .send(())
+        .expect("test should release fake server error frame");
+    wait_for_terminal_restored(
+        &pty,
+        &saved_termios,
+        &format!("{context}; while failure diagnostic write is blocked"),
+    );
+
+    let mut diagnostic = Vec::new();
+    stderr_reader
+        .read_to_end(&mut diagnostic)
+        .expect("test should read blocked failure diagnostic");
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    fake.join()
+        .expect("fake runtime failure server should finish");
+
+    assert_exit_code(&output, 1, context);
+    assert_contains(
+        &diagnostic,
+        "moat: cannot run '/bin/true': runtime failure",
+        &format!("{context}; expected structured runtime diagnostic after terminal restore"),
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after runtime failure"),
+    );
+}
+
+#[test]
+fn tty_session_restores_terminal_before_mirroring_child_signal() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-mirror-signal",
+        &host_shell(),
+        "printf 'ready-to-signal\\n'\nIFS= read -r _\nkill -TERM $$",
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: interactive TTY child terminates itself with SIGTERM";
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    let child = spawn_with_pty(command, &pty, context);
+    let mut pty = pty;
+
+    wait_for_terminal_raw(&pty, context);
+    let mut transcript = Vec::new();
+    pty.read_until_contains(&mut transcript, b"ready-to-signal", context);
+    pty.write_all(b"\n", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGTERM),
+        "{context}; expected client terminated by SIGTERM; actual status: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after mirrored signal termination"),
+    );
+}
+
+#[test]
+fn tty_session_restores_terminal_on_self_stop_and_reapplies_raw_on_resume() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-self-stop",
+        &host_shell(),
+        r#"trap 'printf "tstp\n" >> job.log' TSTP
+trap 'printf "cont\n" >> job.log' CONT
+: > ready
+while [ ! -e stop ]; do :; done"#,
+    );
+    let _server = Server::start_ignoring_job_control_signals(&workspace, &root);
+    let context = "input: SIGTSTP then SIGCONT sent to interactive client";
+    let _stop_guard = PanicRelease::new(root.join("stop"));
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    ignore_job_control_signals(&mut command);
+    let child = spawn_with_pty(command, &pty, context);
+    let pty = pty;
+    let client_pid = child.pid();
+    wait_for_path(&root.join("ready"), context);
+    wait_for_terminal_raw(&pty, context);
+
+    signal_test_process(client_pid, "TSTP");
+    wait_for_client_state(
+        client_pid,
+        "stopped (T)",
+        |state| state == "T",
+        &format!("{context}; after SIGTSTP"),
+    );
+    wait_for_file_contains(
+        &root.join("job.log"),
+        "tstp",
+        &format!("{context}; forwarded SIGTSTP must reach child"),
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; while client is stopped"),
+    );
+
+    signal_test_process(client_pid, "CONT");
+    wait_for_client_state(
+        client_pid,
+        "running or sleeping after SIGCONT",
+        |state| state != "T",
+        &format!("{context}; after SIGCONT"),
+    );
+    wait_for_terminal_raw(&pty, &format!("{context}; after SIGCONT"));
+    let job_log = wait_for_file_contains(
+        &root.join("job.log"),
+        "cont",
+        &format!("{context}; forwarded SIGCONT must reach child after resume"),
+    );
+    assert!(
+        job_log.contains("tstp") && job_log.contains("cont"),
+        "{context}; expected job log to record forwarded TSTP and CONT; actual: {job_log:?}"
+    );
+
+    fs::write(root.join("stop"), b"").expect("test should create stop marker");
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_success(&output, context);
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after resume and normal exit"),
+    );
+}
+
+#[test]
+fn tty_keyboard_generated_signals_reach_remote_foreground_process_group() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-keyboard-signals",
+        &host_shell(),
+        r#"trap 'printf "int\n" >> signals.log' INT
+trap 'printf "tstp\n" >> signals.log' TSTP
+trap 'printf "quit\n" >> signals.log' QUIT
+: > ready
+while [ ! -e stop ]; do :; done"#,
+    );
+    let _server = Server::start_ignoring_job_control_signals(&workspace, &root);
+    let context = "input: local PTY sends Ctrl-C, Ctrl-Z, and Ctrl-\\ bytes";
+    let _stop_guard = PanicRelease::new(root.join("stop"));
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    ignore_job_control_signals(&mut command);
+    let child = spawn_with_pty(command, &pty, context);
+    let client_pid = child.pid();
+    wait_for_path(&root.join("ready"), context);
+    wait_for_terminal_raw(&pty, context);
+    let signals_log = root.join("signals.log");
+
+    // Workflow: raw keystrokes reach the remote PTY line discipline, which
+    // signals the remote foreground process group for each control byte.
+    pty.write_all(&[0x03], context);
+    wait_for_file_contains(
+        &signals_log,
+        "int",
+        &format!("{context}; Ctrl-C must reach the remote foreground process group"),
+    );
+    assert!(
+        process_stat(client_pid).is_some_and(|stat| stat.state != "T" && stat.state != "Z"),
+        "{context}; client must stay alive after keyboard Ctrl-C; actual stat: {:?}",
+        process_stat(client_pid).map(|stat| stat.state)
+    );
+
+    pty.write_all(&[0x1a], context);
+    wait_for_file_contains(
+        &signals_log,
+        "tstp",
+        &format!("{context}; Ctrl-Z must reach the remote foreground process group"),
+    );
+    assert!(
+        process_stat(client_pid).is_some_and(|stat| stat.state != "T" && stat.state != "Z"),
+        "{context}; client must not self-stop after keyboard Ctrl-Z; actual stat: {:?}",
+        process_stat(client_pid).map(|stat| stat.state)
+    );
+
+    pty.write_all(&[0x1c], context);
+    wait_for_file_contains(
+        &signals_log,
+        "quit",
+        &format!("{context}; Ctrl-\\ must reach the remote foreground process group"),
+    );
+    let log = fs::read_to_string(&signals_log).expect("signals log should be readable");
+    assert!(
+        log.contains("int") && log.contains("tstp") && log.contains("quit"),
+        "{context}; expected remote child log to record all keyboard signals; actual: {log:?}"
+    );
+
+    fs::write(root.join("stop"), b"").expect("test should create stop marker");
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_success(&output, context);
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after keyboard signal session"),
+    );
+}
+
+#[test]
+fn tty_external_catchable_signal_is_forwarded_to_child_process_group() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-external-signals",
+        &host_shell(),
+        r#"trap 'printf "usr1\n" >> external.log' USR1
+: > ready
+while :; do :; done"#,
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: external SIGUSR1 and SIGTERM sent to interactive client";
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    let child = spawn_with_pty(command, &pty, context);
+    let pty = pty;
+    let client_pid = child.pid();
+    wait_for_path(&root.join("ready"), context);
+    wait_for_terminal_raw(&pty, context);
+    let external_log = root.join("external.log");
+
+    signal_test_process(client_pid, "USR1");
+    let log = wait_for_file_contains(
+        &external_log,
+        "usr1",
+        &format!("{context}; forwarded SIGUSR1 must reach child in TTY mode"),
+    );
+    assert!(
+        log.contains("usr1"),
+        "{context}; expected child log to record external SIGUSR1; actual: {log:?}"
+    );
+    assert!(
+        process_stat(client_pid).is_some_and(|stat| stat.state != "T" && stat.state != "Z"),
+        "{context}; client must remain alive after external SIGUSR1; actual stat: {:?}",
+        process_stat(client_pid).map(|stat| stat.state)
+    );
+
+    signal_test_process(client_pid, "TERM");
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGTERM),
+        "{context}; expected forwarded SIGTERM to terminate child and mirror to client; actual status: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected no diagnostic on mirrored signal; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after external signal termination"),
+    );
+}
+
+#[test]
+fn tty_session_restores_terminal_on_broken_stdout_pipe_before_sigpipe() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-broken-stdout",
+        &host_shell(),
+        r": > ready
+while [ ! -e go ]; do sleep 0.01; done
+while :; do printf 'flood\n'; done",
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: TTY client with terminal stdin and closed stdout pipe";
+    let pty = Pty::open(context);
+    let saved_termios = pty.termios(context);
+    let pipe = controlled_pipe(context);
+    let stdout_reader = pipe.reader;
+    let stdout_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg("-t").arg(&script);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(pty.slave_stdio(context)),
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_writer)),
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    );
+    drop(command);
+    drop(stdout_reader);
+    wait_for_path(&root.join("ready"), context);
+    wait_for_terminal_raw(&pty, context);
+    fs::write(root.join("go"), b"").expect("test should release flooding child");
+
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGPIPE),
+        "{context}; expected client terminated by SIGPIPE; actual status: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected no structured diagnostic on broken stdout; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_termios_matches(
+        &pty.termios(context),
+        &saved_termios,
+        &format!("{context}; after SIGPIPE re-raise"),
+    );
 }
 
 #[test]

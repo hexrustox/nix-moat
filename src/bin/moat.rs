@@ -26,7 +26,7 @@ use nix_moat::protocol::{
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 
-use local_terminal::LocalTerminal;
+use local_terminal::{LocalTerminal, LocalTerminalGuard};
 use session::{Session, SessionMode};
 use session_io::{PipeSessionIo, SessionIo};
 
@@ -49,6 +49,14 @@ struct Cli {
     /// Working directory for the forwarded command (defaults to the current directory)
     #[arg(long, value_name = "PATH")]
     cwd: Option<PathBuf>,
+
+    /// Force TTY mode even when standard streams are redirected
+    #[arg(short = 't', long = "tty", conflicts_with = "no_tty")]
+    tty: bool,
+
+    /// Disable TTY mode even when standard streams are terminals
+    #[arg(short = 'T', long = "no-tty")]
+    no_tty: bool,
 
     /// Command and arguments to forward verbatim
     #[arg(
@@ -80,7 +88,14 @@ fn main() -> ExitCode {
         }
     };
     let env = resolve_env(&env_specs);
-    match forward(&cli.command, cli.cwd.as_deref(), env) {
+    let tty = if cli.tty {
+        true
+    } else if cli.no_tty {
+        false
+    } else {
+        LocalTerminal::interactive()
+    };
+    match forward(&cli.command, cli.cwd.as_deref(), env, tty) {
         Ok(ClientOutcome::Status(status)) => finish_with_status(status),
         Ok(ClientOutcome::BrokenPipe) => finish_with_broken_pipe(),
         Err(failure) => {
@@ -187,6 +202,7 @@ fn forward(
     command: &[OsString],
     requested_cwd: Option<&Path>,
     env: Vec<EnvOverride>,
+    tty: bool,
 ) -> Result<ClientOutcome, Failure> {
     let host_cwd = env::current_dir()
         .map_err(|error| Failure::cannot("read", "current working directory").cause(error))?;
@@ -199,7 +215,6 @@ fn forward(
     let program = command
         .first()
         .map_or(&[][..], |argument| argument.as_bytes());
-    let tty = LocalTerminal::interactive();
     let initial_size = if tty {
         LocalTerminal::window_size().unwrap_or_default()
     } else {
@@ -242,13 +257,27 @@ fn forward(
         return Err(protocol_failure("send", "command frame", error));
     }
 
+    let local_terminal = Arc::new(LocalTerminal::new());
+    let _terminal_guard = LocalTerminalGuard::new(Arc::clone(&local_terminal));
+    if tty && let Err(error) = local_terminal.enter_raw() {
+        signal_watchers.deactivate();
+        return Err(Failure::cannot("configure", "local terminal").cause(error));
+    }
+
     let io: Arc<dyn SessionIo> = Arc::new(PipeSessionIo::new());
     let mode = if tty {
         SessionMode::Tty
     } else {
         SessionMode::Stream
     };
-    let session = Session::start(stream, writer, signal_watchers, io, mode)?;
+    let session = Session::start(
+        stream,
+        writer,
+        signal_watchers,
+        io,
+        mode,
+        Arc::clone(&local_terminal),
+    )?;
     session.run(program, &command_cwd)
 }
 
