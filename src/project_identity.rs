@@ -174,15 +174,7 @@ impl ManagementTarget {
 pub fn resolve_shell_hook(
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ProjectIdentity, Failure> {
-    let resolved = resolve_identity(None, None, RootRequirement::Required, current_dir)?;
-    let Some(project_root) = resolved.project_root else {
-        return Err(Failure::cannot("resolve", "project identity")
-            .cause(Detail::new("project root is required")));
-    };
-    Ok(ProjectIdentity {
-        project_root,
-        container: resolved.container,
-    })
+    resolve_identity(None, None, current_dir)
 }
 
 /// Resolves project identity for a management command.
@@ -205,41 +197,24 @@ pub fn resolve_management(
     root_requirement: RootRequirement,
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ManagementTarget, Failure> {
-    let resolved = resolve_identity(project_root, container, root_requirement, current_dir)?;
-    Ok(match resolved.project_root {
-        Some(project_root) => ManagementTarget::Project(ProjectIdentity {
-            project_root,
-            container: resolved.container,
-        }),
-        None => ManagementTarget::ContainerOnly(resolved.container),
-    })
-}
+    reject_empty(PROJECT_ROOT_ENV, project_root)?;
+    reject_empty(CONTAINER_ENV, container)?;
 
-struct ResolvedIdentity {
-    project_root: Option<PathBuf>,
-    container: ContainerName,
+    let container_override = container.map(parse_container_env).transpose()?;
+    if root_requirement == RootRequirement::NotRequired
+        && let Some(container) = container_override
+    {
+        return Ok(ManagementTarget::ContainerOnly(container));
+    }
+
+    resolve_identity(project_root, container_override, current_dir).map(ManagementTarget::Project)
 }
 
 fn resolve_identity(
     project_root: Option<&OsStr>,
-    container: Option<&OsStr>,
-    root_requirement: RootRequirement,
+    container_override: Option<ContainerName>,
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<ResolvedIdentity, Failure> {
-    reject_empty(PROJECT_ROOT_ENV, project_root)?;
-    reject_empty(CONTAINER_ENV, container)?;
-
-    if root_requirement == RootRequirement::NotRequired
-        && let Some(raw_container) = container
-    {
-        let container = parse_container_env(raw_container)?;
-        return Ok(ResolvedIdentity {
-            project_root: None,
-            container,
-        });
-    }
-
-    let container_override = container.map(parse_container_env).transpose()?;
+) -> Result<ProjectIdentity, Failure> {
     let project_root = match project_root {
         Some(raw_root) => resolve_provided_root(raw_root)?,
         None => discover_project_root(current_dir)?,
@@ -248,8 +223,8 @@ fn resolve_identity(
         Some(container) => container,
         None => container_name(&project_root)?,
     };
-    Ok(ResolvedIdentity {
-        project_root: Some(project_root),
+    Ok(ProjectIdentity {
+        project_root,
         container,
     })
 }
