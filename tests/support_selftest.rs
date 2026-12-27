@@ -3,6 +3,8 @@
 //! These tests exercise real child processes and shell scripts only, so the
 //! default test pass needs no Nix, Podman, network, or rootless setup.
 
+#[path = "support_selftest/call_log.rs"]
+mod call_log_tests;
 mod support;
 #[path = "support_selftest/workspace.rs"]
 mod workspace_tests;
