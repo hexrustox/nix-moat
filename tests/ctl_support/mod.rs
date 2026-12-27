@@ -49,7 +49,6 @@ pub(crate) struct ArmedResponder {
 }
 
 pub(crate) struct Workspace {
-    pub(crate) root: PathBuf,
     pub(crate) state_dir: PathBuf,
     podman: LoggedTool,
     nix_store: LoggedTool,
@@ -76,10 +75,9 @@ impl Workspace {
         shared.register_command_env("FAKE_NIX_STORE_ENV_LOG", &nix_store_env_log);
         let shell = find_program_on_path("sh")
             .unwrap_or_else(|| panic!("test environment should provide sh on PATH"));
-        let podman = shared.install_logged_tool("podman", &shell, FAKE_PODMAN_SCRIPT);
-        let nix_store = shared.install_logged_tool("nix-store", &shell, fake_nix_store_script());
+        let podman = LoggedTool::install(&shared, "podman", &shell, FAKE_PODMAN_SCRIPT);
+        let nix_store = LoggedTool::install(&shared, "nix-store", &shell, fake_nix_store_script());
         Self {
-            root,
             state_dir,
             podman,
             nix_store,
@@ -89,6 +87,10 @@ impl Workspace {
             responder_threads: RefCell::new(Vec::new()),
             shared,
         }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        self.shared.root()
     }
 
     pub(crate) fn create_project(&self, name: &str) -> PathBuf {
@@ -251,12 +253,10 @@ impl Workspace {
         let wait_context = format!(
             "{context}: input: fake podman wait for container {name}; expected: wait.pid recorded"
         );
-        let mut pid = None;
         wait_until_default(POLL_INTERVAL, &wait_context, || {
-            pid = self.container_wait_pid(name);
-            pid.is_some()
-        });
-        pid.unwrap_or_else(|| panic!("{wait_context}; actual: no wait.pid before deadline"))
+            self.container_wait_pid(name)
+                .ok_or_else(|| "wait.pid not recorded".to_owned())
+        })
     }
 
     pub(crate) fn nix_store_calls(&self) -> Vec<Vec<String>> {
@@ -873,17 +873,22 @@ pub(crate) fn wait_for_startup_socket(project: &Path, context: &str) {
     let socket = project.join(STARTUP_SOCKET_PATH);
     let wait_context = format!("{context}: expected startup handshake socket {socket:?} to appear");
     wait_until_default(POLL_INTERVAL, &wait_context, || {
-        fs::symlink_metadata(&socket).is_ok()
+        fs::symlink_metadata(&socket)
+            .map(|_| ())
+            .map_err(|error| format!("socket {socket:?} metadata error: {error}"))
     });
 }
 
 pub(crate) fn wait_for_process_exit(pid: u32, context: &str) {
     let proc_entry = PathBuf::from(format!("/proc/{pid}"));
-    let wait_context = format!(
-        "{context}: input: process {pid}; expected: terminated and reaped within 5s; actual: /proc/{pid} still exists"
-    );
+    let wait_context =
+        format!("{context}: input: process {pid}; expected: terminated and reaped within 5s");
     wait_until(Duration::from_secs(5), POLL_INTERVAL, &wait_context, || {
-        !proc_entry.exists()
+        if proc_entry.exists() {
+            Err(format!("/proc/{pid} still exists"))
+        } else {
+            Ok(())
+        }
     });
 }
 

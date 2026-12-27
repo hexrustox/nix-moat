@@ -12,7 +12,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[expect(
     dead_code,
@@ -31,6 +31,7 @@ use common::{
     launcher_state_frame,
 };
 use support::logged_tool::LoggedTool;
+use support::polling::wait_until_default;
 use support::process::RunningChild;
 use support::workspace::{PreparedCommand, Workspace as SharedWorkspace, find_program_on_path};
 
@@ -42,6 +43,7 @@ const WATCH_FILES: &[&str] = &["flake.nix"];
 const FLAKE_NIX_CONTENT: &str = "{}\n";
 const MOAT_DEV_SHELL_FINGERPRINT: &str =
     "6b99ad9d68ad54c65fc70ac6e2c85fd29160be79dd6842c3735a7b8632d8fcf4";
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 struct Workspace {
     shared: SharedWorkspace,
@@ -78,8 +80,9 @@ impl Workspace {
             &bash_path(),
             FAKE_MOAT_SERVER_SCRIPT,
         );
-        let nix = shared.install_logged_tool("nix", &sh_path(), FAKE_NIX_SCRIPT);
-        let nix_store = shared.install_logged_tool("nix-store", &sh_path(), FAKE_NIX_STORE_SCRIPT);
+        let nix = LoggedTool::install(&shared, "nix", &sh_path(), FAKE_NIX_SCRIPT);
+        let nix_store =
+            LoggedTool::install(&shared, "nix-store", &sh_path(), FAKE_NIX_STORE_SCRIPT);
         let nix_cwd_log = create_log(&root, "nix-cwd.log");
         let server_log = create_log(&root, "server.log");
         let hook_log = create_log(&root, "hook.log");
@@ -548,22 +551,19 @@ fn cache_miss_sends_one_launcher_state_frame_before_snapshot_creation() {
         listener
             .set_nonblocking(true)
             .expect("test startup listener should accept nonblocking");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
+        let mut stream = wait_until_default(
+            POLL_INTERVAL,
+            "input: cache miss launch; expected: moat-launcher connects to startup socket within 30s",
+            || match listener.accept() {
+                Ok((stream, _)) => Ok(stream),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "input: cache miss launch; expected: moat-launcher connects to startup socket within 30s; actual: no connection before deadline"
-                    );
-                    thread::sleep(Duration::from_millis(5));
+                    Err("no connection before deadline".to_owned())
                 }
                 Err(error) => panic!(
                     "input: cache miss startup listener accept; expected: success; actual error: {error}"
                 ),
-            }
-        };
+            },
+        );
         stream
             .set_nonblocking(false)
             .expect("accepted startup connection should switch to blocking");
@@ -3252,34 +3252,37 @@ fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerat
         .env("FAKE_SERVER_RELEASE_FILE", &release_file)
         .build();
     let mut child = RunningChild::spawn(&mut command, "moat-launcher should spawn");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let ready = loop {
-        if let Ok(contents) = fs::read_to_string(&ready_file)
-            && contents == "server-ready\n"
-        {
-            break contents;
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait("fake moat-server should signal readiness before exiting");
-                panic!(
-                    "fake moat-server exited before signaling readiness; status: {:?}, stdout: {:?}, stderr: {:?}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
+    let ready = wait_until_default(
+        POLL_INTERVAL,
+        &format!(
+            "input: fake moat-server readiness; expected: {ready_file:?} to contain \"server-ready\\n\" within 30s"
+        ),
+        || {
+            if let Ok(contents) = fs::read_to_string(&ready_file)
+                && contents == "server-ready\n"
+            {
+                return Ok(Some(contents));
             }
-            Ok(None) => {}
-            Err(error) => panic!(
-                "input: fake moat-server readiness wait; expected readable process status; actual error: {error}"
-            ),
-        }
-        assert!(
-            Instant::now() < deadline,
-            "input: fake moat-server readiness; expected: {ready_file:?} to contain \"server-ready\\n\" within 30s; actual: {:?}",
-            fs::read_to_string(&ready_file).ok()
+            match child.try_wait() {
+                Ok(Some(_)) => Ok(None),
+                Ok(None) => Err(format!(
+                    "ready file {ready_file:?} contains {:?}",
+                    fs::read_to_string(&ready_file).ok()
+                )),
+                Err(error) => panic!(
+                    "input: fake moat-server readiness wait; expected readable process status; actual error: {error}"
+                ),
+            }
+        },
+    );
+    let Some(ready) = ready else {
+        let output = child.wait("fake moat-server should signal readiness before exiting");
+        panic!(
+            "fake moat-server exited before signaling readiness; status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
-        thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(
         ready, "server-ready\n",

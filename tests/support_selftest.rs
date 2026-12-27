@@ -24,7 +24,7 @@ use support::polling::{
 };
 use support::process::{
     ChildIo, DEFAULT_TIMEOUT, OutputTarget, RunningChild, StdinInput, run_command,
-    run_command_with_stdin, run_command_with_timeout,
+    run_command_with_stdin, run_command_with_stdin_timeout, run_command_with_timeout,
 };
 
 fn shell_script(script: &str) -> Command {
@@ -80,13 +80,36 @@ fn process_exists(pid: u32) -> bool {
 }
 
 fn wait_until_process_gone(pid: u32, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while process_exists(pid) {
-        assert!(
-            Instant::now() < deadline,
-            "{context}; input: child process {pid}; expected: killed and reaped within 2s; actual: /proc/{pid} still exists"
+    let wait_context =
+        format!("{context}; input: child process {pid}; expected: killed and reaped within 2s");
+    wait_until(
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+        &wait_context,
+        || {
+            if process_exists(pid) {
+                Err(format!("/proc/{pid} still exists"))
+            } else {
+                Ok(())
+            }
+        },
+    );
+}
+
+fn kill_process(pid: u32, context: &str) {
+    let pid = i32::try_from(pid).unwrap_or_else(|error| {
+        panic!("{context}; input: descendant pid {pid}; expected pid to fit in i32; actual error: {error}")
+    });
+    // SAFETY: `pid` is a positive process id recorded by the test fixture and
+    // `SIGKILL` is a valid signal number.
+    let result = unsafe { libc::kill(pid, libc::SIGKILL) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::ESRCH),
+            "{context}; input: descendant pid {pid}; expected SIGKILL to succeed or target already gone; actual error: {error}"
         );
-        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -170,7 +193,6 @@ fn one_shot_run_accepts_preconfigured_stdin_stdio() {
     let output = run_command_with_stdin(
         &mut command,
         StdinInput::Stdio(Stdio::from(input)),
-        Duration::from_secs(5),
         "preconfigured stdin self-test",
     );
     assert_success(&output, "preconfigured stdin self-test");
@@ -186,7 +208,7 @@ fn one_shot_run_preserves_raw_bytes_and_delivers_stdin() {
     let input = vec![0x00, 0x01, 0x7f, 0x80, 0xff, b'\n', 0xfe];
     let expected_stderr = vec![0xff, 0x00, b't', b'a', b'i', b'l'];
     let mut command = shell_script(r"cat; printf '\377\000tail' >&2");
-    let output = run_command_with_stdin(
+    let output = run_command_with_stdin_timeout(
         &mut command,
         StdinInput::Bytes(input.clone()),
         Duration::from_secs(5),
@@ -261,6 +283,84 @@ fn one_shot_run_timeout_kills_and_reaps_child_with_diagnostics() {
     assert!(
         message.contains("partial-err"),
         "input: timeout panic message; expected: partial stderr; actual: {message:?}"
+    );
+}
+
+#[test]
+fn timeout_is_bounded_when_descendant_holds_captured_pipes_open() {
+    let pid_file = TempPath::new("descendant-timeout-pid");
+    let pid_path = pid_file.path();
+    let script = r#"printf 'partial-out'; printf 'partial-err' >&2; sh -c 'exec sleep 30' & printf '%s\n' "$!" > "$1"; exec sleep 30"#;
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).arg("sh").arg(pid_path);
+    let context = "descendant pipe holder timeout self-test";
+    let timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    let message = catch_panic_message(|| {
+        let _ = run_command_with_timeout(&mut command, timeout, context);
+    });
+    let elapsed = started.elapsed();
+    let pid_text = fs::read_to_string(pid_path).unwrap_or_else(|error| {
+        panic!("expected descendant to record its pid at {pid_path:?}: {error}")
+    });
+    let descendant_pid = pid_text.trim().parse::<u32>().unwrap_or_else(|error| {
+        panic!(
+            "expected descendant pid file {pid_path:?} to contain a pid: {error}; contents: {pid_text:?}"
+        )
+    });
+    kill_process(descendant_pid, context);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "input: timeout {timeout:?} with descendant {descendant_pid} holding captured pipes; expected bounded failure under 5s; actual elapsed: {elapsed:?}"
+    );
+    assert!(
+        message.contains(context),
+        "input: descendant timeout panic message; expected: context {context:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains("partial-out"),
+        "input: descendant timeout panic message; expected: partial stdout; actual: {message:?}"
+    );
+    assert!(
+        message.contains("partial-err"),
+        "input: descendant timeout panic message; expected: partial stderr; actual: {message:?}"
+    );
+}
+
+#[test]
+fn successful_wait_is_bounded_when_descendant_holds_captured_pipe_open() {
+    let pid_file = TempPath::new("descendant-success-pid");
+    let pid_path = pid_file.path();
+    let script = r#"printf 'done-out'; printf 'done-err' >&2; sh -c 'exec sleep 30' & printf '%s\n' "$!" > "$1"; exit 0"#;
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).arg("sh").arg(pid_path);
+    let context = "descendant pipe holder success self-test";
+    let started = Instant::now();
+    let output = run_command_with_timeout(&mut command, Duration::from_secs(5), context);
+    let elapsed = started.elapsed();
+    let pid_text = fs::read_to_string(pid_path).unwrap_or_else(|error| {
+        panic!("expected descendant to record its pid at {pid_path:?}: {error}")
+    });
+    let descendant_pid = pid_text.trim().parse::<u32>().unwrap_or_else(|error| {
+        panic!(
+            "expected descendant pid file {pid_path:?} to contain a pid: {error}; contents: {pid_text:?}"
+        )
+    });
+    kill_process(descendant_pid, context);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "input: successful child with descendant {descendant_pid} holding captured pipes; expected bounded wait under 5s; actual elapsed: {elapsed:?}"
+    );
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout, b"done-out",
+        "input: descendant pipe holder stdout; expected {:?}; actual: {:?}",
+        b"done-out", output.stdout
+    );
+    assert_eq!(
+        output.stderr, b"done-err",
+        "input: descendant pipe holder stderr; expected {:?}; actual: {:?}",
+        b"done-err", output.stderr
     );
 }
 
@@ -353,19 +453,20 @@ fn interactive_handle_redirects_live_output_to_files_and_kills_on_request() {
         "file output self-test",
     );
     let pid = child.pid();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let stdout = fs::read(stdout_path.path()).unwrap_or_default();
-        let stderr = fs::read(stderr_path.path()).unwrap_or_default();
-        if stdout == b"live-out" && stderr == b"live-err" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "input: file-redirected child output; expected live bytes in log files within 5s; actual stdout: {stdout:?}, stderr: {stderr:?}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(5),
+        "input: file-redirected child output; expected live bytes in log files within 5s",
+        || {
+            let stdout = fs::read(stdout_path.path()).unwrap_or_default();
+            let stderr = fs::read(stderr_path.path()).unwrap_or_default();
+            if stdout == b"live-out" && stderr == b"live-err" {
+                Ok(())
+            } else {
+                Err(format!("actual stdout: {stdout:?}, stderr: {stderr:?}"))
+            }
+        },
+    );
     match child.try_wait() {
         Ok(None) => {}
         Ok(Some(status)) => panic!(
@@ -410,21 +511,18 @@ fn interactive_try_wait_polls_running_and_exited_children_without_panicking() {
 
     let mut exiting_command = shell_script("exit 7");
     let mut exiting = RunningChild::spawn(&mut exiting_command, "exited poll child");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match exiting.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
+    let status = wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(5),
+        "input: exiting child; expected: exit within 5s",
+        || match exiting.try_wait() {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => Err("still running".to_owned()),
             Err(error) => panic!(
                 "input: exiting child; expected: status poll to succeed; actual error: {error}"
             ),
-        }
-        assert!(
-            Instant::now() < deadline,
-            "input: exiting child; expected: exit within 5s; actual: still running"
-        );
-        thread::sleep(Duration::from_millis(5));
-    };
+        },
+    );
     assert_eq!(
         status.code(),
         Some(7),
@@ -482,7 +580,13 @@ fn polling_per_call_timeout_overrides_shared_default() {
     let context = "polling per-call timeout self-test";
     let started = Instant::now();
     let message = catch_panic_message(|| {
-        wait_until(timeout, interval, context, || path.exists());
+        wait_until(timeout, interval, context, || {
+            if path.exists() {
+                Ok(())
+            } else {
+                Err(format!("path {path:?} does not exist"))
+            }
+        });
     });
     let elapsed = started.elapsed();
     assert!(
@@ -512,7 +616,11 @@ fn polling_honors_interval_and_deadline() {
     let message = catch_panic_message(|| {
         wait_until(timeout, interval, context, || {
             probes.set(probes.get() + 1);
-            path.exists()
+            if path.exists() {
+                Ok(())
+            } else {
+                Err(format!("path {path:?} does not exist"))
+            }
         });
     });
     let elapsed = started.elapsed();
@@ -545,7 +653,13 @@ fn polling_timeout_failure_includes_context_and_attempt_diagnostics() {
     let context = "polling timeout diagnostics self-test";
     let started = Instant::now();
     let message = catch_panic_message(|| {
-        wait_until(timeout, interval, context, || path.exists());
+        wait_until(timeout, interval, context, || {
+            if path.exists() {
+                Ok(())
+            } else {
+                Err(format!("path {path:?} does not exist"))
+            }
+        });
     });
     let elapsed = started.elapsed();
     assert!(
@@ -582,6 +696,11 @@ fn polling_timeout_failure_includes_context_and_attempt_diagnostics() {
         message.contains("probe returned false"),
         "input: polling timeout panic message; expected: probe state; actual: {message:?}"
     );
+    let expected_actual = format!("path {path:?} does not exist");
+    assert!(
+        message.contains(&expected_actual),
+        "input: polling timeout panic message; expected latest actual state {expected_actual:?}; actual: {message:?}"
+    );
 }
 
 #[test]
@@ -596,7 +715,13 @@ fn polling_default_timeout_succeeds_after_path_appears() {
         });
     });
     let context = "polling state change self-test";
-    wait_until_default(Duration::from_millis(5), context, || path.exists());
+    wait_until_default(Duration::from_millis(5), context, || {
+        if path.exists() {
+            Ok(())
+        } else {
+            Err(format!("path {path:?} does not exist"))
+        }
+    });
     writer
         .join()
         .unwrap_or_else(|_| panic!("expected polling fixture writer thread to finish"));
@@ -619,14 +744,23 @@ fn polling_immediate_success_returns_after_first_probe() {
     });
     let probes = Cell::new(0_u32);
     let context = "immediate polling self-test";
-    wait_until(
+    let value = wait_until(
         Duration::from_secs(1),
         Duration::from_millis(5),
         context,
         || {
             probes.set(probes.get() + 1);
-            path.exists()
+            if path.exists() {
+                Ok("ready")
+            } else {
+                Err(format!("path {path:?} does not exist"))
+            }
         },
+    );
+    assert_eq!(
+        value, "ready",
+        "input: existing path {path:?}; expected returned probe value {:?}; actual: {value:?}",
+        "ready"
     );
     assert_eq!(
         probes.get(),

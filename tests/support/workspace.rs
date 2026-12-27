@@ -2,9 +2,9 @@
 //!
 //! A [`Workspace`] owns a uniquely named private temporary root and removes its
 //! whole tree on drop. Suites own project fixture contents; the workspace only
-//! creates and canonicalizes project directories, installs executable scripts
-//! with explicit interpreters, and prepares commands with workspace-scoped
-//! `PATH` and environment defaults. No production code is imported here.
+//! creates and canonicalizes project roots, installs executable scripts with
+//! explicit interpreters, and prepares commands with workspace-scoped `PATH`
+//! and environment defaults. No production code is imported here.
 
 use std::cell::RefCell;
 use std::env;
@@ -18,8 +18,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::logged_tool::LoggedTool;
-use super::process::{StdinInput, run_command, run_command_with_stdin, run_command_with_timeout};
+use super::process::{
+    StdinInput, run_command, run_command_with_stdin, run_command_with_stdin_timeout,
+    run_command_with_timeout,
+};
 
 static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 const MAX_WORKSPACE_ATTEMPTS: u64 = 1_000;
@@ -30,8 +32,7 @@ const MAX_WORKSPACE_ATTEMPTS: u64 = 1_000;
 /// directory of symlinks to these resolved host utilities. Fake tools and
 /// scripts should rely on shell builtins plus this small required set; every
 /// other host program is hidden.
-pub(crate) const ISOLATED_UTILITIES: &[&str] =
-    &["bash", "cat", "cp", "ln", "mkdir", "rm", "sh", "sleep"];
+pub(crate) const ISOLATED_UTILITIES: &[&str] = &["cat", "mkdir", "rm", "sleep"];
 
 /// How a prepared command assembles its `PATH`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +94,7 @@ impl Workspace {
         &self.bin
     }
 
-    /// Creates and canonicalizes a project directory under the workspace root.
+    /// Creates and canonicalizes a project root under the workspace root.
     ///
     /// Project contents such as `flake.nix`, watch files, and caches remain
     /// suite-owned and are never seeded by the workspace.
@@ -105,12 +106,12 @@ impl Workspace {
         let directory = self.root.join(name);
         fs::create_dir_all(&directory).unwrap_or_else(|error| {
             panic!(
-                "input: project directory {directory:?}; expected: directory created; actual error: {error}"
+                "input: project root {directory:?}; expected: directory created; actual error: {error}"
             )
         });
         fs::canonicalize(&directory).unwrap_or_else(|error| {
             panic!(
-                "input: project directory {directory:?}; expected: canonicalized path; actual error: {error}"
+                "input: project root {directory:?}; expected: canonicalized path; actual error: {error}"
             )
         })
     }
@@ -155,6 +156,11 @@ impl Workspace {
                 "input: script directory {directory:?}; expected: directory created; actual error: {error}"
             )
         });
+        let directory = fs::canonicalize(&directory).unwrap_or_else(|error| {
+            panic!(
+                "input: script directory {directory:?}; expected: canonicalized path; actual error: {error}"
+            )
+        });
         let path = directory.join(name);
         let contents = format!("#!{}\n{body}\n", interpreter.display());
         fs::write(&path, contents).unwrap_or_else(|error| {
@@ -169,36 +175,15 @@ impl Workspace {
     /// Installs an executable unlogged fake tool first on prepared-command `PATH`s.
     ///
     /// The tool script is installed into the workspace tool directory with an
-    /// explicit interpreter and mode `0755`. Logged tools are a separate
-    /// workspace registration that also injects a log-path environment variable
-    /// through [`Workspace::register_command_env`].
+    /// explicit interpreter and mode `0755`. Logged tools use
+    /// [`super::logged_tool::LoggedTool::install`] and inject a log-path
+    /// environment variable through [`Workspace::register_command_env`].
     ///
     /// # Panics
     ///
     /// Panics when the tool script cannot be written or made executable.
     pub(crate) fn install_tool(&self, name: &str, interpreter: &Path, body: &str) -> PathBuf {
         self.install_script_in(&self.bin, name, interpreter, body)
-    }
-
-    /// Installs an executable logged fake tool first on prepared-command `PATH`s.
-    ///
-    /// The tool records every invocation in a call-log file owned by the
-    /// returned [`LoggedTool`] handle, and prepared commands automatically
-    /// receive the handle's log-path environment variable. The log environment
-    /// variable is derived from the tool name as `FAKE_<NAME>_LOG` with
-    /// uppercase alphanumerics and other characters mapped to `_`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the tool script cannot be written or made executable or its
-    /// call-log file cannot be created.
-    pub(crate) fn install_logged_tool(
-        &self,
-        name: &str,
-        interpreter: &Path,
-        body: &str,
-    ) -> LoggedTool {
-        LoggedTool::install(self, name, interpreter, body)
     }
 
     /// Registers an environment override injected into every prepared command.
@@ -414,12 +399,25 @@ impl PreparedCommand<'_> {
         run_command_with_timeout(&mut command, timeout, &diagnostic)
     }
 
-    /// Runs the prepared command with configurable stdin and a relative timeout.
+    /// Runs the prepared command with configurable stdin and the shared default
+    /// deadline.
     ///
     /// # Panics
     ///
     /// Panics with diagnostics on spawn failure or timeout.
-    pub(crate) fn run_with_stdin(
+    pub(crate) fn run_with_stdin(self, stdin: StdinInput, context: &str) -> Output {
+        let diagnostic = self.diagnostic_context(context);
+        let mut command = self.build();
+        run_command_with_stdin(&mut command, stdin, &diagnostic)
+    }
+
+    /// Runs the prepared command with configurable stdin and a relative timeout
+    /// override.
+    ///
+    /// # Panics
+    ///
+    /// Panics with diagnostics on spawn failure or timeout.
+    pub(crate) fn run_with_stdin_timeout(
         self,
         stdin: StdinInput,
         timeout: Duration,
@@ -427,7 +425,7 @@ impl PreparedCommand<'_> {
     ) -> Output {
         let diagnostic = self.diagnostic_context(context);
         let mut command = self.build();
-        run_command_with_stdin(&mut command, stdin, timeout, &diagnostic)
+        run_command_with_stdin_timeout(&mut command, stdin, timeout, &diagnostic)
     }
 
     fn diagnostic_context(&self, context: &str) -> String {
@@ -497,7 +495,11 @@ fn create_private_root() -> PathBuf {
                         "input: workspace root {root:?}; expected: private mode 0700; actual error: {error}"
                     );
                 }
-                return root;
+                return fs::canonicalize(&root).unwrap_or_else(|error| {
+                    panic!(
+                        "input: workspace root {root:?}; expected canonicalized absolute path; actual error: {error}"
+                    )
+                });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
