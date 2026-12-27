@@ -1268,12 +1268,21 @@ fn execute_forwarded_command(
     active.terminate();
     stop.store(true, Ordering::Release);
     let connection_broken = outcome.is_connection_broken();
+    let shutdown = active.shutdown_signal().is_some();
     if connection_broken {
         output_credits.close();
         let _ = shutdown_stream.shutdown(Shutdown::Both);
     }
+    let drain_guard = if shutdown && !connection_broken {
+        CloseCreditsAfterDelay::start(Arc::clone(&output_credits), command_id)
+    } else {
+        None
+    };
     for handle in output_threads {
         let _ = handle.join();
+    }
+    if let Some(guard) = drain_guard {
+        guard.finish();
     }
     output_credits.close();
     input.close_writer();
@@ -1294,6 +1303,51 @@ fn execute_forwarded_command(
         shutdown_signal,
     );
     registry.finish_reporting(&active);
+}
+
+struct CloseCreditsAfterDelay {
+    cancel: Option<Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CloseCreditsAfterDelay {
+    fn start(credits: Arc<CreditWindow>, command_id: CommandId) -> Option<Self> {
+        let (cancel, receiver) = mpsc::channel();
+        let fallback_credits = Arc::clone(&credits);
+        let worker = thread::Builder::new()
+            .name("moat-output-drain".to_owned())
+            .spawn(move || {
+                if matches!(
+                    receiver.recv_timeout(POST_STOP_DRAIN_TIMEOUT),
+                    Err(RecvTimeoutError::Timeout)
+                ) {
+                    credits.close();
+                }
+            })
+            .map_err(move |error| {
+                log(
+                    LogLevel::Error,
+                    Some(command_id),
+                    format_args!(
+                        "failed to start output drain timer: {}",
+                        log_text(&error.to_string())
+                    ),
+                );
+                fallback_credits.close();
+            })
+            .ok()?;
+        Some(Self {
+            cancel: Some(cancel),
+            worker: Some(worker),
+        })
+    }
+
+    fn finish(mut self) {
+        drop(self.cancel.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn classify_spawn_failure(cwd: &Path, spawn_error: &io::Error) -> (ForwardErrorKind, String) {

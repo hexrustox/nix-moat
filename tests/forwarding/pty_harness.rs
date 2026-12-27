@@ -9,10 +9,11 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::support::polling::wait_until;
+use crate::support::process::{ChildIo, OutputTarget, RunningChild, StdinInput};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PTY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,7 +103,7 @@ impl Pty {
     /// # Panics
     ///
     /// Panics with `context` when writing fails before all bytes are sent.
-    pub(crate) fn write_all(&mut self, bytes: &[u8], context: &str) {
+    pub(crate) fn write_all(&self, bytes: &[u8], context: &str) {
         let mut offset = 0_usize;
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
@@ -127,10 +128,13 @@ impl Pty {
             match error.kind() {
                 io::ErrorKind::Interrupted => {}
                 io::ErrorKind::WouldBlock => {
-                    let revents = poll_fd(self.master.as_raw_fd(), libc::POLLOUT, context);
+                    let mut revents = poll_fd(self.master.as_raw_fd(), libc::POLLOUT, context);
+                    while revents == 0 {
+                        revents = poll_fd(self.master.as_raw_fd(), libc::POLLOUT, context);
+                    }
                     assert!(
-                        revents != 0,
-                        "{context}; expected PTY master writable; actual revents: {revents}"
+                        revents & libc::POLLNVAL == 0,
+                        "{context}; expected valid PTY master while waiting for writability; actual revents: {revents}"
                     );
                 }
                 _ => panic!(
@@ -293,6 +297,26 @@ impl Pty {
             io::Error::last_os_error()
         );
     }
+}
+
+/// Spawns `command` with its standard input and output attached to `pty`.
+///
+/// # Panics
+///
+/// Panics with `context` when the client cannot be spawned or the PTY slave
+/// descriptors cannot be duplicated.
+pub(crate) fn spawn_with_pty(mut command: Command, pty: &Pty, context: &str) -> RunningChild {
+    let stdin = pty.slave_stdio(context);
+    let stdout = pty.slave_stdio(context);
+    RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(stdin),
+            stdout: OutputTarget::Stdio(stdout),
+            stderr: OutputTarget::Capture,
+        },
+        context,
+    )
 }
 
 fn pty_slave_path(master_fd: RawFd, context: &str) -> CString {

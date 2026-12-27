@@ -20,7 +20,7 @@ use crate::harness::{
     server_hello_payload, signal_test_process, tty_command_payload, wait_for_path,
     wait_for_stderr_contains, window_size_payload,
 };
-use crate::pty_harness::Pty;
+use crate::pty_harness::{Pty, spawn_with_pty};
 use crate::support::polling::wait_until;
 use crate::support::process::{ChildIo, OutputTarget, RunningChild, StdinInput, run_command};
 use crate::support::workspace::Workspace;
@@ -195,20 +195,6 @@ fn wait_for_file_contains(path: &Path, needle: &str, context: &str) -> String {
             Ok(contents) => Err(format!("file contents: {contents:?}")),
             Err(error) => Err(format!("file read error: {error}")),
         },
-    )
-}
-
-fn spawn_with_pty(mut command: Command, pty: &Pty, context: &str) -> RunningChild {
-    let stdin = pty.slave_stdio(context);
-    let stdout = pty.slave_stdio(context);
-    RunningChild::spawn_with_io(
-        &mut command,
-        ChildIo {
-            stdin: StdinInput::Stdio(stdin),
-            stdout: OutputTarget::Stdio(stdout),
-            stderr: OutputTarget::Capture,
-        },
-        context,
     )
 }
 
@@ -522,7 +508,6 @@ while [ ! -e stop ]; do :; done"#,
     command.current_dir(&root).arg(&script);
     ignore_job_control_signals(&mut command);
     let child = spawn_with_pty(command, &pty, context);
-    let mut pty = pty;
     let client_pid = child.pid();
     wait_for_path(&root.join("ready"), context);
     wait_for_terminal_raw(&pty, context);
@@ -1162,7 +1147,7 @@ fn client_sends_resize_frame_while_stdin_credit_is_exhausted() {
     });
 
     let context = "input: client TTY session fills stdin credit then resizes to 60x160";
-    let mut pty = Pty::open(context);
+    let pty = Pty::open(context);
     let saved_termios = pty.termios(context);
     pty.set_raw(context);
     pty.set_window_size(24, 80, context);

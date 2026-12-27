@@ -43,5 +43,7 @@ mod server_startup;
 mod signals;
 #[path = "forwarding/tty.rs"]
 mod tty;
+#[path = "forwarding/tty_pressure.rs"]
+mod tty_pressure;
 #[path = "forwarding/wire.rs"]
 mod wire;
