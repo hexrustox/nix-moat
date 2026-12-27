@@ -290,10 +290,6 @@ impl Workspace {
         parse_calls(&fs::read(&self.nix_store_log).expect("nix-store log should be readable"))
     }
 
-    pub(crate) fn assert_children_did_not_inherit_ctl_config(&self, context: &str) {
-        self.assert_children_did_not_inherit_consumed_environment(context);
-    }
-
     pub(crate) fn assert_children_did_not_inherit_consumed_environment(&self, context: &str) {
         for (process, path) in [
             ("podman", &self.podman_env_log),

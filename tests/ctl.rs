@@ -5,7 +5,7 @@
 //! Startup handshake responses are armed explicitly per test through the
 //! scripted responder in `ctl_support`.
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -4151,7 +4151,48 @@ fn child_processes_never_inherit_ctl_config() {
         ],
         "fresh entry with environment configuration should succeed",
     );
-    workspace.assert_children_did_not_inherit_ctl_config("fresh entry");
+    workspace.assert_children_did_not_inherit_consumed_environment("fresh entry");
+}
+
+fn assert_host_devshell_entry_ignores_inherited_identity(
+    workspace: &Workspace,
+    project: &Path,
+    overrides: &[(&str, &OsStr)],
+    context: &str,
+) {
+    let container = expected_container_name("project", project);
+
+    workspace.arm_ready_once(project);
+    let mut command = workspace.command(project);
+    for (name, value) in overrides {
+        command.env(name, value);
+    }
+    let output = command
+        .output_with_timeout()
+        .unwrap_or_else(|error| panic!("{context}: moat-ctl should run: {error}"));
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        &format!("{context} should ignore inherited project identity overrides"),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(project, &container),
+        "{context} must export identity derived from the current directory, not inherited overrides"
+    );
+    assert!(
+        workspace.container_exists(&container),
+        "{context} must create the current project's moat container '{container}'; actual containers: {:?}",
+        fs::read_dir(&workspace.state_dir)
+            .expect("state directory should be readable")
+            .map(|entry| entry.expect("state entry should be readable").file_name())
+            .collect::<Vec<_>>()
+    );
+    workspace.assert_children_did_not_inherit_consumed_environment(context);
 }
 
 #[test]
@@ -4159,72 +4200,35 @@ fn nested_host_devshell_entry_ignores_inherited_project_identity_overrides() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let other_project = workspace.create_project("other-project");
-    let container = expected_container_name("project", &project);
+    let context = "nested host devshell entry";
 
-    workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .env("NIX_MOAT_PROJECT_ROOT", &other_project)
-        .env("NIX_MOAT_CONTAINER", "inherited-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
-
-    assert_success_with_states(
-        &output,
+    assert_host_devshell_entry_ignores_inherited_identity(
+        &workspace,
+        &project,
         &[
-            &format!("creating moat container '{container}'"),
-            "waiting for moat server",
+            ("NIX_MOAT_PROJECT_ROOT", other_project.as_os_str()),
+            ("NIX_MOAT_CONTAINER", OsStr::new("inherited-container")),
         ],
-        "nested host devshell entry should ignore inherited project identity overrides",
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
-        "nested host devshell entry must export identity derived from the current directory, not inherited overrides"
-    );
-    assert!(
-        workspace.container_exists(&container),
-        "nested host devshell entry must create the current project's moat container '{container}'; actual containers: {:?}",
-        fs::read_dir(&workspace.state_dir)
-            .expect("state directory should be readable")
-            .map(|entry| entry.expect("state entry should be readable").file_name())
-            .collect::<Vec<_>>()
+        context,
     );
     assert!(
         !workspace.container_exists("inherited-container"),
-        "nested host devshell entry must not create the inherited NIX_MOAT_CONTAINER override"
+        "{context} must not create the inherited NIX_MOAT_CONTAINER override"
     );
-    workspace.assert_children_did_not_inherit_consumed_environment("nested host devshell entry");
 }
 
 #[test]
 fn host_devshell_entry_ignores_empty_inherited_project_identity_overrides() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
 
-    workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .env("NIX_MOAT_PROJECT_ROOT", "")
-        .env("NIX_MOAT_CONTAINER", "")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
-
-    assert_success_with_states(
-        &output,
+    assert_host_devshell_entry_ignores_inherited_identity(
+        &workspace,
+        &project,
         &[
-            &format!("creating moat container '{container}'"),
-            "waiting for moat server",
+            ("NIX_MOAT_PROJECT_ROOT", OsStr::new("")),
+            ("NIX_MOAT_CONTAINER", OsStr::new("")),
         ],
-        "host devshell entry should ignore empty inherited project identity overrides",
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
-        "host devshell entry must export identity derived from the current directory when inherited overrides are empty"
-    );
-    workspace.assert_children_did_not_inherit_consumed_environment(
         "host devshell entry with empty inherited identity",
     );
 }
@@ -4337,7 +4341,7 @@ fi
         Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
         "second manual invocation must create the container with the refreshed launcher configuration"
     );
-    workspace.assert_children_did_not_inherit_ctl_config("manual invocations");
+    workspace.assert_children_did_not_inherit_consumed_environment("manual invocations");
 }
 
 #[test]

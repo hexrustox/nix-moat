@@ -71,7 +71,7 @@ _Avoid_: Request, job, task
 ### Project identity
 
 **Project identity**:
-The pair of a **project root** and **moat container** name identifying which moat a host-side invocation targets. A **host devshell** exports it, and `moat-ctl` resolves it from the current directory when it is not exported.
+The pair of a **project root** and **moat container** name identifying which moat a host-side invocation targets. A **host devshell** exports it for its project; `moat-ctl` resolves it from the current directory on **host devshell** entry or when no identity is exported, while management invocations use the exported identity.
 _Avoid_: Project key, container tuple, moat selection
 
 **Project root**:
