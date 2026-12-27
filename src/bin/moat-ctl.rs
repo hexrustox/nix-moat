@@ -20,7 +20,9 @@ use nix_moat::{
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     podman,
-    project_identity::{ContainerName, ProjectIdentity, resolve_shell_hook},
+    project_identity::{
+        CONTAINER_ENV, ContainerName, PROJECT_ROOT_ENV, ProjectIdentity, resolve_shell_hook,
+    },
     quote, server_start_wait, spawn_failure,
     startup_handshake::{
         STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
@@ -53,12 +55,35 @@ impl Config {
     }
 }
 
+/// Raw environment values consumed once at process startup.
+///
+/// The snapshot reads and removes every consumed environment variable before
+/// dispatch or validation so child processes never inherit them. Values stay
+/// unvalidated until configuration parsing or identity resolution.
+#[derive(Debug)]
+struct InvocationEnv {
+    ctl_config: Option<OsString>,
+    project_root: Option<OsString>,
+    container: Option<OsString>,
+}
+
+impl InvocationEnv {
+    fn capture() -> Self {
+        Self {
+            ctl_config: take_env_var(CTL_CONFIG_ENV),
+            project_root: take_env_var(PROJECT_ROOT_ENV),
+            container: take_env_var(CONTAINER_ENV),
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    // Discharge host lifecycle configuration once at entry, before any
-    // subcommand work or child process, so no child inherits it. Future
-    // lifecycle subcommands dispatch from here with the discharged environment.
-    let ctl_config = take_env_var(CTL_CONFIG_ENV);
-    match run_host_devshell(ctl_config) {
+    // Capture and discharge all consumed environment variables once at entry,
+    // before any subcommand work, configuration validation, or child process,
+    // so no child inherits them. Validation happens later during configuration
+    // parsing and identity resolution.
+    let invocation_env = InvocationEnv::capture();
+    match run_host_devshell(invocation_env) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
@@ -81,7 +106,14 @@ fn print_message(tool: &str, phrase: &str) {
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
-fn run_host_devshell(ctl_config: Option<OsString>) -> Result<(), Failure> {
+fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
+    // Host-devshell resolution ignores inherited identity overrides; the
+    // startup snapshot discharged them so child processes never inherit them.
+    let InvocationEnv {
+        ctl_config,
+        project_root: _inherited_project_root,
+        container: _inherited_container,
+    } = invocation_env;
     let config = parse_config(ctl_config)?;
     validate_podman_create_options(&config.podman_create_options)?;
     let identity = resolve_shell_hook(env::current_dir)?;
