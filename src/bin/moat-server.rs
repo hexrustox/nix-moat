@@ -32,10 +32,10 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PROBE_TIMEOUT_ENV: &str = "NIX_MOAT_PROBE_TIMEOUT";
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
-use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
+use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::protocol::{
-    self, ClientFrame, CommandFrame, CreditAllowance, CreditWindow, ErrorFrame, ExitStatusFrame,
-    ForwardErrorKind, ProtocolError, ServerFrame, ServerFrameWriter,
+    self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, ProtocolError,
+    ServerFrame, ServerFrameWriter,
 };
 use nix_moat::{
     MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir,

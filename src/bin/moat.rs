@@ -15,10 +15,10 @@ use std::thread::{self, JoinHandle};
 
 use clap::{CommandFactory, Parser};
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
-use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
+use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::protocol::{
-    self, ClientFrame, ClientFrameWriter, CommandFrame, CreditAllowance, CreditWindow, EnvOverride,
-    ErrorFrame, ExitStatusFrame, ForwardErrorKind, ProtocolError, ServerFrame,
+    self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame,
+    ForwardErrorKind, ProtocolError, ServerFrame,
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 use signal_hook::iterator::{Handle as SignalHandle, Signals};

@@ -4,6 +4,8 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::{Condvar, Mutex, PoisonError};
 
+use crate::protocol::{CREDIT_REPLENISH_BYTES, ProtocolError};
+
 /// One item taken from a [`ByteQueue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ByteQueueItem {
@@ -102,6 +104,145 @@ impl ByteQueue {
 impl Default for ByteQueue {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Sending-side flow-control credit window for one data direction.
+#[derive(Debug)]
+pub struct CreditWindow {
+    state: Mutex<CreditWindowState>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+struct CreditWindowState {
+    available: usize,
+    closed: bool,
+}
+
+impl CreditWindow {
+    /// Creates a window with `initial_bytes` of immediately available credit.
+    #[must_use]
+    pub fn new(initial_bytes: u32) -> Self {
+        Self {
+            state: Mutex::new(CreditWindowState {
+                available: usize::try_from(initial_bytes).unwrap_or(usize::MAX),
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Waits until credit is available and reserves up to `max_bytes`.
+    ///
+    /// Returns the reserved nonzero byte count, or `None` once the window is
+    /// closed.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic when `max_bytes` is zero.
+    pub fn acquire(&self, max_bytes: usize) -> Option<usize> {
+        debug_assert!(max_bytes > 0, "credit request must be nonzero");
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if state.available > 0 {
+                let granted = state.available.min(max_bytes);
+                state.available -= granted;
+                return Some(granted);
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Adds credit granted by the peer and wakes waiting senders.
+    pub fn grant(&self, bytes: u32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed {
+            return;
+        }
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        state.available = state.available.saturating_add(bytes);
+        self.changed.notify_all();
+    }
+
+    /// Permanently closes the window, waking all waiting senders with `None`.
+    pub fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Receiving-side flow-control accounting for one data direction.
+///
+/// Tracks the credit granted to the peer and accumulates consumed bytes until
+/// replacement credit should be sent back.
+#[derive(Debug)]
+pub struct CreditAllowance {
+    state: Mutex<CreditAllowanceState>,
+}
+
+#[derive(Debug)]
+struct CreditAllowanceState {
+    available: usize,
+    consumed_since_grant: u32,
+}
+
+impl CreditAllowance {
+    /// Creates an allowance with `initial_bytes` of implicit peer credit.
+    #[must_use]
+    pub fn new(initial_bytes: u32) -> Self {
+        Self {
+            state: Mutex::new(CreditAllowanceState {
+                available: usize::try_from(initial_bytes).unwrap_or(usize::MAX),
+                consumed_since_grant: 0,
+            }),
+        }
+    }
+
+    /// Accounts for received data bytes, rejecting an overrun of peer credit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Malformed`] when `bytes` exceeds the credit
+    /// currently granted to the peer.
+    pub fn receive(&self, bytes: usize) -> Result<(), ProtocolError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if bytes > state.available {
+            return Err(ProtocolError::Malformed(format!(
+                "peer sent {bytes} data bytes with only {} credit bytes available",
+                state.available
+            )));
+        }
+        state.available -= bytes;
+        Ok(())
+    }
+
+    /// Records bytes delivered to the destination and returns replacement
+    /// credit to grant once the replenishment threshold is reached.
+    ///
+    /// Credit becomes available to the peer again only when this method
+    /// returns a grant for the caller to send.
+    pub fn consume(&self, bytes: usize) -> Option<u32> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let consumed = u32::try_from(bytes).unwrap_or(u32::MAX);
+        state.consumed_since_grant = state.consumed_since_grant.saturating_add(consumed);
+        if state.consumed_since_grant >= CREDIT_REPLENISH_BYTES {
+            let grant = state.consumed_since_grant;
+            state.consumed_since_grant = 0;
+            state.available = state
+                .available
+                .saturating_add(usize::try_from(grant).unwrap_or(usize::MAX));
+            Some(grant)
+        } else {
+            None
+        }
     }
 }
 
@@ -212,5 +353,48 @@ pub fn poll_fds(poll_fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> io::R
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CreditAllowance;
+    use crate::protocol::CREDIT_REPLENISH_BYTES;
+
+    #[test]
+    fn credit_allowance_rejects_overrun_before_replacement_credit_is_granted() {
+        let allowance = CreditAllowance::new(CREDIT_REPLENISH_BYTES);
+        allowance
+            .receive(usize::try_from(CREDIT_REPLENISH_BYTES).expect("credit fits in usize"))
+            .expect("initial credit should cover one full window");
+
+        let first_consumed =
+            usize::try_from(CREDIT_REPLENISH_BYTES / 2).expect("half credit fits in usize");
+        let grant = allowance.consume(first_consumed);
+        assert_eq!(
+            grant, None,
+            "input: consumed {first_consumed} of {CREDIT_REPLENISH_BYTES} credit bytes; expected: no replacement grant yet; actual: {grant:?}"
+        );
+        let overrun = allowance.receive(1);
+        assert!(
+            overrun.is_err(),
+            "input: 1 data byte after consuming only half the replenishment threshold; expected: malformed overrun error; actual: {overrun:?}"
+        );
+
+        let grant = allowance.consume(first_consumed);
+        let expected_grant = CREDIT_REPLENISH_BYTES;
+        assert_eq!(
+            grant,
+            Some(expected_grant),
+            "input: consumed {CREDIT_REPLENISH_BYTES} credit bytes; expected: replacement grant {expected_grant}; actual: {grant:?}"
+        );
+        allowance
+            .receive(usize::try_from(expected_grant).expect("grant fits in usize"))
+            .expect("replacement credit should allow another full window");
+        let overrun = allowance.receive(1);
+        assert!(
+            overrun.is_err(),
+            "input: 1 data byte beyond granted replacement credit; expected: malformed overrun error; actual: {overrun:?}"
+        );
     }
 }
