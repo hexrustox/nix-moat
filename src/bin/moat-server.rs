@@ -34,8 +34,8 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::protocol::{
-    self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, ProtocolError,
-    ServerFrame, ServerFrameWriter,
+    self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameKind,
+    FrameReadError, ProtocolError, ServerFrame, ServerFrameWriter,
 };
 use nix_moat::{
     MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir,
@@ -718,12 +718,12 @@ fn handle_connection(
 
     let read_result = {
         let mut request_reader = DeadlineReader::new(&mut stream, request_deadline);
-        protocol::read_client_frame(&mut request_reader)
+        protocol::read_client_frame_with_context(&mut request_reader)
     };
     let frame = match read_result {
         Ok(Some(frame)) => frame,
         Ok(None) => return,
-        Err(error) => {
+        Err(FrameReadError::Framing(error)) => {
             if is_read_timeout(&error) {
                 log(
                     LogLevel::Warning,
@@ -732,6 +732,18 @@ fn handle_connection(
                 );
             } else {
                 log_rejected_protocol_error(&error);
+            }
+            return;
+        }
+        Err(FrameReadError::InvalidFrame { kind, error }) => {
+            if kind == FrameKind::Command {
+                log_rejected_protocol_error(&error);
+            } else {
+                log(
+                    LogLevel::Warning,
+                    None,
+                    format_args!("rejected connection: malformed frame: expected command frame"),
+                );
             }
             return;
         }
@@ -769,21 +781,6 @@ fn log_rejected_protocol_error(error: &ProtocolError) {
     );
 }
 
-fn log_rejected_handshake_frame_error(error: &ProtocolError) {
-    match error {
-        ProtocolError::Malformed(reason) if !reason.starts_with("client hello") => {
-            log(
-                LogLevel::Warning,
-                None,
-                format_args!(
-                    "rejected connection: malformed frame: expected client magic/version frame"
-                ),
-            );
-        }
-        _ => log_rejected_protocol_error(error),
-    }
-}
-
 fn is_read_timeout(error: &ProtocolError) -> bool {
     matches!(
         error,
@@ -802,12 +799,12 @@ fn perform_handshake(
 ) -> bool {
     let read_result = {
         let mut reader = DeadlineReader::new(stream, deadline);
-        protocol::read_client_frame(&mut reader)
+        protocol::read_client_frame_with_context(&mut reader)
     };
     let frame = match read_result {
         Ok(Some(frame)) => frame,
         Ok(None) => return false,
-        Err(error) => {
+        Err(FrameReadError::Framing(error)) => {
             if is_read_timeout(&error) {
                 log(
                     LogLevel::Warning,
@@ -817,7 +814,21 @@ fn perform_handshake(
                     ),
                 );
             } else {
-                log_rejected_handshake_frame_error(&error);
+                log_rejected_protocol_error(&error);
+            }
+            return false;
+        }
+        Err(FrameReadError::InvalidFrame { kind, error }) => {
+            if kind == FrameKind::ClientHello {
+                log_rejected_protocol_error(&error);
+            } else {
+                log(
+                    LogLevel::Warning,
+                    None,
+                    format_args!(
+                        "rejected connection: malformed frame: expected client magic/version frame"
+                    ),
+                );
             }
             return false;
         }
@@ -2121,15 +2132,6 @@ fn reject_protocol_frame(
     );
 }
 
-fn is_unexpected_client_frame_kind(error: &ProtocolError) -> bool {
-    matches!(
-        error,
-        ProtocolError::Malformed(reason)
-            if reason == "frame kind is not valid in this direction"
-                || reason == "unknown frame kind"
-    )
-}
-
 #[derive(Clone, Copy)]
 struct InputReaderContext<'a> {
     queue: &'a ByteQueue,
@@ -2144,7 +2146,7 @@ struct InputReaderContext<'a> {
 fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
     let mut stdin_eof = false;
     loop {
-        let frame = match protocol::read_client_frame(stream) {
+        let frame = match protocol::read_client_frame_with_context(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 if peer_closed_socket(stream) {
@@ -2154,7 +2156,7 @@ fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
                 }
                 return;
             }
-            Err(protocol::ProtocolError::Io(error))
+            Err(FrameReadError::Framing(ProtocolError::Io(error)))
                 if matches!(
                     error.kind(),
                     io::ErrorKind::ConnectionReset
@@ -2166,17 +2168,32 @@ fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
                 disconnect_connection(context.connection, context.output_credits);
                 return;
             }
-            Err(error) => {
+            Err(FrameReadError::Framing(error)) => {
                 if !context.stop.load(Ordering::Acquire) {
-                    if is_unexpected_client_frame_kind(&error) {
+                    reject_protocol_frame(&error, context.connection, context.output_credits);
+                }
+                return;
+            }
+            Err(FrameReadError::InvalidFrame { kind, error }) => {
+                if context.stop.load(Ordering::Acquire) {
+                    continue;
+                }
+                context.connection.record_frame();
+                match kind {
+                    FrameKind::StdinData
+                    | FrameKind::StdinEof
+                    | FrameKind::Signal
+                    | FrameKind::Pong
+                    | FrameKind::Credit => {
+                        reject_protocol_frame(&error, context.connection, context.output_credits);
+                    }
+                    _ => {
                         reject_client_frame(
                             "rejected frame during command: malformed frame: unexpected frame kind"
                                 .to_owned(),
                             context.connection,
                             context.output_credits,
                         );
-                    } else {
-                        reject_protocol_frame(&error, context.connection, context.output_credits);
                     }
                 }
                 return;

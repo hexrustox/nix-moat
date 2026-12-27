@@ -18,7 +18,7 @@ use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::protocol::{
     self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame,
-    ForwardErrorKind, ProtocolError, ServerFrame,
+    ForwardErrorKind, FrameKind, FrameReadError, ProtocolError, ServerFrame,
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
@@ -651,20 +651,33 @@ fn resolve_command_cwd(host_cwd: &Path, requested: Option<&Path>) -> PathBuf {
 }
 
 fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(), Failure> {
-    let frame = match protocol::read_server_frame(stream) {
+    let frame = match protocol::read_server_frame_with_context(stream) {
         Ok(Some(frame)) => frame,
         Ok(None) => {
             return Err(incompatible_server(
                 "moat server closed without a valid protocol hello".to_owned(),
             ));
         }
-        Err(ProtocolError::Io(error)) => {
+        Err(FrameReadError::Framing(ProtocolError::Io(error))) => {
             return Err(Failure::cannot("receive", "moat server hello").cause(error));
         }
-        Err(error) => {
+        Err(FrameReadError::Framing(error)) => {
             return Err(incompatible_server(format!(
                 "moat server protocol hello is invalid: {error}"
             )));
+        }
+        Err(FrameReadError::InvalidFrame { kind, error }) => {
+            let cause = match kind {
+                FrameKind::ServerHello => {
+                    format!("moat server protocol hello is invalid: {error}")
+                }
+                FrameKind::Error => format!("moat server handshake error is invalid: {error}"),
+                kind => format!(
+                    "unexpected frame kind 0x{:02x} during handshake",
+                    kind.wire_kind()
+                ),
+            };
+            return Err(incompatible_server(cause));
         }
     };
     match frame {
@@ -682,9 +695,10 @@ fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(),
             "moat server rejected handshake: {}",
             error.message
         ))),
-        _ => Err(incompatible_server(
-            "unexpected frame during handshake".to_owned(),
-        )),
+        frame => Err(incompatible_server(format!(
+            "unexpected frame kind 0x{:02x} during handshake",
+            frame.kind().wire_kind()
+        ))),
     }
 }
 
@@ -779,7 +793,7 @@ fn read_session(
     requested_cwd: &Path,
 ) -> Result<ExitStatusFrame, Failure> {
     loop {
-        let frame = match protocol::read_server_frame(stream) {
+        let frame = match protocol::read_server_frame_with_context(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 session.stop.store(true, Ordering::Release);
@@ -789,21 +803,20 @@ fn read_session(
                 return Err(Failure::cannot("receive", "exit status from moat server")
                     .cause(Detail::new("connection closed before exit status")));
             }
-            Err(ProtocolError::Io(error)) => {
+            Err(FrameReadError::Framing(ProtocolError::Io(error))) => {
                 session.stop.store(true, Ordering::Release);
                 if let Some(failure) = session.take_stdin_failure() {
                     return Err(failure);
                 }
                 return Err(Failure::cannot("receive", "response from moat server").cause(error));
             }
-            Err(error) => {
+            Err(FrameReadError::Framing(error)) => {
                 session.stop.store(true, Ordering::Release);
-                let object = if matches!(error, ProtocolError::Malformed(_)) {
-                    "frame from moat server"
-                } else {
-                    "moat server response"
-                };
-                return Err(Failure::cannot("interpret", object).cause(error));
+                return Err(Failure::cannot("interpret", "moat server response").cause(error));
+            }
+            Err(FrameReadError::InvalidFrame { kind, error }) => {
+                session.stop.store(true, Ordering::Release);
+                return Err(invalid_server_frame_failure(kind, error));
             }
         };
 
@@ -830,11 +843,42 @@ fn read_session(
             }
             ServerFrame::Hello { .. } => {
                 session.stop.store(true, Ordering::Release);
-                return Err(Failure::cannot("interpret", "frame from moat server")
-                    .cause(Detail::new("unexpected server hello frame")));
+                return Err(unexpected_server_frame_failure(FrameKind::ServerHello));
             }
         }
     }
+}
+
+fn invalid_server_frame_failure(kind: FrameKind, error: ProtocolError) -> Failure {
+    match kind {
+        FrameKind::Credit => {
+            Failure::cannot("interpret", "credit frame from moat server").cause(error)
+        }
+        FrameKind::ExitStatus => {
+            Failure::cannot("interpret", "exit status from moat server").cause(error)
+        }
+        FrameKind::Error => {
+            Failure::cannot("interpret", "error response from moat server").cause(error)
+        }
+        FrameKind::Probe => {
+            let detail = match error {
+                ProtocolError::Malformed(reason) => reason,
+                error => error.to_string(),
+            };
+            Failure::cannot("interpret", "probe from moat server").cause(Detail::new(detail))
+        }
+        FrameKind::StdoutData | FrameKind::StderrData => {
+            Failure::cannot("interpret", "moat server response").cause(error)
+        }
+        kind => unexpected_server_frame_failure(kind),
+    }
+}
+
+fn unexpected_server_frame_failure(kind: FrameKind) -> Failure {
+    Failure::cannot("interpret", "frame from moat server").cause(Detail::new(format!(
+        "unexpected frame kind 0x{:02x}",
+        kind.wire_kind()
+    )))
 }
 
 fn receive_output(
