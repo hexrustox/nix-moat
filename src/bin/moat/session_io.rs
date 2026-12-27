@@ -1,12 +1,10 @@
 //! Session-I/O seam for the moat client session pump.
 //!
-//! The seam supplies the session's local input source, output sinks, stdin EOF
-//! behavior, and resize behavior. Pipes are the first adapter and preserve the
-//! current standard-stream behavior.
+//! The seam supplies the session's local input source, output sinks, and
+//! stdin EOF behavior. Pipes are the first adapter and preserve the current
+//! standard-stream behavior.
 
 use std::io::{self, Read, Write};
-
-use nix_moat::protocol::WindowSize;
 
 /// One of the moat client's local output streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +32,7 @@ pub(crate) enum InputEof {
     SendStdinEof,
 }
 
-/// Supplies the session pump with local input, output, EOF, and resize behavior.
+/// Supplies the session pump with local input, output, and EOF behavior.
 pub(crate) trait SessionIo: Send + Sync {
     /// Reads bytes from the local input source.
     ///
@@ -59,13 +57,6 @@ pub(crate) trait SessionIo: Send + Sync {
 
     /// Returns the EOF behavior for the local input source.
     fn input_eof(&self) -> InputEof;
-
-    /// Requests a local terminal resize; a no-op for pipes.
-    #[expect(
-        dead_code,
-        reason = "resize is a no-op seam hook until TTY mode adds window-size frames"
-    )]
-    fn resize(&self, size: WindowSize);
 }
 
 /// Pipe-backed session I/O using the process standard streams.
@@ -101,6 +92,4 @@ impl SessionIo for PipeSessionIo {
     fn input_eof(&self) -> InputEof {
         InputEof::SendStdinEof
     }
-
-    fn resize(&self, _size: WindowSize) {}
 }

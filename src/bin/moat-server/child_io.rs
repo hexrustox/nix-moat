@@ -363,7 +363,6 @@ fn attach_pty(pty: PtyPrepared) -> io::Result<ChildIo> {
         }),
         outputs: vec![Box::new(PtyOutput {
             master: Some(output_master),
-            kind: ChildOutputKind::Terminal,
         })],
         control: Arc::new(PtyControl {
             master: Mutex::new(Some(master)),
@@ -488,12 +487,11 @@ fn current_veof(fd: RawFd) -> u8 {
 
 struct PtyOutput {
     master: Option<OwnedFd>,
-    kind: ChildOutputKind,
 }
 
 impl ChildOutput for PtyOutput {
     fn kind(&self) -> ChildOutputKind {
-        self.kind
+        ChildOutputKind::Terminal
     }
 
     fn wait_readable(&mut self, timeout_ms: libc::c_int) -> io::Result<bool> {
