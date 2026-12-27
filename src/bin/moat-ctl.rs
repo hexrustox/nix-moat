@@ -54,6 +54,8 @@ enum CliCommand {
     ShellHook,
     /// Stop a running moat container while preserving it and the moat devshell cache
     Stop,
+    /// Remove the moat container while preserving the moat devshell cache
+    Teardown,
 }
 
 struct Config {
@@ -108,6 +110,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         CliCommand::ShellHook => run_host_devshell(invocation_env),
         CliCommand::Stop => run_stop(&invocation_env),
+        CliCommand::Teardown => run_teardown(&invocation_env),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -144,12 +147,15 @@ fn resolve_management_target(
     )
 }
 
-fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
-    stop_management_container(target.container())
+enum ManagementContainerState {
+    Absent,
+    Stopped,
+    Running,
 }
 
-fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
+fn inspect_management_container(
+    container: &ContainerName,
+) -> Result<ManagementContainerState, Failure> {
     let exists = podman::container_exists(container.as_str()).map_err(|error| {
         error.into_failure(
             "check",
@@ -157,16 +163,48 @@ fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
         )
     })?;
     if !exists {
-        return Ok(());
+        return Ok(ManagementContainerState::Absent);
     }
     let running = podman::container_running(container.as_str())
         .map_err(|error| inspect_failure(container, error))?;
-    if !running {
-        return Ok(());
+    Ok(if running {
+        ManagementContainerState::Running
+    } else {
+        ManagementContainerState::Stopped
+    })
+}
+
+fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    match inspect_management_container(target.container())? {
+        ManagementContainerState::Absent | ManagementContainerState::Stopped => Ok(()),
+        ManagementContainerState::Running => stop_management_container(target.container()),
     }
+}
+
+fn run_teardown(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    match inspect_management_container(target.container())? {
+        ManagementContainerState::Absent => Ok(()),
+        ManagementContainerState::Stopped => remove_management_container(target.container()),
+        ManagementContainerState::Running => {
+            stop_management_container(target.container())?;
+            remove_management_container(target.container())
+        }
+    }
+}
+
+fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
     print_state_message(&format!("stopping moat container {}", quote(container)));
     podman::stop(container.as_str())
         .map_err(|error| error.into_failure("stop", format!("moat container {}", quote(container))))
+}
+
+fn remove_management_container(container: &ContainerName) -> Result<(), Failure> {
+    print_state_message(&format!("removing moat container {}", quote(container)));
+    podman::remove(container.as_str()).map_err(|error| {
+        error.into_failure("remove", format!("moat container {}", quote(container)))
+    })
 }
 
 fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
