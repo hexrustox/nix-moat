@@ -41,6 +41,81 @@ struct RawFrame {
     payload: Vec<u8>,
 }
 
+/// Semantic identity of a frame kind on the protocol wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// Client-to-server handshake hello.
+    ClientHello,
+    /// Server-to-client handshake hello.
+    ServerHello,
+    /// Forwarded command request.
+    Command,
+    /// Client-to-server stdin data.
+    StdinData,
+    /// Client-to-server stdin end-of-file marker.
+    StdinEof,
+    /// Server-to-client stdout data.
+    StdoutData,
+    /// Server-to-client stderr data.
+    StderrData,
+    /// Signal to relay to the forwarded command.
+    Signal,
+    /// Forwarded command exit status.
+    ExitStatus,
+    /// Structured forwarding error.
+    Error,
+    /// Server liveness probe.
+    Probe,
+    /// Client liveness probe response.
+    Pong,
+    /// Flow-control credit grant.
+    Credit,
+    /// A wire kind byte that is not part of protocol v1.
+    Unknown(u8),
+}
+
+impl FrameKind {
+    fn from_wire(kind: u8) -> Self {
+        match kind {
+            0x01 => Self::ClientHello,
+            0x02 => Self::ServerHello,
+            0x03 => Self::Command,
+            0x04 => Self::StdinData,
+            0x05 => Self::StdinEof,
+            0x06 => Self::StdoutData,
+            0x07 => Self::StderrData,
+            0x08 => Self::Signal,
+            0x09 => Self::ExitStatus,
+            0x0a => Self::Error,
+            0x0b => Self::Probe,
+            0x0c => Self::Pong,
+            0x0d => Self::Credit,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Returns the protocol v1 wire kind byte for this frame kind.
+    #[must_use]
+    pub fn wire_kind(self) -> u8 {
+        match self {
+            Self::ClientHello => 0x01,
+            Self::ServerHello => 0x02,
+            Self::Command => 0x03,
+            Self::StdinData => 0x04,
+            Self::StdinEof => 0x05,
+            Self::StdoutData => 0x06,
+            Self::StderrData => 0x07,
+            Self::Signal => 0x08,
+            Self::ExitStatus => 0x09,
+            Self::Error => 0x0a,
+            Self::Probe => 0x0b,
+            Self::Pong => 0x0c,
+            Self::Credit => 0x0d,
+            Self::Unknown(kind) => kind,
+        }
+    }
+}
+
 /// A framing, validation, or frame I/O error.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -61,6 +136,30 @@ pub enum ProtocolError {
         /// Maximum permitted payload length for the kind.
         limit: usize,
     },
+}
+
+/// A typed frame read failure with frame-kind context when framing completed.
+#[derive(Debug, Error)]
+pub enum FrameReadError {
+    /// A transport or framing error occurred before a complete frame was available.
+    #[error(transparent)]
+    Framing(ProtocolError),
+    /// A complete frame was rejected during direction or payload validation.
+    #[error("{error}")]
+    InvalidFrame {
+        /// Kind of the rejected frame.
+        kind: FrameKind,
+        /// Underlying protocol validation error.
+        error: ProtocolError,
+    },
+}
+
+impl FrameReadError {
+    fn into_protocol_error(self) -> ProtocolError {
+        match self {
+            Self::Framing(error) | Self::InvalidFrame { error, .. } => error,
+        }
+    }
 }
 
 /// Serializes frame writes for one connection inside the protocol module.
@@ -423,6 +522,20 @@ impl ClientFrame {
         self.encode_validated().map(|_| ())
     }
 
+    /// Returns the semantic frame kind for this frame.
+    #[must_use]
+    pub fn kind(&self) -> FrameKind {
+        match self {
+            Self::Hello { .. } => FrameKind::ClientHello,
+            Self::Command(_) => FrameKind::Command,
+            Self::StdinData(_) => FrameKind::StdinData,
+            Self::StdinEof => FrameKind::StdinEof,
+            Self::Signal(_) => FrameKind::Signal,
+            Self::Pong => FrameKind::Pong,
+            Self::Credit(_) => FrameKind::Credit,
+        }
+    }
+
     fn encode_validated(&self) -> Result<(u8, Cow<'_, [u8]>), ProtocolError> {
         let (kind, payload) = self.encode_wire_payload()?;
         let entry = wire_entry_for_direction(kind, Direction::ClientToServer)?;
@@ -458,6 +571,20 @@ impl ClientFrame {
 }
 
 impl ServerFrame {
+    /// Returns the semantic frame kind for this frame.
+    #[must_use]
+    pub fn kind(&self) -> FrameKind {
+        match self {
+            Self::Hello { .. } => FrameKind::ServerHello,
+            Self::StdoutData(_) => FrameKind::StdoutData,
+            Self::StderrData(_) => FrameKind::StderrData,
+            Self::ExitStatus(_) => FrameKind::ExitStatus,
+            Self::Error(_) => FrameKind::Error,
+            Self::Probe => FrameKind::Probe,
+            Self::Credit(_) => FrameKind::Credit,
+        }
+    }
+
     fn encode_wire_payload(&self) -> (u8, Cow<'_, [u8]>) {
         match self {
             Self::Hello { version } => (
@@ -568,13 +695,25 @@ impl<W: Write> ServerFrameWriter<W> {
 /// [`ProtocolError::Oversized`] when the frame exceeds the limit for its kind,
 /// and [`ProtocolError::Io`] for other read failures.
 pub fn read_client_frame<R: Read>(reader: &mut R) -> Result<Option<ClientFrame>, ProtocolError> {
-    let Some(frame) = read_frame(reader)? else {
-        return Ok(None);
-    };
-    let entry = wire_entry_for_direction(frame.kind, Direction::ClientToServer)?;
-    let payload = entry.decode(frame.payload)?;
-    client_frame_from_payload(payload).map(Some).ok_or_else(|| {
-        ProtocolError::Malformed("frame kind is not valid in this direction".to_owned())
+    read_client_frame_with_context(reader).map_err(FrameReadError::into_protocol_error)
+}
+
+/// Reads one typed client-to-server frame with frame-kind context on rejection.
+///
+/// Returns `Ok(None)` when the stream ends cleanly before any frame header
+/// byte arrives. Validation is stateless and does not track per-connection
+/// flow control, stdin EOF, or liveness state.
+///
+/// # Errors
+///
+/// Returns [`FrameReadError::Framing`] for stream I/O, truncation, or oversized
+/// frames, and [`FrameReadError::InvalidFrame`] when a complete frame has an
+/// unknown or wrong-direction kind or an invalid payload.
+pub fn read_client_frame_with_context<R: Read>(
+    reader: &mut R,
+) -> Result<Option<ClientFrame>, FrameReadError> {
+    read_typed_frame(reader, Direction::ClientToServer, |payload| {
+        client_frame_from_payload(payload)
     })
 }
 
@@ -592,14 +731,48 @@ pub fn read_client_frame<R: Read>(reader: &mut R) -> Result<Option<ClientFrame>,
 /// [`ProtocolError::Oversized`] when the frame exceeds the limit for its kind,
 /// and [`ProtocolError::Io`] for other read failures.
 pub fn read_server_frame<R: Read>(reader: &mut R) -> Result<Option<ServerFrame>, ProtocolError> {
-    let Some(frame) = read_frame(reader)? else {
+    read_server_frame_with_context(reader).map_err(FrameReadError::into_protocol_error)
+}
+
+/// Reads one typed server-to-client frame with frame-kind context on rejection.
+///
+/// Returns `Ok(None)` when the stream ends cleanly before any frame header
+/// byte arrives. Validation is stateless and does not track per-connection
+/// flow control, stdin EOF, or liveness state.
+///
+/// # Errors
+///
+/// Returns [`FrameReadError::Framing`] for stream I/O, truncation, or oversized
+/// frames, and [`FrameReadError::InvalidFrame`] when a complete frame has an
+/// unknown or wrong-direction kind or an invalid payload.
+pub fn read_server_frame_with_context<R: Read>(
+    reader: &mut R,
+) -> Result<Option<ServerFrame>, FrameReadError> {
+    read_typed_frame(reader, Direction::ServerToClient, |payload| {
+        server_frame_from_payload(payload)
+    })
+}
+
+fn read_typed_frame<R: Read, T>(
+    reader: &mut R,
+    direction: Direction,
+    convert: impl FnOnce(DecodedPayload) -> Option<T>,
+) -> Result<Option<T>, FrameReadError> {
+    let Some(frame) = read_frame(reader).map_err(FrameReadError::Framing)? else {
         return Ok(None);
     };
-    let entry = wire_entry_for_direction(frame.kind, Direction::ServerToClient)?;
-    let payload = entry.decode(frame.payload)?;
-    server_frame_from_payload(payload).map(Some).ok_or_else(|| {
-        ProtocolError::Malformed("frame kind is not valid in this direction".to_owned())
-    })
+    let kind = FrameKind::from_wire(frame.kind);
+    let entry = wire_entry_for_direction(frame.kind, direction)
+        .map_err(|error| FrameReadError::InvalidFrame { kind, error })?;
+    let payload = entry
+        .decode(frame.payload)
+        .map_err(|error| FrameReadError::InvalidFrame { kind, error })?;
+    convert(payload)
+        .map(Some)
+        .ok_or_else(|| FrameReadError::InvalidFrame {
+            kind,
+            error: ProtocolError::Malformed("frame kind is not valid in this direction".to_owned()),
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1055,8 +1228,10 @@ mod tests {
 
     use super::{
         ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame,
-        ForwardErrorKind, MAX_COMMAND_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES, ProtocolError,
-        ServerFrame, ServerFrameWriter, read_client_frame, read_server_frame, write_frame,
+        ForwardErrorKind, FrameKind, FrameReadError, MAX_COMMAND_PAYLOAD_BYTES,
+        MAX_FRAME_PAYLOAD_BYTES, ProtocolError, ServerFrame, ServerFrameWriter, read_client_frame,
+        read_client_frame_with_context, read_server_frame, read_server_frame_with_context,
+        write_frame,
     };
 
     #[test]
@@ -1558,5 +1733,58 @@ mod tests {
                 "input: {label}; expected: malformed error; actual: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn contextual_readers_classify_invalid_frames_with_wire_kind() {
+        let wrong_direction = raw_frame_bytes(0x02, &1_u32.to_le_bytes());
+        let result = read_client_frame_with_context(&mut Cursor::new(wrong_direction));
+        assert!(
+            matches!(
+                result,
+                Err(FrameReadError::InvalidFrame {
+                    kind: FrameKind::ServerHello,
+                    error: ProtocolError::Malformed(_),
+                })
+            ),
+            "input: server hello read by client frame reader; expected: wrong-direction metadata; actual: {result:?}"
+        );
+
+        let malformed_pong = raw_frame_bytes(0x0c, b"x");
+        let result = read_client_frame_with_context(&mut Cursor::new(malformed_pong));
+        assert!(
+            matches!(
+                result,
+                Err(FrameReadError::InvalidFrame {
+                    kind: FrameKind::Pong,
+                    error: ProtocolError::Malformed(_),
+                })
+            ),
+            "input: non-empty pong; expected: payload error with pong kind; actual: {result:?}"
+        );
+
+        let unknown = raw_frame_bytes(0x7f, &[]);
+        let result = read_server_frame_with_context(&mut Cursor::new(unknown));
+        assert!(
+            matches!(
+                result,
+                Err(FrameReadError::InvalidFrame {
+                    kind: FrameKind::Unknown(0x7f),
+                    error: ProtocolError::Malformed(_),
+                })
+            ),
+            "input: unknown server frame kind; expected: unknown kind metadata; actual: {result:?}"
+        );
+
+        let mut truncated = raw_frame_bytes(0x0c, &[]);
+        truncated.truncate(truncated.len() - 1);
+        let result = read_client_frame_with_context(&mut Cursor::new(truncated));
+        assert!(
+            matches!(
+                result,
+                Err(FrameReadError::Framing(ProtocolError::Truncated))
+            ),
+            "input: truncated pong frame; expected: framing truncation error; actual: {result:?}"
+        );
     }
 }
