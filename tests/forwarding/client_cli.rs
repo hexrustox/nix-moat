@@ -1,4 +1,4 @@
-//! client_cli forwarding integration tests.
+//! `client_cli` forwarding integration tests.
 
 use std::ffi::OsString;
 

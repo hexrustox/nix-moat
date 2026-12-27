@@ -1,4 +1,4 @@
-//! server_forwarding forwarding integration tests.
+//! `server_forwarding` forwarding integration tests.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;

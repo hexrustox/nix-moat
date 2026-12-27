@@ -1,4 +1,4 @@
-//! client_errors forwarding integration tests.
+//! `client_errors` forwarding integration tests.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};

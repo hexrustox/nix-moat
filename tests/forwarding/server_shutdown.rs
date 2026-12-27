@@ -1,4 +1,4 @@
-//! server_shutdown forwarding integration tests.
+//! `server_shutdown` forwarding integration tests.
 
 use std::fs;
 use std::time::{Duration, Instant};

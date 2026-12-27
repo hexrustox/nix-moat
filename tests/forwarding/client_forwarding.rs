@@ -1,4 +1,4 @@
-//! client_forwarding forwarding integration tests.
+//! `client_forwarding` forwarding integration tests.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;

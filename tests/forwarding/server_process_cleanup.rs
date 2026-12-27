@@ -1,4 +1,4 @@
-//! server_process_cleanup forwarding integration tests.
+//! `server_process_cleanup` forwarding integration tests.
 
 use std::fs;
 use std::io::Write;
