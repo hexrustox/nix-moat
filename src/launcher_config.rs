@@ -3,7 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config_json;
-use crate::devshell_name::validate_devshell_name;
+use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure, quote};
 use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 
@@ -16,7 +16,7 @@ pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
 pub struct LauncherConfig {
     moat_dev_shell_fingerprint: MoatDevShellFingerprint,
     watch_files: Vec<String>,
-    moat_dev_shell_name: String,
+    moat_dev_shell_name: MoatDevShellSelector,
 }
 
 impl LauncherConfig {
@@ -27,7 +27,7 @@ impl LauncherConfig {
     /// Returns an error when `moat_dev_shell_fingerprint` is `Empty` with
     /// non-empty watch files, when it is `Active` with empty watch files or
     /// holds an empty or multiline value, when any watch-file entry is empty,
-    /// or when the moat devshell name is invalid.
+    /// or when the moat devshell selector is invalid.
     pub fn new(
         moat_dev_shell_name: String,
         moat_dev_shell_fingerprint: MoatDevShellFingerprint,
@@ -63,7 +63,7 @@ impl LauncherConfig {
                 ));
             }
         }
-        validate_devshell_name(&moat_dev_shell_name)?;
+        let moat_dev_shell_name = MoatDevShellSelector::parse(moat_dev_shell_name)?;
         Ok(Self {
             moat_dev_shell_fingerprint,
             watch_files,
@@ -83,9 +83,15 @@ impl LauncherConfig {
         &self.watch_files
     }
 
-    /// Returns the configured moat devshell flake output name.
+    /// Returns the canonical configured moat devshell selector.
     #[must_use]
     pub fn moat_dev_shell_name(&self) -> &str {
+        self.moat_dev_shell_name.as_str()
+    }
+
+    /// Returns the validated moat devshell selector.
+    #[must_use]
+    pub fn moat_dev_shell_selector(&self) -> &MoatDevShellSelector {
         &self.moat_dev_shell_name
     }
 
@@ -553,6 +559,35 @@ mod tests {
     }
 
     #[test]
+    fn launcher_config_canonicalizes_and_serializes_root_selector_spellings() {
+        for (configured, canonical) in [
+            ("./", "default"),
+            ("./#default", "default"),
+            ("./#moat", "moat"),
+            ("./#my-moat", "my-moat"),
+        ] {
+            let value = format!(
+                r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{configured}"}}"#
+            );
+            let config = LauncherConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+                panic!("selector {configured:?} must be accepted: {error}")
+            });
+            assert_eq!(
+                config.moat_dev_shell_name(),
+                canonical,
+                "parsed configuration must retain canonical selector {canonical:?}"
+            );
+            let json = config
+                .to_json()
+                .expect("canonicalized configuration should serialize");
+            assert!(
+                json.contains(&format!("\"moatDevShellName\":\"{canonical}\"")),
+                "serialized configuration must record canonical selector {canonical:?}; actual: {json}"
+            );
+        }
+    }
+
+    #[test]
     fn launcher_config_new_validates_moat_devshell_name() {
         let error = LauncherConfig::new(
             "my.moat".to_owned(),
@@ -563,7 +598,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid launcher configuration: moatDevShellName must match \"[A-Za-z_][A-Za-z0-9_'-]*\"",
+            "invalid launcher configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or the project-root selector './' or './#<name>' where <name> matches the same pattern",
             "direct validation must render a structured launcher configuration failure"
         );
     }
