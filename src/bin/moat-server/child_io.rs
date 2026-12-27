@@ -9,8 +9,8 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nix_moat::forwarding;
 use nix_moat::protocol::WindowSize;
@@ -141,7 +141,7 @@ impl PreparedChildIo {
     pub(crate) fn attach(self, child: &mut Child) -> io::Result<ChildIo> {
         match self.mode {
             ChildIoMode::Pipes => attach_pipes(child),
-            ChildIoMode::Pty(pty) => Ok(attach_pty(pty)),
+            ChildIoMode::Pty(pty) => attach_pty(pty),
         }
     }
 }
@@ -350,20 +350,23 @@ fn attach_pipes(child: &mut Child) -> io::Result<ChildIo> {
     })
 }
 
-fn attach_pty(pty: PtyPrepared) -> ChildIo {
+fn attach_pty(pty: PtyPrepared) -> io::Result<ChildIo> {
     let PtyPrepared { master, slave } = pty;
     drop(slave);
-    let master = Arc::new(PtyMaster { fd: master });
-    ChildIo {
+    let input_master = duplicate_owned(master.as_raw_fd())?;
+    let output_master = duplicate_owned(master.as_raw_fd())?;
+    Ok(ChildIo {
         input: Box::new(PtyInput {
-            master: Arc::clone(&master),
+            master: Some(input_master),
         }),
         outputs: vec![Box::new(PtyOutput {
-            master: Arc::clone(&master),
+            master: Some(output_master),
             kind: ChildOutputKind::Terminal,
         })],
-        control: Arc::new(PtyControl { master }),
-    }
+        control: Arc::new(PtyControl {
+            master: Mutex::new(Some(master)),
+        }),
+    })
 }
 
 struct PipeInput {
@@ -431,13 +434,8 @@ impl ChildIoControl for PipeControl {
     fn close(&self) {}
 }
 
-#[derive(Debug)]
-struct PtyMaster {
-    fd: OwnedFd,
-}
-
 struct PtyInput {
-    master: Arc<PtyMaster>,
+    master: Option<OwnedFd>,
 }
 
 impl ChildInput for PtyInput {
@@ -446,7 +444,10 @@ impl ChildInput for PtyInput {
     }
 
     fn write(&mut self, bytes: &[u8], stop: &AtomicBool) -> InputWrite {
-        write_stdin_all(self.master.fd.as_raw_fd(), bytes, stop)
+        let Some(master) = self.master.as_ref() else {
+            return InputWrite::Closed;
+        };
+        write_stdin_all(master.as_raw_fd(), bytes, stop)
     }
 
     fn finish(&mut self) {
@@ -454,11 +455,13 @@ impl ChildInput for PtyInput {
         // here; TTY-mode EOF translation is handled by the TTY stream layer.
     }
 
-    fn close(&mut self) {}
+    fn close(&mut self) {
+        self.master = None;
+    }
 }
 
 struct PtyOutput {
-    master: Arc<PtyMaster>,
+    master: Option<OwnedFd>,
     kind: ChildOutputKind,
 }
 
@@ -468,39 +471,48 @@ impl ChildOutput for PtyOutput {
     }
 
     fn wait_readable(&mut self, timeout_ms: libc::c_int) -> io::Result<bool> {
-        forwarding::poll_fd(self.master.fd.as_raw_fd(), libc::POLLIN, timeout_ms)
+        let Some(master) = self.master.as_ref() else {
+            return Ok(false);
+        };
+        forwarding::poll_fd(master.as_raw_fd(), libc::POLLIN, timeout_ms)
             .map(|revents| revents != 0)
     }
 
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(master) = self.master.as_ref() else {
+            return Ok(0);
+        };
         // SAFETY: the master descriptor is open and `buffer` is a valid
         // writable slice for the supplied length.
-        let result = unsafe {
-            libc::read(
-                self.master.fd.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-            )
-        };
+        let result =
+            unsafe { libc::read(master.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
         if result >= 0 {
             return usize::try_from(result).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
         }
         Err(io::Error::last_os_error())
     }
 
-    fn close(&mut self) {}
+    fn close(&mut self) {
+        self.master = None;
+    }
 }
 
 struct PtyControl {
-    master: Arc<PtyMaster>,
+    master: Mutex<Option<OwnedFd>>,
 }
 
 impl ChildIoControl for PtyControl {
     fn resize(&self, size: WindowSize) {
-        let _ = set_window_size(self.master.fd.as_raw_fd(), size);
+        let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(master) = master.as_ref() {
+            let _ = set_window_size(master.as_raw_fd(), size);
+        }
     }
 
-    fn close(&self) {}
+    fn close(&self) {
+        let mut master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        master.take();
+    }
 }
 
 const JOB_CONTROL_SIGNALS: [libc::c_int; 4] =
