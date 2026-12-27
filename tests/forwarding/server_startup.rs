@@ -1,4 +1,4 @@
-//! server_startup forwarding integration tests.
+//! `server_startup` forwarding integration tests.
 
 use std::fs;
 use std::io::{self, Read};

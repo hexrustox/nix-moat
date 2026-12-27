@@ -1,4 +1,4 @@
-//! server_protocol forwarding integration tests.
+//! `server_protocol` forwarding integration tests.
 
 use std::io::{Read, Write};
 use std::net::Shutdown;

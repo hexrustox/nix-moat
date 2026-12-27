@@ -1,4 +1,4 @@
-//! flow_control forwarding integration tests.
+//! `flow_control` forwarding integration tests.
 
 use std::fs;
 use std::io::{self, Read, Write};
