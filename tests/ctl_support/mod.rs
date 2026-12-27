@@ -186,7 +186,9 @@ impl Workspace {
             .env("FAKE_PODMAN_ENV_LOG", &self.podman_env_log)
             .env("FAKE_NIX_STORE_ENV_LOG", &self.nix_store_env_log)
             .env_remove("NIX_MOAT_LAUNCHER_CONFIG")
-            .env_remove("NIX_MOAT_CTL_CONFIG");
+            .env_remove("NIX_MOAT_CTL_CONFIG")
+            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .env_remove("NIX_MOAT_CONTAINER");
         let mut paths = vec![self.fake_bin.clone()];
         if let Some(path) = env::var_os("PATH") {
             paths.extend(env::split_paths(&path));
@@ -289,6 +291,10 @@ impl Workspace {
     }
 
     pub(crate) fn assert_children_did_not_inherit_ctl_config(&self, context: &str) {
+        self.assert_children_did_not_inherit_consumed_environment(context);
+    }
+
+    pub(crate) fn assert_children_did_not_inherit_consumed_environment(&self, context: &str) {
         for (process, path) in [
             ("podman", &self.podman_env_log),
             ("nix-store", &self.nix_store_env_log),
@@ -302,8 +308,8 @@ impl Workspace {
             );
             for line in contents.lines() {
                 assert_eq!(
-                    line, "ctl-config=<unset>",
-                    "{context}: {process} must not inherit NIX_MOAT_CTL_CONFIG; actual log: {contents:?}"
+                    line, "ctl-config=<unset> project-root=<unset> container=<unset>",
+                    "{context}: {process} must not inherit any consumed environment variable; actual log: {contents:?}"
                 );
             }
         }
@@ -679,7 +685,10 @@ pub(crate) fn write_script(directory: &Path, name: &str, body: &str) {
 pub(crate) const FAKE_PODMAN_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
-  printf 'ctl-config=%s\n' "${NIX_MOAT_CTL_CONFIG-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
+  printf 'ctl-config=%s project-root=%s container=%s\n' \
+    "${NIX_MOAT_CTL_CONFIG-<unset>}" \
+    "${NIX_MOAT_PROJECT_ROOT-<unset>}" \
+    "${NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
 fi
 printf 'CALL\n' >> "$FAKE_PODMAN_LOG"
 for arg in "$@"; do
@@ -861,7 +870,10 @@ fn fake_nix_store_script() -> &'static str {
     r#"
 set -u
 if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
-  printf 'ctl-config=%s\n' "${NIX_MOAT_CTL_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+  printf 'ctl-config=%s project-root=%s container=%s\n' \
+    "${NIX_MOAT_CTL_CONFIG-<unset>}" \
+    "${NIX_MOAT_PROJECT_ROOT-<unset>}" \
+    "${NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
 fi
 printf 'CALL\n' >> "$FAKE_NIX_STORE_LOG"
 for arg in "$@"; do
