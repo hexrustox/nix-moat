@@ -130,7 +130,7 @@ impl Workspace {
         podman_create_options: &[&str],
     ) -> Command {
         let mut command = self.base_command(cwd);
-        command.env(
+        command.arg("shell-hook").env(
             "NIX_MOAT_CTL_CONFIG",
             ctl_config_json(
                 image_ref,
@@ -158,7 +158,7 @@ impl Workspace {
         watch_files: &[&str],
     ) -> Command {
         let mut command = self.base_command(cwd);
-        command.env(
+        command.arg("shell-hook").env(
             "NIX_MOAT_CTL_CONFIG",
             ctl_config_json_with_name(
                 moat_dev_shell_name,

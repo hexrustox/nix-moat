@@ -61,7 +61,7 @@ in
 
       managedHostShellHook = ''
         export NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
-        if ! __nix_moat_ctl_assignments="$(moat-ctl)"; then
+        if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
           exit 1
         fi
         eval "$__nix_moat_ctl_assignments"
