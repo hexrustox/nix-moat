@@ -12,17 +12,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
     ensure_gitignore, ensure_moat_dir,
     fingerprint::Fingerprint,
-    hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    podman, quote, server_start_wait, spawn_failure,
+    podman,
+    project_identity::{ContainerName, ProjectIdentity, resolve_shell_hook},
+    quote, server_start_wait, spawn_failure,
     startup_handshake::{
         STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
     },
@@ -85,10 +84,11 @@ fn print_message(tool: &str, phrase: &str) {
 fn run_host_devshell(ctl_config: Option<OsString>) -> Result<(), Failure> {
     let config = parse_config(ctl_config)?;
     validate_podman_create_options(&config.podman_create_options)?;
-    let root = discover_project_root()?;
+    let identity = resolve_shell_hook(env::current_dir)?;
+    let root = identity.project_root();
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let fingerprints = Fingerprints {
-        moat_dev_shell_fingerprint: watch_files.fingerprint(&root, &config.moat_dev_shell_name)?,
+        moat_dev_shell_fingerprint: watch_files.fingerprint(root, &config.moat_dev_shell_name)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     };
     let launcher_config = build_launcher_config(
@@ -96,9 +96,14 @@ fn run_host_devshell(ctl_config: Option<OsString>) -> Result<(), Failure> {
         &config.watch_files,
         &fingerprints.moat_dev_shell_fingerprint,
     )?;
-    let container = container_name(&root);
-    ensure_container(&config, &root, &container, &fingerprints, &launcher_config)?;
-    print_assignments(&root, &container)
+    ensure_container(
+        &config,
+        root,
+        identity.container(),
+        &fingerprints,
+        &launcher_config,
+    )?;
+    print_assignments(&identity)
 }
 
 fn build_launcher_config(
@@ -184,67 +189,6 @@ fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, Fai
     Ok(fingerprint.finish())
 }
 
-fn discover_project_root() -> Result<PathBuf, Failure> {
-    let current = env::current_dir()
-        .map_err(|error| Failure::cannot("read", "current directory").cause(error))?;
-    let canonical = fs::canonicalize(&current).map_err(|error| {
-        Failure::cannot(
-            "resolve",
-            format!("current directory {}", quote(current.display())),
-        )
-        .cause(error)
-    })?;
-
-    for ancestor in canonical.ancestors() {
-        if ancestor.join("flake.nix").is_file() {
-            return Ok(ancestor.to_path_buf());
-        }
-    }
-
-    Err(Failure::cannot(
-        "find",
-        format!(
-            "{} in {} or any parent directory",
-            quote("flake.nix"),
-            quote(canonical.display())
-        ),
-    ))
-}
-
-fn container_name(root: &Path) -> String {
-    format!("nix-moat-{}-{}", sanitized_basename(root), project_id(root))
-}
-
-fn project_id(root: &Path) -> String {
-    let digest = Sha256::digest(root.as_os_str().as_bytes());
-    let mut id = hex_encode(&digest);
-    id.truncate(12);
-    id
-}
-
-fn sanitized_basename(root: &Path) -> String {
-    let name = root
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let sanitized: String = name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed =
-        sanitized.trim_start_matches(|character: char| !character.is_ascii_alphanumeric());
-    if trimmed.is_empty() {
-        "project".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 #[derive(Clone, Copy)]
 enum LifecycleDecision {
     Create,
@@ -262,7 +206,7 @@ enum HandshakeMode {
 fn ensure_container(
     config: &Config,
     root: &Path,
-    container: &str,
+    container: &ContainerName,
     fingerprints: &Fingerprints,
     launcher_config: &LauncherConfig,
 ) -> Result<(), Failure> {
@@ -278,10 +222,10 @@ fn ensure_container(
 }
 
 fn decide_lifecycle(
-    container: &str,
+    container: &ContainerName,
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
-    let exists = podman::container_exists(container).map_err(|error| {
+    let exists = podman::container_exists(container.as_str()).map_err(|error| {
         error.into_failure(
             "check",
             format!("whether moat container {} exists", quote(container)),
@@ -294,11 +238,11 @@ fn decide_lifecycle(
 }
 
 fn decide_existing_container(
-    container: &str,
+    container: &ContainerName,
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
-    let running =
-        podman::container_running(container).map_err(|error| inspect_failure(container, error))?;
+    let running = podman::container_running(container.as_str())
+        .map_err(|error| inspect_failure(container, error))?;
     let current = match &fingerprints.moat_dev_shell_fingerprint {
         MoatDevShellFingerprint::Empty => false,
         MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
@@ -324,18 +268,19 @@ fn decide_existing_container(
     Ok(LifecycleDecision::Start { handshake })
 }
 
-fn inspect_failure(container: &str, error: podman::Error) -> Failure {
+fn inspect_failure(container: &ContainerName, error: podman::Error) -> Failure {
     error.into_failure("inspect", format!("moat container {}", quote(container)))
 }
 
-fn inspect_label(container: &str, label: &str) -> Result<Option<String>, Failure> {
-    podman::container_label(container, label).map_err(|error| inspect_failure(container, error))
+fn inspect_label(container: &ContainerName, label: &str) -> Result<Option<String>, Failure> {
+    podman::container_label(container.as_str(), label)
+        .map_err(|error| inspect_failure(container, error))
 }
 
 struct StartTransaction<'a> {
     config: &'a Config,
     root: &'a Path,
-    container: &'a str,
+    container: &'a ContainerName,
     fingerprints: &'a Fingerprints,
     launcher_config: &'a LauncherConfig,
 }
@@ -384,7 +329,7 @@ impl StartTransaction<'_> {
     fn wait_for_server(&self, startup: &StartupSocket) -> Result<(), Failure> {
         print_state_message("waiting for moat server");
         server_start_wait::wait_for_server_start(
-            self.container,
+            self.container.as_str(),
             startup.listener(),
             print_relayed_launcher_state,
         )
@@ -424,7 +369,7 @@ impl StartTransaction<'_> {
             self.launcher_config.to_json()?,
         )];
         podman::create(&podman::CreateRequest {
-            container: self.container,
+            container: self.container.as_str(),
             project_root: self.root,
             extra_options: &self.config.podman_create_options,
             labels: &labels,
@@ -443,7 +388,7 @@ impl StartTransaction<'_> {
             )
         })?;
 
-        podman::start(self.container).map_err(|error| {
+        podman::start(self.container.as_str()).map_err(|error| {
             error.into_failure(
                 "start",
                 format!("newly created moat container {}", quote(self.container)),
@@ -461,7 +406,7 @@ impl StartTransaction<'_> {
     }
 
     fn start_existing(&self) -> Result<(), Failure> {
-        podman::start(self.container).map_err(|error| {
+        podman::start(self.container.as_str()).map_err(|error| {
             error.into_failure(
                 "start",
                 format!("existing moat container {}", quote(self.container)),
@@ -609,8 +554,8 @@ fn probe_existing_socket(socket_path: &Path) -> Result<ExistingSocket, Failure> 
     }
 }
 
-fn stop_container(container: &str) -> Result<(), Failure> {
-    podman::stop(container).map_err(|error| {
+fn stop_container(container: &ContainerName) -> Result<(), Failure> {
+    podman::stop(container.as_str()).map_err(|error| {
         error.into_failure(
             "stop",
             format!("outdated moat container {}", quote(container)),
@@ -618,8 +563,8 @@ fn stop_container(container: &str) -> Result<(), Failure> {
     })
 }
 
-fn remove_container(container: &str) -> Result<(), Failure> {
-    podman::remove(container).map_err(|error| {
+fn remove_container(container: &ContainerName) -> Result<(), Failure> {
+    podman::remove(container.as_str()).map_err(|error| {
         error.into_failure(
             "remove",
             format!("outdated moat container {}", quote(container)),
@@ -654,32 +599,12 @@ fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
         .output()
 }
 
-fn print_assignments(root: &Path, container: &str) -> Result<(), Failure> {
-    let mut output = Vec::new();
-    output.extend_from_slice(b"export NIX_MOAT_PROJECT_ROOT=");
-    output.extend_from_slice(&shell_quote(root.as_os_str().as_bytes()));
-    output.push(b'\n');
-    output.extend_from_slice(b"export NIX_MOAT_CONTAINER=");
-    output.extend_from_slice(&shell_quote(container.as_bytes()));
-    output.push(b'\n');
+fn print_assignments(identity: &ProjectIdentity) -> Result<(), Failure> {
+    let output = identity.render_shell_exports();
 
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(&output)
         .and_then(|()| stdout.flush())
         .map_err(|error| Failure::cannot("write", "exported assignments").cause(error))
-}
-
-fn shell_quote(bytes: &[u8]) -> Vec<u8> {
-    let mut quoted = Vec::with_capacity(bytes.len() + 2);
-    quoted.push(b'\'');
-    for &byte in bytes {
-        if byte == b'\'' {
-            quoted.extend_from_slice(b"'\\''");
-        } else {
-            quoted.push(byte);
-        }
-    }
-    quoted.push(b'\'');
-    quoted
 }
