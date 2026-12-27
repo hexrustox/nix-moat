@@ -18,6 +18,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::logged_tool::LoggedTool;
 use super::process::{StdinInput, run_command, run_command_with_stdin, run_command_with_timeout};
 
 static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
@@ -177,6 +178,27 @@ impl Workspace {
     /// Panics when the tool script cannot be written or made executable.
     pub(crate) fn install_tool(&self, name: &str, interpreter: &Path, body: &str) -> PathBuf {
         self.install_script_in(&self.bin, name, interpreter, body)
+    }
+
+    /// Installs an executable logged fake tool first on prepared-command `PATH`s.
+    ///
+    /// The tool records every invocation in a call-log file owned by the
+    /// returned [`LoggedTool`] handle, and prepared commands automatically
+    /// receive the handle's log-path environment variable. The log environment
+    /// variable is derived from the tool name as `FAKE_<NAME>_LOG` with
+    /// uppercase alphanumerics and other characters mapped to `_`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the tool script cannot be written or made executable or its
+    /// call-log file cannot be created.
+    pub(crate) fn install_logged_tool(
+        &self,
+        name: &str,
+        interpreter: &Path,
+        body: &str,
+    ) -> LoggedTool {
+        LoggedTool::install(self, name, interpreter, body)
     }
 
     /// Registers an environment override injected into every prepared command.
