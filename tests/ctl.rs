@@ -40,7 +40,7 @@ use ctl_support::{
     project_id, seed_devshell_cache, string_args, wait_for_process_exit, wait_for_startup_socket,
 };
 use support::polling::wait_until_default;
-use support::process::{ChildIo, DEFAULT_TIMEOUT, OutputTarget, RunningChild, StdinInput};
+use support::process::{ChildIo, OutputTarget, RunningChild, StdinInput};
 use support::workspace::{PathMode, PreparedCommand, find_program_on_path};
 
 fn spawn_ctl_waiting_for_startup_socket(
@@ -93,7 +93,11 @@ fn wait_for_file_ending_with(path: &Path, expected_suffix: &str, context: &str) 
         let contents = fs::read_to_string(path).unwrap_or_else(|error| {
             panic!("{context}: input: captured file {path:?}; expected: readable; actual error: {error}")
         });
-        contents.ends_with(expected_suffix)
+        if contents.ends_with(expected_suffix) {
+            Ok(())
+        } else {
+            Err(format!("captured file contents: {contents:?}"))
+        }
     });
 }
 
@@ -1860,8 +1864,8 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let stdout_path = workspace.root.join("state-relay.stdout");
-    let stderr_path = workspace.root.join("state-relay.stderr");
+    let stdout_path = workspace.root().join("state-relay.stdout");
+    let stderr_path = workspace.root().join("state-relay.stderr");
     let stdout_file = File::create(&stdout_path).expect("state relay stdout should be creatable");
     let stderr_file = File::create(&stderr_path).expect("state relay stderr should be creatable");
     let mut command = workspace.command(&project).build();
@@ -2679,7 +2683,7 @@ fn project_root_is_nearest_ancestor_flake_after_canonicalizing_symlinks() {
     let deep = inner.join("one/two");
     fs::create_dir_all(&deep).expect("deep project directory should be creatable");
 
-    let symlink = workspace.root.join("symlink-to-deep");
+    let symlink = workspace.root().join("symlink-to-deep");
     std::os::unix::fs::symlink(&deep, &symlink).expect("symlink to deep directory should work");
     let canonical_inner = fs::canonicalize(&inner).expect("inner root should canonicalize");
     let container = expected_container_name("inner", &canonical_inner);
@@ -2755,7 +2759,7 @@ fn container_basename_is_sanitized_deterministically() {
 #[test]
 fn missing_flake_nix_fails_clearly_without_invoking_tools() {
     let workspace = Workspace::new();
-    let directory = workspace.root.join("no-flake");
+    let directory = workspace.root().join("no-flake");
     fs::create_dir(&directory).expect("directory without flake should be creatable");
 
     let output = workspace.command(&directory).run("moat-ctl should run");
@@ -2803,7 +2807,7 @@ fn exported_assignments_remain_exported_and_safe_to_evaluate_for_hostile_paths()
         "hostile project path should still succeed",
     );
 
-    let assignments_path = workspace.root.join("assignments.sh");
+    let assignments_path = workspace.root().join("assignments.sh");
     fs::write(&assignments_path, &output.stdout).expect("assignments should be writable");
     let eval_script = r#"
 set -eu
@@ -2813,7 +2817,7 @@ sh -c 'printf "%s\0" "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"'
 "#;
     let shell = find_program_on_path("sh").expect("test environment should provide sh");
     let evaluated = workspace
-        .base_command_with_program(&shell, &workspace.root)
+        .base_command_with_program(&shell, workspace.root())
         .args(["-c", eval_script, "sh"])
         .arg(&assignments_path)
         .run("shell should evaluate assignments");
@@ -2855,7 +2859,7 @@ sh -c 'printf "%s\0" "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"'
         "evaluated container name must match the created container"
     );
     assert!(
-        !workspace.root.join("pwned").exists(),
+        !workspace.root().join("pwned").exists(),
         "evaluating assignments must not execute shell metacharacters from the path"
     );
 }
@@ -4612,7 +4616,7 @@ fn stop_prefers_container_override_over_project_root_derived_container() {
     workspace.set_container_running(override_container, true);
 
     let output = workspace
-        .base_command(&workspace.root)
+        .base_command(workspace.root())
         .arg("stop")
         .env("NIX_MOAT_PROJECT_ROOT", &project)
         .env("NIX_MOAT_CONTAINER", override_container)
@@ -4654,7 +4658,7 @@ fn stop_with_container_override_skips_project_root_discovery_outside_project() {
     workspace.set_container_running(override_container, true);
 
     let output = workspace
-        .base_command(&workspace.root)
+        .base_command(workspace.root())
         .arg("stop")
         .env("NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
@@ -4689,7 +4693,7 @@ fn stop_uses_canonicalized_nix_moat_project_root_environment_value() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let other_project = workspace.create_project("other-project");
-    let link = workspace.root.join("project-link");
+    let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     let canonical_container = expected_container_name("project", &project);
     let link_container = expected_container_name("project-link", &link);
@@ -4885,7 +4889,7 @@ fn stop_rejects_malformed_container_override_before_invoking_tools() {
 fn stop_rejects_invalid_project_root_before_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let missing = workspace.root.join("missing-project");
+    let missing = workspace.root().join("missing-project");
     let cases = [
         (
             OsString::from("relative-project-root"),
@@ -5192,7 +5196,7 @@ fn teardown_does_not_require_or_parse_ctl_config_and_prefers_container_override(
     workspace.set_container_running(override_container, true);
 
     let output = workspace
-        .base_command(&workspace.root)
+        .base_command(workspace.root())
         .arg("teardown")
         .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
         .env("NIX_MOAT_PROJECT_ROOT", &project)
@@ -5247,7 +5251,7 @@ fn teardown_with_container_override_skips_project_root_discovery_outside_project
     workspace.set_container_running(override_container, true);
 
     let output = workspace
-        .base_command(&workspace.root)
+        .base_command(workspace.root())
         .arg("teardown")
         .env("NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
@@ -5743,7 +5747,7 @@ fn start_honors_container_override_and_canonicalized_project_root() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let other_project = workspace.create_project("other-project");
-    let link = workspace.root.join("project-link");
+    let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint =
@@ -6266,7 +6270,7 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
     let override_container = "external-management-target";
 
     let output = workspace
-        .base_command(&workspace.root)
+        .base_command(workspace.root())
         .arg("log")
         .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
         .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
@@ -6396,7 +6400,6 @@ fn log_gives_podman_null_stdin_and_inherits_stdout_and_stderr() {
         .env("FAKE_PODMAN_LOGS_STDERR", "streamed stderr\n")
         .run_with_stdin(
             StdinInput::Bytes(b"input that must not reach podman\n".to_vec()),
-            DEFAULT_TIMEOUT,
             "log null stdin and inherited streams",
         );
 
@@ -6785,7 +6788,7 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let other_project = workspace.create_project("other-project");
-    let link = workspace.root.join("project-link");
+    let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint =
@@ -6865,7 +6868,7 @@ fn status_discovers_project_root_from_nested_current_directory() {
 fn status_rejects_empty_and_malformed_identity_overrides_before_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let missing = workspace.root.join("missing-project");
+    let missing = workspace.root().join("missing-project");
 
     let cases: [(&str, &str, OsString, &str); 6] = [
         (
@@ -7448,7 +7451,7 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let other_project = workspace.create_project("other-project");
-    let link = workspace.root.join("project-link");
+    let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint =

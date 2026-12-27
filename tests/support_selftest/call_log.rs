@@ -1,8 +1,11 @@
+//! Self-tests for shared call-log parsing and logged fake tools.
+
 use std::fs;
 use std::path::PathBuf;
 
 use super::catch_panic_message;
 use crate::support::call_log::parse_calls;
+use crate::support::logged_tool::LoggedTool;
 use crate::support::workspace::{Workspace, find_program_on_path};
 
 fn sh_interpreter() -> PathBuf {
@@ -15,7 +18,7 @@ fn logged_tool_records_calls_and_arguments_in_order_through_prepared_commands() 
     let sh = sh_interpreter();
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let tool = workspace.install_logged_tool("recorder", &sh, r#"printf 'called:%s' "$*""#);
+    let tool = LoggedTool::install(&workspace, "recorder", &sh, r#"printf 'called:%s' "$*""#);
 
     let first = workspace
         .prepare_command("recorder", &project)
@@ -67,7 +70,8 @@ fn prepared_commands_inject_logged_tool_log_path_environment_variable() {
     let sh = sh_interpreter();
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let tool = workspace.install_logged_tool(
+    let tool = LoggedTool::install(
+        &workspace,
         "probe-tool",
         &sh,
         r#"printf 'env=%s' "${FAKE_PROBE_TOOL_LOG-<unset>}""#,
@@ -110,7 +114,7 @@ fn clearing_logged_tool_removes_recorded_calls_and_allows_fresh_recording() {
     let sh = sh_interpreter();
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let tool = workspace.install_logged_tool("clear-tool", &sh, "printf 'ran'");
+    let tool = LoggedTool::install(&workspace, "clear-tool", &sh, "printf 'ran'");
     let empty: Vec<Vec<String>> = Vec::new();
     assert_eq!(
         tool.calls(),
@@ -167,8 +171,8 @@ fn multiple_logged_tools_keep_independent_ordered_call_logs() {
     let sh = sh_interpreter();
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
-    let alpha = workspace.install_logged_tool("alpha", &sh, "printf 'alpha'");
-    let beta = workspace.install_logged_tool("nix-store", &sh, "printf 'beta'");
+    let alpha = LoggedTool::install(&workspace, "alpha", &sh, "printf 'alpha'");
+    let beta = LoggedTool::install(&workspace, "nix-store", &sh, "printf 'beta'");
     assert_eq!(
         alpha.env_var(),
         "FAKE_ALPHA_LOG",
@@ -241,7 +245,7 @@ fn multiple_logged_tools_keep_independent_ordered_call_logs() {
 fn malformed_logged_tool_log_line_reports_path_line_and_offending_content() {
     let sh = sh_interpreter();
     let workspace = Workspace::new();
-    let tool = workspace.install_logged_tool("broken-tool", &sh, "printf 'unused'");
+    let tool = LoggedTool::install(&workspace, "broken-tool", &sh, "printf 'unused'");
     let log_path = tool.log_path().to_path_buf();
     fs::write(&log_path, "stray-argument\nCALL\nvalid\n").unwrap_or_else(|error| {
         panic!(
