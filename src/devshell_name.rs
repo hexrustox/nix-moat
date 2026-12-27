@@ -52,23 +52,16 @@ fn normalize_relative_path(path: &str) -> Result<Vec<String>, Detail> {
     Ok(components)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SelectorTarget {
-    Root { name: String },
-    Nested { path: String, name: Option<String> },
-}
-
 /// A validated, canonicalized moat devshell selector.
 ///
 /// Bare names and selectors resolving to the project root normalize to
 /// canonical bare-name form. Nested path selectors normalize to `./<path>`,
 /// optionally followed by `#<name>` when a non-default named devshell is
-/// selected. The canonical value is used for fingerprints and launcher
-/// configuration.
+/// selected. The canonical value is used for fingerprints, launcher
+/// configuration, and installable construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoatDevShellSelector {
     canonical: String,
-    target: SelectorTarget,
 }
 
 impl MoatDevShellSelector {
@@ -105,25 +98,15 @@ impl MoatDevShellSelector {
             return Ok(Self::root(name.unwrap_or("default").to_owned()));
         }
         let path = components.join("/");
-        let nested_name = name.filter(|name| *name != "default").map(str::to_owned);
-        let canonical = match &nested_name {
+        let canonical = match name.filter(|name| *name != "default") {
             Some(name) => format!("./{path}#{name}"),
             None => format!("./{path}"),
         };
-        Ok(Self {
-            canonical,
-            target: SelectorTarget::Nested {
-                path,
-                name: nested_name,
-            },
-        })
+        Ok(Self { canonical })
     }
 
     fn root(name: String) -> Self {
-        Self {
-            canonical: name.clone(),
-            target: SelectorTarget::Root { name },
-        }
+        Self { canonical: name }
     }
 
     /// Returns the canonical selector spelling.
@@ -136,19 +119,20 @@ impl MoatDevShellSelector {
     #[must_use]
     pub fn installable(&self, snapshot: &Path) -> OsString {
         let mut installable = snapshot.as_os_str().to_owned();
-        match &self.target {
-            SelectorTarget::Root { name } => {
+        if let Some(relative) = self.canonical.strip_prefix("./") {
+            let (path, name) = match relative.split_once('#') {
+                Some((path, name)) => (path, Some(name)),
+                None => (relative, None),
+            };
+            installable.push("/");
+            installable.push(path);
+            if let Some(name) = name {
                 installable.push("#");
                 installable.push(name);
             }
-            SelectorTarget::Nested { path, name } => {
-                installable.push("/");
-                installable.push(path);
-                if let Some(name) = name {
-                    installable.push("#");
-                    installable.push(name);
-                }
-            }
+        } else {
+            installable.push("#");
+            installable.push(&self.canonical);
         }
         installable
     }
@@ -168,6 +152,7 @@ mod tests {
     use std::path::Path;
 
     use super::MoatDevShellSelector;
+    use crate::test_support::ROOT_SELECTOR_CANONICALIZATION_CASES;
 
     #[test]
     fn bare_devshell_names_follow_identifier_boundaries() {
@@ -193,14 +178,7 @@ mod tests {
 
     #[test]
     fn root_selector_spellings_canonicalize_to_bare_names() {
-        for (value, canonical) in [
-            ("./", "default"),
-            ("./#default", "default"),
-            ("./#moat", "moat"),
-            ("./#my-moat", "my-moat"),
-            ("././", "default"),
-            ("./sub/../", "default"),
-        ] {
+        for &(value, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
             let selector = MoatDevShellSelector::parse(value)
                 .unwrap_or_else(|error| panic!("selector {value:?} must be accepted: {error}"));
             assert_eq!(

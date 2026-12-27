@@ -16,8 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    SERVER_READY_FRAME, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
-    launcher_config_json_with_devshell_name, sha256_hex,
+    INVALID_MOAT_DEV_SHELL_SELECTOR_CASES, SERVER_READY_FRAME, STARTUP_HANDSHAKE_LABEL,
+    STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH, launcher_config_json_with_devshell_name,
+    sha256_hex,
 };
 use crate::support::logged_tool::LoggedTool;
 use crate::support::polling::{wait_until, wait_until_default};
@@ -1386,30 +1387,7 @@ pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
 
 pub(crate) fn invalid_ctl_config_moat_devshell_name_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = Vec::new();
-    for (label, invalid_value) in [
-        ("empty moatDevShellName", ""),
-        ("dotted moatDevShellName", "my.moat"),
-        ("whitespace moatDevShellName", "my moat"),
-        ("hash moatDevShellName", "moat#shell"),
-        ("quoted moatDevShellName", "moat\"shell"),
-        ("control-character moatDevShellName", "moat\nshell"),
-        ("leading-digit moatDevShellName", "1moat"),
-        ("dot moatDevShellName", "."),
-        ("absolute moatDevShellName", "/etc/flake"),
-        ("parent moatDevShellName", "../flake"),
-        ("escaping root moatDevShellName", "./.."),
-        ("empty fragment moatDevShellName", "./#"),
-        ("dotted fragment moatDevShellName", "./#my.moat"),
-        ("leading-digit fragment moatDevShellName", "./#1moat"),
-        ("empty nested fragment moatDevShellName", "./sub#"),
-        ("dotted nested fragment moatDevShellName", "./sub#my.moat"),
-        (
-            "leading-digit nested fragment moatDevShellName",
-            "./sub#1moat",
-        ),
-        ("extra nested fragment moatDevShellName", "./sub#moat#extra"),
-        ("escaping nested moatDevShellName", "./sub/../../escape"),
-    ] {
+    for &(label, invalid_value) in INVALID_MOAT_DEV_SHELL_SELECTOR_CASES {
         let mut value = base_ctl_config_value();
         value["moatDevShellName"] = serde_json::json!(invalid_value);
         cases.push((label, OsString::from(value.to_string()), "moatDevShellName"));

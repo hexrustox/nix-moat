@@ -7,6 +7,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::watch_files::WatchFiles;
 
+pub(crate) const ROOT_SELECTOR_CANONICALIZATION_CASES: &[(&str, &str)] = &[
+    ("./", "default"),
+    ("./#default", "default"),
+    ("./#moat", "moat"),
+    ("./#my-moat", "my-moat"),
+    ("././", "default"),
+    ("./sub/../", "default"),
+];
+
+pub(crate) const NESTED_SELECTOR_CANONICALIZATION_CASES: &[(&str, &str)] = &[
+    ("./sub", "./sub"),
+    ("./sub#default", "./sub"),
+    ("./sub/", "./sub"),
+    ("./sub/.", "./sub"),
+    ("./a/../sub", "./sub"),
+    ("./sub#moat", "./sub#moat"),
+];
+
 pub(crate) struct TempDir {
     pub(crate) path: PathBuf,
 }

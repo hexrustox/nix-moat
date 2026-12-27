@@ -178,6 +178,9 @@ mod tests {
 
     use super::{LAUNCHER_CONFIG_ENV, LauncherConfig};
     use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
+    use crate::test_support::{
+        NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
+    };
 
     fn active(value: &str) -> MoatDevShellFingerprint {
         MoatDevShellFingerprint::Active(value.to_owned())
@@ -560,12 +563,7 @@ mod tests {
 
     #[test]
     fn launcher_config_canonicalizes_and_serializes_root_selector_spellings() {
-        for (configured, canonical) in [
-            ("./", "default"),
-            ("./#default", "default"),
-            ("./#moat", "moat"),
-            ("./#my-moat", "my-moat"),
-        ] {
+        for &(configured, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
             let value = format!(
                 r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{configured}"}}"#
             );
@@ -589,14 +587,7 @@ mod tests {
 
     #[test]
     fn launcher_config_canonicalizes_and_serializes_nested_selector_spellings() {
-        for (configured, canonical) in [
-            ("./sub", "./sub"),
-            ("./sub#default", "./sub"),
-            ("./sub/", "./sub"),
-            ("./sub/.", "./sub"),
-            ("./a/../sub", "./sub"),
-            ("./sub#moat", "./sub#moat"),
-        ] {
+        for &(configured, canonical) in NESTED_SELECTOR_CANONICALIZATION_CASES {
             let value = format!(
                 r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{configured}"}}"#
             );
