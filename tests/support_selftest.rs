@@ -7,17 +7,22 @@ mod support;
 #[path = "support_selftest/workspace.rs"]
 mod workspace_tests;
 
+use std::cell::Cell;
 use std::env;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use support::polling::{
+    DEFAULT_TIMEOUT as POLLING_DEFAULT_TIMEOUT, wait_until, wait_until_default,
+};
 use support::process::{
-    DEFAULT_TIMEOUT, RunningChild, StdinInput, run_command, run_command_with_stdin,
-    run_command_with_timeout,
+    ChildIo, DEFAULT_TIMEOUT, OutputTarget, RunningChild, StdinInput, run_command,
+    run_command_with_stdin, run_command_with_timeout,
 };
 
 fn shell_script(script: &str) -> Command {
@@ -150,6 +155,27 @@ fn one_shot_run_drains_stdout_and_stderr_above_pipe_buffer() {
         output.stderr.iter().all(|&byte| byte == 0),
         "input: pipe-pressure stderr of {PRESSURE_BYTES} zero bytes; expected: every byte is zero; actual: first non-zero at index {:?}",
         output.stderr.iter().position(|&byte| byte != 0)
+    );
+}
+
+#[test]
+fn one_shot_run_accepts_preconfigured_stdin_stdio() {
+    let input_path = TempPath::new("stdin-file");
+    fs::write(input_path.path(), b"file-stdin\n")
+        .expect("preconfigured stdin fixture should be writable");
+    let input = fs::File::open(input_path.path()).expect("preconfigured stdin fixture should open");
+    let mut command = shell_script("cat");
+    let output = run_command_with_stdin(
+        &mut command,
+        StdinInput::Stdio(Stdio::from(input)),
+        Duration::from_secs(5),
+        "preconfigured stdin self-test",
+    );
+    assert_success(&output, "preconfigured stdin self-test");
+    assert_eq!(
+        output.stdout, b"file-stdin\n",
+        "input: preconfigured file stdin; expected: {:?}; actual: {:?}",
+        b"file-stdin\n", output.stdout
     );
 }
 
@@ -307,6 +333,58 @@ fn interactive_wait_uses_default_deadline() {
 }
 
 #[test]
+fn interactive_handle_redirects_live_output_to_files_and_kills_on_request() {
+    let stdout_path = TempPath::new("stdout-log");
+    let stderr_path = TempPath::new("stderr-log");
+    let stdout_file =
+        fs::File::create(stdout_path.path()).expect("stdout log fixture should be creatable");
+    let stderr_file =
+        fs::File::create(stderr_path.path()).expect("stderr log fixture should be creatable");
+    let mut command = shell_script("printf 'live-out'; printf 'live-err' >&2; exec sleep 30");
+    let mut child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_file)),
+            stderr: OutputTarget::Stdio(Stdio::from(stderr_file)),
+        },
+        "file output self-test",
+    );
+    let pid = child.pid();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stdout = fs::read(stdout_path.path()).unwrap_or_default();
+        let stderr = fs::read(stderr_path.path()).unwrap_or_default();
+        if stdout == b"live-out" && stderr == b"live-err" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "input: file-redirected child output; expected live bytes in log files within 5s; actual stdout: {stdout:?}, stderr: {stderr:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => panic!(
+            "input: file-redirected child still sleeping; expected running; actual status: {status:?}"
+        ),
+        Err(error) => panic!(
+            "input: file-redirected child status; expected poll success; actual error: {error}"
+        ),
+    }
+    let status = child.kill_and_reap().unwrap_or_else(|error| {
+        panic!("input: file-redirected child kill; expected reap success; actual error: {error}")
+    });
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGKILL),
+        "input: file-redirected child kill; expected SIGKILL status; actual: {status:?}"
+    );
+    wait_until_process_gone(pid, "file output self-test");
+}
+
+#[test]
 fn interactive_try_wait_polls_running_and_exited_children_without_panicking() {
     let mut running_command = Command::new("sleep");
     running_command.arg("30");
@@ -378,6 +456,182 @@ fn dropping_running_child_kills_and_reaps_it() {
     );
     drop(child);
     wait_until_process_gone(pid, "drop cleanup self-test");
+}
+
+#[test]
+fn polling_default_timeout_matches_shared_process_default() {
+    assert_eq!(
+        POLLING_DEFAULT_TIMEOUT, DEFAULT_TIMEOUT,
+        "input: shared polling default; expected: process default {DEFAULT_TIMEOUT:?}; actual: {POLLING_DEFAULT_TIMEOUT:?}"
+    );
+    assert_eq!(
+        POLLING_DEFAULT_TIMEOUT,
+        Duration::from_secs(30),
+        "input: shared polling default; expected: 30 seconds; actual: {POLLING_DEFAULT_TIMEOUT:?}"
+    );
+}
+
+#[test]
+fn polling_per_call_timeout_overrides_shared_default() {
+    let missing_file = TempPath::new("poll-override-missing");
+    let path = missing_file.path();
+    let timeout = Duration::from_millis(40);
+    let interval = Duration::from_millis(5);
+    let context = "polling per-call timeout self-test";
+    let started = Instant::now();
+    let message = catch_panic_message(|| {
+        wait_until(timeout, interval, context, || path.exists());
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= timeout,
+        "input: polling per-call timeout {timeout:?}; expected: elapsed at least {timeout:?}; actual: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "input: polling per-call timeout {timeout:?}; expected: override used instead of 30s default; actual: elapsed {elapsed:?}"
+    );
+    let timeout_text = format!("{timeout:?}");
+    assert!(
+        message.contains(&timeout_text),
+        "input: polling override timeout panic message; expected: timeout {timeout_text:?}; actual: {message:?}"
+    );
+}
+
+#[test]
+fn polling_honors_interval_and_deadline() {
+    let missing_file = TempPath::new("poll-interval-missing");
+    let path = missing_file.path();
+    let timeout = Duration::from_millis(300);
+    let interval = Duration::from_millis(150);
+    let context = "polling interval and deadline self-test";
+    let probes = Cell::new(0_u32);
+    let started = Instant::now();
+    let message = catch_panic_message(|| {
+        wait_until(timeout, interval, context, || {
+            probes.set(probes.get() + 1);
+            path.exists()
+        });
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= timeout,
+        "input: polling timeout {timeout:?} with interval {interval:?}; expected: elapsed at least {timeout:?}; actual: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "input: polling timeout {timeout:?} with interval {interval:?}; expected: deadline honored under 5s; actual: {elapsed:?}"
+    );
+    let probe_count = probes.get();
+    assert!(
+        (1..=3).contains(&probe_count),
+        "input: polling timeout {timeout:?} with interval {interval:?}; expected: at most 3 probes; actual: {probe_count} probes; panic: {message:?}"
+    );
+    let attempts_text = format!("attempts: {probe_count}");
+    assert!(
+        message.contains(&attempts_text),
+        "input: polling interval panic message; expected: attempt count {attempts_text:?}; actual: {message:?}"
+    );
+}
+
+#[test]
+fn polling_timeout_failure_includes_context_and_attempt_diagnostics() {
+    let missing_file = TempPath::new("poll-timeout-missing");
+    let path = missing_file.path();
+    let timeout = Duration::from_millis(60);
+    let interval = Duration::from_millis(10);
+    let context = "polling timeout diagnostics self-test";
+    let started = Instant::now();
+    let message = catch_panic_message(|| {
+        wait_until(timeout, interval, context, || path.exists());
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= timeout,
+        "input: polling timeout {timeout:?}; expected: elapsed at least {timeout:?}; actual: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "input: polling timeout {timeout:?}; expected: elapsed under 5s; actual: {elapsed:?}"
+    );
+    let timeout_text = format!("{timeout:?}");
+    let interval_text = format!("{interval:?}");
+    assert!(
+        message.contains(context),
+        "input: polling timeout panic message; expected: context {context:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains(&timeout_text),
+        "input: polling timeout panic message; expected: timeout {timeout_text:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains(&interval_text),
+        "input: polling timeout panic message; expected: interval {interval_text:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains("attempts:"),
+        "input: polling timeout panic message; expected: attempt count; actual: {message:?}"
+    );
+    assert!(
+        message.contains("elapsed:"),
+        "input: polling timeout panic message; expected: elapsed time; actual: {message:?}"
+    );
+    assert!(
+        message.contains("probe returned false"),
+        "input: polling timeout panic message; expected: probe state; actual: {message:?}"
+    );
+}
+
+#[test]
+fn polling_default_timeout_succeeds_after_path_appears() {
+    let ready_file = TempPath::new("poll-state-change");
+    let path = ready_file.path().to_path_buf();
+    let writer_path = path.clone();
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        fs::write(&writer_path, b"ready").unwrap_or_else(|error| {
+            panic!("expected polling fixture file {writer_path:?} to be writable: {error}")
+        });
+    });
+    let context = "polling state change self-test";
+    wait_until_default(Duration::from_millis(5), context, || path.exists());
+    writer
+        .join()
+        .unwrap_or_else(|_| panic!("expected polling fixture writer thread to finish"));
+    let contents = fs::read(&path).unwrap_or_else(|error| {
+        panic!("expected polling fixture file {path:?} to be readable: {error}")
+    });
+    assert_eq!(
+        contents, b"ready",
+        "input: path {path:?} created after polling started; expected: contents {:?}; actual: {:?}",
+        b"ready", contents
+    );
+}
+
+#[test]
+fn polling_immediate_success_returns_after_first_probe() {
+    let ready_file = TempPath::new("poll-immediate");
+    let path = ready_file.path();
+    fs::write(path, b"ready").unwrap_or_else(|error| {
+        panic!("expected polling fixture file {path:?} to be writable: {error}")
+    });
+    let probes = Cell::new(0_u32);
+    let context = "immediate polling self-test";
+    wait_until(
+        Duration::from_secs(1),
+        Duration::from_millis(5),
+        context,
+        || {
+            probes.set(probes.get() + 1);
+            path.exists()
+        },
+    );
+    assert_eq!(
+        probes.get(),
+        1,
+        "input: existing path {path:?}; expected: one probe; actual: {} probes",
+        probes.get()
+    );
 }
 
 fn assert_success(output: &Output, context: &str) {

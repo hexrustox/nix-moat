@@ -1,9 +1,11 @@
 //! Shared black-box test support for executing child processes.
 //!
 //! [`RunningChild`] owns one spawned direct child, drains its raw `stdout` and
-//! `stderr` bytes concurrently, and guarantees cleanup on explicit kill, timeout,
-//! and drop. The one-shot helpers [`run_command`], [`run_command_with_timeout`],
-//! and [`run_command_with_stdin`] are thin wrappers over the same handle so
+//! `stderr` bytes concurrently by default, and guarantees cleanup on explicit
+//! kill, timeout, and drop. [`ChildIo`] can redirect streams to preconfigured
+//! `Stdio` handles for live file or device observation. The one-shot helpers
+//! [`run_command`], [`run_command_with_timeout`], and
+//! [`run_command_with_stdin`] are thin wrappers over the same handle so
 //! interactive and one-shot execution share pipe draining, deadlines, and
 //! kill/reap behavior.
 
@@ -26,6 +28,39 @@ pub(crate) enum StdinInput {
     Null,
     /// Pipe these raw bytes to the child, then close its standard input.
     Bytes(Vec<u8>),
+    /// Attach a preconfigured `Stdio` such as an opened file descriptor or the
+    /// null device. Piped `Stdio` values are not fed by this handle.
+    Stdio(Stdio),
+}
+
+/// Destination for a spawned child's standard output or standard error.
+#[derive(Debug)]
+pub(crate) enum OutputTarget {
+    /// Pipe the stream and drain its raw bytes concurrently for waits.
+    Capture,
+    /// Attach a preconfigured `Stdio` such as a log file or the null device.
+    /// Waits return empty bytes for redirected streams; tests observe the
+    /// target directly while the child runs.
+    Stdio(Stdio),
+}
+
+/// Input and output wiring for a spawned child.
+#[derive(Debug)]
+pub(crate) struct ChildIo {
+    pub(crate) stdin: StdinInput,
+    pub(crate) stdout: OutputTarget,
+    pub(crate) stderr: OutputTarget,
+}
+
+impl ChildIo {
+    /// Wires `stdin` while capturing raw `stdout` and `stderr` concurrently.
+    pub(crate) fn captured(stdin: StdinInput) -> Self {
+        Self {
+            stdin,
+            stdout: OutputTarget::Capture,
+            stderr: OutputTarget::Capture,
+        }
+    }
 }
 
 /// One spawned direct child with concurrently drained raw output pipes.
@@ -70,31 +105,74 @@ impl RunningChild {
         stdin: StdinInput,
         context: &str,
     ) -> Self {
+        Self::spawn_with_io(command, ChildIo::captured(stdin), context)
+    }
+
+    /// Spawns `command` with explicit standard stream wiring.
+    ///
+    /// Captured streams are drained concurrently; redirected streams write
+    /// directly to their configured targets and waits return empty bytes for
+    /// them.
+    ///
+    /// # Panics
+    ///
+    /// Panics with `context`, the command argv, and the spawn error when the
+    /// child cannot be spawned.
+    pub(crate) fn spawn_with_io(command: &mut Command, io: ChildIo, context: &str) -> Self {
         let description = command_description(command);
-        let piped_stdin = matches!(stdin, StdinInput::Bytes(_));
-        command
-            .stdin(if piped_stdin {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let stdin_bytes = match io.stdin {
+            StdinInput::Null => {
+                command.stdin(Stdio::null());
+                None
+            }
+            StdinInput::Bytes(bytes) => {
+                command.stdin(Stdio::piped());
+                Some(bytes)
+            }
+            StdinInput::Stdio(stdio) => {
+                command.stdin(stdio);
+                None
+            }
+        };
+        let capture_stdout = match io.stdout {
+            OutputTarget::Capture => {
+                command.stdout(Stdio::piped());
+                true
+            }
+            OutputTarget::Stdio(stdio) => {
+                command.stdout(stdio);
+                false
+            }
+        };
+        let capture_stderr = match io.stderr {
+            OutputTarget::Capture => {
+                command.stderr(Stdio::piped());
+                true
+            }
+            OutputTarget::Stdio(stdio) => {
+                command.stderr(stdio);
+                false
+            }
+        };
         let mut child = command.spawn().unwrap_or_else(|error| {
             panic!("{context}: failed to spawn command {description}: {error}")
         });
         let pid = child.id();
-        let stdout = child.stdout.take().unwrap_or_else(|| {
-            panic!("{context}: spawned command {description} did not provide piped stdout")
+        let stdout = capture_stdout.then(|| {
+            let pipe = child.stdout.take().unwrap_or_else(|| {
+                panic!("{context}: spawned command {description} did not provide piped stdout")
+            });
+            thread::spawn(move || read_pipe_to_end(pipe))
         });
-        let stderr = child.stderr.take().unwrap_or_else(|| {
-            panic!("{context}: spawned command {description} did not provide piped stderr")
+        let stderr = capture_stderr.then(|| {
+            let pipe = child.stderr.take().unwrap_or_else(|| {
+                panic!("{context}: spawned command {description} did not provide piped stderr")
+            });
+            thread::spawn(move || read_pipe_to_end(pipe))
         });
-        let stdout = thread::spawn(move || read_pipe_to_end(stdout));
-        let stderr = thread::spawn(move || read_pipe_to_end(stderr));
-        let stdin = match stdin {
-            StdinInput::Null => None,
-            StdinInput::Bytes(bytes) => {
+        let stdin = match stdin_bytes {
+            None => None,
+            Some(bytes) => {
                 let mut child_stdin = child.stdin.take().unwrap_or_else(|| {
                     panic!("{context}: spawned command {description} did not provide piped stdin")
                 });
@@ -108,8 +186,8 @@ impl RunningChild {
             child: Some(child),
             pid,
             command: description,
-            stdout: Some(stdout),
-            stderr: Some(stderr),
+            stdout,
+            stderr,
             stdin,
         }
     }
@@ -164,8 +242,10 @@ impl RunningChild {
             }
             if Instant::now() >= deadline {
                 let status = self.kill_and_describe_status();
-                let stdout = join_pipe_reader(self.stdout.take(), context, &self.command, "stdout");
-                let stderr = join_pipe_reader(self.stderr.take(), context, &self.command, "stderr");
+                let stdout =
+                    join_captured_pipe(self.stdout.take(), context, &self.command, "stdout");
+                let stderr =
+                    join_captured_pipe(self.stderr.take(), context, &self.command, "stderr");
                 self.abandon_stdin_writer();
                 let stdout = String::from_utf8_lossy(&stdout);
                 let stderr = String::from_utf8_lossy(&stderr);
@@ -177,8 +257,8 @@ impl RunningChild {
             thread::sleep(POLL_INTERVAL);
         };
         self.child = None;
-        let stdout = join_pipe_reader(self.stdout.take(), context, &self.command, "stdout");
-        let stderr = join_pipe_reader(self.stderr.take(), context, &self.command, "stderr");
+        let stdout = join_captured_pipe(self.stdout.take(), context, &self.command, "stdout");
+        let stderr = join_captured_pipe(self.stderr.take(), context, &self.command, "stderr");
         self.finish_stdin_writer(context);
         Output {
             status,
@@ -190,6 +270,26 @@ impl RunningChild {
     /// Kills the direct child, reaps it, and joins its pipe readers.
     pub(crate) fn kill(mut self) {
         self.cleanup();
+    }
+
+    /// Kills the direct child and reaps it, returning its wait status.
+    ///
+    /// Kill errors are ignored so the child can still be reaped. Output pipes
+    /// remain owned by this handle until a wait or drop joins them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the direct child handle was already released
+    /// or reaping the child fails.
+    pub(crate) fn kill_and_reap(&mut self) -> io::Result<ExitStatus> {
+        let Some(mut child) = self.child.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct child handle was already released",
+            ));
+        };
+        let _ = child.kill();
+        child.wait()
     }
 
     fn kill_and_describe_status(&mut self) -> String {
@@ -242,10 +342,7 @@ impl RunningChild {
     }
 
     fn cleanup(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let _ = self.kill_and_reap();
         if let Some(handle) = self.stdout.take() {
             let _ = handle.join();
         }
@@ -315,14 +412,16 @@ fn read_pipe_to_end(mut pipe: impl Read) -> Vec<u8> {
     bytes
 }
 
-fn join_pipe_reader(
+fn join_captured_pipe(
     handle: Option<JoinHandle<Vec<u8>>>,
     context: &str,
     command: &str,
     stream: &str,
 ) -> Vec<u8> {
     let Some(handle) = handle else {
-        panic!("{context}: running command {command} is missing its {stream} reader");
+        // A missing reader handle means the stream was redirected to a
+        // preconfigured `Stdio` target instead of captured.
+        return Vec::new();
     };
     let Ok(bytes) = handle.join() else {
         panic!("{context}: {stream} reader for command {command} panicked");

@@ -12,7 +12,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -23,8 +23,17 @@ use std::time::{Duration, Instant};
     reason = "tests/common is shared across integration test crates that each use a subset"
 )]
 mod common;
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
+mod support;
 
 use common::{SERVER_READY_FRAME, STARTUP_SOCKET_PATH};
+use support::process::{
+    ChildIo, OutputTarget, RunningChild, StdinInput, run_command, run_command_with_stdin,
+    run_command_with_timeout,
+};
 
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_moat");
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_moat-server");
@@ -110,7 +119,7 @@ impl Drop for TempWorkspace {
 }
 
 struct Server {
-    child: Child,
+    child: RunningChild,
     socket: PathBuf,
     stdout_log: PathBuf,
     stderr_log: PathBuf,
@@ -156,21 +165,23 @@ impl Server {
         let stdout_log = log_dir.join(format!("server-{serial}.stdout"));
         let stderr_log = log_dir.join(format!("server-{serial}.stderr"));
 
+        let stdout_file = File::create(&stdout_log).expect("server stdout log should be creatable");
+        let stderr_file = File::create(&stderr_log).expect("server stderr log should be creatable");
         let mut command = Command::new(SERVER_BIN);
-        command
-            .current_dir(root)
-            .stdin(stdin)
-            .stdout(Stdio::from(
-                File::create(&stdout_log).expect("server stdout log should be creatable"),
-            ))
-            .stderr(Stdio::from(
-                File::create(&stderr_log).expect("server stderr log should be creatable"),
-            ));
+        command.current_dir(root);
         for (key, value) in envs {
             command.env(key, value);
         }
         configure(&mut command);
-        let child = command.spawn().expect("moat-server should spawn");
+        let child = RunningChild::spawn_with_io(
+            &mut command,
+            ChildIo {
+                stdin: StdinInput::Stdio(stdin),
+                stdout: OutputTarget::Stdio(Stdio::from(stdout_file)),
+                stderr: OutputTarget::Stdio(Stdio::from(stderr_file)),
+            },
+            "moat-server should spawn",
+        );
 
         Self {
             child,
@@ -178,6 +189,10 @@ impl Server {
             stdout_log,
             stderr_log,
         }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.pid()
     }
 
     fn wait_until_ready(&mut self) {
@@ -259,7 +274,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        signal_test_process(self.child.id(), "TERM");
+        signal_test_process(self.child.pid(), "TERM");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.child.try_wait() {
@@ -270,8 +285,7 @@ impl Drop for Server {
                 Ok(None) | Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.kill_and_reap();
     }
 }
 
@@ -311,109 +325,27 @@ fn client(root: &Path) -> Command {
 }
 
 struct RunningClient {
-    child: Option<Child>,
-    stdout: Option<JoinHandle<Vec<u8>>>,
-    stderr: Option<JoinHandle<Vec<u8>>>,
+    child: RunningChild,
 }
 
 impl RunningClient {
     fn spawn(mut command: Command, context: &str) -> Self {
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| {
-                panic!("{context}; expected client process to spawn; actual error: {error}")
-            });
-        let stdout = child
-            .stdout
-            .take()
-            .expect("spawned client should have piped stdout");
-        let stderr = child
-            .stderr
-            .take()
-            .expect("spawned client should have piped stderr");
-        let stdout = thread::spawn(move || read_pipe_to_end(stdout));
-        let stderr = thread::spawn(move || read_pipe_to_end(stderr));
         Self {
-            child: Some(child),
-            stdout: Some(stdout),
-            stderr: Some(stderr),
+            child: RunningChild::spawn(&mut command, context),
         }
     }
 
     fn pid(&self) -> u32 {
-        self.child
-            .as_ref()
-            .expect("running client must still own its child handle")
-            .id()
+        self.child.pid()
     }
 
-    fn kill(mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.stdout.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr.take() {
-            let _ = handle.join();
-        }
+    fn kill(self) {
+        self.child.kill();
     }
 
-    fn wait(mut self, deadline: Instant, context: &str) -> Output {
-        let status = loop {
-            let child = self
-                .child
-                .as_mut()
-                .expect("running client must still own its child handle");
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        self.child = None;
-                        let stdout = join_pipe_reader(self.stdout.take(), context, "stdout");
-                        let stderr = join_pipe_reader(self.stderr.take(), context, "stderr");
-                        panic!(
-                            "{context}; expected client to finish before deadline; actual: still running; partial stdout: {:?}, stderr: {:?}",
-                            String::from_utf8_lossy(&stdout),
-                            String::from_utf8_lossy(&stderr)
-                        );
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => {
-                    panic!("{context}; expected readable client status; actual error: {error}")
-                }
-            }
-        };
-        self.child = None;
-        let stdout = join_pipe_reader(self.stdout.take(), context, "stdout");
-        let stderr = join_pipe_reader(self.stderr.take(), context, "stderr");
-        Output {
-            status,
-            stdout,
-            stderr,
-        }
-    }
-}
-
-impl Drop for RunningClient {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.stdout.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr.take() {
-            let _ = handle.join();
-        }
+    fn wait(self, deadline: Instant, context: &str) -> Output {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        self.child.wait_for(timeout, context)
     }
 }
 
@@ -421,13 +353,6 @@ fn read_pipe_to_end(mut pipe: impl Read) -> Vec<u8> {
     let mut bytes = Vec::new();
     let _ = pipe.read_to_end(&mut bytes);
     bytes
-}
-
-fn join_pipe_reader(handle: Option<JoinHandle<Vec<u8>>>, context: &str, stream: &str) -> Vec<u8> {
-    handle
-        .unwrap_or_else(|| panic!("{context}; expected {stream} reader handle"))
-        .join()
-        .unwrap_or_else(|_| panic!("{context}; expected {stream} reader to finish"))
 }
 
 struct PanicRelease {
@@ -692,8 +617,7 @@ fn wait_for_server_exit(server: &mut Server, timeout: Duration, context: &str) -
             Ok(Some(status)) => return status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = server.child.kill();
-                    let status = server.child.wait();
+                    let status = server.child.kill_and_reap();
                     panic!(
                         "{context}; expected server exit within {timeout:?}; actual still running; after kill status: {status:?}; stderr: {:?}",
                         server.stderr_text()
@@ -705,76 +629,6 @@ fn wait_for_server_exit(server: &mut Server, timeout: Duration, context: &str) -
                 panic!("{context}; expected readable server status; actual error: {error}")
             }
         }
-    }
-}
-
-fn run_client_with_timeout(command: &mut Command, timeout: Duration, context: &str) -> Output {
-    run_client_with_stdin_timeout(command, Stdio::null(), timeout, context)
-}
-
-fn run_client_with_stdin_timeout(
-    command: &mut Command,
-    stdin: Stdio,
-    timeout: Duration,
-    context: &str,
-) -> Output {
-    let mut child = command
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| {
-            panic!("{context}; expected client spawn success; actual error: {error}")
-        });
-    let stdout = child.stdout.take().expect("client stdout should be piped");
-    let stderr = child.stderr.take().expect("client stderr should be piped");
-    let stdout_reader = thread::spawn(move || {
-        let mut stdout = stdout;
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut stderr = stderr;
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().unwrap_or_else(|error| {
-            panic!("{context}; expected client status; actual error: {error}")
-        }) {
-            let stdout = stdout_reader
-                .join()
-                .unwrap_or_else(|_| panic!("{context}; client stdout reader panicked"));
-            let stderr = stderr_reader
-                .join()
-                .unwrap_or_else(|_| panic!("{context}; client stderr reader panicked"));
-            return Output {
-                status,
-                stdout,
-                stderr,
-            };
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let status = child.wait().unwrap_or_else(|error| {
-                panic!("{context}; expected killed client status; actual error: {error}")
-            });
-            let stdout = stdout_reader
-                .join()
-                .unwrap_or_else(|_| panic!("{context}; client stdout reader panicked"));
-            let stderr = stderr_reader
-                .join()
-                .unwrap_or_else(|_| panic!("{context}; client stderr reader panicked"));
-            panic!(
-                "{context}; expected client exit within {timeout:?}; actual timed out; after kill status: {status:?}, stdout: {:?}, stderr: {:?}",
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1459,11 +1313,10 @@ fn server_starts_when_startup_handshake_connect_is_undeliverable() {
         );
         let server = Server::start(&root);
 
-        let output = client(&root)
-            .current_dir(&root)
-            .arg(&script)
-            .output()
-            .expect("moat client should run");
+        let output = run_command(
+            client(&root).current_dir(&root).arg(&script),
+            "moat client should run",
+        );
 
         let context =
             format!("input: {label} startup handshake connect; expected: server starts and serves");
@@ -1488,7 +1341,7 @@ fn client_without_command_reports_clap_usage_error_and_exits_two() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root).output().expect("moat client should run");
+    let output = run_command(&mut client(&root), "moat client should run");
 
     let context = "input: no command";
     assert_exit_code(&output, 2, context);
@@ -1520,10 +1373,10 @@ fn client_rejects_unknown_option_before_command_with_clap_usage_and_exits_two() 
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root)
-        .arg("--not-a-client-option")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).arg("--not-a-client-option"),
+        "moat client should run",
+    );
 
     let context = "input: unknown client option --not-a-client-option";
     assert_exit_code(&output, 2, context);
@@ -1550,11 +1403,12 @@ fn client_help_describes_the_client_and_exits_zero() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root)
-        .env_remove("NIX_MOAT_PROJECT_ROOT")
-        .arg("--help")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .arg("--help"),
+        "moat client should run",
+    );
 
     let context = "input: --help before any command";
     assert_success(&output, context);
@@ -1590,11 +1444,12 @@ fn client_version_reports_client_version_and_exits_zero() {
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root)
-        .env_remove("NIX_MOAT_PROJECT_ROOT")
-        .arg("--version")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .arg("--version"),
+        "moat client should run",
+    );
 
     let context = "input: --version before any command";
     assert_success(&output, context);
@@ -1616,11 +1471,12 @@ fn client_without_project_root_reports_invalid_environment_variable_and_exits_on
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root)
-        .env_remove("NIX_MOAT_PROJECT_ROOT")
-        .arg("anything")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .arg("anything"),
+        "moat client should run",
+    );
 
     let context = "input: missing NIX_MOAT_PROJECT_ROOT";
     assert_exit_code(&output, 1, context);
@@ -1642,11 +1498,12 @@ fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root)
-        .env("NIX_MOAT_PROJECT_ROOT", "")
-        .arg("anything")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .env("NIX_MOAT_PROJECT_ROOT", "")
+            .arg("anything"),
+        "moat client should run",
+    );
 
     let context = "input: empty NIX_MOAT_PROJECT_ROOT";
     assert_exit_code(&output, 1, context);
@@ -1668,10 +1525,10 @@ fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
     let workspace = TempWorkspace::new();
     let missing_root = workspace.path().join("does-not-exist");
 
-    let output = client(&missing_root)
-        .arg("anything")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&missing_root).arg("anything"),
+        "moat client should run",
+    );
 
     let context = format!("input: nonexistent project root {missing_root:?}");
     assert_exit_code(&output, 1, &context);
@@ -1693,10 +1550,7 @@ fn client_without_server_reports_socket_failure_with_host_devshell_hint_and_exit
     let workspace = TempWorkspace::new();
     let root = workspace.project_root();
 
-    let output = client(&root)
-        .arg("anything")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(client(&root).arg("anything"), "moat client should run");
 
     let context = "input: no listening server";
     assert_exit_code(&output, 1, context);
@@ -1724,11 +1578,10 @@ fn client_forwards_stdout_stderr_and_exit_status_without_mirroring_to_server_log
     );
     let server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: child prints stdout and stderr then exits 7";
     assert_exit_code(&output, 7, context);
@@ -1795,12 +1648,13 @@ fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
         "--",
         "-x",
     ];
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .args(forwarded)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg(&script)
+            .args(forwarded),
+        "moat client should run",
+    );
 
     let context = "input: option-like arguments after command";
     assert_success(&output, context);
@@ -1839,13 +1693,14 @@ fn client_accepts_double_dash_before_command_starting_with_hyphen() {
     };
     let server = Server::start_with(&root, &[("PATH", &path)], Stdio::null());
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--")
-        .arg("-dash-command")
-        .arg("--help")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--")
+            .arg("-dash-command")
+            .arg("--help"),
+        "moat client should run",
+    );
 
     let context = "input: -- -dash-command --help";
     assert_success(&output, context);
@@ -1891,11 +1746,10 @@ fn server_passes_arguments_directly_without_shell_and_preserves_non_utf8_bytes()
     command_args.push(script.into_os_string());
     command_args.extend(arguments.iter().cloned());
 
-    let output = client(&root)
-        .current_dir(&root)
-        .args(&command_args)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).args(&command_args),
+        "moat client should run",
+    );
 
     let context = "input: literal raw arguments including non-UTF-8";
     assert_success(&output, context);
@@ -1935,7 +1789,7 @@ fn server_logs_untrusted_arguments_escaped_in_formatted_single_lines() {
     ];
     let mut command = client(&root);
     command.current_dir(&root).arg(&script).args(&arguments);
-    let output = command.output().expect("moat client should run");
+    let output = run_command(&mut command, "moat client should run");
     let context = "input: arguments with newline, control, quote, backslash, and non-UTF-8 bytes";
     assert_success(&output, context);
 
@@ -1978,12 +1832,13 @@ fn server_truncates_oversized_log_line_keeping_prefix_and_command_id() {
     let script = write_script(&root, "log-truncated-arg", "exit 0");
     let server = Server::start(&root);
     let large_argument = "y".repeat(5_000);
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .arg(&large_argument)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg(&script)
+            .arg(&large_argument),
+        "moat client should run",
+    );
     let context = "input: forwarded argument producing oversized log line";
     assert_success(&output, context);
 
@@ -2036,12 +1891,13 @@ fn client_defaults_cwd_to_original_host_cwd_and_inherits_server_environment() {
         Stdio::null(),
     );
 
-    let output = client(&root)
-        .current_dir(&subdir)
-        .env("MOAT_TEST_SERVER_ENV", "from-client")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&subdir)
+            .env("MOAT_TEST_SERVER_ENV", "from-client")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: client started in nested host cwd";
     assert_success(&output, context);
@@ -2067,13 +1923,14 @@ fn client_uses_cwd_option_with_relative_lexical_dot_and_parent_components() {
     let script = write_script(&root, "print-cwd", "pwd -P");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&client_cwd)
-        .arg("--cwd")
-        .arg("../sibling/./child/..")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&client_cwd)
+            .arg("--cwd")
+            .arg("../sibling/./child/..")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: relative --cwd ../sibling/./child/.. from nested host cwd";
     assert_success(&output, context);
@@ -2096,13 +1953,14 @@ fn client_clamps_relative_cwd_parent_components_at_filesystem_root() {
     let script = write_script(&root, "print-cwd", "pwd -P");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir("/")
-        .arg("--cwd")
-        .arg("../../../../..")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir("/")
+            .arg("--cwd")
+            .arg("../../../../..")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: relative --cwd ../../../../.. from host cwd /";
     assert_success(&output, context);
@@ -2123,13 +1981,14 @@ fn client_passes_absolute_cwd_outside_project_root_unchanged() {
     let script = write_script(&root, "print-cwd", "pwd -P");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--cwd")
-        .arg(&outside)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--cwd")
+            .arg(&outside)
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: absolute --cwd outside project root";
     assert_success(&output, context);
@@ -2152,13 +2011,14 @@ fn client_reports_missing_cwd_as_structured_diagnostic_and_exits_one() {
     let script = write_script(&root, "never-runs", "printf 'never\\n'");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--cwd")
-        .arg("missing-dir")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--cwd")
+            .arg("missing-dir")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let resolved = root.join("missing-dir");
     let context = "input: missing relative --cwd missing-dir";
@@ -2185,13 +2045,14 @@ fn client_reports_non_directory_cwd_as_structured_diagnostic_and_exits_one() {
     let script = write_script(&root, "never-runs", "printf 'never\\n'");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--cwd")
-        .arg("not-a-dir")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--cwd")
+            .arg("not-a-dir")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let resolved = root.join("not-a-dir");
     let context = "input: non-directory relative --cwd not-a-dir";
@@ -2238,13 +2099,14 @@ fn client_sends_resolved_absolute_cwd_in_command_frame_for_relative_option() {
             .expect("fake server should send exit status");
     });
 
-    let output = client(&root)
-        .current_dir(&client_cwd)
-        .arg("--cwd")
-        .arg("../sibling/./")
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&client_cwd)
+            .arg("--cwd")
+            .arg("../sibling/./")
+            .arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join()
         .expect("fake cwd-capturing server should finish");
 
@@ -2293,13 +2155,14 @@ fn client_sends_absolute_cwd_option_bytes_unchanged_in_command_frame() {
             .expect("fake server should send exit status");
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--cwd")
-        .arg(&absolute_cwd)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--cwd")
+            .arg(&absolute_cwd)
+            .arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join()
         .expect("fake cwd-capturing server should finish");
 
@@ -2321,13 +2184,14 @@ fn client_resolves_relative_cwd_lexically_without_filesystem_lookup() {
     let script = write_script(&root, "print-cwd", "pwd -P");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--cwd")
-        .arg("does-not-exist/..")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--cwd")
+            .arg("does-not-exist/..")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: relative --cwd does-not-exist/.. where does-not-exist is absent";
     assert_success(&output, context);
@@ -2353,13 +2217,14 @@ fn client_resolves_relative_cwd_lexically_without_symlink_resolution() {
     let script = write_script(&root, "print-cwd", "pwd -P");
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--cwd")
-        .arg("link/..")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--cwd")
+            .arg("link/..")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: relative --cwd link/.. where link points to actual/inner";
     assert_success(&output, context);
@@ -2381,26 +2246,15 @@ fn client_forwards_stdin_raw_bytes_until_eof_and_closes_child_stdin() {
     let script = write_script(&root, "echo-stdin", "exec cat");
     let server = Server::start(&root);
     let payload = vec![0_u8, 1, 2, b'\n', 0xff, b'a', b'-', 0xfe];
-
-    let mut child = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
-    {
-        let mut stdin = child.stdin.take().expect("client stdin should be piped");
-        stdin
-            .write_all(&payload)
-            .expect("test should write raw stdin bytes");
-    }
-    let output = child
-        .wait_with_output()
-        .expect("client should finish after stdin EOF");
-
     let context = "input: raw stdin payload including NUL and non-UTF-8 bytes";
+
+    let output = run_command_with_stdin(
+        client(&root).current_dir(&root).arg(&script),
+        StdinInput::Bytes(payload.clone()),
+        Duration::from_secs(5),
+        context,
+    );
+
     assert_success(&output, context);
     assert_eq!(
         output.stdout, payload,
@@ -2430,11 +2284,10 @@ fn client_preserves_per_stream_byte_order_and_drains_output_before_exit() {
     );
     let server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: 50 numbered lines on each stream plus raw tails";
     assert_success(&output, context);
@@ -2480,11 +2333,10 @@ fn client_mirrors_child_signal_termination() {
     );
     let server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: child terminates itself with SIGTERM";
     assert_terminated_by_signal(&output, 15, context);
@@ -2513,11 +2365,10 @@ fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
     let script = write_script(&root, "after-spawn-failure", "printf 'after\\n'");
     let server = Server::start(&root);
 
-    let missing_output = client(&root)
-        .current_dir(&root)
-        .arg(&missing)
-        .output()
-        .expect("moat client should run");
+    let missing_output = run_command(
+        client(&root).current_dir(&root).arg(&missing),
+        "moat client should run",
+    );
 
     let context = format!("input: missing executable {missing:?}");
     assert_exit_code(&missing_output, 127, &context);
@@ -2533,11 +2384,10 @@ fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
         &format!("{context}; expected OS error cause"),
     );
 
-    let after_output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let after_output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
     assert_success(
         &after_output,
         "server must keep serving after spawn failure",
@@ -2562,11 +2412,10 @@ fn client_reports_other_spawn_failure_as_126() {
     let script = write_non_executable_script(&root, "not-executable", "printf 'never\\n'");
     let server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
 
     let context = format!("input: non-executable script {script:?}");
     assert_exit_code(&output, 126, &context);
@@ -2597,11 +2446,10 @@ fn client_reports_incompatible_old_server_with_manual_teardown_hint() {
         let _ = stream.shutdown(Shutdown::Write);
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join().expect("fake old server should finish");
 
     let context = "input: old server accepts and closes without hello";
@@ -2639,11 +2487,10 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
             .expect("fake server should send mismatched server hello");
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join()
         .expect("fake version-mismatch server should finish");
 
@@ -2698,11 +2545,10 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
         let _ = stream.read_to_end(&mut discarded);
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join()
         .expect("fake connection-loss server should finish");
 
@@ -2751,11 +2597,10 @@ fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
         drop(stream);
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join().expect("fake reset server should finish");
 
     let context = "input: server drops connection abruptly during client hello";
@@ -2816,9 +2661,9 @@ fn client_reports_stdin_read_error_as_structured_exit_one_and_sends_eof() {
     let directory_stdin = File::open(&stdin_directory).expect("test stdin directory should open");
     let context = "input: client stdin is a directory descriptor";
 
-    let output = run_client_with_stdin_timeout(
+    let output = run_command_with_stdin(
         client(&root).current_dir(&root).arg("/bin/true"),
-        Stdio::from(directory_stdin),
+        StdinInput::Stdio(Stdio::from(directory_stdin)),
         Duration::from_secs(5),
         context,
     );
@@ -2861,11 +2706,10 @@ fn client_reports_server_chdir_failure_as_structured_exit_one() {
             .expect("fake server should send chdir error");
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join().expect("fake chdir-error server should finish");
 
     let context = "input: server reports chdir failure for requested cwd";
@@ -2932,11 +2776,10 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
         "server must log bad client magic",
     );
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
     assert_success(
         &output,
         "server must keep serving after handshake rejections",
@@ -3104,11 +2947,10 @@ fn server_rejects_relative_cwd_with_log_and_keeps_serving() {
     );
 
     let follow_up = write_script(&root, "after-relative-cwd", "printf 'ok\\n'");
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run",
+    );
     assert_success(&output, "server must serve after relative cwd rejection");
     assert_eq!(
         output.stdout, b"ok\n",
@@ -3193,11 +3035,10 @@ done"#,
     );
     drop(stream);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after credit overrun");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after credit overrun",
+    );
     assert_success(
         &output,
         "input: follow-up command after credit overrun; expected server still serving",
@@ -3316,11 +3157,10 @@ fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
         "check-env-isolation",
         "printf '%s\\n' \"$MOAT_OVERRIDE\"",
     );
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&next_script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&next_script),
+        "moat client should run",
+    );
     assert_success(&output, "server must serve after env override command");
     assert_eq!(
         output.stdout, b"server-value\n",
@@ -3457,11 +3297,10 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
         String::from_utf8_lossy(&stderr)
     );
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
     assert_success(&output, "server must keep serving after malformed frames");
     assert_eq!(
         output.stdout, b"after-bad\n",
@@ -4002,11 +3841,10 @@ fn server_replaces_stale_socket_and_preserves_existing_gitignore_content() {
         "existing moat directory must be tightened to private mode",
     );
     let script = write_script(&root, "after-stale", "printf 'stale-replaced\\n'");
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
 
     assert_success(
         &output,
@@ -4054,11 +3892,10 @@ fn server_and_client_use_relative_socket_for_long_project_root_paths() {
     let script = write_script(&root, "long-path", "printf 'long-ok\\n'");
 
     let server = Server::start(&root);
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
 
     assert_success(
         &output,
@@ -4104,11 +3941,10 @@ fn server_handles_empty_connections_harmlessly() {
         "input: empty connections; expected readiness log; actual stderr: {stderr:?}"
     );
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&script),
+        "moat client should run",
+    );
     assert_success(
         &output,
         "input: valid command; server must serve after empty connections",
@@ -4142,16 +3978,14 @@ fn project_roots_are_isolated_from_each_other() {
     let server_a = Server::start_with(&root_a, &[("MOAT_ENV", "A")], Stdio::null());
     let server_b = Server::start_with(&root_b, &[("MOAT_ENV", "B")], Stdio::null());
 
-    let output_a = client(&root_a)
-        .current_dir(&root_a)
-        .arg(&script_a)
-        .output()
-        .expect("client for root A should run");
-    let output_b = client(&root_b)
-        .current_dir(&root_b)
-        .arg(&script_b)
-        .output()
-        .expect("client for root B should run");
+    let output_a = run_command(
+        client(&root_a).current_dir(&root_a).arg(&script_a),
+        "client for root A should run",
+    );
+    let output_b = run_command(
+        client(&root_b).current_dir(&root_b).arg(&script_b),
+        "client for root B should run",
+    );
 
     assert_success(
         &output_a,
@@ -4207,9 +4041,10 @@ fn client_rejects_command_frame_over_one_mebibyte_before_connecting() {
     for _ in 0..33 {
         command.arg(OsString::from("x".repeat(32 * 1024)));
     }
-    let output = command
-        .output()
-        .expect("moat client should run and reject oversized command");
+    let output = run_command(
+        &mut command,
+        "moat client should run and reject oversized command",
+    );
 
     let context = "input: command arguments exceed 1 MiB command frame cap";
     assert_exit_code(&output, 1, context);
@@ -4718,11 +4553,10 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
             .expect("fake server should send unexpected frame");
     });
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "moat client should run",
+    );
     fake.join()
         .expect("fake unexpected-frame server should finish");
 
@@ -4810,11 +4644,10 @@ fn server_closes_connection_after_exit_frame_when_client_keeps_write_open() {
         ),
     }
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after server closed exited connection");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after server closed exited connection",
+    );
     assert_success(
         &output,
         "input: follow-up command after exited connection closed; expected server still serving",
@@ -4846,7 +4679,7 @@ printf '%s\n' "$bg" > bg.pid"#,
     let server = Server::start(&root);
     let context = "input: command prints its own and background process group ids";
 
-    let output = run_client_with_timeout(
+    let output = run_command_with_timeout(
         client(&root).current_dir(&root).arg(&script),
         Duration::from_secs(5),
         context,
@@ -4883,11 +4716,11 @@ printf '%s\n' "$bg" > bg.pid"#,
         self_pid,
         &format!("{context}; direct child must be reaped before client exits"),
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
 }
 
@@ -4906,7 +4739,7 @@ printf 'parent-done\n'"#,
     let server = Server::start(&root);
     let context = "input: background group member writes output on SIGTERM before exiting";
 
-    let output = run_client_with_timeout(
+    let output = run_command_with_timeout(
         client(&root).current_dir(&root).arg(&script),
         Duration::from_secs(5),
         context,
@@ -4929,11 +4762,11 @@ printf 'parent-done\n'"#,
         background_pid,
         &format!("{context}; background group member must be cleaned up before exit frame is sent"),
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
 }
 
@@ -4952,7 +4785,7 @@ while [ ! -e bg.ready ]; do sleep 0.01; done"#,
     let context = "input: background group member ignores SIGTERM";
 
     let started = Instant::now();
-    let output = run_client_with_timeout(
+    let output = run_command_with_timeout(
         client(&root).current_dir(&root).arg(&script),
         Duration::from_secs(8),
         context,
@@ -4976,11 +4809,11 @@ while [ ! -e bg.ready ]; do sleep 0.01; done"#,
             "{context}; background group member must be SIGKILLed and reaped before client exits"
         ),
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
     wait_for_stderr_contains(
         &server,
@@ -5013,7 +4846,7 @@ printf 'parent-done\n'"#,
     let server = Server::start(&root);
     let context = "input: setsid daemon inherits forwarded command output pipes";
 
-    let output = run_client_with_timeout(
+    let output = run_command_with_timeout(
         client(&root).current_dir(&root).arg(&script),
         Duration::from_secs(4),
         context,
@@ -5037,9 +4870,9 @@ printf 'parent-done\n'"#,
     });
     assert_eq!(
         stat.ppid,
-        server.child.id(),
+        server.pid(),
         "{context}; expected escaped daemon to be reparented to subreaper server pid {}; actual ppid: {}",
-        server.child.id(),
+        server.pid(),
         stat.ppid
     );
     assert_eq!(
@@ -5054,11 +4887,11 @@ printf 'parent-done\n'"#,
         Duration::from_secs(5),
         &format!("{context}; server must reap escaped reparented descendant after it exits"),
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
 }
 
@@ -5152,7 +4985,7 @@ printf 'done\n'"#,
         fs::read_to_string(format!("/proc/{daemon_pid}/stat")).ok()
     );
 
-    signal_test_process(server.child.id(), "TERM");
+    signal_test_process(server.pid(), "TERM");
     let status = wait_for_server_exit(&mut server, Duration::from_secs(6), context);
     assert_eq!(
         status.code(),
@@ -5222,11 +5055,10 @@ done"#,
     );
     drop(stream);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after malformed pong");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after malformed pong",
+    );
     assert_success(
         &output,
         "input: follow-up command after malformed pong; expected server still serving",
@@ -5283,7 +5115,7 @@ while :; do sleep 0.05; done"#,
     let _first_guard = ProcessGuard::new(first_pid);
     let _second_guard = ProcessGuard::new(second_pid);
 
-    signal_test_process(server.child.id(), "TERM");
+    signal_test_process(server.pid(), "TERM");
     let status = wait_for_server_exit(
         &mut server,
         Duration::from_secs(5),
@@ -5347,11 +5179,10 @@ while :; do sleep 0.05; done"#,
         "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
     assert_log_lines_timestamp_order(&server_stderr);
-    let follow_up = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("follow-up client should run and fail to connect");
+    let follow_up = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "follow-up client should run and fail to connect",
+    );
     assert_exit_code(
         &follow_up,
         1,
@@ -5404,7 +5235,7 @@ while :; do sleep 0.05; done"#,
     let _first_guard = ProcessGuard::new(first_pid);
     let _second_guard = ProcessGuard::new(second_pid);
 
-    signal_test_process(server.child.id(), "INT");
+    signal_test_process(server.pid(), "INT");
     let status = wait_for_server_exit(
         &mut server,
         Duration::from_secs(5),
@@ -5467,11 +5298,10 @@ while :; do sleep 0.05; done"#,
         !server_stderr.contains("shutdown complete"),
         "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
-    let follow_up = client(&root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .output()
-        .expect("follow-up client should run and fail to connect");
+    let follow_up = run_command(
+        client(&root).current_dir(&root).arg("/bin/true"),
+        "follow-up client should run and fail to connect",
+    );
     assert_exit_code(
         &follow_up,
         1,
@@ -5526,8 +5356,8 @@ while :; do sleep 1; done"#,
     let _background_guard = ProcessGuard::new(background_pid);
 
     let started = Instant::now();
-    signal_test_process(server.child.id(), "TERM");
-    signal_test_process(server.child.id(), "INT");
+    signal_test_process(server.pid(), "TERM");
+    signal_test_process(server.pid(), "INT");
     let status = wait_for_server_exit(
         &mut server,
         Duration::from_secs(8),
@@ -5586,10 +5416,10 @@ while :; do sleep 1; done"#,
     );
     let _ = running.wait(Instant::now() + Duration::from_secs(5), context);
     assert!(
-        zombie_children_of(server.child.id()).is_empty(),
+        zombie_children_of(server.pid()).is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {:?}; stderr: {:?}",
-        server.child.id(),
-        zombie_children_of(server.child.id()),
+        server.pid(),
+        zombie_children_of(server.pid()),
         server.stderr_text()
     );
     assert!(
@@ -5618,7 +5448,7 @@ printf 'parent-done\n'"#,
     let mut server = Server::start(&root);
     let context = "input: escaped setsid daemon during server shutdown";
 
-    let output = run_client_with_timeout(
+    let output = run_command_with_timeout(
         client(&root).current_dir(&root).arg(&script),
         Duration::from_secs(5),
         context,
@@ -5636,13 +5466,13 @@ printf 'parent-done\n'"#,
     });
     assert_eq!(
         stat.ppid,
-        server.child.id(),
+        server.pid(),
         "{context}; expected escaped daemon to be reparented to server pid {}; actual ppid: {}",
-        server.child.id(),
+        server.pid(),
         stat.ppid
     );
 
-    signal_test_process(server.child.id(), "TERM");
+    signal_test_process(server.pid(), "TERM");
     let status = wait_for_server_exit(&mut server, Duration::from_secs(8), context);
 
     assert_eq!(
@@ -5656,10 +5486,10 @@ printf 'parent-done\n'"#,
         &format!("{context}; escaped descendant must be cleaned up during server shutdown"),
     );
     assert!(
-        zombie_children_of(server.child.id()).is_empty(),
+        zombie_children_of(server.pid()).is_empty(),
         "{context}; expected no zombie children of server pid {}; actual zombies: {:?}; stderr: {:?}",
-        server.child.id(),
-        zombie_children_of(server.child.id()),
+        server.pid(),
+        zombie_children_of(server.pid()),
         server.stderr_text()
     );
     assert!(
@@ -5741,19 +5571,18 @@ while [ ! -e release ]; do sleep 0.05; done"#,
         "client disconnected; terminated process group",
         "input: client disconnect while output is credit-blocked; expected cleanup not to hang on credit backpressure",
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "input: credit-blocked output disconnect; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
 
     let follow_up = write_script(&root, "after-credit-blocked", "printf 'after-credit\\n'");
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after credit-blocked disconnect");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after credit-blocked disconnect",
+    );
     assert_success(
         &output,
         "input: follow-up command after credit-blocked disconnect",
@@ -5834,11 +5663,11 @@ done"#,
         "input: client disconnect; expected cleanup to finish well before probe timeout; actual elapsed: {:?}",
         disconnect_started.elapsed()
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "input: client disconnect; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
     let stderr = server.stderr_text();
     assert!(
@@ -5847,11 +5676,10 @@ done"#,
     );
 
     let follow_up = write_script(&root, "after-disconnect", "printf 'still-serving\\n'");
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after disconnect");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after disconnect",
+    );
     assert_success(
         &output,
         "input: follow-up command after client disconnect; expected server still serving",
@@ -5925,11 +5753,10 @@ done"#,
     );
 
     let follow_up = write_script(&root, "after-pipe-holder", "printf 'served\\n'");
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after disconnected pipe holder");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after disconnected pipe holder",
+    );
     assert_success(
         &output,
         "input: follow-up command after disconnect with escaped pipe holder",
@@ -5940,11 +5767,11 @@ done"#,
         output.stdout
     );
 
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "input: disconnect cleanup with escaped pipe holder; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
     signal_test_process(daemon_pid, "TERM");
     wait_until_process_gone(
@@ -6011,11 +5838,11 @@ done"#,
         "rejected frame during command: truncated frame",
         "input: truncated frame during command; expected protocol rejection log",
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "input: truncated frame during command; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
 
     let follow_up = write_script(
@@ -6023,11 +5850,10 @@ done"#,
         "after-truncated-frame",
         "printf 'after-truncated\\n'",
     );
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after truncated command frame");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after truncated command frame",
+    );
     assert_success(
         &output,
         "input: follow-up command after truncated frame during command",
@@ -6058,20 +5884,21 @@ fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
     );
     let server = Server::start_with(&root, &[("MOAT_109_KEEP", "server-kept")], Stdio::null());
 
-    let output = client(&root)
-        .current_dir(&root)
-        .env_remove("MOAT_109_KEEP")
-        .env_remove("MOAT_109_ABSENT")
-        .env("MOAT_109_COPY", "host-copied")
-        .arg("--env")
-        .arg("MOAT_109_KEEP")
-        .arg("--env")
-        .arg("MOAT_109_COPY")
-        .arg("--env")
-        .arg("MOAT_109_ABSENT")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .env_remove("MOAT_109_KEEP")
+            .env_remove("MOAT_109_ABSENT")
+            .env("MOAT_109_COPY", "host-copied")
+            .arg("--env")
+            .arg("MOAT_109_KEEP")
+            .arg("--env")
+            .arg("MOAT_109_COPY")
+            .arg("--env")
+            .arg("MOAT_109_ABSENT")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: --env KEY for unset, server-inherited, and host-set keys";
     assert_success(&output, context);
@@ -6122,16 +5949,17 @@ fn client_prefix_env_copies_only_matching_host_variables() {
         Stdio::null(),
     );
 
-    let output = client(&root)
-        .current_dir(&root)
-        .env("MOAT_109_PREFIX_ONE", "host-one")
-        .env("MOAT_109_PREFIX_TWO", "host-two")
-        .env("MOAT_109_OUTSIDE", "host-outside")
-        .arg("--env")
-        .arg("MOAT_109_PREFIX_*")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .env("MOAT_109_PREFIX_ONE", "host-one")
+            .env("MOAT_109_PREFIX_TWO", "host-two")
+            .env("MOAT_109_OUTSIDE", "host-outside")
+            .arg("--env")
+            .arg("MOAT_109_PREFIX_*")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: --env MOAT_109_PREFIX_* with matching and non-matching host vars";
     assert_success(&output, context);
@@ -6155,15 +5983,16 @@ fn client_bare_star_env_copies_all_host_variables() {
     );
     let _server = Server::start_with(&root, &[("MOAT_109_BARE", "server-bare")], Stdio::null());
 
-    let output = client(&root)
-        .current_dir(&root)
-        .env("MOAT_109_BARE", "host-bare")
-        .env("MOAT_109_HOST_ONLY", "host-only")
-        .arg("--env")
-        .arg("*")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .env("MOAT_109_BARE", "host-bare")
+            .env("MOAT_109_HOST_ONLY", "host-only")
+            .arg("--env")
+            .arg("*")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: --env * with host variables";
     assert_success(&output, context);
@@ -6190,27 +6019,28 @@ fn client_applies_repeated_env_entries_in_command_line_order() {
     );
     let _server = Server::start(&root);
 
-    let output = client(&root)
-        .current_dir(&root)
-        .env("MOAT_109_ORDER_ONE", "host-order")
-        .env("MOAT_109_REVERSE", "host-reverse")
-        .arg("-e")
-        .arg("MOAT_109_REPEAT=first")
-        .arg("--env")
-        .arg("MOAT_109_REPEAT=second")
-        .arg("-e")
-        .arg("MOAT_109_REPEAT=third")
-        .arg("--env")
-        .arg("MOAT_109_ORDER_ONE=literal-order")
-        .arg("--env")
-        .arg("MOAT_109_ORDER_*")
-        .arg("-e")
-        .arg("MOAT_109_REVERSE*")
-        .arg("--env")
-        .arg("MOAT_109_REVERSE=literal-reverse")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .env("MOAT_109_ORDER_ONE", "host-order")
+            .env("MOAT_109_REVERSE", "host-reverse")
+            .arg("-e")
+            .arg("MOAT_109_REPEAT=first")
+            .arg("--env")
+            .arg("MOAT_109_REPEAT=second")
+            .arg("-e")
+            .arg("MOAT_109_REPEAT=third")
+            .arg("--env")
+            .arg("MOAT_109_ORDER_ONE=literal-order")
+            .arg("--env")
+            .arg("MOAT_109_ORDER_*")
+            .arg("-e")
+            .arg("MOAT_109_REVERSE*")
+            .arg("--env")
+            .arg("MOAT_109_REVERSE=literal-reverse")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: repeated -e/--env with wildcard and literal overrides";
     assert_success(&output, context);
@@ -6241,22 +6071,23 @@ fn client_preserves_raw_non_utf8_env_names_and_values() {
     let prefix_value = b"prefix-\xf9";
     let prefix_arg = b"MOAT_109_RAW_PREFIX_\xfa*".to_vec();
 
-    let output = client(&root)
-        .current_dir(&root)
-        .env(OsStr::from_bytes(copy_key), OsStr::from_bytes(copy_value))
-        .env(
-            OsStr::from_bytes(prefix_key),
-            OsStr::from_bytes(prefix_value),
-        )
-        .arg("--env")
-        .arg(OsString::from_vec(literal_arg))
-        .arg("-e")
-        .arg(OsStr::from_bytes(copy_key))
-        .arg("--env")
-        .arg(OsString::from_vec(prefix_arg))
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .env(OsStr::from_bytes(copy_key), OsStr::from_bytes(copy_value))
+            .env(
+                OsStr::from_bytes(prefix_key),
+                OsStr::from_bytes(prefix_value),
+            )
+            .arg("--env")
+            .arg(OsString::from_vec(literal_arg))
+            .arg("-e")
+            .arg(OsStr::from_bytes(copy_key))
+            .arg("--env")
+            .arg(OsString::from_vec(prefix_arg))
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: non-UTF-8 env literal, copy, and prefix";
     assert_success(&output, context);
@@ -6740,11 +6571,10 @@ while :; do printf 'flood\n'; done"#,
     );
 
     let follow_up = write_script(&root, "after-broken-stdout", "printf 'served\\n'");
-    let after = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after broken stdout disconnect");
+    let after = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after broken stdout disconnect",
+    );
     assert_success(&after, context);
     assert_eq!(
         after.stdout, b"served\n",
@@ -6821,11 +6651,10 @@ while :; do printf 'flood\n' >&2; done"#,
     );
 
     let follow_up = write_script(&root, "after-broken-stderr", "printf 'served\\n'");
-    let after = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after broken stderr disconnect");
+    let after = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after broken stderr disconnect",
+    );
     assert_success(&after, context);
     assert_eq!(
         after.stdout, b"served\n",
@@ -6886,12 +6715,10 @@ fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_com
     ];
 
     for (label, args) in cases {
-        let output = client(&root)
-            .current_dir(&root)
-            .args(args)
-            .arg(&script)
-            .output()
-            .expect("moat client should run");
+        let output = run_command(
+            client(&root).current_dir(&root).args(args).arg(&script),
+            "moat client should run",
+        );
         let context = format!("input: {label} before command");
         assert_exit_code(&output, 2, &context);
         assert_empty_stdout(&output, &context);
@@ -6927,13 +6754,14 @@ fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_com
         );
     }
 
-    let quoted_output = client(&root)
-        .current_dir(&root)
-        .arg("--env")
-        .arg("='quoted")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let quoted_output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--env")
+            .arg("='quoted")
+            .arg(&script),
+        "moat client should run",
+    );
     let quoted_context = "input: malformed --env value containing a single quote";
     assert_exit_code(&quoted_output, 2, quoted_context);
     assert_empty_stdout(&quoted_output, quoted_context);
@@ -6961,10 +6789,10 @@ fn client_rejects_env_overrides_over_command_frame_limit_before_connecting() {
             .arg("--env")
             .arg(format!("MOAT_109_BIG_{index}={}", "x".repeat(100_000)));
     }
-    let output = command
-        .arg("must-not-run-oversized-env")
-        .output()
-        .expect("moat client should run and reject oversized env");
+    let output = run_command(
+        command.arg("must-not-run-oversized-env"),
+        "moat client should run and reject oversized env",
+    );
 
     let context = "input: env overrides exceed 1 MiB command frame cap";
     assert_exit_code(&output, 1, context);
@@ -7211,11 +7039,11 @@ fn server_terminates_process_group_when_client_misses_probe() {
         Duration::from_secs(5),
         "missing pong must terminate direct child",
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "input: missing pong cleanup; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
     wait_for_stderr_contains(
         &server,
@@ -7265,11 +7093,11 @@ fn server_cleans_up_command_immediately_on_client_socket_eof() {
         Duration::from_secs(4),
         "clean client socket EOF must immediately terminate direct child without waiting for 30s probe timeout",
     );
-    let zombies = zombie_children_of(server.child.id());
+    let zombies = zombie_children_of(server.pid());
     assert!(
         zombies.is_empty(),
         "input: clean EOF cleanup; expected no zombie children of server pid {}; actual zombies: {zombies:?}",
-        server.child.id()
+        server.pid()
     );
     wait_for_stderr_contains(
         &server,
@@ -7277,11 +7105,10 @@ fn server_cleans_up_command_immediately_on_client_socket_eof() {
         "server must log clean client disconnect cleanup",
     );
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run after EOF cleanup");
+    let output = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run after EOF cleanup",
+    );
     assert_success(&output, "server must keep serving after client EOF cleanup");
     assert_eq!(
         output.stdout, b"served\n",
@@ -7651,15 +7478,16 @@ fn client_forwards_literal_env_override_and_short_alias() {
         Stdio::null(),
     );
 
-    let output = client(&root)
-        .current_dir(&root)
-        .arg("--env")
-        .arg("MOAT_LITERAL=client-literal")
-        .arg("-e")
-        .arg("MOAT_PAIR=a=b=c")
-        .arg(&script)
-        .output()
-        .expect("moat client should run");
+    let output = run_command(
+        client(&root)
+            .current_dir(&root)
+            .arg("--env")
+            .arg("MOAT_LITERAL=client-literal")
+            .arg("-e")
+            .arg("MOAT_PAIR=a=b=c")
+            .arg(&script),
+        "moat client should run",
+    );
 
     let context = "input: --env literal and -e value containing '='";
     assert_success(&output, context);
@@ -7690,11 +7518,10 @@ fn client_forwards_literal_env_override_and_short_alias() {
         "show-server-env-after-override",
         "printf '%s|%s\\n' \"$MOAT_LITERAL\" \"$MOAT_PAIR\"",
     );
-    let after = client(&root)
-        .current_dir(&root)
-        .arg(&follow_up)
-        .output()
-        .expect("moat client should run");
+    let after = run_command(
+        client(&root).current_dir(&root).arg(&follow_up),
+        "moat client should run",
+    );
     assert_success(
         &after,
         "follow-up command without env overrides should succeed",

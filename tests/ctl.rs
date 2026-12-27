@@ -7,18 +7,23 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, Permissions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 mod common;
 mod ctl_support;
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
+mod support;
 
 use common::{
     LAUNCHER_STATE_KIND, MAX_HANDSHAKE_PAYLOAD, SERVER_READY_FRAME, SERVER_READY_KIND,
@@ -27,27 +32,25 @@ use common::{
     launcher_state_frame,
 };
 use ctl_support::{
-    CommandOutputTimeout, EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT,
-    FAKE_PODMAN_SCRIPT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN,
-    Workspace, assert_failure, assert_startup_socket_removed, assert_stdout_empty, assert_success,
-    assert_success_with_states, connect_startup_socket, ctl_config_json, expected_container_name,
-    expected_create_call, expected_create_call_with_name_and_watch_files,
-    expected_create_call_with_watch_files, expected_options_fingerprint, expected_stdout,
-    invalid_ctl_config_cases, launcher_config_json, project_id, seed_devshell_cache, shell_path,
-    string_args, wait_for_child_output, wait_for_process_exit, wait_for_startup_socket,
-    write_script,
+    EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT, FAKE_PODMAN_SCRIPT,
+    HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN, Workspace, assert_failure,
+    assert_startup_socket_removed, assert_stdout_empty, assert_success, assert_success_with_states,
+    connect_startup_socket, ctl_config_json, expected_container_name, expected_create_call,
+    expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
+    expected_options_fingerprint, expected_stdout, invalid_ctl_config_cases, launcher_config_json,
+    project_id, seed_devshell_cache, shell_path, string_args, wait_for_process_exit,
+    wait_for_startup_socket, write_script,
+};
+use support::process::{
+    DEFAULT_TIMEOUT, RunningChild, StdinInput, run_command, run_command_with_stdin,
 };
 
 fn spawn_ctl_waiting_for_startup_socket(
     mut command: Command,
     project: &Path,
     context: &str,
-) -> Child {
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("{context}: moat-ctl should spawn: {error}"));
+) -> RunningChild {
+    let child = RunningChild::spawn(&mut command, context);
     wait_for_startup_socket(project, context);
     child
 }
@@ -119,10 +122,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&subdirectory)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&subdirectory), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -189,10 +189,10 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -240,10 +240,10 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_moat_devshell_name(&project, "my-moat")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_moat_devshell_name(&project, "my-moat"),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -286,10 +286,14 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_moat_devshell_name_and_watch_files(
+            &project,
+            "my-moat",
+            &["flake.lock"],
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -337,10 +341,10 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
         expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
-    let first = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &first,
         &[
@@ -357,10 +361,14 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
     workspace.clear_logs();
 
     workspace.arm_ready_once(&project);
-    let second = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second = run_command(
+        &mut workspace.command_with_moat_devshell_name_and_watch_files(
+            &project,
+            "my-moat",
+            &["flake.lock"],
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &second,
@@ -428,10 +436,14 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
     let fingerprint =
         expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
     workspace.arm_ready_once(&project);
-    let first = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first = run_command(
+        &mut workspace.command_with_moat_devshell_name_and_watch_files(
+            &project,
+            "my-moat",
+            &["flake.lock"],
+        ),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &first,
         &[
@@ -447,10 +459,14 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
     );
     workspace.clear_logs();
 
-    let second = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second = run_command(
+        &mut workspace.command_with_moat_devshell_name_and_watch_files(
+            &project,
+            "my-moat",
+            &["flake.lock"],
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &second,
@@ -492,10 +508,10 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
     workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &[]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -560,10 +576,10 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -630,10 +646,10 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &watch_files)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &watch_files),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -675,10 +691,10 @@ fn absolute_and_escaping_watch_paths_fail_before_invoking_tools() {
     ];
 
     for (watch_file, expected_detail) in cases {
-        let output = workspace
-            .command_with_watch_files(&project, &[watch_file])
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            &mut workspace.command_with_watch_files(&project, &[watch_file]),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -711,10 +727,10 @@ fn missing_watch_file_fingerprints_with_existence_zero() {
     let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", None)]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -741,10 +757,10 @@ fn broken_watch_symlink_fingerprints_with_existence_zero() {
     let expected = expected_moat_dev_shell_fingerprint("moat", &[("broken.lock", None)]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["broken.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["broken.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -773,10 +789,10 @@ fn symlink_to_watch_file_is_read_through() {
         expected_moat_dev_shell_fingerprint("moat", &[("link.lock", Some("lock-content"))]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["link.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["link.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -806,10 +822,10 @@ fn reordered_and_duplicate_watch_files_fingerprint_identically() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -839,15 +855,15 @@ fn dot_prefixed_and_plain_watch_paths_remain_distinct() {
     let dot_expected = expected_moat_dev_shell_fingerprint("moat", &[("./a.lock", Some("same"))]);
 
     workspace.arm_ready_once(&plain_project);
-    let plain_output = workspace
-        .command_with_watch_files(&plain_project, &["a.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let plain_output = run_command(
+        &mut workspace.command_with_watch_files(&plain_project, &["a.lock"]),
+        "moat-ctl should run",
+    );
     workspace.arm_ready_once(&dot_project);
-    let dot_output = workspace
-        .command_with_watch_files(&dot_project, &["./a.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let dot_output = run_command(
+        &mut workspace.command_with_watch_files(&dot_project, &["./a.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &plain_output,
@@ -888,10 +904,10 @@ fn directory_watch_path_fails_clearly_before_invoking_tools() {
     let project = workspace.create_project("project");
     fs::create_dir(project.join("watched-dir")).expect("watched directory should be creatable");
 
-    let output = workspace
-        .command_with_watch_files(&project, &["watched-dir"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["watched-dir"]),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "directory watch path must fail setup");
     assert_eq!(
@@ -925,10 +941,10 @@ fn unreadable_watch_path_fails_clearly_before_invoking_tools() {
         return;
     }
 
-    let output = workspace
-        .command_with_watch_files(&project, &["secret.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["secret.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "unreadable watch path must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -958,10 +974,10 @@ fn existing_running_container_is_left_untouched() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(&output, &[], "running container reuse should succeed");
     assert_eq!(
@@ -1014,10 +1030,10 @@ fn existing_stopped_container_is_started_without_image_work() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
 
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -1073,11 +1089,12 @@ fn container_exit_before_readiness_fails_with_container_status_and_log_hint() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -1107,11 +1124,12 @@ fn container_exit_during_recreation_fails_with_container_status_and_cleans_socke
     let container = expected_container_name("project", &project);
     workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "23")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "23"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -1149,11 +1167,12 @@ fn container_exit_during_labeled_stopped_start_fails_with_container_status_and_c
         STARTUP_HANDSHAKE_VERSION,
     );
 
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "42")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_with_watch_files(&project, &["flake.lock"])
+            .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "42"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -1183,13 +1202,14 @@ fn podman_wait_command_failure_reports_command_diagnostic_without_container_stat
     let container = expected_container_name("project", &project);
     let raw_stderr = "Error: wait failed\n";
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_WAIT", "1")
-        .env("FAKE_PODMAN_FAIL_STATUS", "125")
-        .env("FAKE_PODMAN_FAIL_STDERR", raw_stderr)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_WAIT", "1")
+            .env("FAKE_PODMAN_FAIL_STATUS", "125")
+            .env("FAKE_PODMAN_FAIL_STDERR", raw_stderr),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -1219,12 +1239,13 @@ fn podman_wait_spawn_failure_reports_wait_diagnostic_without_container_status() 
     let container = expected_container_name("project", &project);
 
     let isolated_bin = workspace.isolated_tool_directory();
-    let output = workspace
-        .command(&project)
-        .env("PATH", &isolated_bin)
-        .env("FAKE_PODMAN_REMOVE_AFTER_START", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("PATH", &isolated_bin)
+            .env("FAKE_PODMAN_REMOVE_AFTER_START", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -1273,7 +1294,7 @@ fn readiness_terminates_and_reaps_blocked_wait_process_and_completes_open_peer_h
         HandshakeReaction::send_and_hold(SERVER_READY_FRAME),
         "open-peer readiness frame",
     );
-    let output = wait_for_child_output(child, "readiness wait cleanup completion");
+    let output = child.wait("readiness wait cleanup completion");
 
     assert_success_with_states(
         &output,
@@ -1344,7 +1365,7 @@ fn running_container_without_readiness_is_not_timed_out() {
         HandshakeReaction::Ready,
         "delayed readiness frame",
     );
-    let output = wait_for_child_output(child, "delayed readiness completion");
+    let output = child.wait("delayed readiness completion");
     assert_success_with_states(
         &output,
         &[
@@ -1385,7 +1406,7 @@ fn ctl_waits_for_server_ready_frame_and_ignores_empty_probe_connections() {
     );
 
     workspace.step_handshake(&project, HandshakeReaction::Ready, "server ready frame");
-    let output = wait_for_child_output(child, "handshake completion");
+    let output = child.wait("handshake completion");
     assert_success_with_states(
         &output,
         &[
@@ -1417,10 +1438,7 @@ fn ctl_processes_queued_probe_and_readiness_reactions_in_order() {
         ],
     );
 
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -1454,7 +1472,7 @@ fn ctl_accepts_ready_frame_even_when_peer_stays_open() {
         HandshakeReaction::send_and_hold(SERVER_READY_FRAME),
         "open-peer readiness frame",
     );
-    let output = wait_for_child_output(child, "open-peer handshake completion");
+    let output = child.wait("open-peer handshake completion");
     assert_success_with_states(
         &output,
         &[
@@ -1482,7 +1500,7 @@ fn ctl_rejects_unknown_startup_handshake_frame_kind() {
         HandshakeReaction::send(vec![0x03]),
         "unknown frame kind",
     );
-    let output = wait_for_child_output(child, "unknown handshake kind failure");
+    let output = child.wait("unknown handshake kind failure");
 
     assert_failure(
         &output,
@@ -1530,7 +1548,7 @@ fn ctl_ignores_startup_connection_that_times_out_before_bytes() {
         HandshakeReaction::Ready,
         "ready frame after silent timeout",
     );
-    let output = wait_for_child_output(child, "silent timeout then handshake completion");
+    let output = child.wait("silent timeout then handshake completion");
     assert_success_with_states(
         &output,
         &[
@@ -1557,7 +1575,7 @@ fn ctl_rejects_truncated_startup_handshake_header() {
         HandshakeReaction::send(vec![SERVER_READY_KIND, 0x00, 0x00]),
         "truncated frame header",
     );
-    let output = wait_for_child_output(child, "truncated header handshake failure");
+    let output = child.wait("truncated header handshake failure");
 
     assert_failure(
         &output,
@@ -1590,7 +1608,7 @@ fn ctl_rejects_startup_handshake_that_times_out_after_bytes() {
         HandshakeReaction::send_and_hold(vec![SERVER_READY_KIND]),
         "partial handshake held open",
     );
-    let output = wait_for_child_output(child, "partial timeout handshake failure");
+    let output = child.wait("partial timeout handshake failure");
 
     assert_failure(
         &output,
@@ -1630,7 +1648,7 @@ fn ctl_rejects_oversized_startup_handshake_frames() {
             HandshakeReaction::send(header),
             &format!("{context} header"),
         );
-        let output = wait_for_child_output(child, &format!("{context} failure"));
+        let output = child.wait(&format!("{context} failure"));
 
         assert_failure(&output, &format!("input: {context}; expected: failure"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1660,7 +1678,7 @@ fn ctl_rejects_non_empty_server_ready_frame() {
         HandshakeReaction::send(handshake_frame(SERVER_READY_KIND, b"ready")),
         "non-empty server ready frame",
     );
-    let output = wait_for_child_output(child, "non-empty ready frame failure");
+    let output = child.wait("non-empty ready frame failure");
 
     assert_failure(
         &output,
@@ -1700,7 +1718,7 @@ fn ctl_rejects_truncated_startup_handshake_payload() {
         ]),
         "truncated launcher state payload",
     );
-    let output = wait_for_child_output(child, "truncated payload handshake failure");
+    let output = child.wait("truncated payload handshake failure");
 
     assert_failure(
         &output,
@@ -1732,7 +1750,7 @@ fn ctl_rejects_empty_launcher_state_frame() {
         HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, b"")),
         "empty launcher state payload",
     );
-    let output = wait_for_child_output(child, "empty launcher state failure");
+    let output = child.wait("empty launcher state failure");
 
     assert_failure(
         &output,
@@ -1764,7 +1782,7 @@ fn ctl_rejects_non_utf8_launcher_state_frame() {
         HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, &[0xff])),
         "non-UTF-8 launcher state payload",
     );
-    let output = wait_for_child_output(child, "non-UTF-8 launcher state failure");
+    let output = child.wait("non-UTF-8 launcher state failure");
 
     assert_failure(
         &output,
@@ -1798,7 +1816,7 @@ fn ctl_rejects_multiline_launcher_state_frames_without_echoing_bytes() {
             HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, payload)),
             &format!("{context} payload with control bytes"),
         );
-        let output = wait_for_child_output(child, &format!("{context} failure"));
+        let output = child.wait(&format!("{context} failure"));
 
         assert_failure(&output, &format!("input: {context}; expected: failure"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1836,7 +1854,7 @@ fn ctl_rejects_launcher_state_control_characters_without_echoing_bytes() {
             HandshakeReaction::send(handshake_frame(LAUNCHER_STATE_KIND, payload)),
             &format!("{context} payload"),
         );
-        let output = wait_for_child_output(child, &format!("{context} failure"));
+        let output = child.wait(&format!("{context} failure"));
 
         assert_failure(&output, &format!("input: {context}; expected: failure"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1874,7 +1892,7 @@ fn ctl_rejects_startup_handshake_that_times_out_during_payload() {
         ]),
         "partial launcher state payload held open",
     );
-    let output = wait_for_child_output(child, "partial payload timeout handshake failure");
+    let output = child.wait("partial payload timeout handshake failure");
 
     assert_failure(
         &output,
@@ -1898,17 +1916,11 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
     let container = expected_container_name("project", &project);
     let stdout_path = workspace.root.join("state-relay.stdout");
     let stderr_path = workspace.root.join("state-relay.stderr");
-    let mut command = workspace.command(&project);
-    command
-        .stdout(Stdio::from(
-            fs::File::create(&stdout_path).expect("stdout capture file should be creatable"),
-        ))
-        .stderr(Stdio::from(
-            fs::File::create(&stderr_path).expect("stderr capture file should be creatable"),
-        ));
-    let mut child = command
-        .spawn()
-        .expect("moat-ctl should spawn for launcher state frame");
+    let mut command = workspace.command_with_file_streams(&project, &stdout_path, &stderr_path);
+    let mut child = RunningChild::spawn(
+        &mut command,
+        "moat-ctl should spawn for launcher state frame",
+    );
     wait_for_startup_socket(&project, "valid launcher state frame");
 
     workspace.step_handshake(
@@ -1952,7 +1964,7 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
         HandshakeReaction::Ready,
         "ready frame after launcher state",
     );
-    let output = wait_for_child_output(child, "state then ready handshake");
+    let output = child.wait("state then ready handshake");
     assert!(
         output.status.success(),
         "input: state frames then ready; expected: exit status 0; actual status: {:?}, captured stderr: {:?}",
@@ -1991,13 +2003,10 @@ fn existing_stopped_v1_container_starts_without_waiting() {
     workspace.set_current_container(&container, false, &fingerprint);
     workspace.set_container_label_for(&container, STARTUP_HANDSHAKE_LABEL, "v1");
 
-    let child = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-    let output = wait_for_child_output(child, "v1 stopped container start");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "v1 stopped container start",
+    );
 
     assert_success_with_states(
         &output,
@@ -2029,10 +2038,10 @@ fn existing_running_v2_container_returns_immediately_without_waiting() {
         STARTUP_HANDSHAKE_VERSION,
     );
 
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -2058,10 +2067,7 @@ fn active_startup_listener_fails_before_container_actions() {
     let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
 
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_failure(
         &output,
@@ -2099,10 +2105,7 @@ fn stale_startup_socket_is_replaced_before_container_creation() {
     create_stale_startup_socket(&project, "stale socket replacement");
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -2128,10 +2131,7 @@ fn non_socket_startup_path_fails_without_removing_it() {
     let startup_path = project.join(STARTUP_SOCKET_PATH);
     fs::write(&startup_path, "keep-me").expect("non-socket startup path should be writable");
 
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_failure(&output, "non-socket startup path must fail setup");
     assert_eq!(
@@ -2191,7 +2191,7 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
         HandshakeReaction::Ready,
         "labeled stopped start ready frame",
     );
-    let output = wait_for_child_output(child, "labeled stopped container start");
+    let output = child.wait("labeled stopped container start");
     assert_success_with_states(
         &output,
         &[
@@ -2213,13 +2213,10 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
 
-    let child = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-ctl should spawn");
-    let output = wait_for_child_output(child, "legacy stopped container start");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "legacy stopped container start",
+    );
 
     assert_success_with_states(
         &output,
@@ -2244,10 +2241,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
     workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -2288,10 +2282,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
 
     workspace.clear_logs();
     workspace.arm_ready_once(&project);
-    let second = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second = run_command(&mut workspace.command(&project), "moat-ctl should run");
     assert_success_with_states(
         &second,
         &[
@@ -2326,10 +2317,10 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
     fs::write(project.join("b.lock"), "bravo").expect("b.lock should be writable");
 
     workspace.arm_ready_once(&project);
-    let first_output = workspace
-        .command_with_watch_files(&project, &["a.lock", "b.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first_output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["a.lock", "b.lock"]),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &first_output,
         &[
@@ -2340,10 +2331,10 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
     );
     workspace.clear_logs();
 
-    let second_output = workspace
-        .command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second_output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["b.lock", "a.lock", "a.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &second_output,
@@ -2388,10 +2379,10 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
     workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -2467,10 +2458,10 @@ fn existing_running_container_with_old_moat_dev_shell_fingerprint_label_is_recre
     workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -2512,10 +2503,10 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
     let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("new-lock"))]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -2576,10 +2567,10 @@ fn changed_watch_file_content_recreates_running_container() {
     fs::write(project.join("flake.lock"), "version-1").expect("flake.lock should be writable");
 
     workspace.arm_ready_once(&project);
-    let first_output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first_output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &first_output,
         &[
@@ -2594,10 +2585,10 @@ fn changed_watch_file_content_recreates_running_container() {
     let expected =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
     workspace.arm_ready_once(&project);
-    let second_output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second_output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &second_output,
@@ -2653,11 +2644,12 @@ fn stop_failure_for_outdated_container_aborts_before_removal_or_creation() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_STOP", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_STOP", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -2698,11 +2690,10 @@ fn remove_failure_for_outdated_container_aborts_before_creation() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_RM", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.command(&project).env("FAKE_PODMAN_FAIL_RM", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -2753,10 +2744,7 @@ fn project_root_is_nearest_ancestor_flake_after_canonicalizing_symlinks() {
     let container = expected_container_name("inner", &canonical_inner);
 
     workspace.arm_ready_once(&canonical_inner);
-    let output = workspace
-        .command(&symlink)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&symlink), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -2801,10 +2789,7 @@ fn container_basename_is_sanitized_deterministically() {
         let container = expected_container_name(expected_basename, &project);
 
         workspace.arm_ready_once(&project);
-        let output = workspace
-            .command(&project)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
         assert_success_with_states(
             &output,
@@ -2832,10 +2817,7 @@ fn missing_flake_nix_fails_clearly_without_invoking_tools() {
     let directory = workspace.root.join("no-flake");
     fs::create_dir(&directory).expect("directory without flake should be creatable");
 
-    let output = workspace
-        .command(&directory)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&directory), "moat-ctl should run");
 
     assert_failure(&output, "missing flake.nix must fail setup");
     let canonical = fs::canonicalize(&directory).expect("directory should canonicalize");
@@ -2869,10 +2851,7 @@ fn exported_assignments_remain_exported_and_safe_to_evaluate_for_hostile_paths()
     let container = expected_container_name("pro-ject-s----touch-pwned----echo--", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -2891,14 +2870,15 @@ eval "$(cat "$1")"
 printf '%s\0' "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"
 sh -c 'printf "%s\0" "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"'
 "#;
-    let evaluated = Command::new(shell_path())
-        .arg("-c")
-        .arg(eval_script)
-        .arg("sh")
-        .arg(&assignments_path)
-        .current_dir(&workspace.root)
-        .output_with_timeout()
-        .expect("shell should evaluate assignments");
+    let evaluated = run_command(
+        Command::new(shell_path())
+            .arg("-c")
+            .arg(eval_script)
+            .arg("sh")
+            .arg(&assignments_path)
+            .current_dir(&workspace.root),
+        "shell should evaluate assignments",
+    );
     assert_success(
         &evaluated,
         "assignments must evaluate successfully in a shell",
@@ -2949,11 +2929,10 @@ fn missing_podman_reports_clear_error_and_fails() {
     let empty_bin = workspace.root.join("empty-bin");
     fs::create_dir(&empty_bin).expect("empty bin directory should be creatable");
 
-    let output = workspace
-        .command(&project)
-        .env("PATH", &empty_bin)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.command(&project).env("PATH", &empty_bin),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "missing podman must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2976,11 +2955,10 @@ fn missing_nix_store_reports_clear_error_and_fails() {
     fs::create_dir(&podman_only_bin).expect("podman-only bin directory should be creatable");
     write_script(&podman_only_bin, "podman", FAKE_PODMAN_SCRIPT);
 
-    let output = workspace
-        .command(&project)
-        .env("PATH", &podman_only_bin)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.command(&project).env("PATH", &podman_only_bin),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "missing nix-store must fail setup");
     let container = expected_container_name("project", &project);
@@ -3009,11 +2987,10 @@ fn nix_store_realize_failure_reports_error_and_aborts_before_image_load() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_NIX_STORE_FAIL", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.command(&project).env("FAKE_NIX_STORE_FAIL", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "image realization failure must fail setup");
     assert_eq!(
@@ -3040,11 +3017,12 @@ fn image_load_failure_reports_error_and_aborts_before_create() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_LOAD", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_LOAD", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "image load failure must fail setup");
     assert_eq!(
@@ -3074,11 +3052,12 @@ fn container_exists_failure_status_reports_error_without_other_tool_calls() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_EXISTS_STATUS", "2")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_EXISTS_STATUS", "2"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -3110,13 +3089,14 @@ fn external_command_failure_preserves_raw_stderr_verbatim() {
     workspace.set_container_running(&container, true);
     let raw_stderr = "\n  indented line\n\tTabbed\n\n";
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .env("FAKE_PODMAN_FAIL_STATUS", "23")
-        .env("FAKE_PODMAN_FAIL_STDERR", raw_stderr)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+            .env("FAKE_PODMAN_FAIL_STATUS", "23")
+            .env("FAKE_PODMAN_FAIL_STDERR", raw_stderr),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "external command failure must fail setup");
     assert_eq!(
@@ -3135,12 +3115,13 @@ fn external_command_failure_without_hint_preserves_unterminated_stderr() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .env("FAKE_PODMAN_FAIL_STDERR", "unterminated")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+            .env("FAKE_PODMAN_FAIL_STDERR", "unterminated"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "external command failure must fail setup");
     assert_eq!(
@@ -3159,12 +3140,13 @@ fn external_command_failure_omits_empty_stderr_block() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .env("FAKE_PODMAN_FAIL_STDERR", "")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+            .env("FAKE_PODMAN_FAIL_STDERR", ""),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "external command failure must fail setup");
     assert_eq!(
@@ -3184,15 +3166,16 @@ fn external_command_failure_preserves_non_utf8_stderr_bytes_verbatim() {
     workspace.set_container_running(&container, true);
     let raw_stderr = [b'o', b'k', 0xff];
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .env(
-            "FAKE_PODMAN_FAIL_STDERR",
-            OsString::from_vec(raw_stderr.to_vec()),
-        )
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1")
+            .env(
+                "FAKE_PODMAN_FAIL_STDERR",
+                OsString::from_vec(raw_stderr.to_vec()),
+            ),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "non-UTF-8 external command stderr must fail setup");
     let mut expected = format!(
@@ -3214,11 +3197,12 @@ fn inspect_failure_reports_error_and_leaves_existing_container_untouched() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "inspection failure must fail setup");
     assert_eq!(
@@ -3252,11 +3236,12 @@ fn create_failure_reports_error_and_does_not_start_container() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_CREATE", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_CREATE", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "container creation failure must fail setup");
     assert_eq!(
@@ -3287,11 +3272,12 @@ fn start_failure_for_new_container_reports_error() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command(&project)
-        .env("FAKE_PODMAN_FAIL_START", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command(&project)
+            .env("FAKE_PODMAN_FAIL_START", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "starting a new container failure must fail setup");
     assert_eq!(
@@ -3322,11 +3308,12 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
 
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .env("FAKE_PODMAN_FAIL_START", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_with_watch_files(&project, &["flake.lock"])
+            .env("FAKE_PODMAN_FAIL_START", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -3390,10 +3377,10 @@ fn forbidden_podman_create_options_fail_before_invoking_tools() {
     ];
 
     for option in forbidden {
-        let output = workspace
-            .command_with_podman_create_options(&project, &[option])
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            &mut workspace.command_with_podman_create_options(&project, &[option]),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -3438,10 +3425,10 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files_and_options(&project, &["flake.lock"], &options),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -3493,10 +3480,14 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
-    let first_output = workspace
-        .command_with_watch_files_and_options(&project, &["flake.lock"], &first_options)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first_output = run_command(
+        &mut workspace.command_with_watch_files_and_options(
+            &project,
+            &["flake.lock"],
+            &first_options,
+        ),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &first_output,
         &[
@@ -3508,10 +3499,14 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
     workspace.clear_logs();
 
     workspace.arm_ready_once(&project);
-    let second_output = workspace
-        .command_with_watch_files_and_options(&project, &["flake.lock"], &second_options)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second_output = run_command(
+        &mut workspace.command_with_watch_files_and_options(
+            &project,
+            &["flake.lock"],
+            &second_options,
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &second_output,
@@ -3572,10 +3567,10 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
     workspace.set_container_label(&container, &moat_dev_shell_fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -3642,10 +3637,10 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_with_watch_files_and_options(&project, &["flake.lock"], &options),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -3703,10 +3698,7 @@ fn old_style_container_name_is_left_untouched() {
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -3745,10 +3737,10 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
     let cache = seed_devshell_cache(&project, &combined_fingerprint);
 
     workspace.arm_ready_once(&project);
-    let first = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &first,
         &[
@@ -3768,10 +3760,10 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
     let options = ["--env", "MODE=changed"];
     let expected_options = expected_options_fingerprint(&options);
     workspace.arm_ready_once(&project);
-    let second = workspace
-        .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second = run_command(
+        &mut workspace.command_with_watch_files_and_options(&project, &["flake.lock"], &options),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &second,
@@ -3806,10 +3798,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
 
     workspace.arm_ready_once(&project);
-    let first = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first = run_command(&mut workspace.command(&project), "moat-ctl should run");
     assert_success_with_states(
         &first,
         &[
@@ -3825,10 +3814,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
     workspace.clear_logs();
 
     workspace.arm_ready_once(&project);
-    let second = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let second = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &second,
@@ -3862,10 +3848,10 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     workspace.arm_ready_once(&project);
-    let first = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let first = run_command(
+        &mut workspace.command_with_watch_files(&project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
     let creating = format!("creating moat container '{container}'");
     assert_success_with_states(
         &first,
@@ -3880,17 +3866,17 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
     let changed_path = "/nix/store/cccccccccccccccccccccccccccccccc-nix-moat-image";
     let changed_drv = "/nix/store/dddddddddddddddddddddddddddddddd-nix-moat-image.drv";
 
-    let second = workspace
-        .command_with_config(
+    let second = run_command(
+        &mut workspace.command_with_config(
             &project,
             changed_ref,
             changed_path,
             changed_drv,
             &["flake.lock"],
             &[],
-        )
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+        ),
+        "moat-ctl should run",
+    );
     assert_success_with_states(
         &second,
         &[],
@@ -3926,17 +3912,17 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         .expect("simulated manual teardown should remove the container");
     workspace.clear_logs();
     workspace.arm_ready_once(&project);
-    let third = workspace
-        .command_with_config(
+    let third = run_command(
+        &mut workspace.command_with_config(
             &project,
             changed_ref,
             changed_path,
             changed_drv,
             &["flake.lock"],
             &[],
-        )
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &third,
@@ -3965,11 +3951,10 @@ fn missing_ctl_config_fails_for_shell_hook_without_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("shell-hook")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("shell-hook"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -4000,12 +3985,13 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
     for (label, value, expected_detail) in invalid_ctl_config_cases() {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
-        let output = workspace
-            .base_command(&project)
-            .arg("shell-hook")
-            .env("NIX_MOAT_CTL_CONFIG", &value)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            workspace
+                .base_command(&project)
+                .arg("shell-hook")
+                .env("NIX_MOAT_CTL_CONFIG", &value),
+            "moat-ctl should run",
+        );
 
         assert_failure(&output, &format!("{label} must fail startup"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4043,12 +4029,13 @@ fn invalid_ctl_config_preserves_existing_cache() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
-    let output = workspace
-        .base_command(&project)
-        .arg("shell-hook")
-        .env("NIX_MOAT_CTL_CONFIG", "{")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("shell-hook")
+            .env("NIX_MOAT_CTL_CONFIG", "{"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "malformed configuration must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4069,10 +4056,7 @@ fn bare_invocation_requires_a_subcommand_and_exits_2_with_clap_usage() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.base_command(&project), "moat-ctl should run");
 
     assert_eq!(
         output.status.code(),
@@ -4107,11 +4091,10 @@ fn help_prints_shell_hook_subcommand_to_stdout_and_exits_0() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("--help")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("--help"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -4149,11 +4132,10 @@ fn version_prints_to_stdout_and_exits_0() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("--version")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("--version"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -4185,11 +4167,10 @@ fn unknown_subcommand_prints_clap_usage_error_and_exits_2() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("unknown-command")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("unknown-command"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -4219,11 +4200,12 @@ fn shell_hook_rejects_unknown_options_with_clap_usage_error_before_config_or_too
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .args(["shell-hook", "--image-ref", "ignored-image"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .args(["shell-hook", "--image-ref", "ignored-image"]),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -4262,10 +4244,7 @@ fn child_processes_never_inherit_ctl_config() {
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command(&project)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(&mut workspace.command(&project), "moat-ctl should run");
 
     assert_success_with_states(
         &output,
@@ -4291,9 +4270,7 @@ fn assert_host_devshell_entry_ignores_inherited_identity(
     for (name, value) in overrides {
         command.env(name, value);
     }
-    let output = command
-        .output_with_timeout()
-        .unwrap_or_else(|error| panic!("{context}: moat-ctl should run: {error}"));
+    let output = run_command(&mut command, &format!("{context}: moat-ctl should run"));
 
     assert_success_with_states(
         &output,
@@ -4362,13 +4339,14 @@ fn configuration_error_takes_precedence_over_inherited_project_identity() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("shell-hook")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("shell-hook")
+            .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -4422,18 +4400,19 @@ fi
         &project,
         [HandshakeReaction::Ready, HandshakeReaction::Ready],
     );
-    let output = workspace
-        .base_command_with_program(&shell_path(), &project)
-        .args([
-            "-c",
-            script,
-            "sh",
-            MOAT_CTL_BIN,
-            &first_config,
-            &second_config,
-        ])
-        .output_with_timeout()
-        .expect("shell script should run");
+    let output = run_command(
+        workspace
+            .base_command_with_program(&shell_path(), &project)
+            .args([
+                "-c",
+                script,
+                "sh",
+                MOAT_CTL_BIN,
+                &first_config,
+                &second_config,
+            ]),
+        "shell script should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4506,17 +4485,17 @@ fn ctl_config_serializes_special_characters_safely() {
     let expected_options_fingerprint = expected_options_fingerprint(&options);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_with_config(
+    let output = run_command(
+        &mut workspace.command_with_config(
             &project,
             image_ref,
             image_path,
             image_drv,
             &watch_files,
             &options,
-        )
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4584,11 +4563,10 @@ fn stop_stops_running_container_announces_phase_and_preserves_container_and_cach
         .join("filesystem-marker");
     fs::write(&marker, "preserved").expect("container marker should be writable");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("stop"),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4632,11 +4610,10 @@ fn stop_succeeds_silently_for_absent_container_without_stopping_it() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("stop"),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -4674,11 +4651,10 @@ fn stop_succeeds_silently_for_stopped_container_without_stopping_it() {
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
     workspace.set_container_running(&container, false);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("stop"),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -4710,14 +4686,15 @@ fn stop_does_not_require_or_parse_ctl_config_and_hides_consumed_environment_from
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", &container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("stop")
+            .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
+            .env("NIX_MOAT_PROJECT_ROOT", &project)
+            .env("NIX_MOAT_CONTAINER", &container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4750,13 +4727,14 @@ fn stop_prefers_container_override_over_project_root_derived_container() {
     workspace.set_container_running(&derived_container, true);
     workspace.set_container_running(override_container, true);
 
-    let output = workspace
-        .base_command(&workspace.root)
-        .arg("stop")
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&workspace.root)
+            .arg("stop")
+            .env("NIX_MOAT_PROJECT_ROOT", &project)
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4793,12 +4771,13 @@ fn stop_with_container_override_skips_project_root_discovery_outside_project() {
     let override_container = "external-management-target";
     workspace.set_container_running(override_container, true);
 
-    let output = workspace
-        .base_command(&workspace.root)
-        .arg("stop")
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&workspace.root)
+            .arg("stop")
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4837,12 +4816,13 @@ fn stop_uses_canonicalized_nix_moat_project_root_environment_value() {
     workspace.set_container_running(&canonical_container, true);
     workspace.set_container_running(&link_container, true);
 
-    let output = workspace
-        .base_command(&other_project)
-        .arg("stop")
-        .env("NIX_MOAT_PROJECT_ROOT", &link)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&other_project)
+            .arg("stop")
+            .env("NIX_MOAT_PROJECT_ROOT", &link),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4882,11 +4862,10 @@ fn stop_discovers_project_root_from_current_directory_subdirectory() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&nested)
-        .arg("stop")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&nested).arg("stop"),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -4911,12 +4890,13 @@ fn stop_rejects_empty_container_override_before_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .env("NIX_MOAT_CONTAINER", OsStr::new(""))
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("stop")
+            .env("NIX_MOAT_CONTAINER", OsStr::new("")),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -4944,13 +4924,14 @@ fn stop_rejects_empty_project_root_before_invoking_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .env("NIX_MOAT_CONTAINER", "valid-container")
-        .env("NIX_MOAT_PROJECT_ROOT", OsStr::new(""))
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("stop")
+            .env("NIX_MOAT_CONTAINER", "valid-container")
+            .env("NIX_MOAT_PROJECT_ROOT", OsStr::new("")),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -4996,12 +4977,13 @@ fn stop_rejects_malformed_container_override_before_invoking_tools() {
     for (case, value, detail) in cases {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
-        let output = workspace
-            .base_command(&project)
-            .arg("stop")
-            .env("NIX_MOAT_CONTAINER", &value)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            workspace
+                .base_command(&project)
+                .arg("stop")
+                .env("NIX_MOAT_CONTAINER", &value),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -5041,12 +5023,13 @@ fn stop_rejects_invalid_project_root_before_invoking_tools() {
     ];
 
     for (value, detail) in cases {
-        let output = workspace
-            .base_command(&project)
-            .arg("stop")
-            .env("NIX_MOAT_PROJECT_ROOT", &value)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            workspace
+                .base_command(&project)
+                .arg("stop")
+                .env("NIX_MOAT_PROJECT_ROOT", &value),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -5079,12 +5062,13 @@ fn stop_reports_container_exists_failure_without_inspecting_or_stopping() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .env("FAKE_PODMAN_EXISTS_STATUS", "2")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("stop")
+            .env("FAKE_PODMAN_EXISTS_STATUS", "2"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -5116,12 +5100,13 @@ fn stop_reports_inspect_failure_without_stopping_container() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("stop")
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "stop must fail when container inspection fails");
     assert_eq!(
@@ -5157,12 +5142,13 @@ fn stop_reports_stop_failure_after_stopping_state_message_and_leaves_container_r
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("stop")
-        .env("FAKE_PODMAN_FAIL_STOP", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("stop")
+            .env("FAKE_PODMAN_FAIL_STOP", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "stop must fail when podman stop fails");
     assert_eq!(
@@ -5203,11 +5189,10 @@ fn teardown_stops_then_removes_running_container_announces_phases_and_preserves_
         .expect("fake moat server command socket should be bindable");
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("teardown")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("teardown"),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5258,11 +5243,10 @@ fn teardown_removes_stopped_container_with_only_removing_state_message() {
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
     workspace.set_container_running(&container, false);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("teardown")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("teardown"),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5301,11 +5285,10 @@ fn teardown_succeeds_silently_for_absent_container_without_creating_runtime_stat
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("teardown")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("teardown"),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -5344,14 +5327,15 @@ fn teardown_does_not_require_or_parse_ctl_config_and_prefers_container_override(
     workspace.set_container_running(&derived_container, true);
     workspace.set_container_running(override_container, true);
 
-    let output = workspace
-        .base_command(&workspace.root)
-        .arg("teardown")
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&workspace.root)
+            .arg("teardown")
+            .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
+            .env("NIX_MOAT_PROJECT_ROOT", &project)
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5400,12 +5384,13 @@ fn teardown_with_container_override_skips_project_root_discovery_outside_project
     let override_container = "external-management-target";
     workspace.set_container_running(override_container, true);
 
-    let output = workspace
-        .base_command(&workspace.root)
-        .arg("teardown")
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&workspace.root)
+            .arg("teardown")
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5444,12 +5429,13 @@ fn teardown_reports_stop_failure_and_leaves_container_running_without_removing()
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("teardown")
-        .env("FAKE_PODMAN_FAIL_STOP", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("teardown")
+            .env("FAKE_PODMAN_FAIL_STOP", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "teardown must fail when podman stop fails");
     assert_eq!(
@@ -5488,12 +5474,13 @@ fn teardown_reports_remove_failure_after_removing_state_message_and_leaves_stopp
     let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("teardown")
-        .env("FAKE_PODMAN_FAIL_RM", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("teardown")
+            .env("FAKE_PODMAN_FAIL_RM", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "teardown must fail when podman rm fails");
     assert_eq!(
@@ -5532,10 +5519,10 @@ fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdo
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("start", &project, &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &[]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5579,10 +5566,10 @@ fn start_reuses_running_current_container_silently_without_exporting_identity() 
     workspace.set_current_container(&container, true, &fingerprint);
     let cache = seed_devshell_cache(&project, &fingerprint);
 
-    let output = workspace
-        .command_for("start", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5635,10 +5622,10 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
     let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("new-lock"))]);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("start", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5697,10 +5684,10 @@ fn start_recreates_stale_stopped_container_without_stop_and_waits() {
     workspace.set_current_container(&container, false, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("start", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5747,10 +5734,10 @@ fn start_starts_stopped_current_v2_container_and_waits_for_handshake() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("start", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5813,10 +5800,10 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
 
-    let output = workspace
-        .command_for("start", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5840,13 +5827,14 @@ fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let missing = workspace
-        .base_command(&project)
-        .arg("start")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let missing = run_command(
+        workspace
+            .base_command(&project)
+            .arg("start")
+            .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(&missing, "start without NIX_MOAT_CTL_CONFIG must fail");
     assert_eq!(
         String::from_utf8_lossy(&missing.stderr),
@@ -5857,13 +5845,14 @@ fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         "start must give host-devshell guidance when configuration is missing"
     );
 
-    let invalid_config = workspace
-        .base_command(&project)
-        .arg("start")
-        .env("NIX_MOAT_CTL_CONFIG", "{")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let invalid_config = run_command(
+        workspace
+            .base_command(&project)
+            .arg("start")
+            .env("NIX_MOAT_CTL_CONFIG", "{")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(&invalid_config, "start with malformed config must fail");
     let stderr = String::from_utf8_lossy(&invalid_config.stderr);
     assert!(
@@ -5872,16 +5861,17 @@ fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         "malformed configuration error must include the host-devshell hint; actual: {stderr:?}"
     );
 
-    let forbidden_option = workspace
-        .base_command(&project)
-        .arg("start")
-        .env(
-            "NIX_MOAT_CTL_CONFIG",
-            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
-        )
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let forbidden_option = run_command(
+        workspace
+            .base_command(&project)
+            .arg("start")
+            .env(
+                "NIX_MOAT_CTL_CONFIG",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
+            )
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(
         &forbidden_option,
         "start with forbidden podman create options must fail",
@@ -5919,12 +5909,13 @@ fn start_honors_container_override_and_canonicalized_project_root() {
     workspace.set_current_container(&derived_container, true, &fingerprint);
     workspace.set_current_container(override_container, true, &fingerprint);
 
-    let output = workspace
-        .command_for("start", &other_project, &["flake.lock"])
-        .env("NIX_MOAT_PROJECT_ROOT", &link)
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("start", &other_project, &["flake.lock"])
+            .env("NIX_MOAT_PROJECT_ROOT", &link)
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -5962,10 +5953,10 @@ fn start_discovers_project_root_from_nested_current_directory() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = workspace
-        .command_for("start", &nested, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &nested, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -6022,11 +6013,12 @@ fn start_rejects_empty_and_malformed_identity_overrides_before_tools() {
     ];
 
     for (case, variable, value, detail) in cases {
-        let output = workspace
-            .command_for("start", &project, &[])
-            .env(variable, &value)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            workspace
+                .command_for("start", &project, &[])
+                .env(variable, &value),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -6059,12 +6051,13 @@ fn start_hides_consumed_environment_from_child_tools() {
     let container = "start-env-hygiene";
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("start", &project, &[])
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("start", &project, &[])
+            .env("NIX_MOAT_PROJECT_ROOT", &project)
+            .env("NIX_MOAT_CONTAINER", container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -6085,11 +6078,12 @@ fn start_early_container_exit_fails_with_status_and_cleans_socket() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command_for("start", &project, &[])
-        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("start", &project, &[])
+            .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -6117,10 +6111,10 @@ fn start_active_startup_listener_fails_before_container_actions() {
     let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
 
-    let output = workspace
-        .command_for("start", &project, &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("start", &project, &[]),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -6154,13 +6148,14 @@ fn log_streams_podman_logs_to_inherited_streams_without_config_or_state_messages
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("log")
-        .env("FAKE_PODMAN_LOGS_STDOUT", "server ready\nlog line\n")
-        .env("FAKE_PODMAN_LOGS_STDERR", "podman warning\n")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("log")
+            .env("FAKE_PODMAN_LOGS_STDOUT", "server ready\nlog line\n")
+            .env("FAKE_PODMAN_LOGS_STDERR", "podman warning\n"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -6223,13 +6218,14 @@ fn log_forwards_follow_and_tail_options_and_accepts_hidden_logs_alias() {
     for (index, (case, options, expected_args)) in cases.iter().enumerate() {
         workspace.clear_logs();
         let subcommand = if index == 2 { "logs" } else { "log" };
-        let output = workspace
-            .base_command(&project)
-            .arg(subcommand)
-            .args(*options)
-            .env("FAKE_PODMAN_LOGS_STDOUT", format!("{case}\n"))
-            .output_with_timeout()
-            .unwrap_or_else(|error| panic!("{case}: moat-ctl should run: {error}"));
+        let output = run_command(
+            workspace
+                .base_command(&project)
+                .arg(subcommand)
+                .args(*options)
+                .env("FAKE_PODMAN_LOGS_STDOUT", format!("{case}\n")),
+            &format!("{case}: moat-ctl should run"),
+        );
 
         assert_eq!(
             output.status.code(),
@@ -6261,11 +6257,10 @@ fn help_lists_log_subcommand_without_hidden_logs_alias() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("--help")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace.base_command(&project).arg("--help"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -6316,11 +6311,10 @@ fn log_rejects_invalid_or_missing_tail_with_clap_usage_error() {
     for (case, args) in cases {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
-        let output = workspace
-            .base_command(&project)
-            .args(args)
-            .output_with_timeout()
-            .unwrap_or_else(|error| panic!("{case}: moat-ctl should run: {error}"));
+        let output = run_command(
+            workspace.base_command(&project).args(args),
+            &format!("{case}: moat-ctl should run"),
+        );
 
         assert_eq!(
             output.status.code(),
@@ -6357,14 +6351,15 @@ fn log_returns_podman_nonzero_exit_status_unchanged_without_error_format() {
 
     for status in [1, 7, 42, 125] {
         workspace.clear_logs();
-        let output = workspace
-            .base_command(&project)
-            .arg("log")
-            .env("FAKE_PODMAN_LOGS_STDOUT", format!("stdout for {status}\n"))
-            .env("FAKE_PODMAN_LOGS_STDERR", format!("stderr for {status}\n"))
-            .env("FAKE_PODMAN_LOGS_STATUS", status.to_string())
-            .output_with_timeout()
-            .unwrap_or_else(|error| panic!("status {status}: moat-ctl should run: {error}"));
+        let output = run_command(
+            workspace
+                .base_command(&project)
+                .arg("log")
+                .env("FAKE_PODMAN_LOGS_STDOUT", format!("stdout for {status}\n"))
+                .env("FAKE_PODMAN_LOGS_STDERR", format!("stderr for {status}\n"))
+                .env("FAKE_PODMAN_LOGS_STATUS", status.to_string()),
+            &format!("status {status}: moat-ctl should run"),
+        );
 
         assert_eq!(
             output.status.code(),
@@ -6403,12 +6398,13 @@ fn log_spawn_failure_reports_structured_error_and_exits_1() {
     let empty_bin = workspace.root.join("empty-bin");
     fs::create_dir(&empty_bin).expect("empty bin directory should be creatable");
 
-    let output = workspace
-        .base_command(&project)
-        .arg("log")
-        .env("PATH", &empty_bin)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("log")
+            .env("PATH", &empty_bin),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -6444,15 +6440,16 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
     let workspace = Workspace::new();
     let override_container = "external-management-target";
 
-    let output = workspace
-        .base_command(&workspace.root)
-        .arg("log")
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .env("FAKE_PODMAN_LOGS_STDOUT", "override logs\n")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&workspace.root)
+            .arg("log")
+            .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
+            .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+            .env("NIX_MOAT_CONTAINER", override_container)
+            .env("FAKE_PODMAN_LOGS_STDOUT", "override logs\n"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -6492,12 +6489,13 @@ fn log_discovers_project_root_from_nested_directory_and_respects_identity_valida
     fs::create_dir_all(&nested).expect("nested project directory should be creatable");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .base_command(&nested)
-        .arg("log")
-        .env("FAKE_PODMAN_LOGS_STDOUT", "nested logs\n")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&nested)
+            .arg("log")
+            .env("FAKE_PODMAN_LOGS_STDOUT", "nested logs\n"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -6539,12 +6537,13 @@ fn log_discovers_project_root_from_nested_directory_and_respects_identity_valida
     ];
     for (case, name, value, expected) in invalid_cases {
         workspace.clear_logs();
-        let output = workspace
-            .base_command(&project)
-            .arg("log")
-            .env(name, &value)
-            .output_with_timeout()
-            .unwrap_or_else(|error| panic!("{case}: moat-ctl should run: {error}"));
+        let output = run_command(
+            workspace
+                .base_command(&project)
+                .arg("log")
+                .env(name, &value),
+            &format!("{case}: moat-ctl should run"),
+        );
 
         assert_failure(
             &output,
@@ -6570,24 +6569,17 @@ fn log_gives_podman_null_stdin_and_inherits_stdout_and_stderr() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let mut child = workspace
-        .base_command(&project)
-        .arg("log")
-        .env("FAKE_PODMAN_LOGS_READ_STDIN", "1")
-        .env("FAKE_PODMAN_LOGS_STDOUT", "streamed stdout\n")
-        .env("FAKE_PODMAN_LOGS_STDERR", "streamed stderr\n")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("log invocation should spawn");
-    child
-        .stdin
-        .take()
-        .expect("log stdin should be piped")
-        .write_all(b"input that must not reach podman\n")
-        .expect("test input should be writable");
-    let output = wait_for_child_output(child, "log null stdin and inherited streams");
+    let output = run_command_with_stdin(
+        workspace
+            .base_command(&project)
+            .arg("log")
+            .env("FAKE_PODMAN_LOGS_READ_STDIN", "1")
+            .env("FAKE_PODMAN_LOGS_STDOUT", "streamed stdout\n")
+            .env("FAKE_PODMAN_LOGS_STDERR", "streamed stderr\n"),
+        StdinInput::Bytes(b"input that must not reach podman\n".to_vec()),
+        DEFAULT_TIMEOUT,
+        "log null stdin and inherited streams",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -6620,13 +6612,14 @@ fn log_mirrors_podman_termination_signal() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .base_command(&project)
-        .arg("log")
-        .env("FAKE_PODMAN_LOGS_SIGNAL", "TERM")
-        .env("FAKE_PODMAN_LOGS_STDERR", "terminated\n")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .base_command(&project)
+            .arg("log")
+            .env("FAKE_PODMAN_LOGS_SIGNAL", "TERM")
+            .env("FAKE_PODMAN_LOGS_STDERR", "terminated\n"),
+        "moat-ctl should run",
+    );
 
     assert_eq!(
         output.status.signal(),
@@ -6658,10 +6651,10 @@ fn status_reports_absent_container_without_freshness_or_runtime_state() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command_for("status", &project, &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("status", &project, &[]),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -6707,10 +6700,10 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
     let _server_socket = UnixListener::bind(&server_socket_path)
         .expect("fake moat server command socket should be bindable");
 
-    let output = workspace
-        .command_for("status", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("status", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -6781,10 +6774,10 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
         EMPTY_OPTIONS_FINGERPRINT,
     );
 
-    let output = workspace
-        .command_for("status", &project, &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("status", &project, &[]),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -6854,10 +6847,10 @@ fn status_reports_stale_when_either_fingerprint_label_is_mismatched_or_missing()
             workspace.set_options_fingerprint(&container, options_label);
         }
 
-        let output = workspace
-            .command_for("status", &project, &["flake.lock"])
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            &mut workspace.command_for("status", &project, &["flake.lock"]),
+            "moat-ctl should run",
+        );
 
         assert_success(
             &output,
@@ -6899,13 +6892,14 @@ fn status_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let missing = workspace
-        .base_command(&project)
-        .arg("status")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let missing = run_command(
+        workspace
+            .base_command(&project)
+            .arg("status")
+            .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(&missing, "status without NIX_MOAT_CTL_CONFIG must fail");
     assert_eq!(
         String::from_utf8_lossy(&missing.stderr),
@@ -6916,13 +6910,14 @@ fn status_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         "status must give host-devshell guidance when configuration is missing"
     );
 
-    let invalid_config = workspace
-        .base_command(&project)
-        .arg("status")
-        .env("NIX_MOAT_CTL_CONFIG", "{")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let invalid_config = run_command(
+        workspace
+            .base_command(&project)
+            .arg("status")
+            .env("NIX_MOAT_CTL_CONFIG", "{")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(&invalid_config, "status with malformed config must fail");
     let stderr = String::from_utf8_lossy(&invalid_config.stderr);
     assert!(
@@ -6931,16 +6926,17 @@ fn status_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         "malformed configuration error must include the host-devshell hint; actual: {stderr:?}"
     );
 
-    let forbidden_option = workspace
-        .base_command(&project)
-        .arg("status")
-        .env(
-            "NIX_MOAT_CTL_CONFIG",
-            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
-        )
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let forbidden_option = run_command(
+        workspace
+            .base_command(&project)
+            .arg("status")
+            .env(
+                "NIX_MOAT_CTL_CONFIG",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
+            )
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(
         &forbidden_option,
         "status with forbidden podman create options must fail",
@@ -6952,10 +6948,10 @@ fn status_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     );
 
     fs::create_dir(project.join("watched-dir")).expect("watched directory should be creatable");
-    let invalid_watch_file = workspace
-        .command_for("status", &project, &["watched-dir"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let invalid_watch_file = run_command(
+        &mut workspace.command_for("status", &project, &["watched-dir"]),
+        "moat-ctl should run",
+    );
     assert_failure(
         &invalid_watch_file,
         "status with an invalid watch file must fail before inspection",
@@ -6991,12 +6987,13 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     let override_container = "management-target";
     workspace.set_current_container(override_container, true, &fingerprint);
 
-    let output = workspace
-        .command_for("status", &other_project, &["flake.lock"])
-        .env("NIX_MOAT_PROJECT_ROOT", &link)
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("status", &other_project, &["flake.lock"])
+            .env("NIX_MOAT_PROJECT_ROOT", &link)
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -7034,10 +7031,10 @@ fn status_discovers_project_root_from_nested_current_directory() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = workspace
-        .command_for("status", &nested, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("status", &nested, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -7107,11 +7104,12 @@ fn status_rejects_empty_and_malformed_identity_overrides_before_tools() {
     ];
 
     for (case, variable, value, detail) in cases {
-        let output = workspace
-            .command_for("status", &project, &[])
-            .env(variable, &value)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            workspace
+                .command_for("status", &project, &[])
+                .env(variable, &value),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -7143,11 +7141,12 @@ fn status_reports_container_exists_failure_without_inspecting() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command_for("status", &project, &[])
-        .env("FAKE_PODMAN_EXISTS_STATUS", "2")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("status", &project, &[])
+            .env("FAKE_PODMAN_EXISTS_STATUS", "2"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -7179,11 +7178,12 @@ fn status_reports_inspect_failure_without_printing_fields() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command_for("status", &project, &[])
-        .env("FAKE_PODMAN_FAIL_INSPECT", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("status", &project, &[])
+            .env("FAKE_PODMAN_FAIL_INSPECT", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "status must fail when container inspection fails");
     assert_eq!(
@@ -7228,15 +7228,13 @@ fn status_compares_configured_podman_create_options_fingerprint() {
         &expected_options_fingerprint(&options),
     );
 
-    let output = workspace
-        .base_command(&project)
-        .arg("status")
-        .env(
+    let output = run_command(
+        workspace.base_command(&project).arg("status").env(
             "NIX_MOAT_CTL_CONFIG",
             ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &["flake.lock"], &options),
-        )
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+        ),
+        "moat-ctl should run",
+    );
 
     assert_success(
         &output,
@@ -7258,10 +7256,10 @@ fn restart_creates_absent_container_waits_for_handshake_and_prints_nothing_to_st
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &project, &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &[]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7311,10 +7309,10 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
     let cache = seed_devshell_cache(&project, &fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7377,10 +7375,10 @@ fn restart_stops_running_current_legacy_container_then_starts_without_waiting() 
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = workspace
-        .command_for("restart", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7413,10 +7411,10 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
     let cache = seed_devshell_cache(&project, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7490,10 +7488,10 @@ fn restart_starts_stopped_current_container_without_stopping_it() {
     let cache = seed_devshell_cache(&project, &fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7553,10 +7551,10 @@ fn restart_recreates_stale_stopped_container_without_stop_and_waits() {
     workspace.set_current_container(&container, false, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7592,13 +7590,14 @@ fn restart_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let missing = workspace
-        .base_command(&project)
-        .arg("restart")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let missing = run_command(
+        workspace
+            .base_command(&project)
+            .arg("restart")
+            .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(&missing, "restart without NIX_MOAT_CTL_CONFIG must fail");
     assert_eq!(
         String::from_utf8_lossy(&missing.stderr),
@@ -7609,13 +7608,14 @@ fn restart_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         "restart must give host-devshell guidance when configuration is missing"
     );
 
-    let invalid_config = workspace
-        .base_command(&project)
-        .arg("restart")
-        .env("NIX_MOAT_CTL_CONFIG", "{")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let invalid_config = run_command(
+        workspace
+            .base_command(&project)
+            .arg("restart")
+            .env("NIX_MOAT_CTL_CONFIG", "{")
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(&invalid_config, "restart with malformed config must fail");
     let stderr = String::from_utf8_lossy(&invalid_config.stderr);
     assert!(
@@ -7624,16 +7624,17 @@ fn restart_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         "malformed configuration error must include the host-devshell hint; actual: {stderr:?}"
     );
 
-    let forbidden_option = workspace
-        .base_command(&project)
-        .arg("restart")
-        .env(
-            "NIX_MOAT_CTL_CONFIG",
-            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
-        )
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let forbidden_option = run_command(
+        workspace
+            .base_command(&project)
+            .arg("restart")
+            .env(
+                "NIX_MOAT_CTL_CONFIG",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
+            )
+            .env("NIX_MOAT_CONTAINER", "-invalid-container"),
+        "moat-ctl should run",
+    );
     assert_failure(
         &forbidden_option,
         "restart with forbidden podman create options must fail",
@@ -7671,12 +7672,13 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
     workspace.set_current_container(&derived_container, true, &fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &other_project, &["flake.lock"])
-        .env("NIX_MOAT_PROJECT_ROOT", &link)
-        .env("NIX_MOAT_CONTAINER", override_container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("restart", &other_project, &["flake.lock"])
+            .env("NIX_MOAT_PROJECT_ROOT", &link)
+            .env("NIX_MOAT_CONTAINER", override_container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7739,10 +7741,10 @@ fn restart_discovers_project_root_from_nested_current_directory() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &nested, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &nested, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7806,11 +7808,12 @@ fn restart_rejects_empty_and_malformed_identity_overrides_before_tools() {
     ];
 
     for (case, variable, value, detail) in cases {
-        let output = workspace
-            .command_for("restart", &project, &[])
-            .env(variable, &value)
-            .output_with_timeout()
-            .expect("moat-ctl should run");
+        let output = run_command(
+            workspace
+                .command_for("restart", &project, &[])
+                .env(variable, &value),
+            "moat-ctl should run",
+        );
 
         assert_failure(
             &output,
@@ -7843,12 +7846,13 @@ fn restart_hides_consumed_environment_from_child_tools() {
     let container = "restart-env-hygiene";
 
     workspace.arm_ready_once(&project);
-    let output = workspace
-        .command_for("restart", &project, &[])
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", container)
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("restart", &project, &[])
+            .env("NIX_MOAT_PROJECT_ROOT", &project)
+            .env("NIX_MOAT_CONTAINER", container),
+        "moat-ctl should run",
+    );
 
     assert_success_with_states(
         &output,
@@ -7870,11 +7874,12 @@ fn restart_reports_stop_failure_after_stopping_state_message_and_leaves_containe
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = workspace
-        .command_for("restart", &project, &[])
-        .env("FAKE_PODMAN_FAIL_STOP", "1")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("restart", &project, &[])
+            .env("FAKE_PODMAN_FAIL_STOP", "1"),
+        "moat-ctl should run",
+    );
 
     assert_failure(&output, "restart must fail when podman stop fails");
     assert_eq!(
@@ -7910,11 +7915,12 @@ fn restart_early_container_exit_fails_with_status_and_cleans_socket() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
-        .command_for("restart", &project, &[])
-        .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17")
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        workspace
+            .command_for("restart", &project, &[])
+            .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17"),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -7951,10 +7957,10 @@ fn restart_running_container_with_active_startup_listener_fails_before_stopping(
     let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
 
-    let output = workspace
-        .command_for("restart", &project, &["flake.lock"])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &["flake.lock"]),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
@@ -8018,10 +8024,10 @@ fn restart_active_startup_listener_fails_before_container_actions() {
     let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
 
-    let output = workspace
-        .command_for("restart", &project, &[])
-        .output_with_timeout()
-        .expect("moat-ctl should run");
+    let output = run_command(
+        &mut workspace.command_for("restart", &project, &[]),
+        "moat-ctl should run",
+    );
 
     assert_failure(
         &output,
