@@ -7,18 +7,13 @@ use std::process::Stdio;
 
 use crate::harness::{
     Server, assert_empty_stdout, assert_exit_code, assert_success, bind_fake_server, client,
-    command_payload, exit_status_payload, find_frame, frame, host_shell, raw_session,
-    read_command_on_stream, read_test_frame, server_handshake_on_stream, wait_for_stderr_contains,
+    command_payload, error_payload, exit_status_payload, find_frame, frame, host_shell,
+    raw_session, read_command_on_stream, read_test_frame, server_handshake_on_stream,
+    wait_for_stderr_contains,
 };
 use crate::support::process::run_command;
 use crate::support::workspace::Workspace;
 use crate::wire;
-
-fn error_payload(kind: u8, message: &str) -> Vec<u8> {
-    let mut payload = vec![kind];
-    payload.extend_from_slice(message.as_bytes());
-    payload
-}
 
 fn command_cwd(payload: &[u8]) -> Vec<u8> {
     fn read_u32(cursor: &mut &[u8], context: &str) -> u32 {

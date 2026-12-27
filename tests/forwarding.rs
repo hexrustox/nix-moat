@@ -27,6 +27,8 @@ mod flow_control;
 mod harness;
 #[path = "forwarding/probes.rs"]
 mod probes;
+#[path = "forwarding/pty_harness.rs"]
+mod pty_harness;
 #[path = "forwarding/server_forwarding.rs"]
 mod server_forwarding;
 #[path = "forwarding/server_process_cleanup.rs"]
@@ -39,5 +41,9 @@ mod server_shutdown;
 mod server_startup;
 #[path = "forwarding/signals.rs"]
 mod signals;
+#[path = "forwarding/tty.rs"]
+mod tty;
+#[path = "forwarding/tty_pressure.rs"]
+mod tty_pressure;
 #[path = "forwarding/wire.rs"]
 mod wire;

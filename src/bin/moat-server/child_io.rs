@@ -4,26 +4,18 @@
 //! takes the spawned child's endpoints and exposes input, output, EOF, resize,
 //! and close behavior to the forwarded-command session.
 
+use std::ffi::{CStr, CString};
 use std::io::{self, Read};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nix_moat::forwarding;
+use nix_moat::protocol::WindowSize;
 
 const STDIN_WRITE_POLL_TIMEOUT: libc::c_int = 25;
-
-/// Terminal window size requested through the child-I/O seam.
-#[expect(
-    dead_code,
-    reason = "window size is reserved for the future TTY resize seam"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WindowSize {
-    pub(crate) rows: u16,
-    pub(crate) cols: u16,
-}
 
 /// Output stream produced by an attached child endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +24,8 @@ pub(crate) enum ChildOutputKind {
     Stdout,
     /// The child's standard error stream.
     Stderr,
+    /// The merged terminal stream of a PTY-backed child, sent as server stdout.
+    Terminal,
 }
 
 impl ChildOutputKind {
@@ -40,6 +34,7 @@ impl ChildOutputKind {
         match self {
             Self::Stdout => "stdout",
             Self::Stderr => "stderr",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -62,20 +57,26 @@ pub(crate) struct PreparedChildIo {
 
 enum ChildIoMode {
     Pipes,
+    Pty(PtyPrepared),
+}
+
+struct PtyPrepared {
+    master: OwnedFd,
+    slave: OwnedFd,
 }
 
 /// Attached child endpoints and their session controls.
 pub(crate) struct ChildIo {
     input: Box<dyn ChildInput>,
     outputs: Vec<Box<dyn ChildOutput>>,
-    control: Box<dyn ChildIoControl>,
+    control: Arc<dyn ChildIoControl>,
 }
 
 /// Attached child endpoints split for the session's forwarding workers.
 pub(crate) struct ChildIoParts {
     pub(crate) input: Box<dyn ChildInput>,
     pub(crate) outputs: Vec<Box<dyn ChildOutput>>,
-    pub(crate) control: Box<dyn ChildIoControl>,
+    pub(crate) control: Arc<dyn ChildIoControl>,
 }
 
 /// Input endpoint for a spawned child's standard input.
@@ -91,8 +92,9 @@ pub(crate) trait ChildInput: Send {
     /// Writes all of `bytes`, observing `stop` between partial writes.
     fn write(&mut self, bytes: &[u8], stop: &AtomicBool) -> InputWrite;
 
-    /// Signals EOF to the child input endpoint.
-    fn finish(&mut self);
+    /// Signals EOF to the child input endpoint, observing `stop` while waiting
+    /// for writability.
+    fn finish(&mut self, stop: &AtomicBool);
 
     /// Closes the child input endpoint during teardown.
     fn close(&mut self);
@@ -124,10 +126,6 @@ pub(crate) trait ChildOutput: Send {
 /// Controls that apply to the attached child I/O as a whole.
 pub(crate) trait ChildIoControl: Send + Sync {
     /// Requests a child terminal resize; a no-op for pipes.
-    #[expect(
-        dead_code,
-        reason = "resize is a no-op seam hook until TTY mode adds window-size frames"
-    )]
     fn resize(&self, size: WindowSize);
 
     /// Closes adapter-wide child I/O resources during teardown.
@@ -144,6 +142,7 @@ impl PreparedChildIo {
     pub(crate) fn attach(self, child: &mut Child) -> io::Result<ChildIo> {
         match self.mode {
             ChildIoMode::Pipes => attach_pipes(child),
+            ChildIoMode::Pty(pty) => attach_pty(pty),
         }
     }
 }
@@ -159,17 +158,18 @@ impl ChildIo {
     }
 }
 
-/// Configures piped standard streams and job-control signal reset before exec.
+/// Configures piped standard streams and process-group isolation before exec.
 ///
 /// # Errors
 ///
 /// Pipe preparation currently does not fail; the result leaves room for the
-/// fallible allocation of a future terminal-backed adapter.
+/// fallible allocation of a PTY adapter with the same signature shape.
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "preparation is fallible for a future PTY adapter even though pipes cannot fail"
+    reason = "preparation is fallible for the PTY adapter even though pipes cannot fail"
 )]
 pub(crate) fn prepare_pipe(command: &mut Command) -> Result<PreparedChildIo, io::Error> {
+    command.process_group(0);
     // SAFETY: the pre-exec closure runs between fork and exec and only calls
     // async-signal-safe libc signal-state functions without allocating.
     unsafe {
@@ -182,6 +182,146 @@ pub(crate) fn prepare_pipe(command: &mut Command) -> Result<PreparedChildIo, io:
     Ok(PreparedChildIo {
         mode: ChildIoMode::Pipes,
     })
+}
+
+/// Allocates a PTY and configures its slave as the child's controlling terminal.
+///
+/// The initial window size is applied to the slave before the child is spawned
+/// and the child starts a new session with the slave as standard input, output,
+/// and error.
+///
+/// # Errors
+///
+/// Returns an operating-system error when the PTY cannot be allocated, its
+/// initial window size cannot be applied, or its standard streams cannot be
+/// prepared.
+pub(crate) fn prepare_pty(
+    command: &mut Command,
+    initial_size: WindowSize,
+) -> Result<PreparedChildIo, io::Error> {
+    let master_raw = unsafe {
+        // SAFETY: `posix_openpt` takes only flags and returns a new descriptor
+        // or `-1`, with `O_CLOEXEC` keeping the master out of the child.
+        libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC)
+    };
+    if master_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `posix_openpt` succeeded and returned a fresh owned descriptor.
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    // SAFETY: `master` is an open pty master descriptor and `grantpt` only
+    // updates its slave ownership/permissions.
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `master` is an open pty master descriptor and `unlockpt` only
+    // unlocks its slave.
+    if unsafe { libc::unlockpt(master.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slave_path = pty_slave_path(master.as_raw_fd())?;
+    // SAFETY: `slave_path` is a valid NUL-terminated path and `open` only
+    // reads it; `O_CLOEXEC` keeps the parent slave descriptor out of the child
+    // after exec.
+    let slave_raw = unsafe {
+        libc::open(
+            slave_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if slave_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` succeeded and returned a fresh owned descriptor.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+    if initial_size.rows != 0 || initial_size.cols != 0 {
+        set_window_size(slave.as_raw_fd(), initial_size)?;
+    }
+    set_nonblocking(master.as_raw_fd())?;
+
+    let stdin = duplicate_owned(slave.as_raw_fd())?;
+    let stdout = duplicate_owned(slave.as_raw_fd())?;
+    let stderr = duplicate_owned(slave.as_raw_fd())?;
+    let slave_for_exec = slave.as_raw_fd();
+    // SAFETY: the pre-exec closure runs between fork and exec, only calls
+    // async-signal-safe libc process and terminal functions, and captures
+    // only a raw descriptor number.
+    unsafe {
+        command.pre_exec(move || configure_pty_child(slave_for_exec));
+    }
+    // SAFETY: each duplicated descriptor is fresh and ownership transfers to
+    // the corresponding `Stdio` value.
+    command
+        .stdin(unsafe { Stdio::from_raw_fd(stdin.into_raw_fd()) })
+        // SAFETY: see above; `stdout` is a fresh owned descriptor.
+        .stdout(unsafe { Stdio::from_raw_fd(stdout.into_raw_fd()) })
+        // SAFETY: see above; `stderr` is a fresh owned descriptor.
+        .stderr(unsafe { Stdio::from_raw_fd(stderr.into_raw_fd()) });
+    Ok(PreparedChildIo {
+        mode: ChildIoMode::Pty(PtyPrepared { master, slave }),
+    })
+}
+
+fn pty_slave_path(master_fd: RawFd) -> io::Result<CString> {
+    let mut buffer = [0; 128];
+    // SAFETY: `master_fd` is an open pty master and `buffer` is a valid
+    // writable buffer of the given length for `ptsname_r` to fill.
+    let result = unsafe { libc::ptsname_r(master_fd, buffer.as_mut_ptr(), buffer.len()) };
+    if result != 0 {
+        let error = if result > 0 {
+            io::Error::from_raw_os_error(result)
+        } else {
+            io::Error::last_os_error()
+        };
+        return Err(error);
+    }
+    // SAFETY: on success `ptsname_r` wrote a NUL-terminated path into `buffer`.
+    let path = unsafe { CStr::from_ptr(buffer.as_ptr()) };
+    Ok(path.to_owned())
+}
+
+fn duplicate_owned(fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `fd` is an open descriptor and `F_DUPFD_CLOEXEC` returns a fresh
+    // close-on-exec duplicate without mutating the original descriptor.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fcntl` succeeded and returned a fresh owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
+fn set_window_size(fd: RawFd, size: WindowSize) -> io::Result<()> {
+    let terminal_size = libc::winsize {
+        ws_row: size.rows,
+        ws_col: size.cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `fd` is an open terminal descriptor and `terminal_size` is a
+    // valid `winsize` for `TIOCSWINSZ` to read.
+    let result = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &raw const terminal_size) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn configure_pty_child(slave_fd: RawFd) -> io::Result<()> {
+    reset_job_control_signals()?;
+    // SAFETY: `setsid` takes no arguments and creates a new session for the
+    // forked child, making it the session leader and process-group leader.
+    if unsafe { libc::setsid() } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `slave_fd` is the inherited pty slave descriptor and
+    // `TIOCSCTTY` with argument zero makes it this new session's controlling
+    // terminal.
+    if unsafe { libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn attach_pipes(child: &mut Child) -> io::Result<ChildIo> {
@@ -207,7 +347,26 @@ fn attach_pipes(child: &mut Child) -> io::Result<ChildIo> {
                 kind: ChildOutputKind::Stderr,
             }),
         ],
-        control: Box::new(PipeControl),
+        control: Arc::new(PipeControl),
+    })
+}
+
+fn attach_pty(pty: PtyPrepared) -> io::Result<ChildIo> {
+    let PtyPrepared { master, slave } = pty;
+    drop(slave);
+    let input_master = duplicate_owned(master.as_raw_fd())?;
+    let output_master = duplicate_owned(master.as_raw_fd())?;
+    Ok(ChildIo {
+        input: Box::new(PtyInput {
+            master: Some(input_master),
+            eof_sent: false,
+        }),
+        outputs: vec![Box::new(PtyOutput {
+            master: Some(output_master),
+        })],
+        control: Arc::new(PtyControl {
+            master: Mutex::new(Some(master)),
+        }),
     })
 }
 
@@ -230,7 +389,7 @@ impl ChildInput for PipeInput {
         write_stdin_all(stdin.as_raw_fd(), bytes, stop)
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, _stop: &AtomicBool) {
         self.stdin = None;
     }
 
@@ -274,6 +433,110 @@ impl ChildIoControl for PipeControl {
     fn resize(&self, _size: WindowSize) {}
 
     fn close(&self) {}
+}
+
+struct PtyInput {
+    master: Option<OwnedFd>,
+    eof_sent: bool,
+}
+
+impl ChildInput for PtyInput {
+    fn configure(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8], stop: &AtomicBool) -> InputWrite {
+        let Some(master) = self.master.as_ref() else {
+            return InputWrite::Closed;
+        };
+        write_stdin_all(master.as_raw_fd(), bytes, stop)
+    }
+
+    fn finish(&mut self, stop: &AtomicBool) {
+        if self.eof_sent {
+            return;
+        }
+        self.eof_sent = true;
+        // The PTY master is shared with output forwarding and cannot be closed
+        // here, so deliver the terminal's current EOF character once instead.
+        let Some(master) = self.master.as_ref() else {
+            return;
+        };
+        let veof = current_veof(master.as_raw_fd());
+        let _ = write_stdin_all(master.as_raw_fd(), &[veof], stop);
+    }
+
+    fn close(&mut self) {
+        self.master = None;
+    }
+}
+
+const DEFAULT_VEOF: u8 = 0x04;
+
+fn current_veof(fd: RawFd) -> u8 {
+    // SAFETY: an all-zero `termios` is a valid destination for `tcgetattr`.
+    let mut attributes: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open PTY master descriptor and `attributes` is a
+    // valid writable `termios` structure.
+    if unsafe { libc::tcgetattr(fd, &raw mut attributes) } == 0 {
+        attributes.c_cc[libc::VEOF]
+    } else {
+        DEFAULT_VEOF
+    }
+}
+
+struct PtyOutput {
+    master: Option<OwnedFd>,
+}
+
+impl ChildOutput for PtyOutput {
+    fn kind(&self) -> ChildOutputKind {
+        ChildOutputKind::Terminal
+    }
+
+    fn wait_readable(&mut self, timeout_ms: libc::c_int) -> io::Result<bool> {
+        let Some(master) = self.master.as_ref() else {
+            return Ok(false);
+        };
+        forwarding::poll_fd(master.as_raw_fd(), libc::POLLIN, timeout_ms)
+            .map(|revents| revents != 0)
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(master) = self.master.as_ref() else {
+            return Ok(0);
+        };
+        // SAFETY: the master descriptor is open and `buffer` is a valid
+        // writable slice for the supplied length.
+        let result =
+            unsafe { libc::read(master.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+        if result >= 0 {
+            return usize::try_from(result).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    fn close(&mut self) {
+        self.master = None;
+    }
+}
+
+struct PtyControl {
+    master: Mutex<Option<OwnedFd>>,
+}
+
+impl ChildIoControl for PtyControl {
+    fn resize(&self, size: WindowSize) {
+        let master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(master) = master.as_ref() {
+            let _ = set_window_size(master.as_raw_fd(), size);
+        }
+    }
+
+    fn close(&self) {
+        let mut master = self.master.lock().unwrap_or_else(PoisonError::into_inner);
+        master.take();
+    }
 }
 
 const JOB_CONTROL_SIGNALS: [libc::c_int; 4] =
@@ -330,7 +593,7 @@ fn write_stdin_all(fd: RawFd, bytes: &[u8], stop: &AtomicBool) -> InputWrite {
             return InputWrite::Stopped;
         }
         let remaining = &bytes[offset..];
-        // SAFETY: `fd` is the open child stdin pipe descriptor and `remaining`
+        // SAFETY: `fd` is the open child input descriptor and `remaining`
         // is a valid byte slice for the length passed.
         let result = unsafe { libc::write(fd, remaining.as_ptr().cast(), remaining.len()) };
         if result > 0 {
