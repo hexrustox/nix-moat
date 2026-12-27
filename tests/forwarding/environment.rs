@@ -1,4 +1,4 @@
-//! environment forwarding integration tests.
+//! `environment` forwarding integration tests.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};

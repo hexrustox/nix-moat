@@ -1,3 +1,5 @@
+//! `moat-ctl` failure diagnostics and external command error handling.
+
 use super::*;
 
 #[test]

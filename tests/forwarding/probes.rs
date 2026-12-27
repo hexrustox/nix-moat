@@ -1,4 +1,4 @@
-//! probes forwarding integration tests.
+//! `probes` forwarding integration tests.
 
 use std::fs;
 use std::io::{self, Read, Write};

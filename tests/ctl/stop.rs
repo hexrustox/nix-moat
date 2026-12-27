@@ -1,3 +1,5 @@
+//! `moat-ctl stop` lifecycle behavior.
+
 use super::*;
 
 #[test]

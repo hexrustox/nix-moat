@@ -1,3 +1,5 @@
+//! Shared assertions and helpers for the `moat-ctl` integration tests.
+
 use super::*;
 
 pub(crate) fn assert_no_podman_wait_call(workspace: &Workspace, context: &str) {

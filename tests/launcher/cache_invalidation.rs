@@ -1,4 +1,4 @@
-//! Cache invalidation by watch files, fingerprints, and moat devshell names.
+//! Moat devshell cache invalidation by watch files, moat devshell fingerprints, and moat devshell names.
 
 use std::fs;
 
