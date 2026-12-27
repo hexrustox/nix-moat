@@ -537,6 +537,12 @@ pub(crate) fn frame_header(kind: u8, payload_length: u32) -> Vec<u8> {
     bytes
 }
 
+pub(crate) fn error_payload(kind: u8, message: &str) -> Vec<u8> {
+    let mut payload = vec![kind];
+    payload.extend_from_slice(message.as_bytes());
+    payload
+}
+
 pub(crate) fn client_hello_payload(version: u32) -> Vec<u8> {
     let mut payload = wire::MAGIC.to_vec();
     payload.extend_from_slice(&version.to_le_bytes());

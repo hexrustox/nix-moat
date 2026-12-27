@@ -265,7 +265,7 @@ fn server_bounds_tty_output_to_initial_credit_until_client_grants_more() {
                 break value;
             }
             wire::KIND_STDERR_DATA => {
-                panic!("{context}; TTY session must not emit stderr data frames")
+                panic!("{context}; TTY mode must not emit stderr data frames")
             }
             other => panic!("{context}; unexpected frame kind 0x{other:02x} after credit grant"),
         }
@@ -1129,6 +1129,108 @@ while :; do sleep 0.05; done"#,
 }
 
 #[test]
+fn tty_liveness_timeout_cleanup_does_not_hang_on_escaped_slave_holder() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "tty-liveness-escaped-slave",
+        &host_shell(),
+        r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
+printf '%s\n' "$$" > child.pid
+while :; do sleep 0.05; done"#,
+    );
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-tty-liveness-escaped",
+        &host_shell(),
+        "printf 'served\\n'",
+    );
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        Stdio::null(),
+    );
+    let context = "input: raw TTY command times out with escaped descendant holding PTY slave";
+
+    let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        hello_kind,
+        wire::KIND_SERVER_HELLO,
+        "{context}; expected server hello kind 0x{:02x}; actual kind: 0x{hello_kind:02x}",
+        wire::KIND_SERVER_HELLO
+    );
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &tty_command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+                24,
+                80,
+            ),
+        ))
+        .expect("raw TTY command frame should be writable");
+    wait_for_path(&root.join("child.pid"), context);
+    wait_for_path(&root.join("daemon.pid"), context);
+    let child_pid = read_pid_file(&root.join("child.pid"), context);
+    let daemon_pid = read_pid_file(&root.join("daemon.pid"), context);
+    let _child_guard = ProcessGuard::new(child_pid);
+    let _daemon_guard = ProcessGuard::new(daemon_pid);
+    let daemon_stat = process_stat(daemon_pid).unwrap_or_else(|| {
+        panic!("{context}; expected /proc/{daemon_pid}/stat for escaped TTY descendant")
+    });
+    assert_eq!(
+        daemon_stat.pgrp, daemon_pid,
+        "{context}; expected escaped daemon {daemon_pid} to lead its own process group; actual pgid: {}",
+        daemon_stat.pgrp
+    );
+
+    wait_for_stderr_contains(
+        &server,
+        "liveness timeout",
+        &format!("{context}; liveness timeout cleanup must finish without hanging on PTY slave"),
+    );
+    wait_until_process_gone(
+        child_pid,
+        Duration::from_secs(4),
+        &format!("{context}; liveness timeout must terminate and reap the TTY command"),
+    );
+    assert!(
+        process_exists(daemon_pid),
+        "{context}; escaped setsid daemon {daemon_pid} should remain alive after liveness timeout as in byte-stream mode; actual process_exists: {}",
+        process_exists(daemon_pid)
+    );
+    wait_for_no_server_pty_fds(&server, context);
+
+    let output = run_command(
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
+        &format!("{context}; follow-up command after escaped-slave liveness timeout"),
+    );
+    assert_success(&output, &format!("{context}; server must keep serving"));
+    assert_eq!(
+        output.stdout,
+        b"served\n",
+        "{context}; expected follow-up stdout; actual: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        zombie_children_of(server.pid()).is_empty(),
+        "{context}; expected no zombie children; actual: {:?}",
+        zombie_children_of(server.pid())
+    );
+
+    signal_test_process(daemon_pid, "TERM");
+    wait_until_process_gone(
+        daemon_pid,
+        Duration::from_secs(4),
+        &format!("{context}; server must reap escaped descendant after it exits"),
+    );
+}
+
+#[test]
 fn tty_disconnect_during_credit_blocked_output_terminates_and_releases_pty() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
@@ -1282,7 +1384,7 @@ while [ ! -e release ]; do sleep 0.05; done"#,
     );
     assert!(
         process_exists(daemon_pid),
-        "{context}; escaped setsid daemon {daemon_pid} should remain alive after disconnect as in stream mode; actual process_exists: {}",
+        "{context}; escaped setsid daemon {daemon_pid} should remain alive after disconnect as in byte-stream mode; actual process_exists: {}",
         process_exists(daemon_pid)
     );
     wait_for_stderr_contains(
