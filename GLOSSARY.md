@@ -41,11 +41,11 @@ An immutable Nix store copy of the project's evaluation source created on a **mo
 _Avoid_: Watch snapshot, source cache, live worktree copy
 
 **Moat client**:
-The `moat` executable in the **host devshell** that sends one **forwarded command** to the **moat server** and connects its standard streams, signals, job control, and exit outcome to the invoking process, answering server liveness probes even while streams are blocked. It accepts working-directory and raw environment override options, reports structured failures with shell-compatible spawn exit statuses, and requires **manual teardown** when the **moat server** is incompatible.
+The `moat` executable in the **host devshell** that sends one **forwarded command** to the **moat server** and connects its standard streams, terminal, signals, job control, and exit outcome to the invoking process, answering server liveness probes even while streams are blocked. It selects **TTY mode** automatically when its stdin and stdout are terminals and accepts `-t`/`--tty` and `-T`/`--no-tty` to force or disable it; in **TTY mode** it connects the local terminal to the command's **PTY**, forwarding raw input, the merged terminal stream, window-size changes, and the host `TERM` when set unless explicitly overridden, and restores local terminal state on every exit path including job-control suspension. It accepts working-directory and raw environment override options, reports structured failures with shell-compatible spawn exit statuses, and requires **manual teardown** when the **moat server** is incompatible.
 _Avoid_: CLI, wrapper, proxy
 
 **Moat server**:
-The foreground process in the **moat container** that accepts concurrent **forwarded commands** over its command socket, runs each in its own process group with the **moat devshell** environment, and forwards streams and signals while keeping child output out of container logs. It applies flow control, cleans up and reaps command process groups and escaped descendants after exit, disconnect, probe timeout, or shutdown, probes idle clients, and shuts down cleanly on termination signals.
+The foreground process in the **moat container** that accepts concurrent **forwarded commands** over its command socket, runs each in its own process group with the **moat devshell** environment, and forwards streams, signals, and exit outcomes while keeping child output out of container logs. In **TTY mode** it allocates a **PTY**, runs the command with the **PTY** as its controlling terminal and standard streams, forwards the merged terminal stream and terminal input, and applies initial and updated window sizes. For both modes it applies flow control, cleans up and reaps command process groups and escaped descendants after exit, disconnect, probe timeout, or shutdown, probes idle clients, and shuts down cleanly on termination signals; a **PTY** allocation failure is reported as a structured error without disturbing other connections.
 _Avoid_: Daemon, agent, runner
 
 **Server-start handshake**:
@@ -65,8 +65,16 @@ A single-line phase notification formatted `<tool>: <present-participle phrase>`
 _Avoid_: Progress bar, status line, log message
 
 **Forwarded command**:
-A command sent by a **moat client** to the **moat server** and run directly without a shell in the **moat container** in an absolute working directory with the **moat devshell** environment overlaid by raw-byte overrides. Its standard streams are forwarded bidirectionally with flow control and no PTY, its signals and exit outcome are mirrored to the client, and its process group is cleaned up and reaped before the outcome returns while child output stays out of container logs.
+A command sent by a **moat client** to the **moat server** and run directly without a shell in the **moat container** in an absolute working directory with the **moat devshell** environment overlaid by raw-byte overrides. Its standard streams are forwarded bidirectionally with flow control, as separate stdout and stderr streams in non-TTY stream mode or, in **TTY mode**, on a **PTY** with a single merged terminal stream and the **PTY** as its controlling terminal. Its signals and exit outcome are mirrored to the client, and its process group is cleaned up and reaped before the outcome returns while child output stays out of container logs.
 _Avoid_: Request, job, task
+
+**PTY**:
+A pseudo-terminal allocated by the **moat server** for a **forwarded command** in **TTY mode**, giving the command a controlling terminal with a line discipline, terminal job control, and a single terminal stream that merges stdout and stderr. The command's standard input, output, and error are attached to the terminal side while the **moat client** forwards bytes and terminal events to and from the **moat server**.
+_Avoid_: Virtual terminal emulator, terminal multiplexer, remote shell
+
+**TTY mode**:
+The terminal-forwarding mode of a **forwarded command** in which the **moat server** runs it on a **PTY** and the **moat client** connects its local terminal, forwarding keystrokes, merged terminal output, window-size changes, and the host terminal type. It is selected automatically when client stdin and stdout are terminals, forced with `-t`/`--tty`, or disabled with `-T`/`--no-tty`; passing both flags is a usage error. Without **TTY mode**, forwarding uses byte-stream mode with separate stdout and stderr and unchanged pipeline behavior.
+_Avoid_: Interactive mode, terminal session
 
 ### Project identity
 
