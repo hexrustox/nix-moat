@@ -22,7 +22,8 @@ use nix_moat::{
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     podman,
     project_identity::{
-        CONTAINER_ENV, ContainerName, PROJECT_ROOT_ENV, ProjectIdentity, resolve_shell_hook,
+        CONTAINER_ENV, ContainerName, ManagementTarget, PROJECT_ROOT_ENV, ProjectIdentity,
+        RootRequirement, resolve_management, resolve_shell_hook,
     },
     quote, server_start_wait, spawn_failure,
     startup_handshake::{
@@ -51,6 +52,8 @@ struct Cli {
 enum CliCommand {
     /// Ensure the moat container is current and running and print project identity exports
     ShellHook,
+    /// Stop a running moat container while preserving it and the moat devshell cache
+    Stop,
 }
 
 struct Config {
@@ -104,6 +107,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         CliCommand::ShellHook => run_host_devshell(invocation_env),
+        CliCommand::Stop => run_stop(&invocation_env),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -126,6 +130,43 @@ fn print_relayed_launcher_state(phrase: &str) {
 fn print_message(tool: &str, phrase: &str) {
     let rendered = format!("{tool}: {phrase}\n");
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
+}
+
+fn resolve_management_target(
+    invocation_env: &InvocationEnv,
+    root_requirement: RootRequirement,
+) -> Result<ManagementTarget, Failure> {
+    resolve_management(
+        invocation_env.project_root.as_deref(),
+        invocation_env.container.as_deref(),
+        root_requirement,
+        env::current_dir,
+    )
+}
+
+fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    stop_management_container(target.container())
+}
+
+fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
+    let exists = podman::container_exists(container.as_str()).map_err(|error| {
+        error.into_failure(
+            "check",
+            format!("whether moat container {} exists", quote(container)),
+        )
+    })?;
+    if !exists {
+        return Ok(());
+    }
+    let running = podman::container_running(container.as_str())
+        .map_err(|error| inspect_failure(container, error))?;
+    if !running {
+        return Ok(());
+    }
+    print_state_message(&format!("stopping moat container {}", quote(container)));
+    podman::stop(container.as_str())
+        .map_err(|error| error.into_failure("stop", format!("moat container {}", quote(container))))
 }
 
 fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
