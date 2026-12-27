@@ -858,6 +858,26 @@ case "$subcommand" in
     fi
     printf 'false\n' > "$FAKE_PODMAN_STATE/$name/running"
     ;;
+  logs)
+    if [ -n "${FAKE_PODMAN_LOGS_STDOUT+x}" ]; then
+      printf '%s' "$FAKE_PODMAN_LOGS_STDOUT"
+    fi
+    if [ -n "${FAKE_PODMAN_LOGS_STDERR+x}" ]; then
+      printf '%s' "$FAKE_PODMAN_LOGS_STDERR" >&2
+    fi
+    if [ -n "${FAKE_PODMAN_LOGS_SIGNAL:-}" ]; then
+      kill "-$FAKE_PODMAN_LOGS_SIGNAL" "$$"
+      exit 1
+    fi
+    if [ "${FAKE_PODMAN_LOGS_READ_STDIN:-0}" = "1" ]; then
+      if IFS= read -r stdin_line; then
+        printf 'stdin=%s\n' "$stdin_line" >&2
+      else
+        printf 'stdin=EOF\n' >&2
+      fi
+    fi
+    exit "${FAKE_PODMAN_LOGS_STATUS:-0}"
+    ;;
   rm)
     if [ "${FAKE_PODMAN_FAIL_RM:-0}" = "1" ]; then
       fail "fake podman rm failure"
