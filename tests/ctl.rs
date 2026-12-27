@@ -27,6 +27,8 @@ mod host_entry;
 mod identity;
 #[path = "ctl/log.rs"]
 mod log;
+#[path = "ctl/nested_selectors.rs"]
+mod nested_selectors;
 #[path = "ctl/podman_options.rs"]
 mod podman_options;
 #[path = "ctl/restart.rs"]

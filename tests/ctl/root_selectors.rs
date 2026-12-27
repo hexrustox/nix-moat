@@ -160,9 +160,10 @@ fn invalid_root_selectors_fail_with_accepted_forms_before_tooling() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("moatDevShellName")
+            && stderr.contains("project-root-relative selector")
             && stderr.contains("'./'")
-            && stderr.contains("'./#<name>'"),
-        "invalid selector error must name moatDevShellName and describe accepted root selector forms; actual: {stderr:?}"
+            && stderr.contains("'#<name>'"),
+        "invalid selector error must name moatDevShellName and describe accepted selector forms; actual: {stderr:?}"
     );
     assert!(
         workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),

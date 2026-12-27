@@ -157,9 +157,10 @@ fn invalid_root_selector_fails_before_tooling_or_cache_actions() {
     assert!(
         stderr.contains("NIX_MOAT_LAUNCHER_CONFIG")
             && stderr.contains("moatDevShellName")
+            && stderr.contains("project-root-relative selector")
             && stderr.contains("'./'")
-            && stderr.contains("'./#<name>'"),
-        "invalid selector error must name the environment variable, moatDevShellName, and accepted root selector forms; actual: {stderr:?}"
+            && stderr.contains("'#<name>'"),
+        "invalid selector error must name the environment variable, moatDevShellName, and accepted selector forms; actual: {stderr:?}"
     );
     assert!(
         workspace.nix.calls().is_empty()
