@@ -367,7 +367,7 @@ fn bash_path() -> PathBuf {
     find_program_on_path("bash").unwrap_or_else(|| PathBuf::from("/bin/bash"))
 }
 
-const FAKE_NIX_SCRIPT: &str = r#"
+const FAKE_NIX_SCRIPT: &str = r##"
 set -u
 if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_ENV_LOG"
@@ -468,19 +468,36 @@ while [ $# -gt 0 ]; do
       profile=$2
       shift 2
       ;;
-    *#*)
-      installable=$1
-      shift
-      ;;
-    *)
+    -*)
       printf 'unexpected nix print-dev-env argument: %s\n' "$1" >&2
       exit 1
+      ;;
+    *)
+      if [ -n "$installable" ]; then
+        printf 'unexpected extra nix print-dev-env argument: %s\n' "$1" >&2
+        exit 1
+      fi
+      installable=$1
+      shift
       ;;
   esac
 done
 
 if [ -z "$profile" ] || [ -z "$installable" ]; then
   printf 'missing --profile or flake installable argument\n' >&2
+  exit 1
+fi
+
+case "$installable" in
+  *"#"*) flake_path=${installable%%#*} ;;
+  *) flake_path=$installable ;;
+esac
+if [ ! -d "$flake_path" ]; then
+  printf "error: path '%s' does not exist\n" "$flake_path" >&2
+  exit 1
+fi
+if [ ! -f "$flake_path/flake.nix" ]; then
+  printf "error: path '%s' is not a flake (because it doesn't contain a 'flake.nix' file)\n" "$flake_path" >&2
   exit 1
 fi
 
@@ -517,7 +534,7 @@ shellHook='printf "hook\n" >> "$FAKE_HOOK_LOG"'
 export shellHook
 eval "${shellHook:-}"
 ENV
-"#;
+"##;
 
 const FAKE_NIX_STORE_SCRIPT: &str = r#"
 set -u
