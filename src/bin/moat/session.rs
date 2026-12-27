@@ -101,6 +101,7 @@ impl Session {
             Arc::clone(&self.writer),
             Arc::clone(&self.stop),
             Arc::clone(&self.local_terminal),
+            self.mode,
         )?);
         let stdout_queue = Arc::clone(&self.stdout_queue);
         self.stdout_thread = Some(self.spawn_output_stream(OutputStream::Stdout, stdout_queue)?);
@@ -388,6 +389,7 @@ fn spawn_signal_forwarding(
     writer: Arc<ClientFrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
     local_terminal: Arc<LocalTerminal>,
+    mode: SessionMode,
 ) -> Result<SignalForwarding, Failure> {
     let SignalWatchers {
         mut signals,
@@ -401,7 +403,13 @@ fn spawn_signal_forwarding(
     let thread = thread::Builder::new()
         .name("moat-signals".to_owned())
         .spawn(move || {
-            run_signal_forwarding(&mut signals, &signal_writer, &signal_stop, &local_terminal);
+            run_signal_forwarding(
+                &mut signals,
+                &signal_writer,
+                &signal_stop,
+                &local_terminal,
+                mode,
+            );
         })
         .map_err(|error| {
             RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
@@ -473,10 +481,19 @@ fn run_signal_forwarding(
     writer: &ClientFrameWriter<UnixStream>,
     stop: &AtomicBool,
     local_terminal: &LocalTerminal,
+    mode: SessionMode,
 ) {
     for signal in signals.forever() {
         if stop.load(Ordering::Acquire) {
             break;
+        }
+        if mode == SessionMode::Tty && signal == libc::SIGWINCH {
+            if let Some(size) = LocalTerminal::window_size()
+                && writer.send(&ClientFrame::WindowSize(size)).is_err()
+            {
+                break;
+            }
+            continue;
         }
         if writer.send(&ClientFrame::Signal(signal)).is_err() {
             break;
