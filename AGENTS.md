@@ -4,17 +4,15 @@ nix-moat runs a project's Nix devshell tools inside a persistent, per-project ro
 
 ## Checks
 
-No CI or pre-commit hooks. Run before finishing:
-
-- `cargo fmt --check`
-- `cargo clippy --all-targets --all-features --locked -- -D warnings` — workspace lints are only `warn`, so `-D warnings` enforces them.
-- `cargo test --locked` — the default test pass requires no Nix, Podman, network, or rootless setup.
-- `typos`
-- `nixfmt --check flake.nix dev/flake.nix lib/default.nix tests/e2e/fixture/flake.nix` when Nix files change; the flakes define no `nix fmt` output.
+Run `scripts/check.sh` before finishing.
 
 ### Rootless Podman checks
 
 See `docs/agents/podman-e2e.md`.
+
+## Ticket workflow
+
+When implementing, merging, or cleaning up ticket worktrees, follow `docs/agents/ticket-workflow.md`.
 
 ## Rust
 
