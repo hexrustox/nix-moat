@@ -11,24 +11,10 @@ use crate::harness::{
     raw_exit_code, raw_handshake, raw_session, read_test_frame, server_handshake_on_stream,
     server_hello_payload, tty_command_payload, wait_for_stderr_contains, window_size_payload,
 };
-use crate::pty_harness::Pty;
-use crate::support::process::{ChildIo, OutputTarget, RunningChild, StdinInput, run_command};
+use crate::pty_harness::{Pty, spawn_with_pty};
+use crate::support::process::run_command;
 use crate::support::workspace::Workspace;
 use crate::wire;
-
-fn spawn_with_pty(mut command: Command, pty: &Pty, context: &str) -> RunningChild {
-    let stdin = pty.slave_stdio(context);
-    let stdout = pty.slave_stdio(context);
-    RunningChild::spawn_with_io(
-        &mut command,
-        ChildIo {
-            stdin: StdinInput::Stdio(stdin),
-            stdout: OutputTarget::Stdio(stdout),
-            stderr: OutputTarget::Capture,
-        },
-        context,
-    )
-}
 
 fn apply_open_file_limit(command: &mut Command, limit: libc::rlim_t) {
     use std::os::unix::process::CommandExt;
