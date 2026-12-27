@@ -291,23 +291,39 @@ impl Workspace {
     }
 
     pub(crate) fn assert_children_did_not_inherit_consumed_environment(&self, context: &str) {
-        for (process, path) in [
-            ("podman", &self.podman_env_log),
-            ("nix-store", &self.nix_store_env_log),
-        ] {
-            let contents = fs::read_to_string(path).unwrap_or_else(|error| {
-                panic!("{context}: {process} env log should be readable: {error}")
-            });
-            assert!(
-                !contents.is_empty(),
-                "{context}: {process} should have been invoked and recorded its environment"
+        Self::assert_tool_did_not_inherit_consumed_environment(
+            "podman",
+            &self.podman_env_log,
+            context,
+        );
+        Self::assert_tool_did_not_inherit_consumed_environment(
+            "nix-store",
+            &self.nix_store_env_log,
+            context,
+        );
+    }
+
+    pub(crate) fn assert_podman_did_not_inherit_consumed_environment(&self, context: &str) {
+        Self::assert_tool_did_not_inherit_consumed_environment(
+            "podman",
+            &self.podman_env_log,
+            context,
+        );
+    }
+
+    fn assert_tool_did_not_inherit_consumed_environment(process: &str, path: &Path, context: &str) {
+        let contents = fs::read_to_string(path).unwrap_or_else(|error| {
+            panic!("{context}: {process} env log should be readable: {error}")
+        });
+        assert!(
+            !contents.is_empty(),
+            "{context}: {process} should have been invoked and recorded its environment"
+        );
+        for line in contents.lines() {
+            assert_eq!(
+                line, "ctl-config=<unset> project-root=<unset> container=<unset>",
+                "{context}: {process} must not inherit any consumed environment variable; actual log: {contents:?}"
             );
-            for line in contents.lines() {
-                assert_eq!(
-                    line, "ctl-config=<unset> project-root=<unset> container=<unset>",
-                    "{context}: {process} must not inherit any consumed environment variable; actual log: {contents:?}"
-                );
-            }
         }
     }
 
