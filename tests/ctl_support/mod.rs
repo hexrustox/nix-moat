@@ -1,17 +1,16 @@
 //! Test support harness for the compiled `moat-ctl` black-box lifecycle tests.
 
 use std::cell::RefCell;
-use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,9 +19,14 @@ use crate::common::{
     SERVER_READY_FRAME, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
     launcher_config_json_with_devshell_name, sha256_hex,
 };
+use crate::support::logged_tool::LoggedTool;
+use crate::support::polling::{wait_until, wait_until_default};
+use crate::support::process::DEFAULT_TIMEOUT;
+use crate::support::workspace::{
+    PreparedCommand, Workspace as SharedWorkspace, find_program_on_path,
+};
 
-/// Maximum time a handshake test waits for a socket or connection.
-const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(crate) const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
@@ -46,77 +50,55 @@ pub(crate) struct ArmedResponder {
 
 pub(crate) struct Workspace {
     pub(crate) root: PathBuf,
-    fake_bin: PathBuf,
     pub(crate) state_dir: PathBuf,
-    podman_log: PathBuf,
-    nix_store_log: PathBuf,
+    podman: LoggedTool,
+    nix_store: LoggedTool,
     podman_env_log: PathBuf,
     nix_store_env_log: PathBuf,
     held_connections: Arc<Mutex<Vec<UnixStream>>>,
     responder_threads: RefCell<Vec<ArmedResponder>>,
+    shared: SharedWorkspace,
 }
 
 impl Workspace {
     pub(crate) fn new() -> Self {
-        static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
-
-        let base = env::temp_dir();
-        for _ in 0..1_000 {
-            let id = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
-            let root = base.join(format!("nix-moat-ctl-test-{}-{id}", std::process::id()));
-            match fs::create_dir(&root) {
-                Ok(()) => {
-                    fs::set_permissions(&root, Permissions::from_mode(0o700))
-                        .expect("test workspace should be chmod-able");
-                    let fake_bin = root.join("fake-bin");
-                    fs::create_dir(&fake_bin).expect("fake bin directory should be writable");
-                    let state_dir = root.join("podman-state");
-                    fs::create_dir(&state_dir).expect("podman state directory should be writable");
-                    let podman_log = root.join("podman.log");
-                    let nix_store_log = root.join("nix-store.log");
-                    let podman_env_log = root.join("podman-env.log");
-                    let nix_store_env_log = root.join("nix-store-env.log");
-                    for path in [
-                        &podman_log,
-                        &nix_store_log,
-                        &podman_env_log,
-                        &nix_store_env_log,
-                    ] {
-                        fs::write(path, "").expect("test log should be creatable");
-                    }
-                    write_script(&fake_bin, "podman", FAKE_PODMAN_SCRIPT);
-                    write_script(&fake_bin, "nix-store", fake_nix_store_script());
-                    return Self {
-                        root,
-                        fake_bin,
-                        state_dir,
-                        podman_log,
-                        nix_store_log,
-                        podman_env_log,
-                        nix_store_env_log,
-                        held_connections: Arc::new(Mutex::new(Vec::new())),
-                        responder_threads: RefCell::new(Vec::new()),
-                    };
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    panic!("failed to create test workspace under {base:?}: {error}");
-                }
-            }
+        let shared = SharedWorkspace::new();
+        let root = shared.root().to_path_buf();
+        let state_dir = root.join("podman-state");
+        fs::create_dir(&state_dir).expect("podman state directory should be writable");
+        let podman_env_log = root.join("podman-env.log");
+        let nix_store_env_log = root.join("nix-store-env.log");
+        for path in [&podman_env_log, &nix_store_env_log] {
+            fs::write(path, "").expect("test env log should be creatable");
         }
-        panic!("failed to create unique test workspace under {base:?}");
+        shared.register_command_env("FAKE_PODMAN_STATE", &state_dir);
+        shared.register_command_env("FAKE_PODMAN_ENV_LOG", &podman_env_log);
+        shared.register_command_env("FAKE_NIX_STORE_ENV_LOG", &nix_store_env_log);
+        let shell = find_program_on_path("sh")
+            .unwrap_or_else(|| panic!("test environment should provide sh on PATH"));
+        let podman = shared.install_logged_tool("podman", &shell, FAKE_PODMAN_SCRIPT);
+        let nix_store = shared.install_logged_tool("nix-store", &shell, fake_nix_store_script());
+        Self {
+            root,
+            state_dir,
+            podman,
+            nix_store,
+            podman_env_log,
+            nix_store_env_log,
+            held_connections: Arc::new(Mutex::new(Vec::new())),
+            responder_threads: RefCell::new(Vec::new()),
+            shared,
+        }
     }
 
     pub(crate) fn create_project(&self, name: &str) -> PathBuf {
-        let project = self.root.join(name);
-        fs::create_dir(&project)
-            .unwrap_or_else(|error| panic!("project {project:?} should be creatable: {error}"));
+        let project = self.shared.create_project(name);
         fs::write(project.join("flake.nix"), "{}\n")
             .unwrap_or_else(|error| panic!("flake.nix in {project:?} should be writable: {error}"));
-        fs::canonicalize(&project).expect("project root should canonicalize")
+        project
     }
 
-    pub(crate) fn command(&self, cwd: &Path) -> Command {
+    pub(crate) fn command(&self, cwd: &Path) -> PreparedCommand<'_> {
         self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[])
     }
 
@@ -128,7 +110,7 @@ impl Workspace {
         image_drv: &str,
         watch_files: &[&str],
         podman_create_options: &[&str],
-    ) -> Command {
+    ) -> PreparedCommand<'_> {
         self.command_with_config_json(
             "shell-hook",
             cwd,
@@ -147,7 +129,7 @@ impl Workspace {
         subcommand: &str,
         cwd: &Path,
         watch_files: &[&str],
-    ) -> Command {
+    ) -> PreparedCommand<'_> {
         self.command_with_config_json(
             subcommand,
             cwd,
@@ -155,17 +137,22 @@ impl Workspace {
         )
     }
 
-    fn command_with_config_json(&self, subcommand: &str, cwd: &Path, config: String) -> Command {
-        let mut command = self.base_command(cwd);
-        command.arg(subcommand).env("NIX_MOAT_CTL_CONFIG", config);
-        command
+    fn command_with_config_json(
+        &self,
+        subcommand: &str,
+        cwd: &Path,
+        config: String,
+    ) -> PreparedCommand<'_> {
+        self.base_command(cwd)
+            .arg(subcommand)
+            .env("NIX_MOAT_CTL_CONFIG", config)
     }
 
     pub(crate) fn command_with_moat_devshell_name(
         &self,
         cwd: &Path,
         moat_dev_shell_name: &str,
-    ) -> Command {
+    ) -> PreparedCommand<'_> {
         self.command_with_moat_devshell_name_and_watch_files(cwd, moat_dev_shell_name, &[])
     }
 
@@ -174,7 +161,7 @@ impl Workspace {
         cwd: &Path,
         moat_dev_shell_name: &str,
         watch_files: &[&str],
-    ) -> Command {
+    ) -> PreparedCommand<'_> {
         self.command_with_config_json(
             "shell-hook",
             cwd,
@@ -189,58 +176,23 @@ impl Workspace {
         )
     }
 
-    pub(crate) fn base_command(&self, cwd: &Path) -> Command {
+    pub(crate) fn base_command(&self, cwd: &Path) -> PreparedCommand<'_> {
         self.base_command_with_program(Path::new(MOAT_CTL_BIN), cwd)
     }
 
-    pub(crate) fn base_command_with_program(&self, program: &Path, cwd: &Path) -> Command {
-        let mut command = Command::new(program);
-        command
-            .current_dir(cwd)
-            .env("FAKE_PODMAN_STATE", &self.state_dir)
-            .env("FAKE_PODMAN_LOG", &self.podman_log)
-            .env("FAKE_NIX_STORE_LOG", &self.nix_store_log)
-            .env("FAKE_PODMAN_ENV_LOG", &self.podman_env_log)
-            .env("FAKE_NIX_STORE_ENV_LOG", &self.nix_store_env_log)
-            .env_remove("NIX_MOAT_LAUNCHER_CONFIG")
-            .env_remove("NIX_MOAT_CTL_CONFIG")
-            .env_remove("NIX_MOAT_PROJECT_ROOT")
-            .env_remove("NIX_MOAT_CONTAINER");
-        let mut paths = vec![self.fake_bin.clone()];
-        if let Some(path) = env::var_os("PATH") {
-            paths.extend(env::split_paths(&path));
-        }
-        command.env(
-            "PATH",
-            env::join_paths(paths).expect("test PATH should be joinable"),
-        );
-        command
+    pub(crate) fn base_command_with_program(
+        &self,
+        program: &Path,
+        cwd: &Path,
+    ) -> PreparedCommand<'_> {
+        self.shared.prepare_command(program, cwd)
     }
 
-    /// Builds the default `shell-hook` command wrapped in a shell that redirects
-    /// its stdout and stderr to files so a test can observe live stream output.
-    pub(crate) fn command_with_file_streams(
+    pub(crate) fn command_with_watch_files(
         &self,
         cwd: &Path,
-        stdout_path: &Path,
-        stderr_path: &Path,
-    ) -> Command {
-        let script = r#"stdout=$1; stderr=$2; shift 2; exec "$@" > "$stdout" 2> "$stderr""#;
-        let mut command = self.base_command_with_program(&shell_path(), cwd);
-        command
-            .args(["-c", script, "sh"])
-            .arg(stdout_path)
-            .arg(stderr_path)
-            .arg(MOAT_CTL_BIN)
-            .arg("shell-hook")
-            .env(
-                "NIX_MOAT_CTL_CONFIG",
-                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]),
-            );
-        command
-    }
-
-    pub(crate) fn command_with_watch_files(&self, cwd: &Path, watch_files: &[&str]) -> Command {
+        watch_files: &[&str],
+    ) -> PreparedCommand<'_> {
         self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[])
     }
 
@@ -248,7 +200,7 @@ impl Workspace {
         &self,
         cwd: &Path,
         options: &[&str],
-    ) -> Command {
+    ) -> PreparedCommand<'_> {
         self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], options)
     }
 
@@ -257,25 +209,27 @@ impl Workspace {
         cwd: &Path,
         watch_files: &[&str],
         options: &[&str],
-    ) -> Command {
+    ) -> PreparedCommand<'_> {
         self.command_with_config(cwd, IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, options)
     }
 
     pub(crate) fn clear_logs(&self) {
-        for path in [
-            &self.podman_log,
-            &self.nix_store_log,
-            &self.podman_env_log,
-            &self.nix_store_env_log,
-        ] {
-            fs::write(path, "").expect("test log should be truncatable");
+        self.podman.clear();
+        self.nix_store.clear();
+        for path in [&self.podman_env_log, &self.nix_store_env_log] {
+            fs::write(path, "").expect("test env log should be truncatable");
         }
     }
 
-    pub(crate) fn podman_calls(&self) -> Vec<Vec<String>> {
-        parse_calls(&fs::read(&self.podman_log).expect("podman log should be readable"))
+    pub(crate) fn remove_tool(&self, name: &str) {
+        let path = self.shared.bin_dir().join(name);
+        fs::remove_file(&path)
+            .unwrap_or_else(|error| panic!("tool script {path:?} should be removable: {error}"));
     }
 
+    pub(crate) fn podman_calls(&self) -> Vec<Vec<String>> {
+        self.podman.calls()
+    }
     /// Returns Podman calls in order, excluding concurrent `podman wait`
     /// monitoring. Lifecycle assertions that do not exercise wait behavior use
     /// this so an immediately-completed readiness race cannot make the wait
@@ -294,40 +248,19 @@ impl Workspace {
     }
 
     pub(crate) fn wait_for_container_wait(&self, name: &str, context: &str) -> u32 {
-        let deadline = Instant::now() + WAIT_TIMEOUT;
-        loop {
-            if let Some(pid) = self.container_wait_pid(name) {
-                return pid;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{context}: input: fake podman wait for container {name}; expected: wait.pid recorded within 30s; actual: no wait.pid before deadline"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    /// Returns a directory containing only the fake tools plus the basic
-    /// utilities those scripts invoke, with no fallback host `podman`.
-    pub(crate) fn isolated_tool_directory(&self) -> PathBuf {
-        let isolated = self.root.join("isolated-bin");
-        if isolated.is_dir() {
-            return isolated;
-        }
-        fs::create_dir(&isolated).expect("isolated tool directory should be creatable");
-        write_script(&isolated, "podman", FAKE_PODMAN_SCRIPT);
-        write_script(&isolated, "nix-store", fake_nix_store_script());
-        for tool in ["cat", "mkdir", "rm", "sleep"] {
-            let source = find_on_path(tool)
-                .unwrap_or_else(|| panic!("test environment should provide {tool} on PATH"));
-            std::os::unix::fs::symlink(source, isolated.join(tool))
-                .unwrap_or_else(|error| panic!("failed to link {tool} into {isolated:?}: {error}"));
-        }
-        isolated
+        let wait_context = format!(
+            "{context}: input: fake podman wait for container {name}; expected: wait.pid recorded"
+        );
+        let mut pid = None;
+        wait_until_default(POLL_INTERVAL, &wait_context, || {
+            pid = self.container_wait_pid(name);
+            pid.is_some()
+        });
+        pid.unwrap_or_else(|| panic!("{wait_context}; actual: no wait.pid before deadline"))
     }
 
     pub(crate) fn nix_store_calls(&self) -> Vec<Vec<String>> {
-        parse_calls(&fs::read(&self.nix_store_log).expect("nix-store log should be readable"))
+        self.nix_store.calls()
     }
 
     pub(crate) fn assert_children_did_not_inherit_consumed_environment(&self, context: &str) {
@@ -521,7 +454,6 @@ impl Drop for Workspace {
         if let Ok(mut held_connections) = self.held_connections.lock() {
             held_connections.clear();
         }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -604,7 +536,7 @@ pub(crate) fn connect_for_reaction(
     context: &str,
 ) -> Option<(UnixStream, SocketIdentity)> {
     let socket = project.join(STARTUP_SOCKET_PATH);
-    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
     loop {
         if stop.load(Ordering::Relaxed) {
             return None;
@@ -657,7 +589,7 @@ pub(crate) fn connect_for_reaction(
             Instant::now() < deadline,
             "{context}: expected startup handshake socket {socket:?} to become connectable"
         );
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -707,34 +639,7 @@ pub(crate) fn hold_connection(stream: UnixStream, held_connections: &Mutex<Vec<U
         .push(stream);
 }
 
-fn find_on_path(program: &str) -> Option<PathBuf> {
-    let paths = env::var_os("PATH")?;
-    for directory in env::split_paths(&paths) {
-        let candidate = directory.join(program);
-        if let Ok(metadata) = fs::metadata(&candidate)
-            && metadata.is_file()
-            && metadata.permissions().mode() & 0o111 != 0
-        {
-            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
-        }
-    }
-    None
-}
-
-pub(crate) fn shell_path() -> PathBuf {
-    find_on_path("sh").unwrap_or_else(|| PathBuf::from("/bin/sh"))
-}
-
-pub(crate) fn write_script(directory: &Path, name: &str, body: &str) {
-    let path = directory.join(name);
-    let script = format!("#!{}\n{body}\n", shell_path().display());
-    fs::write(&path, script)
-        .unwrap_or_else(|error| panic!("failed to write script {path:?}: {error}"));
-    fs::set_permissions(&path, Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("failed to chmod script {path:?}: {error}"));
-}
-
-pub(crate) const FAKE_PODMAN_SCRIPT: &str = r#"
+const FAKE_PODMAN_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
   printf 'ctl-config=%s project-root=%s container=%s\n' \
@@ -742,10 +647,6 @@ if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
     "${NIX_MOAT_PROJECT_ROOT-<unset>}" \
     "${NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
 fi
-printf 'CALL\n' >> "$FAKE_PODMAN_LOG"
-for arg in "$@"; do
-  printf '%s\n' "$arg" >> "$FAKE_PODMAN_LOG"
-done
 
 fail() {
   if [ -n "${FAKE_PODMAN_FAIL_STDERR+x}" ]; then
@@ -947,10 +848,6 @@ if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
     "${NIX_MOAT_PROJECT_ROOT-<unset>}" \
     "${NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
 fi
-printf 'CALL\n' >> "$FAKE_NIX_STORE_LOG"
-for arg in "$@"; do
-  printf '%s\n' "$arg" >> "$FAKE_NIX_STORE_LOG"
-done
 
 if [ "${FAKE_NIX_STORE_FAIL:-0}" = "1" ]; then
   if [ -n "${FAKE_NIX_STORE_FAIL_STDERR+x}" ]; then
@@ -968,51 +865,26 @@ fi
 "#
 }
 
-pub(crate) fn parse_calls(bytes: &[u8]) -> Vec<Vec<String>> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut calls: Vec<Vec<String>> = Vec::new();
-    for line in text.split_terminator('\n') {
-        if line == "CALL" {
-            calls.push(Vec::new());
-        } else {
-            calls
-                .last_mut()
-                .unwrap_or_else(|| panic!("log line outside call: {line:?}"))
-                .push(line.to_owned());
-        }
-    }
-    calls
-}
-
 pub(crate) fn string_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
 pub(crate) fn wait_for_startup_socket(project: &Path, context: &str) {
     let socket = project.join(STARTUP_SOCKET_PATH);
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    loop {
-        if fs::symlink_metadata(&socket).is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{context}: expected startup handshake socket {socket:?} to appear"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    let wait_context = format!("{context}: expected startup handshake socket {socket:?} to appear");
+    wait_until_default(POLL_INTERVAL, &wait_context, || {
+        fs::symlink_metadata(&socket).is_ok()
+    });
 }
 
 pub(crate) fn wait_for_process_exit(pid: u32, context: &str) {
     let proc_entry = PathBuf::from(format!("/proc/{pid}"));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while proc_entry.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "{context}: input: process {pid}; expected: terminated and reaped within 5s; actual: /proc/{pid} still exists"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    let wait_context = format!(
+        "{context}: input: process {pid}; expected: terminated and reaped within 5s; actual: /proc/{pid} still exists"
+    );
+    wait_until(Duration::from_secs(5), POLL_INTERVAL, &wait_context, || {
+        !proc_entry.exists()
+    });
 }
 
 pub(crate) fn expected_state_messages(lines: &[&str]) -> String {
