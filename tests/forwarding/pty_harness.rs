@@ -10,13 +10,14 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::support::polling::wait_until;
 use crate::support::process::{ChildIo, OutputTarget, RunningChild, StdinInput};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const PTY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One test-owned pseudo-terminal pair.
 pub(crate) struct Pty {
@@ -104,6 +105,7 @@ impl Pty {
     ///
     /// Panics with `context` when writing fails before all bytes are sent.
     pub(crate) fn write_all(&self, bytes: &[u8], context: &str) {
+        let deadline = Instant::now() + PTY_WRITE_TIMEOUT;
         let mut offset = 0_usize;
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
@@ -130,6 +132,11 @@ impl Pty {
                 io::ErrorKind::WouldBlock => {
                     let mut revents = poll_fd(self.master.as_raw_fd(), libc::POLLOUT, context);
                     while revents == 0 {
+                        assert!(
+                            Instant::now() < deadline,
+                            "{context}; expected PTY master writability at offset {offset} of {} bytes within {PTY_WRITE_TIMEOUT:?}",
+                            bytes.len()
+                        );
                         revents = poll_fd(self.master.as_raw_fd(), libc::POLLOUT, context);
                     }
                     assert!(
