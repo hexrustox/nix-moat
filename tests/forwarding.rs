@@ -30,14 +30,18 @@ mod common;
 mod support;
 
 use common::{SERVER_READY_FRAME, STARTUP_SOCKET_PATH};
+use support::polling::wait_until;
 use support::process::{
     ChildIo, OutputTarget, RunningChild, StdinInput, run_command, run_command_with_stdin,
     run_command_with_timeout,
 };
+use support::workspace::{Workspace, find_program_on_path};
 
 const CLIENT_BIN: &str = env!("CARGO_BIN_EXE_moat");
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_moat-server");
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Test-owned forwarding protocol wire facts. Tests intentionally do not
 /// import production protocol framing code so wire drift fails these tests.
@@ -74,50 +78,6 @@ mod wire {
     pub(super) const ERROR_SPAWN_OTHER: u8 = 3;
 }
 
-struct TempWorkspace {
-    path: PathBuf,
-}
-
-impl TempWorkspace {
-    fn new() -> Self {
-        static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
-
-        let base = env::temp_dir();
-        for _ in 0..1_000 {
-            let id = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("nix-moat-test-{}-{id}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    fs::set_permissions(&path, Permissions::from_mode(0o700))
-                        .expect("test workspace should be chmod-able");
-                    return Self { path };
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    panic!("failed to create test workspace under {base:?}: {error}");
-                }
-            }
-        }
-        panic!("failed to create unique test workspace under {base:?}");
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn project_root(&self) -> PathBuf {
-        let root = self.path.join("project");
-        fs::create_dir(&root).expect("test project root should be creatable");
-        root
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 struct Server {
     child: RunningChild,
     socket: PathBuf,
@@ -126,34 +86,42 @@ struct Server {
 }
 
 impl Server {
-    fn start(root: &Path) -> Self {
-        Self::start_with(root, &[], Stdio::null())
+    fn start(workspace: &Workspace, root: &Path) -> Self {
+        Self::start_with(workspace, root, &[], Stdio::null())
     }
 
-    fn start_with(root: &Path, envs: &[(&str, &str)], stdin: Stdio) -> Self {
-        Self::start_configured(root, envs, stdin, |_| {})
+    fn start_with(workspace: &Workspace, root: &Path, envs: &[(&str, &str)], stdin: Stdio) -> Self {
+        Self::start_configured(workspace, root, envs, stdin, |_| {})
     }
 
-    fn start_ignoring_job_control_signals(root: &Path) -> Self {
-        Self::start_configured(root, &[], Stdio::null(), ignore_job_control_signals)
+    fn start_ignoring_job_control_signals(workspace: &Workspace, root: &Path) -> Self {
+        Self::start_configured(
+            workspace,
+            root,
+            &[],
+            Stdio::null(),
+            ignore_job_control_signals,
+        )
     }
 
     fn start_configured(
+        workspace: &Workspace,
         root: &Path,
         envs: &[(&str, &str)],
         stdin: Stdio,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
-        let mut server = Self::spawn_configured(root, envs, stdin, configure);
+        let mut server = Self::spawn_configured(workspace, root, envs, stdin, configure);
         server.wait_until_ready();
         server
     }
 
-    fn spawn_with(root: &Path, envs: &[(&str, &str)], stdin: Stdio) -> Self {
-        Self::spawn_configured(root, envs, stdin, |_| {})
+    fn spawn_with(workspace: &Workspace, root: &Path, envs: &[(&str, &str)], stdin: Stdio) -> Self {
+        Self::spawn_configured(workspace, root, envs, stdin, |_| {})
     }
 
     fn spawn_configured(
+        workspace: &Workspace,
         root: &Path,
         envs: &[(&str, &str)],
         stdin: Stdio,
@@ -167,11 +135,11 @@ impl Server {
 
         let stdout_file = File::create(&stdout_log).expect("server stdout log should be creatable");
         let stderr_file = File::create(&stderr_log).expect("server stderr log should be creatable");
-        let mut command = Command::new(SERVER_BIN);
-        command.current_dir(root);
+        let mut prepared = workspace.prepare_command(SERVER_BIN, root);
         for (key, value) in envs {
-            command.env(key, value);
+            prepared = prepared.env(key, value);
         }
+        let mut command = prepared.build();
         configure(&mut command);
         let child = RunningChild::spawn_with_io(
             &mut command,
@@ -318,10 +286,12 @@ fn ignore_job_control_signals(command: &mut Command) {
     }
 }
 
-fn client(root: &Path) -> Command {
-    let mut command = Command::new(CLIENT_BIN);
-    command.env("NIX_MOAT_PROJECT_ROOT", root);
-    command
+fn client(workspace: &Workspace, root: &Path) -> Command {
+    let working_directory = env::current_dir().expect("test current directory should be readable");
+    workspace
+        .prepare_command(CLIENT_BIN, working_directory)
+        .env("NIX_MOAT_PROJECT_ROOT", root)
+        .build()
 }
 
 struct RunningClient {
@@ -372,54 +342,51 @@ impl Drop for PanicRelease {
 }
 
 fn wait_for_path(path: &Path, context: &str) {
-    wait_for_path_within(path, Duration::from_secs(10), context);
+    wait_for_path_within(path, WAIT_TIMEOUT, context);
 }
 
 fn wait_for_path_within(path: &Path, timeout: Duration, context: &str) {
-    let deadline = Instant::now() + timeout;
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "{context}; expected path {path:?} to appear within {timeout:?}; actual: path exists = {}",
-            path.exists()
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    let wait_context =
+        format!("{context}; input: path {path:?}; expected: exists within {timeout:?}");
+    wait_until(timeout, POLL_INTERVAL, &wait_context, || path.exists());
 }
 
 fn wait_for_file_contains(path: &Path, needle: &str, context: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(contents) = fs::read_to_string(path)
-            && contents.contains(needle)
-        {
-            return contents;
+    let wait_context = format!(
+        "{context}; input: file {path:?}; expected: contains {needle:?} within {WAIT_TIMEOUT:?}"
+    );
+    let mut found = None;
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return false;
+        };
+        if contents.contains(needle) {
+            found = Some(contents);
+            true
+        } else {
+            false
         }
-        assert!(
-            Instant::now() < deadline,
-            "{context}; expected {path:?} to contain {needle:?} within 10s; actual contents: {:?}",
-            fs::read_to_string(path).ok()
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    });
+    found.expect("matched file contents should be recorded before wait succeeds")
 }
 
 fn wait_for_file_occurrences(path: &Path, needle: &str, minimum: usize, context: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(contents) = fs::read_to_string(path) {
-            let count = contents.matches(needle).count();
-            if count >= minimum {
-                return contents;
-            }
+    let wait_context = format!(
+        "{context}; input: file {path:?}; expected: contains {needle:?} at least {minimum} times within {WAIT_TIMEOUT:?}"
+    );
+    let mut found = None;
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return false;
+        };
+        if contents.matches(needle).count() >= minimum {
+            found = Some(contents);
+            true
+        } else {
+            false
         }
-        assert!(
-            Instant::now() < deadline,
-            "{context}; expected {path:?} to contain {needle:?} at least {minimum} times within 10s; actual contents: {:?}",
-            fs::read_to_string(path).ok()
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    });
+    found.expect("matched file contents should be recorded before wait succeeds")
 }
 
 fn wait_for_process_state<F>(
@@ -431,7 +398,7 @@ fn wait_for_process_state<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         if let Some(stat) = process_stat(pid)
             && predicate(&stat.state)
@@ -443,43 +410,12 @@ where
             "{context}; expected process {pid} state to be {description} within 10s; actual /proc/{pid}/stat: {:?}",
             fs::read_to_string(format!("/proc/{pid}/stat")).ok()
         );
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(POLL_INTERVAL);
     }
 }
 
-fn shell_path() -> PathBuf {
-    if let Some(paths) = env::var_os("PATH") {
-        for directory in env::split_paths(&paths) {
-            let candidate = directory.join("sh");
-            if let Ok(metadata) = fs::metadata(&candidate)
-                && metadata.is_file()
-                && metadata.permissions().mode() & 0o111 != 0
-            {
-                return fs::canonicalize(&candidate).unwrap_or(candidate);
-            }
-        }
-    }
-    PathBuf::from("/bin/sh")
-}
-
-fn write_script(directory: &Path, name: &str, body: &str) -> PathBuf {
-    let path = directory.join(name);
-    let script = format!("#!{}\n{body}\n", shell_path().display());
-    fs::write(&path, script)
-        .unwrap_or_else(|error| panic!("failed to write script {path:?}: {error}"));
-    fs::set_permissions(&path, Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("failed to make script executable {path:?}: {error}"));
-    path
-}
-
-fn write_non_executable_script(directory: &Path, name: &str, body: &str) -> PathBuf {
-    let path = directory.join(name);
-    let script = format!("#!{}\n{body}\n", shell_path().display());
-    fs::write(&path, script)
-        .unwrap_or_else(|error| panic!("failed to write script {path:?}: {error}"));
-    fs::set_permissions(&path, Permissions::from_mode(0o644))
-        .unwrap_or_else(|error| panic!("failed to make script non-executable {path:?}: {error}"));
-    path
+fn host_shell() -> PathBuf {
+    find_program_on_path("sh").unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
 struct ProcessStat {
@@ -566,7 +502,7 @@ fn default_pipe_capacity(context: &str) -> usize {
 }
 
 fn signal_test_process(pid: u32, signal: &str) {
-    let _ = Command::new(shell_path())
+    let _ = Command::new(host_shell())
         .arg("-c")
         .arg(format!("kill -{signal} -- {pid} >/dev/null 2>&1"))
         .status();
@@ -591,16 +527,11 @@ impl Drop for ProcessGuard {
 }
 
 fn wait_until_process_gone(pid: u32, timeout: Duration, context: &str) {
-    let deadline = Instant::now() + timeout;
-    while process_exists(pid) {
-        if Instant::now() >= deadline {
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok();
-            panic!(
-                "{context}; expected process {pid} to be gone; actual /proc/{pid}/stat: {stat:?}"
-            );
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+    let wait_context =
+        format!("{context}; input: process {pid}; expected: gone within {timeout:?}");
+    wait_until(timeout, POLL_INTERVAL, &wait_context, || {
+        !process_exists(pid)
+    });
 }
 
 fn assert_process_gone(pid: u32, context: &str) {
@@ -1168,13 +1099,13 @@ fn read_command_on_stream(stream: &mut UnixStream) {
 
 #[test]
 fn server_creates_private_moat_directory_gitignore_and_socket() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let root_gitignore = root.join(".gitignore");
     fs::write(&root_gitignore, "keep-root-gitignore\n")
         .expect("test root .gitignore should be writable");
 
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
 
     let moat_dir = root.join(".nix-moat");
     let metadata = fs::symlink_metadata(&moat_dir)
@@ -1225,15 +1156,15 @@ fn server_creates_private_moat_directory_gitignore_and_socket() {
 
 #[test]
 fn server_sends_framed_ready_after_binding_and_securing_command_socket() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let moat_dir = root.join(".nix-moat");
     fs::create_dir(&moat_dir).expect("test should create .nix-moat");
     let startup_socket = root.join(STARTUP_SOCKET_PATH);
     let listener =
         UnixListener::bind(&startup_socket).expect("test should bind startup handshake socket");
 
-    let server = Server::spawn_with(&root, &[], Stdio::null());
+    let server = Server::spawn_with(&workspace, &root, &[], Stdio::null());
     let mut stream = accept_with_deadline(
         &listener,
         "input: server startup handshake; expected: server connects to startup socket",
@@ -1291,8 +1222,8 @@ fn accept_with_deadline(listener: &UnixListener, context: &str) -> UnixStream {
 #[test]
 fn server_starts_when_startup_handshake_connect_is_undeliverable() {
     for (label, create_stale_socket) in [("missing listener", false), ("stale socket", true)] {
-        let workspace = TempWorkspace::new();
-        let root = workspace.project_root();
+        let workspace = Workspace::new();
+        let root = workspace.create_project("project");
         if create_stale_socket {
             let moat_dir = root.join(".nix-moat");
             fs::create_dir(&moat_dir).unwrap_or_else(|error| {
@@ -1306,15 +1237,16 @@ fn server_starts_when_startup_handshake_connect_is_undeliverable() {
                 });
             drop(listener);
         }
-        let script = write_script(
+        let script = workspace.install_script_in(
             &root,
             "after-undeliverable-startup-handshake",
+            &host_shell(),
             "printf 'served\\n'",
         );
-        let server = Server::start(&root);
+        let server = Server::start(&workspace, &root);
 
         let output = run_command(
-            client(&root).current_dir(&root).arg(&script),
+            client(&workspace, &root).current_dir(&root).arg(&script),
             "moat client should run",
         );
 
@@ -1338,10 +1270,10 @@ fn server_starts_when_startup_handshake_connect_is_undeliverable() {
 
 #[test]
 fn client_without_command_reports_clap_usage_error_and_exits_two() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
-    let output = run_command(&mut client(&root), "moat client should run");
+    let output = run_command(&mut client(&workspace, &root), "moat client should run");
 
     let context = "input: no command";
     assert_exit_code(&output, 2, context);
@@ -1370,11 +1302,11 @@ fn client_without_command_reports_clap_usage_error_and_exits_two() {
 
 #[test]
 fn client_rejects_unknown_option_before_command_with_clap_usage_and_exits_two() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
     let output = run_command(
-        client(&root).arg("--not-a-client-option"),
+        client(&workspace, &root).arg("--not-a-client-option"),
         "moat client should run",
     );
 
@@ -1400,11 +1332,11 @@ fn client_rejects_unknown_option_before_command_with_clap_usage_and_exits_two() 
 
 #[test]
 fn client_help_describes_the_client_and_exits_zero() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .env_remove("NIX_MOAT_PROJECT_ROOT")
             .arg("--help"),
         "moat client should run",
@@ -1441,11 +1373,11 @@ fn client_help_describes_the_client_and_exits_zero() {
 
 #[test]
 fn client_version_reports_client_version_and_exits_zero() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .env_remove("NIX_MOAT_PROJECT_ROOT")
             .arg("--version"),
         "moat client should run",
@@ -1468,11 +1400,11 @@ fn client_version_reports_client_version_and_exits_zero() {
 
 #[test]
 fn client_without_project_root_reports_invalid_environment_variable_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .env_remove("NIX_MOAT_PROJECT_ROOT")
             .arg("anything"),
         "moat client should run",
@@ -1495,11 +1427,11 @@ fn client_without_project_root_reports_invalid_environment_variable_and_exits_on
 
 #[test]
 fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .env("NIX_MOAT_PROJECT_ROOT", "")
             .arg("anything"),
         "moat client should run",
@@ -1522,11 +1454,11 @@ fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits
 
 #[test]
 fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let missing_root = workspace.path().join("does-not-exist");
+    let workspace = Workspace::new();
+    let missing_root = workspace.root().join("does-not-exist");
 
     let output = run_command(
-        client(&missing_root).arg("anything"),
+        client(&workspace, &missing_root).arg("anything"),
         "moat client should run",
     );
 
@@ -1547,10 +1479,13 @@ fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
 
 #[test]
 fn client_without_server_reports_socket_failure_with_host_devshell_hint_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
-    let output = run_command(client(&root).arg("anything"), "moat client should run");
+    let output = run_command(
+        client(&workspace, &root).arg("anything"),
+        "moat client should run",
+    );
 
     let context = "input: no listening server";
     assert_exit_code(&output, 1, context);
@@ -1569,17 +1504,18 @@ fn client_without_server_reports_socket_failure_with_host_devshell_hint_and_exit
 
 #[test]
 fn client_forwards_stdout_stderr_and_exit_status_without_mirroring_to_server_logs() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "fail-command",
+        &host_shell(),
         "printf 'child-out\\n'\nprintf 'child-err\\n' >&2\nexit 7",
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
 
@@ -1629,14 +1565,15 @@ fn client_forwards_stdout_stderr_and_exit_status_without_mirroring_to_server_log
 
 #[test]
 fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "dump-args",
+        &host_shell(),
         "for arg do\n  printf '%s\\n' \"$arg\"\n done",
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
 
     let forwarded = [
         "--env",
@@ -1649,7 +1586,7 @@ fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
         "-x",
     ];
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg(&script)
             .args(forwarded),
@@ -1679,22 +1616,13 @@ fn client_forwards_option_like_arguments_from_command_onward_verbatim() {
 
 #[test]
 fn client_accepts_double_dash_before_command_starting_with_hyphen() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    write_script(&root, "-dash-command", "printf 'dash-ran\\n'");
-    let path = {
-        let existing = env::var_os("PATH").unwrap_or_default();
-        let mut paths = vec![root.clone()];
-        paths.extend(env::split_paths(&existing));
-        env::join_paths(paths)
-            .expect("test PATH should join")
-            .to_string_lossy()
-            .into_owned()
-    };
-    let server = Server::start_with(&root, &[("PATH", &path)], Stdio::null());
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    workspace.install_tool("-dash-command", &host_shell(), "printf 'dash-ran\\n'");
+    let server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--")
             .arg("-dash-command")
@@ -1725,14 +1653,15 @@ fn client_accepts_double_dash_before_command_starting_with_hyphen() {
 
 #[test]
 fn server_passes_arguments_directly_without_shell_and_preserves_non_utf8_bytes() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "dump-args",
+        &host_shell(),
         "for arg do\n  printf '%s' \"$arg\"\n  printf '\\000'\n done",
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
 
     let arguments = vec![
         OsString::from("two words"),
@@ -1747,7 +1676,9 @@ fn server_passes_arguments_directly_without_shell_and_preserves_non_utf8_bytes()
     command_args.extend(arguments.iter().cloned());
 
     let output = run_command(
-        client(&root).current_dir(&root).args(&command_args),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .args(&command_args),
         "moat client should run",
     );
 
@@ -1778,16 +1709,16 @@ fn server_passes_arguments_directly_without_shell_and_preserves_non_utf8_bytes()
 
 #[test]
 fn server_logs_untrusted_arguments_escaped_in_formatted_single_lines() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "log-escaped-args", "exit 0");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "log-escaped-args", &host_shell(), "exit 0");
+    let server = Server::start(&workspace, &root);
     let arguments = [
         OsString::from("line\nwith\rcarriage"),
         OsString::from("quote'back\\slash"),
         OsString::from_vec(vec![0xff, 0xfe]),
     ];
-    let mut command = client(&root);
+    let mut command = client(&workspace, &root);
     command.current_dir(&root).arg(&script).args(&arguments);
     let output = run_command(&mut command, "moat client should run");
     let context = "input: arguments with newline, control, quote, backslash, and non-UTF-8 bytes";
@@ -1827,13 +1758,13 @@ fn server_logs_untrusted_arguments_escaped_in_formatted_single_lines() {
 
 #[test]
 fn server_truncates_oversized_log_line_keeping_prefix_and_command_id() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "log-truncated-arg", "exit 0");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "log-truncated-arg", &host_shell(), "exit 0");
+    let server = Server::start(&workspace, &root);
     let large_argument = "y".repeat(5_000);
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg(&script)
             .arg(&large_argument),
@@ -1876,23 +1807,25 @@ fn server_truncates_oversized_log_line_keeping_prefix_and_command_id() {
 
 #[test]
 fn client_defaults_cwd_to_original_host_cwd_and_inherits_server_environment() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let subdir = root.join("nested").join("work");
     fs::create_dir_all(&subdir).expect("nested client cwd should be creatable");
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "inspect-environment",
+        &host_shell(),
         "pwd -P\nprintf '%s\\n' \"$MOAT_TEST_SERVER_ENV\"",
     );
     let _server = Server::start_with(
+        &workspace,
         &root,
         &[("MOAT_TEST_SERVER_ENV", "from-server")],
         Stdio::null(),
     );
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&subdir)
             .env("MOAT_TEST_SERVER_ENV", "from-client")
             .arg(&script),
@@ -1914,17 +1847,17 @@ fn client_defaults_cwd_to_original_host_cwd_and_inherits_server_environment() {
 
 #[test]
 fn client_uses_cwd_option_with_relative_lexical_dot_and_parent_components() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let client_cwd = root.join("nested").join("start");
     let target = root.join("nested").join("sibling");
     fs::create_dir_all(&client_cwd).expect("nested client cwd should be creatable");
     fs::create_dir_all(target.join("child")).expect("relative cwd target should be creatable");
-    let script = write_script(&root, "print-cwd", "pwd -P");
-    let _server = Server::start(&root);
+    let script = workspace.install_script_in(&root, "print-cwd", &host_shell(), "pwd -P");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&client_cwd)
             .arg("--cwd")
             .arg("../sibling/./child/..")
@@ -1948,13 +1881,13 @@ fn client_uses_cwd_option_with_relative_lexical_dot_and_parent_components() {
 
 #[test]
 fn client_clamps_relative_cwd_parent_components_at_filesystem_root() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "print-cwd", "pwd -P");
-    let _server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "print-cwd", &host_shell(), "pwd -P");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir("/")
             .arg("--cwd")
             .arg("../../../../..")
@@ -1974,15 +1907,15 @@ fn client_clamps_relative_cwd_parent_components_at_filesystem_root() {
 
 #[test]
 fn client_passes_absolute_cwd_outside_project_root_unchanged() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let outside = workspace.path().join("outside project root");
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let outside = workspace.root().join("outside project root");
     fs::create_dir(&outside).expect("outside project root directory should be creatable");
-    let script = write_script(&root, "print-cwd", "pwd -P");
-    let _server = Server::start(&root);
+    let script = workspace.install_script_in(&root, "print-cwd", &host_shell(), "pwd -P");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--cwd")
             .arg(&outside)
@@ -2006,13 +1939,14 @@ fn client_passes_absolute_cwd_outside_project_root_unchanged() {
 
 #[test]
 fn client_reports_missing_cwd_as_structured_diagnostic_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "never-runs", "printf 'never\\n'");
-    let _server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script =
+        workspace.install_script_in(&root, "never-runs", &host_shell(), "printf 'never\\n'");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--cwd")
             .arg("missing-dir")
@@ -2038,15 +1972,16 @@ fn client_reports_missing_cwd_as_structured_diagnostic_and_exits_one() {
 
 #[test]
 fn client_reports_non_directory_cwd_as_structured_diagnostic_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     fs::write(root.join("not-a-dir"), b"file content")
         .expect("non-directory cwd target should be creatable");
-    let script = write_script(&root, "never-runs", "printf 'never\\n'");
-    let _server = Server::start(&root);
+    let script =
+        workspace.install_script_in(&root, "never-runs", &host_shell(), "printf 'never\\n'");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--cwd")
             .arg("not-a-dir")
@@ -2074,8 +2009,8 @@ fn client_reports_non_directory_cwd_as_structured_diagnostic_and_exits_one() {
 fn client_sends_resolved_absolute_cwd_in_command_frame_for_relative_option() {
     use std::sync::mpsc;
 
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let client_cwd = root.join("nested").join("start");
     let target = root.join("nested").join("sibling");
     fs::create_dir_all(&client_cwd).expect("nested client cwd should be creatable");
@@ -2100,7 +2035,7 @@ fn client_sends_resolved_absolute_cwd_in_command_frame_for_relative_option() {
     });
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&client_cwd)
             .arg("--cwd")
             .arg("../sibling/./")
@@ -2132,8 +2067,8 @@ fn client_sends_resolved_absolute_cwd_in_command_frame_for_relative_option() {
 fn client_sends_absolute_cwd_option_bytes_unchanged_in_command_frame() {
     use std::sync::mpsc;
 
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let absolute_cwd = format!("{}/./unchanged/..", root.display());
     let expected_cwd = absolute_cwd.as_bytes().to_vec();
     let (cwd_sender, cwd_receiver) = mpsc::channel();
@@ -2156,7 +2091,7 @@ fn client_sends_absolute_cwd_option_bytes_unchanged_in_command_frame() {
     });
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--cwd")
             .arg(&absolute_cwd)
@@ -2179,13 +2114,13 @@ fn client_sends_absolute_cwd_option_bytes_unchanged_in_command_frame() {
 
 #[test]
 fn client_resolves_relative_cwd_lexically_without_filesystem_lookup() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "print-cwd", "pwd -P");
-    let _server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "print-cwd", &host_shell(), "pwd -P");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--cwd")
             .arg("does-not-exist/..")
@@ -2208,17 +2143,17 @@ fn client_resolves_relative_cwd_lexically_without_filesystem_lookup() {
 
 #[test]
 fn client_resolves_relative_cwd_lexically_without_symlink_resolution() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let target = root.join("actual").join("inner");
     fs::create_dir_all(&target).expect("symlink target directory should be creatable");
     std::os::unix::fs::symlink(&target, root.join("link"))
         .expect("symlink for lexical cwd test should be creatable");
-    let script = write_script(&root, "print-cwd", "pwd -P");
-    let _server = Server::start(&root);
+    let script = workspace.install_script_in(&root, "print-cwd", &host_shell(), "pwd -P");
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--cwd")
             .arg("link/..")
@@ -2241,15 +2176,15 @@ fn client_resolves_relative_cwd_lexically_without_symlink_resolution() {
 
 #[test]
 fn client_forwards_stdin_raw_bytes_until_eof_and_closes_child_stdin() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "echo-stdin", "exec cat");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "echo-stdin", &host_shell(), "exec cat");
+    let server = Server::start(&workspace, &root);
     let payload = vec![0_u8, 1, 2, b'\n', 0xff, b'a', b'-', 0xfe];
     let context = "input: raw stdin payload including NUL and non-UTF-8 bytes";
 
     let output = run_command_with_stdin(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         StdinInput::Bytes(payload.clone()),
         Duration::from_secs(5),
         context,
@@ -2275,17 +2210,13 @@ fn client_forwards_stdin_raw_bytes_until_eof_and_closes_child_stdin() {
 
 #[test]
 fn client_preserves_per_stream_byte_order_and_drains_output_before_exit() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
-        &root,
-        "ordered-output",
-        "i=0\nwhile [ \"$i\" -lt 50 ]; do\n  printf 'out-%03d\\n' \"$i\"\n  printf 'err-%03d\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nprintf '\\377out-tail\\n'\nprintf '\\376err-tail\\n' >&2",
-    );
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "ordered-output", &host_shell(), "i=0\nwhile [ \"$i\" -lt 50 ]; do\n  printf 'out-%03d\\n' \"$i\"\n  printf 'err-%03d\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nprintf '\\377out-tail\\n'\nprintf '\\376err-tail\\n' >&2");
+    let server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
 
@@ -2324,17 +2255,18 @@ fn client_preserves_per_stream_byte_order_and_drains_output_before_exit() {
 
 #[test]
 fn client_mirrors_child_signal_termination() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "signal-command",
+        &host_shell(),
         "printf 'before-signal\\n'\nkill -TERM $$",
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
 
@@ -2359,14 +2291,19 @@ fn client_mirrors_child_signal_termination() {
 
 #[test]
 fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let missing = workspace.path().join("missing-command");
-    let script = write_script(&root, "after-spawn-failure", "printf 'after\\n'");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let missing = workspace.root().join("missing-command");
+    let script = workspace.install_script_in(
+        &root,
+        "after-spawn-failure",
+        &host_shell(),
+        "printf 'after\\n'",
+    );
+    let server = Server::start(&workspace, &root);
 
     let missing_output = run_command(
-        client(&root).current_dir(&root).arg(&missing),
+        client(&workspace, &root).current_dir(&root).arg(&missing),
         "moat client should run",
     );
 
@@ -2385,7 +2322,7 @@ fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
     );
 
     let after_output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
     assert_success(
@@ -2407,13 +2344,16 @@ fn client_reports_spawn_enoent_as_127_and_server_keeps_serving() {
 
 #[test]
 fn client_reports_other_spawn_failure_as_126() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_non_executable_script(&root, "not-executable", "printf 'never\\n'");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script =
+        workspace.install_script_in(&root, "not-executable", &host_shell(), "printf 'never\\n'");
+    fs::set_permissions(&script, Permissions::from_mode(0o644))
+        .expect("non-executable test script should be chmod-able");
+    let server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
 
@@ -2439,15 +2379,17 @@ fn client_reports_other_spawn_failure_as_126() {
 
 #[test]
 fn client_reports_incompatible_old_server_with_manual_teardown_hint() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         let _ = read_test_frame(&mut stream);
         let _ = stream.shutdown(Shutdown::Write);
     });
 
     let output = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "moat client should run",
     );
     fake.join().expect("fake old server should finish");
@@ -2468,8 +2410,8 @@ fn client_reports_incompatible_old_server_with_manual_teardown_hint() {
 
 #[test]
 fn client_reports_server_protocol_version_mismatch_and_exits_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         let (kind, _) = read_test_frame(&mut stream)
             .expect("fake server should read client hello")
@@ -2488,7 +2430,9 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
     });
 
     let output = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "moat client should run",
     );
     fake.join()
@@ -2510,8 +2454,8 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
 
 #[test]
 fn client_reports_connection_loss_mid_command_after_partial_output() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         let (kind, _) = read_test_frame(&mut stream)
             .expect("fake server should read client hello")
@@ -2546,7 +2490,9 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
     });
 
     let output = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "moat client should run",
     );
     fake.join()
@@ -2568,8 +2514,8 @@ fn client_reports_connection_loss_mid_command_after_partial_output() {
 
 #[test]
 fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |stream| {
         let linger = libc::linger {
             l_onoff: 1,
@@ -2598,7 +2544,9 @@ fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
     });
 
     let output = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "moat client should run",
     );
     fake.join().expect("fake reset server should finish");
@@ -2634,8 +2582,8 @@ fn client_reports_handshake_transport_failure_without_manual_teardown_hint() {
 
 #[test]
 fn client_reports_stdin_read_error_as_structured_exit_one_and_sends_eof() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let (eof_tx, eof_rx) = mpsc::channel();
     let fake = bind_fake_server(&root, move |mut stream| {
         server_handshake_on_stream(&mut stream);
@@ -2662,7 +2610,9 @@ fn client_reports_stdin_read_error_as_structured_exit_one_and_sends_eof() {
     let context = "input: client stdin is a directory descriptor";
 
     let output = run_command_with_stdin(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         StdinInput::Stdio(Stdio::from(directory_stdin)),
         Duration::from_secs(5),
         context,
@@ -2693,8 +2643,8 @@ fn client_reports_stdin_read_error_as_structured_exit_one_and_sends_eof() {
 
 #[test]
 fn client_reports_server_chdir_failure_as_structured_exit_one() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         server_handshake_on_stream(&mut stream);
         read_command_on_stream(&mut stream);
@@ -2707,7 +2657,9 @@ fn client_reports_server_chdir_failure_as_structured_exit_one() {
     });
 
     let output = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "moat client should run",
     );
     fake.join().expect("fake chdir-error server should finish");
@@ -2729,10 +2681,15 @@ fn client_reports_server_chdir_failure_as_structured_exit_one() {
 
 #[test]
 fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "after-handshake-reject", "printf 'served\\n'");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "after-handshake-reject",
+        &host_shell(),
+        "printf 'served\\n'",
+    );
+    let server = Server::start(&workspace, &root);
 
     let mut wrong_version = connect_with_timeout(&root);
     wrong_version
@@ -2777,7 +2734,7 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
     );
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
     assert_success(
@@ -2847,50 +2804,39 @@ fn assert_log_lines_timestamp_order(stderr: &str) {
 }
 
 fn wait_for_stderr_contains(server: &Server, needle: &str, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let stderr = server.stderr_text();
-        if stderr.contains(needle) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{context}; expected log to contain {needle:?}; actual stderr: {stderr:?}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    let wait_context = format!(
+        "{context}; input: server stderr {:?}; expected: contains {needle:?} within {WAIT_TIMEOUT:?}",
+        server.stderr_log
+    );
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        server.stderr_text().contains(needle)
+    });
 }
 
 fn wait_for_stderr_occurrences(server: &Server, needle: &[u8], minimum: usize, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let stderr = server.stderr_bytes();
-        let count = count_occurrences(&stderr, needle);
-        if count >= minimum {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{context}; expected at least {minimum} occurrences of {:?}; actual count: {count}; stderr: {:?}",
-            String::from_utf8_lossy(needle),
-            String::from_utf8_lossy(&stderr)
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    let needle_text = String::from_utf8_lossy(needle);
+    let wait_context = format!(
+        "{context}; input: server stderr {:?}, needle {needle_text:?}; expected: at least {minimum} occurrences within {WAIT_TIMEOUT:?}",
+        server.stderr_log
+    );
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        count_occurrences(&server.stderr_bytes(), needle) >= minimum
+    });
 }
 
 #[test]
 fn server_rejects_old_argv_only_payload_without_executing() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let marker = root.join("old-argv-marker");
     let marker_value = marker.to_string_lossy().into_owned();
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "old-argv-command",
+        &host_shell(),
         &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let old_payload = encode_old_argv_payload(&[script.as_os_str().as_bytes()]);
 
     let response = raw_exchange(&root, &old_payload);
@@ -2914,16 +2860,17 @@ fn server_rejects_old_argv_only_payload_without_executing() {
 
 #[test]
 fn server_rejects_relative_cwd_with_log_and_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let marker = root.join("relative-cwd-marker");
     let marker_value = marker.to_string_lossy().into_owned();
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "relative-cwd-command",
+        &host_shell(),
         &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let command = frame(
         wire::KIND_COMMAND,
         &command_payload(&[script.as_os_str().as_bytes()], b"relative/path", &[]),
@@ -2946,9 +2893,10 @@ fn server_rejects_relative_cwd_with_log_and_keeps_serving() {
         "server must log relative cwd rejection",
     );
 
-    let follow_up = write_script(&root, "after-relative-cwd", "printf 'ok\\n'");
+    let follow_up =
+        workspace.install_script_in(&root, "after-relative-cwd", &host_shell(), "printf 'ok\\n'");
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run",
     );
     assert_success(&output, "server must serve after relative cwd rejection");
@@ -2961,21 +2909,27 @@ fn server_rejects_relative_cwd_with_log_and_keeps_serving() {
 
 #[test]
 fn server_rejects_stdin_data_beyond_granted_credit_and_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release-overrun");
     let _release_guard = PanicRelease::new(release);
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "credit-overrun-command",
+        &host_shell(),
         r#"printf '%s\n' "$$" > child.pid
 : > started
 while [ ! -e release-overrun ]; do
   sleep 0.02
 done"#,
     );
-    let follow_up = write_script(&root, "after-overrun", "printf 'after-overrun\\n'");
-    let server = Server::start(&root);
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-overrun",
+        &host_shell(),
+        "printf 'after-overrun\\n'",
+    );
+    let server = Server::start(&workspace, &root);
     let context = "input: raw client sends stdin data beyond actually granted credit";
 
     let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
@@ -3036,7 +2990,7 @@ done"#,
     drop(stream);
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after credit overrun",
     );
     assert_success(
@@ -3054,11 +3008,12 @@ done"#,
 
 #[test]
 fn server_reports_chdir_failure_as_structured_error_frame() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let missing = root.join("missing-dir");
-    let script = write_script(&root, "unused-chdir", "printf 'never\\n'");
-    let server = Server::start(&root);
+    let script =
+        workspace.install_script_in(&root, "unused-chdir", &host_shell(), "printf 'never\\n'");
+    let server = Server::start(&workspace, &root);
     let command = frame(
         wire::KIND_COMMAND,
         &command_payload(
@@ -3097,10 +3052,15 @@ fn server_reports_chdir_failure_as_structured_error_frame() {
 
 #[test]
 fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "show-env", "exec env");
-    let server = Server::start_with(&root, &[("MOAT_OVERRIDE", "server-value")], Stdio::null());
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "show-env", &host_shell(), "exec env");
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("MOAT_OVERRIDE", "server-value")],
+        Stdio::null(),
+    );
     let raw_key: Vec<u8> = vec![b'R', 0xff, b'_', b'K'];
     let raw_value: Vec<u8> = vec![b'v', 0xfe, b'!', b'='];
     let mut expected_pair = raw_key.clone();
@@ -3152,13 +3112,16 @@ fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
         "server logs must never include raw env override values",
     );
 
-    let next_script = write_script(
+    let next_script = workspace.install_script_in(
         &root,
         "check-env-isolation",
+        &host_shell(),
         "printf '%s\\n' \"$MOAT_OVERRIDE\"",
     );
     let output = run_command(
-        client(&root).current_dir(&root).arg(&next_script),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg(&next_script),
         "moat client should run",
     );
     assert_success(&output, "server must serve after env override command");
@@ -3175,10 +3138,15 @@ fn server_applies_raw_env_overrides_for_one_command_without_logging_values() {
     reason = "one workflow exercises every rejected frame class then server recovery"
 )]
 fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "after-bad-frames", "printf 'after-bad\\n'");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "after-bad-frames",
+        &host_shell(),
+        "printf 'after-bad\\n'",
+    );
+    let server = Server::start(&workspace, &root);
 
     let malformed = frame(
         wire::KIND_COMMAND,
@@ -3298,7 +3266,7 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
     );
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
     assert_success(&output, "server must keep serving after malformed frames");
@@ -3311,10 +3279,11 @@ fn server_rejects_malformed_truncated_and_oversized_frames_while_serving() {
 
 #[test]
 fn server_accepts_valid_raw_command_below_one_mebibyte_cap() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "count-args", "printf '%s' \"$#\"");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script =
+        workspace.install_script_in(&root, "count-args", &host_shell(), "printf '%s' \"$#\"");
+    let server = Server::start(&workspace, &root);
 
     let mut arguments: Vec<Vec<u8>> = vec![script.as_os_str().as_bytes().to_vec()];
     for _ in 0..100 {
@@ -3354,27 +3323,19 @@ fn server_accepts_valid_raw_command_below_one_mebibyte_cap() {
 
 #[test]
 fn server_runs_forwarded_commands_concurrently() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release);
-    let first_script = write_script(
-        &root,
-        "first-concurrent",
-        ": > first.started\nwhile [ ! -e second.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'first-end\\n'",
-    );
-    let second_script = write_script(
-        &root,
-        "second-concurrent",
-        ": > second.started\nwhile [ ! -e first.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'second-end\\n'",
-    );
-    let server = Server::start(&root);
+    let first_script = workspace.install_script_in(&root, "first-concurrent", &host_shell(), ": > first.started\nwhile [ ! -e second.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'first-end\\n'");
+    let second_script = workspace.install_script_in(&root, "second-concurrent", &host_shell(), ": > second.started\nwhile [ ! -e first.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'second-end\\n'");
+    let server = Server::start(&workspace, &root);
 
     // Workflow: start both clients before either can leave its barrier.
-    let mut first_command = client(&root);
+    let mut first_command = client(&workspace, &root);
     first_command.current_dir(&root).arg(&first_script);
     let first = RunningClient::spawn(first_command, "input: first concurrent client");
-    let mut second_command = client(&root);
+    let mut second_command = client(&workspace, &root);
     second_command.current_dir(&root).arg(&second_script);
     let second = RunningClient::spawn(second_command, "input: second concurrent client");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3404,8 +3365,8 @@ fn server_runs_forwarded_commands_concurrently() {
 
 #[test]
 fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release);
     let script_body = |name: &str, peer: &str| {
@@ -3413,15 +3374,25 @@ fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
             ": > {name}.started\nwhile [ ! -e {peer}.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\ni=0\nwhile [ \"$i\" -lt 50 ]; do\n  printf '{name}-out-%03d\\n' \"$i\"\n  printf '{name}-err-%03d\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nprintf '{name}-tail-out\\n'\nprintf '{name}-tail-err\\n' >&2"
         )
     };
-    let first_script = write_script(&root, "first-isolated", &script_body("first", "second"));
-    let second_script = write_script(&root, "second-isolated", &script_body("second", "first"));
-    let server = Server::start(&root);
+    let first_script = workspace.install_script_in(
+        &root,
+        "first-isolated",
+        &host_shell(),
+        &script_body("first", "second"),
+    );
+    let second_script = workspace.install_script_in(
+        &root,
+        "second-isolated",
+        &host_shell(),
+        &script_body("second", "first"),
+    );
+    let server = Server::start(&workspace, &root);
 
     // Workflow: run two clients whose output overlaps after a shared barrier.
-    let mut first_command = client(&root);
+    let mut first_command = client(&workspace, &root);
     first_command.current_dir(&root).arg(&first_script);
     let first = RunningClient::spawn(first_command, "input: first isolated client");
-    let mut second_command = client(&root);
+    let mut second_command = client(&workspace, &root);
     second_command.current_dir(&root).arg(&second_script);
     let second = RunningClient::spawn(second_command, "input: second isolated client");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3490,19 +3461,25 @@ fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
     reason = "one workflow verifies write-time ordering and timestamp agreement for interleaved command logs"
 )]
 fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release-first");
     let _release_guard = PanicRelease::new(release.clone());
-    let first_script = write_script(
+    let first_script = workspace.install_script_in(
         &root,
         "first-logged",
+        &host_shell(),
         ": > first.started\nwhile [ ! -e release-first ]; do :; done\nprintf 'first-done\\n'",
     );
-    let second_script = write_script(&root, "second-logged", "printf 'second-done\\n'");
-    let server = Server::start(&root);
+    let second_script = workspace.install_script_in(
+        &root,
+        "second-logged",
+        &host_shell(),
+        "printf 'second-done\\n'",
+    );
+    let server = Server::start(&workspace, &root);
 
-    let mut first_command = client(&root);
+    let mut first_command = client(&workspace, &root);
     first_command.current_dir(&root).arg(&first_script);
     let first = RunningClient::spawn(first_command, "input: gated first logged client");
     wait_for_path(
@@ -3520,7 +3497,7 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
         "server must log the first command while it runs",
     );
 
-    let mut second_command = client(&root);
+    let mut second_command = client(&workspace, &root);
     second_command.current_dir(&root).arg(&second_script);
     let second = RunningClient::spawn(second_command, "input: second logged client");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3604,25 +3581,21 @@ fn server_logs_concurrent_commands_in_write_order_not_connection_arrival_order()
     reason = "one workflow starts concurrent commands and verifies every serialized log event"
 )]
 fn server_serializes_log_lines_from_concurrent_commands() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release.clone());
     let client_count = 4_usize;
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let mut clients = Vec::new();
     let mut forwarded_commands = Vec::new();
     for index in 0..client_count {
-        let script = write_script(
-            &root,
-            &format!("serialized-{index}"),
-            &format!(
+        let script = workspace.install_script_in(&root, &format!("serialized-{index}"), &host_shell(), &format!(
                 ": > started-{index}\nwhile [ ! -e release ]; do\n  sleep 0.01\ndone\nprintf 'client-{index}-done\\n'"
-            ),
-        );
+            ));
         let token = format!("{index:02}-{}", "x".repeat(1024));
         forwarded_commands.push((script.clone(), token.clone()));
-        let mut command = client(&root);
+        let mut command = client(&workspace, &root);
         command.current_dir(&root).arg(&script).arg(&token);
         clients.push(RunningClient::spawn(
             command,
@@ -3741,20 +3714,25 @@ fn server_serializes_log_lines_from_concurrent_commands() {
 
 #[test]
 fn server_serves_other_connections_when_malformed_connection_is_rejected() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release.clone());
-    let active_script = write_script(
+    let active_script = workspace.install_script_in(
         &root,
         "active-during-rejection",
+        &host_shell(),
         ": > active.started\nwhile [ ! -e release ]; do :; done\nprintf 'active-done\\n'",
     );
-    let follow_up_script =
-        write_script(&root, "follow-up-during-rejection", "printf 'follow-up\\n'");
-    let server = Server::start(&root);
+    let follow_up_script = workspace.install_script_in(
+        &root,
+        "follow-up-during-rejection",
+        &host_shell(),
+        "printf 'follow-up\\n'",
+    );
+    let server = Server::start(&workspace, &root);
 
-    let mut active_command = client(&root);
+    let mut active_command = client(&workspace, &root);
     active_command.current_dir(&root).arg(&active_script);
     let active = RunningClient::spawn(active_command, "input: active command during rejection");
     wait_for_path(
@@ -3785,7 +3763,7 @@ fn server_serves_other_connections_when_malformed_connection_is_rejected() {
         "malformed connection must be closed without response; actual: {malformed_response:?}"
     );
 
-    let mut follow_up_command = client(&root);
+    let mut follow_up_command = client(&workspace, &root);
     follow_up_command.current_dir(&root).arg(&follow_up_script);
     let follow_up = RunningClient::spawn(
         follow_up_command,
@@ -3818,8 +3796,8 @@ fn server_serves_other_connections_when_malformed_connection_is_rejected() {
 
 #[test]
 fn server_replaces_stale_socket_and_preserves_existing_gitignore_content() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let moat_dir = root.join(".nix-moat");
     fs::create_dir(&moat_dir).expect("test should create .nix-moat directory");
     fs::write(moat_dir.join(".gitignore"), "custom-entry\n")
@@ -3834,15 +3812,20 @@ fn server_replaces_stale_socket_and_preserves_existing_gitignore_content() {
         "precondition: expected stale socket path {stale_socket:?} to exist; actual: {stale_metadata:?}"
     );
 
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     assert_mode(
         &moat_dir,
         0o700,
         "existing moat directory must be tightened to private mode",
     );
-    let script = write_script(&root, "after-stale", "printf 'stale-replaced\\n'");
+    let script = workspace.install_script_in(
+        &root,
+        "after-stale",
+        &host_shell(),
+        "printf 'stale-replaced\\n'",
+    );
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
 
@@ -3873,27 +3856,21 @@ fn server_replaces_stale_socket_and_preserves_existing_gitignore_content() {
 
 #[test]
 fn server_and_client_use_relative_socket_for_long_project_root_paths() {
-    let workspace = TempWorkspace::new();
-    let mut root = workspace.path().join("project");
-    for component in [
-        "component-one-is-long",
-        "component-two-is-long",
-        "component-three-is-long",
-        "component-four-is-long",
-    ] {
-        root.push(component);
-    }
-    fs::create_dir_all(&root).expect("long project root should be creatable");
+    let workspace = Workspace::new();
+    let root = workspace.create_project(
+        "project/component-one-is-long/component-two-is-long/component-three-is-long/component-four-is-long",
+    );
     let root_length = root.as_os_str().as_bytes().len();
     assert!(
         root_length > 108,
         "precondition: expected project root path length > 108; actual length: {root_length}"
     );
-    let script = write_script(&root, "long-path", "printf 'long-ok\\n'");
+    let script =
+        workspace.install_script_in(&root, "long-path", &host_shell(), "printf 'long-ok\\n'");
 
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
 
@@ -3915,10 +3892,15 @@ fn server_and_client_use_relative_socket_for_long_project_root_paths() {
 
 #[test]
 fn server_handles_empty_connections_harmlessly() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "after-empty", "printf 'after-empty\\n'");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "after-empty",
+        &host_shell(),
+        "printf 'after-empty\\n'",
+    );
+    let server = Server::start(&workspace, &root);
 
     let empty_response = raw_exchange(&root, b"");
     assert!(
@@ -3942,7 +3924,7 @@ fn server_handles_empty_connections_harmlessly() {
     );
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run",
     );
     assert_success(
@@ -3960,30 +3942,34 @@ fn server_handles_empty_connections_harmlessly() {
 
 #[test]
 fn project_roots_are_isolated_from_each_other() {
-    let workspace = TempWorkspace::new();
-    let root_a = workspace.path().join("project-a");
-    let root_b = workspace.path().join("project-b");
-    fs::create_dir(&root_a).expect("root A should be creatable");
-    fs::create_dir(&root_b).expect("root B should be creatable");
-    let script_a = write_script(
+    let workspace = Workspace::new();
+    let root_a = workspace.create_project("project-a");
+    let root_b = workspace.create_project("project-b");
+    let script_a = workspace.install_script_in(
         &root_a,
         "run-a",
+        &host_shell(),
         "pwd -P\nprintf '%s\\n' \"$MOAT_ENV\"\n: > marker-a",
     );
-    let script_b = write_script(
+    let script_b = workspace.install_script_in(
         &root_b,
         "run-b",
+        &host_shell(),
         "pwd -P\nprintf '%s\\n' \"$MOAT_ENV\"\n: > marker-b",
     );
-    let server_a = Server::start_with(&root_a, &[("MOAT_ENV", "A")], Stdio::null());
-    let server_b = Server::start_with(&root_b, &[("MOAT_ENV", "B")], Stdio::null());
+    let server_a = Server::start_with(&workspace, &root_a, &[("MOAT_ENV", "A")], Stdio::null());
+    let server_b = Server::start_with(&workspace, &root_b, &[("MOAT_ENV", "B")], Stdio::null());
 
     let output_a = run_command(
-        client(&root_a).current_dir(&root_a).arg(&script_a),
+        client(&workspace, &root_a)
+            .current_dir(&root_a)
+            .arg(&script_a),
         "client for root A should run",
     );
     let output_b = run_command(
-        client(&root_b).current_dir(&root_b).arg(&script_b),
+        client(&workspace, &root_b)
+            .current_dir(&root_b)
+            .arg(&script_b),
         "client for root B should run",
     );
 
@@ -4033,10 +4019,10 @@ fn project_roots_are_isolated_from_each_other() {
 
 #[test]
 fn client_rejects_command_frame_over_one_mebibyte_before_connecting() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
-    let mut command = client(&root);
+    let mut command = client(&workspace, &root);
     command.current_dir(&root).arg("oversized-command");
     for _ in 0..33 {
         command.arg(OsString::from("x".repeat(32 * 1024)));
@@ -4062,14 +4048,15 @@ fn client_rejects_command_frame_over_one_mebibyte_before_connecting() {
     reason = "wire workflow checks initial window, blocking, replenishment, and exit"
 )]
 fn server_bounds_output_to_initial_credit_until_client_grants_more() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "large-output",
+        &host_shell(),
         &format!("head -c {} /dev/zero", wire::OUTPUT_BYTES_OVER_WINDOW),
     );
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
     let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
     assert_eq!(
         hello_kind,
@@ -4178,8 +4165,8 @@ fn server_bounds_output_to_initial_credit_until_client_grants_more() {
     reason = "wire workflow checks initial window, blocking, replenishment, and exit"
 )]
 fn client_bounds_stdin_to_initial_credit_until_server_grants_more() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         server_handshake_on_stream(&mut stream);
         read_command_on_stream(&mut stream);
@@ -4250,7 +4237,7 @@ fn client_bounds_stdin_to_initial_credit_until_server_grants_more() {
             .expect("fake server should send exit status");
     });
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg("/bin/true")
         .stdin(Stdio::piped())
@@ -4290,8 +4277,8 @@ fn client_bounds_stdin_to_initial_credit_until_server_grants_more() {
 
 #[test]
 fn client_answers_probe_while_output_blocked_and_ignores_frames_after_exit() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let output_payload: Vec<u8> = (0..wire::INITIAL_CREDIT)
         .map(|index| u8::try_from((index * 17 + 3) % 251).expect("pattern byte fits u8"))
         .collect();
@@ -4339,7 +4326,7 @@ fn client_answers_probe_while_output_blocked_and_ignores_frames_after_exit() {
         let _ = stream.write_all(&frame(0x7f, b"unexpected-after-exit"));
     });
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg("/bin/true")
         .stdin(Stdio::null())
@@ -4379,11 +4366,12 @@ fn client_answers_probe_while_output_blocked_and_ignores_frames_after_exit() {
 
 #[test]
 fn slow_stdin_producer_backpressures_and_preserves_byte_order() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "wait-then-record-stdin",
+        &host_shell(),
         "while [ ! -e \"$1\" ]; do sleep 0.01; done\ncat > \"$2\"",
     );
     let marker = root.join("stdin-reader-ready");
@@ -4391,9 +4379,9 @@ fn slow_stdin_producer_backpressures_and_preserves_byte_order() {
     let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT * 4 + 777))
         .map(|index| u8::try_from((index * 37 + 11) % 251).expect("pattern byte fits u8"))
         .collect();
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg(&script)
         .arg(&marker)
@@ -4457,23 +4445,24 @@ fn slow_stdin_producer_backpressures_and_preserves_byte_order() {
 
 #[test]
 fn slow_stdout_consumer_backpressures_without_losing_bytes() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let source = root.join("source-output.bin");
     let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT * 4 + 999))
         .map(|index| u8::try_from((index * 29 + 7) % 251).expect("pattern byte fits u8"))
         .collect();
     fs::write(&source, &payload).expect("test should write source output file");
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "wait-output-backpressure",
+        &host_shell(),
         ": > \"$1\"\ncat \"$3\"\n: > \"$2\"",
     );
     let started = root.join("output-started");
     let done = root.join("output-done");
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg(&script)
         .arg(&started)
@@ -4543,8 +4532,8 @@ fn slow_stdout_consumer_backpressures_without_losing_bytes() {
 
 #[test]
 fn client_rejects_unexpected_server_frame_with_structured_error() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         server_handshake_on_stream(&mut stream);
         read_command_on_stream(&mut stream);
@@ -4554,7 +4543,9 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
     });
 
     let output = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "moat client should run",
     );
     fake.join()
@@ -4571,11 +4562,13 @@ fn client_rejects_unexpected_server_frame_with_structured_error() {
 
 #[test]
 fn server_closes_connection_after_exit_frame_when_client_keeps_write_open() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "exit-and-close", "printf 'bye\\n'");
-    let follow_up = write_script(&root, "after-close", "printf 'followed\\n'");
-    let _server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script =
+        workspace.install_script_in(&root, "exit-and-close", &host_shell(), "printf 'bye\\n'");
+    let follow_up =
+        workspace.install_script_in(&root, "after-close", &host_shell(), "printf 'followed\\n'");
+    let _server = Server::start(&workspace, &root);
     let context = "input: raw client keeps its write side open after command exit";
 
     let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
@@ -4645,7 +4638,7 @@ fn server_closes_connection_after_exit_frame_when_client_keeps_write_open() {
     }
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after server closed exited connection",
     );
     assert_success(
@@ -4663,11 +4656,12 @@ fn server_closes_connection_after_exit_frame_when_client_keeps_write_open() {
 
 #[test]
 fn server_runs_command_in_own_process_group_and_reaps_background_members() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "inspect-process-group",
+        &host_shell(),
         r#"read -r self_pid self_comm self_state self_ppid self_pgrp self_rest < /proc/self/stat
 printf 'self %s %s\n' "$self_pid" "$self_pgrp"
 sleep 30 >/dev/null 2>&1 &
@@ -4676,11 +4670,11 @@ read -r bg_pid bg_comm bg_state bg_ppid bg_pgrp bg_rest < "/proc/$bg/stat"
 printf 'bg %s %s\n' "$bg_pid" "$bg_pgrp"
 printf '%s\n' "$bg" > bg.pid"#,
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let context = "input: command prints its own and background process group ids";
 
     let output = run_command_with_timeout(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         Duration::from_secs(5),
         context,
     );
@@ -4726,21 +4720,17 @@ printf '%s\n' "$bg" > bg.pid"#,
 
 #[test]
 fn server_drains_background_output_and_completes_cleanup_before_exit_frame() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
-        &root,
-        "ordered-background-cleanup",
-        r#"sh -c 'cleanup() { sleep 0.2; printf "late-background\n"; exit 0; }; trap cleanup TERM; : > bg.ready; i=0; while [ "$i" -lt 40 ]; do sleep 0.05; i=$((i+1)); done' &
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "ordered-background-cleanup", &host_shell(), r#"sh -c 'cleanup() { sleep 0.2; printf "late-background\n"; exit 0; }; trap cleanup TERM; : > bg.ready; i=0; while [ "$i" -lt 40 ]; do sleep 0.05; i=$((i+1)); done' &
 echo $! > bg.pid
 while [ ! -e bg.ready ]; do sleep 0.01; done
-printf 'parent-done\n'"#,
-    );
-    let server = Server::start(&root);
+printf 'parent-done\n'"#);
+    let server = Server::start(&workspace, &root);
     let context = "input: background group member writes output on SIGTERM before exiting";
 
     let output = run_command_with_timeout(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         Duration::from_secs(5),
         context,
     );
@@ -4772,21 +4762,22 @@ printf 'parent-done\n'"#,
 
 #[test]
 fn server_escalates_process_group_cleanup_to_sigkill_after_grace_period() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "ignore-sigterm-background",
+        &host_shell(),
         r#"sh -c 'trap "" TERM; : > bg.ready; while :; do sleep 1; done' >/dev/null 2>&1 &
 echo $! > bg.pid
 while [ ! -e bg.ready ]; do sleep 0.01; done"#,
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let context = "input: background group member ignores SIGTERM";
 
     let started = Instant::now();
     let output = run_command_with_timeout(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         Duration::from_secs(8),
         context,
     );
@@ -4830,11 +4821,12 @@ while [ ! -e bg.ready ]; do sleep 0.01; done"#,
 
 #[test]
 fn server_is_subreaper_and_escaped_setsid_daemon_does_not_block_output_drain() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "escaped-setsid-daemon",
+        &host_shell(),
         r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 10' &
 i=0
 while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
@@ -4843,11 +4835,11 @@ while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
 done
 printf 'parent-done\n'"#,
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let context = "input: setsid daemon inherits forwarded command output pipes";
 
     let output = run_command_with_timeout(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         Duration::from_secs(4),
         context,
     );
@@ -4897,11 +4889,12 @@ printf 'parent-done\n'"#,
 
 #[test]
 fn server_completes_and_shuts_down_when_escaped_daemon_holds_full_stdin_pipe() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "escaped-setsid-stdin-holder",
+        &host_shell(),
         r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
 i=0
 while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
@@ -4915,7 +4908,7 @@ done
 sleep 0.2
 printf 'done\n'"#,
     );
-    let mut server = Server::start(&root);
+    let mut server = Server::start(&workspace, &root);
     let context =
         "input: escaped setsid daemon holds full child stdin pipe while client sends 256 KiB stdin";
 
@@ -5002,21 +4995,23 @@ printf 'done\n'"#,
 
 #[test]
 fn server_rejects_non_empty_pong_during_command_and_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release-pong");
     let _release_guard = PanicRelease::new(release);
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "pong-command",
+        &host_shell(),
         r#"printf '%s\n' "$$" > child.pid
 : > started
 while [ ! -e release-pong ]; do
   sleep 0.02
 done"#,
     );
-    let follow_up = write_script(&root, "after-pong", "printf 'after-pong\\n'");
-    let server = Server::start(&root);
+    let follow_up =
+        workspace.install_script_in(&root, "after-pong", &host_shell(), "printf 'after-pong\\n'");
+    let server = Server::start(&workspace, &root);
     let context = "input: client sends non-empty pong payload during command";
 
     let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
@@ -5056,7 +5051,7 @@ done"#,
     drop(stream);
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after malformed pong",
     );
     assert_success(
@@ -5078,31 +5073,33 @@ done"#,
     reason = "one workflow starts two long-lived commands and verifies complete server shutdown"
 )]
 fn server_shuts_down_on_sigterm_relaying_signal_cleaning_up_and_removing_socket() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let first_script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let first_script = workspace.install_script_in(
         &root,
         "sigterm-first",
+        &host_shell(),
         r#"trap 'printf "term-cleanup-first\n"; : > first.received; exit 0' TERM
 printf '%s\n' "$$" > first.pid
 : > first.started
 while :; do sleep 0.05; done"#,
     );
-    let second_script = write_script(
+    let second_script = workspace.install_script_in(
         &root,
         "sigterm-second",
+        &host_shell(),
         r#"trap 'printf "term-cleanup-second\n"; : > second.received; exit 0' TERM
 printf '%s\n' "$$" > second.pid
 : > second.started
 while :; do sleep 0.05; done"#,
     );
-    let mut server = Server::start(&root);
+    let mut server = Server::start(&workspace, &root);
 
     // Workflow: start two long-lived commands, then ask the server to shut down.
-    let mut first_command = client(&root);
+    let mut first_command = client(&workspace, &root);
     first_command.current_dir(&root).arg(&first_script);
     let first = RunningClient::spawn(first_command, "input: first SIGTERM command");
-    let mut second_command = client(&root);
+    let mut second_command = client(&workspace, &root);
     second_command.current_dir(&root).arg(&second_script);
     let second = RunningClient::spawn(second_command, "input: second SIGTERM command");
     wait_for_path(&root.join("first.started"), "input: first SIGTERM started");
@@ -5180,7 +5177,9 @@ while :; do sleep 0.05; done"#,
     );
     assert_log_lines_timestamp_order(&server_stderr);
     let follow_up = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "follow-up client should run and fail to connect",
     );
     assert_exit_code(
@@ -5201,31 +5200,33 @@ while :; do sleep 0.05; done"#,
     reason = "one workflow starts two long-lived commands and verifies complete server shutdown"
 )]
 fn server_shuts_down_on_sigint_relaying_signal_cleaning_up_and_removing_socket() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let first_script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let first_script = workspace.install_script_in(
         &root,
         "sigint-first",
+        &host_shell(),
         r#"trap 'printf "int-cleanup-first\n"; : > first.received; exit 0' INT
 printf '%s\n' "$$" > first.pid
 : > first.started
 while :; do sleep 0.05; done"#,
     );
-    let second_script = write_script(
+    let second_script = workspace.install_script_in(
         &root,
         "sigint-second",
+        &host_shell(),
         r#"trap 'printf "int-cleanup-second\n"; : > second.received; exit 0' INT
 printf '%s\n' "$$" > second.pid
 : > second.started
 while :; do sleep 0.05; done"#,
     );
-    let mut server = Server::start(&root);
+    let mut server = Server::start(&workspace, &root);
 
     // Workflow: start two long-lived commands, then ask the server to shut down.
-    let mut first_command = client(&root);
+    let mut first_command = client(&workspace, &root);
     first_command.current_dir(&root).arg(&first_script);
     let first = RunningClient::spawn(first_command, "input: first SIGINT command");
-    let mut second_command = client(&root);
+    let mut second_command = client(&workspace, &root);
     second_command.current_dir(&root).arg(&second_script);
     let second = RunningClient::spawn(second_command, "input: second SIGINT command");
     wait_for_path(&root.join("first.started"), "input: first SIGINT started");
@@ -5299,7 +5300,9 @@ while :; do sleep 0.05; done"#,
         "{context}; successful cleanup must not be logged; actual stderr: {server_stderr:?}"
     );
     let follow_up = run_command(
-        client(&root).current_dir(&root).arg("/bin/true"),
+        client(&workspace, &root)
+            .current_dir(&root)
+            .arg("/bin/true"),
         "follow-up client should run and fail to connect",
     );
     assert_exit_code(
@@ -5320,19 +5323,20 @@ while :; do sleep 0.05; done"#,
     reason = "one workflow verifies shutdown signal escalation, cleanup logs, and process reaping"
 )]
 fn server_shutdown_escalates_remaining_process_group_to_sigkill() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "shutdown-ignore-term",
+        &host_shell(),
         r#"trap "" TERM
 : > started
 printf '%s\n' "$$" > command.pid
 sh -c 'trap "" TERM; echo $$ > background.pid; while :; do sleep 1; done' >/dev/null 2>&1 &
 while :; do sleep 1; done"#,
     );
-    let mut server = Server::start(&root);
-    let mut command = client(&root);
+    let mut server = Server::start(&workspace, &root);
+    let mut command = client(&workspace, &root);
     command.current_dir(&root).arg(&script);
     let running = RunningClient::spawn(command, "input: command ignoring SIGTERM");
     wait_for_path(
@@ -5432,11 +5436,12 @@ while :; do sleep 1; done"#,
 
 #[test]
 fn server_shutdown_cleans_up_escaped_reparented_descendants() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "shutdown-escaped-daemon",
+        &host_shell(),
         r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
 i=0
 while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
@@ -5445,11 +5450,11 @@ while [ ! -s daemon.pid ] && [ "$i" -lt 500 ]; do
 done
 printf 'parent-done\n'"#,
     );
-    let mut server = Server::start(&root);
+    let mut server = Server::start(&workspace, &root);
     let context = "input: escaped setsid daemon during server shutdown";
 
     let output = run_command_with_timeout(
-        client(&root).current_dir(&root).arg(&script),
+        client(&workspace, &root).current_dir(&root).arg(&script),
         Duration::from_secs(5),
         context,
     );
@@ -5509,13 +5514,14 @@ printf 'parent-done\n'"#,
 
 #[test]
 fn server_disconnect_during_credit_blocked_output_terminates_and_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release);
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "credit-blocked-output",
+        &host_shell(),
         &format!(
             r#"printf '%s\n' "$$" > child.pid
 : > started
@@ -5524,7 +5530,7 @@ while [ ! -e release ]; do sleep 0.05; done"#,
             wire::OUTPUT_BYTES_OVER_WINDOW
         ),
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
     assert_eq!(
         hello_kind,
@@ -5578,9 +5584,14 @@ while [ ! -e release ]; do sleep 0.05; done"#,
         server.pid()
     );
 
-    let follow_up = write_script(&root, "after-credit-blocked", "printf 'after-credit\\n'");
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-credit-blocked",
+        &host_shell(),
+        "printf 'after-credit\\n'",
+    );
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after credit-blocked disconnect",
     );
     assert_success(
@@ -5596,13 +5607,14 @@ while [ ! -e release ]; do sleep 0.05; done"#,
 
 #[test]
 fn server_disconnect_terminates_process_group_promptly_and_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release);
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "wait-for-disconnect",
+        &host_shell(),
         r#"printf '%s\n' "$$" > child.pid
 sh -c 'exec sleep 30' &
 printf '%s\n' "$!" > bg.pid
@@ -5611,8 +5623,8 @@ while [ ! -e release ]; do
   sleep 0.05
 done"#,
     );
-    let server = Server::start(&root);
-    let mut client_command = client(&root);
+    let server = Server::start(&workspace, &root);
+    let mut client_command = client(&workspace, &root);
     client_command.current_dir(&root).arg(&script);
     let running_client = RunningClient::spawn(
         client_command,
@@ -5675,9 +5687,14 @@ done"#,
         "input: clean client disconnect; expected no spurious error logs; actual stderr: {stderr:?}"
     );
 
-    let follow_up = write_script(&root, "after-disconnect", "printf 'still-serving\\n'");
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-disconnect",
+        &host_shell(),
+        "printf 'still-serving\\n'",
+    );
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after disconnect",
     );
     assert_success(
@@ -5695,13 +5712,14 @@ done"#,
 
 #[test]
 fn server_disconnect_cleanup_does_not_hang_on_escaped_pipe_holder() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release);
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "disconnect-with-pipe-holder",
+        &host_shell(),
         r#"setsid sh -c 'echo $$ > daemon.pid; exec sleep 30' &
 printf '%s\n' "$$" > child.pid
 : > started
@@ -5709,8 +5727,8 @@ while [ ! -e release ]; do
   sleep 0.05
 done"#,
     );
-    let server = Server::start(&root);
-    let mut client_command = client(&root);
+    let server = Server::start(&workspace, &root);
+    let mut client_command = client(&workspace, &root);
     client_command.current_dir(&root).arg(&script);
     let running_client =
         RunningClient::spawn(client_command, "input: command with escaped pipe holder");
@@ -5752,9 +5770,14 @@ done"#,
         "input: disconnect cleanup with escaped pipe holder; expected connection cleanup to finish without hanging on inherited output pipes",
     );
 
-    let follow_up = write_script(&root, "after-pipe-holder", "printf 'served\\n'");
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-pipe-holder",
+        &host_shell(),
+        "printf 'served\\n'",
+    );
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after disconnected pipe holder",
     );
     assert_success(
@@ -5783,20 +5806,21 @@ done"#,
 
 #[test]
 fn server_truncated_frame_during_command_terminates_group_and_keeps_serving() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let release = root.join("release");
     let _release_guard = PanicRelease::new(release);
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "truncated-frame-command",
+        &host_shell(),
         r#"printf '%s\n' "$$" > child.pid
 : > started
 while [ ! -e release ]; do
   sleep 0.05
 done"#,
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let (mut stream, (hello_kind, _hello_payload)) = raw_handshake(&root, wire::VERSION);
     assert_eq!(
         hello_kind,
@@ -5845,13 +5869,14 @@ done"#,
         server.pid()
     );
 
-    let follow_up = write_script(
+    let follow_up = workspace.install_script_in(
         &root,
         "after-truncated-frame",
+        &host_shell(),
         "printf 'after-truncated\\n'",
     );
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after truncated command frame",
     );
     assert_success(
@@ -5867,11 +5892,12 @@ done"#,
 
 #[test]
 fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "show-copied-env",
+        &host_shell(),
         concat!(
             "printf 'kept=%s\\n' \"${MOAT_109_KEEP-unset}\"\n",
             "printf 'copied=%s\\n' \"${MOAT_109_COPY-unset}\"\n",
@@ -5882,10 +5908,15 @@ fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
             "fi",
         ),
     );
-    let server = Server::start_with(&root, &[("MOAT_109_KEEP", "server-kept")], Stdio::null());
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("MOAT_109_KEEP", "server-kept")],
+        Stdio::null(),
+    );
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .env_remove("MOAT_109_KEEP")
             .env_remove("MOAT_109_ABSENT")
@@ -5927,11 +5958,12 @@ fn client_copies_set_host_env_and_leaves_unset_variables_untouched() {
 
 #[test]
 fn client_prefix_env_copies_only_matching_host_variables() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "show-prefix-env",
+        &host_shell(),
         concat!(
             "printf '%s|%s|%s|%s\\n' ",
             "\"${MOAT_109_PREFIX_ONE-unset}\" ",
@@ -5941,6 +5973,7 @@ fn client_prefix_env_copies_only_matching_host_variables() {
         ),
     );
     let _server = Server::start_with(
+        &workspace,
         &root,
         &[
             ("MOAT_109_OUTSIDE", "server-outside"),
@@ -5950,7 +5983,7 @@ fn client_prefix_env_copies_only_matching_host_variables() {
     );
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .env("MOAT_109_PREFIX_ONE", "host-one")
             .env("MOAT_109_PREFIX_TWO", "host-two")
@@ -5974,17 +6007,23 @@ fn client_prefix_env_copies_only_matching_host_variables() {
 
 #[test]
 fn client_bare_star_env_copies_all_host_variables() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "show-all-env",
+        &host_shell(),
         "printf '%s|%s\\n' \"${MOAT_109_BARE-unset}\" \"${MOAT_109_HOST_ONLY-unset}\"",
     );
-    let _server = Server::start_with(&root, &[("MOAT_109_BARE", "server-bare")], Stdio::null());
+    let _server = Server::start_with(
+        &workspace,
+        &root,
+        &[("MOAT_109_BARE", "server-bare")],
+        Stdio::null(),
+    );
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .env("MOAT_109_BARE", "host-bare")
             .env("MOAT_109_HOST_ONLY", "host-only")
@@ -6005,11 +6044,12 @@ fn client_bare_star_env_copies_all_host_variables() {
 
 #[test]
 fn client_applies_repeated_env_entries_in_command_line_order() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "show-env-order",
+        &host_shell(),
         concat!(
             "printf '%s|%s|%s\\n' ",
             "\"${MOAT_109_REPEAT-unset}\" ",
@@ -6017,10 +6057,10 @@ fn client_applies_repeated_env_entries_in_command_line_order() {
             "\"${MOAT_109_REVERSE-unset}\"",
         ),
     );
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .env("MOAT_109_ORDER_ONE", "host-order")
             .env("MOAT_109_REVERSE", "host-reverse")
@@ -6053,10 +6093,10 @@ fn client_applies_repeated_env_entries_in_command_line_order() {
 
 #[test]
 fn client_preserves_raw_non_utf8_env_names_and_values() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "dump-raw-env", "exec env");
-    let server = Server::start(&root);
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "dump-raw-env", &host_shell(), "exec env");
+    let server = Server::start(&workspace, &root);
 
     let literal_key = b"MOAT_109_RAW_LITERAL_\xff\xfe";
     let literal_value = b"literal-\xfd=tail";
@@ -6072,7 +6112,7 @@ fn client_preserves_raw_non_utf8_env_names_and_values() {
     let prefix_arg = b"MOAT_109_RAW_PREFIX_\xfa*".to_vec();
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .env(OsStr::from_bytes(copy_key), OsStr::from_bytes(copy_value))
             .env(
@@ -6114,11 +6154,12 @@ fn client_preserves_raw_non_utf8_env_names_and_values() {
 
 #[test]
 fn client_forwards_catchable_signal_to_child_process_group_and_subprocesses() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "forward-signal-group",
+        &host_shell(),
         r#"trap 'printf "shell-usr1\n" >> signals.log' USR1
 trap 'printf "shell-term\n" >> signals.log; exit 0' TERM
 sh -c 'trap "printf \"sub-usr1\\n\" >> signals.log; exit 0" USR1
@@ -6133,12 +6174,12 @@ done
 : > ready
 while :; do sleep 0.05; done"#,
     );
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
     let context = "input: SIGUSR1 then SIGTERM sent to moat client";
 
     let running = RunningClient::spawn(
         {
-            let mut command = client(&root);
+            let mut command = client(&workspace, &root);
             command.current_dir(&root).arg(&script);
             command
         },
@@ -6167,11 +6208,12 @@ while :; do sleep 0.05; done"#,
 
 #[test]
 fn client_forwards_job_control_signals_before_stopping_and_forwards_cont_on_resume() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "job-control-signals",
+        &host_shell(),
         r#"trap 'printf "tstp\n" >> job.log' TSTP
 trap 'printf "ttin\n" >> job.log' TTIN
 trap 'printf "ttou\n" >> job.log' TTOU
@@ -6180,13 +6222,13 @@ trap 'printf "term\n" >> job.log; exit 0' TERM
 : > ready
 while [ ! -e stop ]; do :; done"#,
     );
-    let _server = Server::start_ignoring_job_control_signals(&root);
+    let _server = Server::start_ignoring_job_control_signals(&workspace, &root);
     let context = "input: SIGTSTP/SIGTTIN/SIGTTOU then SIGCONT sent to moat client";
     let _stop_guard = PanicRelease::new(root.join("stop"));
 
     let running = RunningClient::spawn(
         {
-            let mut command = client(&root);
+            let mut command = client(&workspace, &root);
             command.current_dir(&root).arg(&script);
             ignore_job_control_signals(&mut command);
             command
@@ -6252,23 +6294,24 @@ while [ ! -e stop ]; do :; done"#,
 
 #[test]
 fn client_does_not_forward_client_internal_sigchld_or_sigpipe() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "excluded-signals",
+        &host_shell(),
         r#"trap 'printf "chld\n" >> excluded.log' CHLD
 trap 'printf "pipe\n" >> excluded.log' PIPE
 trap 'printf "usr1\n" >> excluded.log; exit 0' USR1
 : > ready
 while :; do :; done"#,
     );
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
     let context = "input: SIGCHLD and SIGPIPE then SIGUSR1 sent to moat client";
 
     let running = RunningClient::spawn(
         {
-            let mut command = client(&root);
+            let mut command = client(&workspace, &root);
             command.current_dir(&root).arg(&script);
             command
         },
@@ -6292,17 +6335,18 @@ while :; do :; done"#,
 
 #[test]
 fn client_signal_forwarding_is_isolated_per_connection() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "signal-isolation",
+        &host_shell(),
         r#"trap 'printf "usr1\n" >> "$1"' USR1
 trap 'printf "term\n" >> "$1"; exit 0' TERM
 : > "$2"
 while [ ! -e "$3" ]; do sleep 0.05; done"#,
     );
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
     let context = "input: two concurrent clients with long-running children";
     let first_log = root.join("first.log");
     let second_log = root.join("second.log");
@@ -6310,7 +6354,7 @@ while [ ! -e "$3" ]; do sleep 0.05; done"#,
     let second_ready = root.join("second.ready");
     let first_client = RunningClient::spawn(
         {
-            let mut command = client(&root);
+            let mut command = client(&workspace, &root);
             command
                 .current_dir(&root)
                 .arg(&script)
@@ -6323,7 +6367,7 @@ while [ ! -e "$3" ]; do sleep 0.05; done"#,
     );
     let second_client = RunningClient::spawn(
         {
-            let mut command = client(&root);
+            let mut command = client(&workspace, &root);
             command
                 .current_dir(&root)
                 .arg(&script)
@@ -6365,8 +6409,8 @@ while [ ! -e "$3" ]; do sleep 0.05; done"#,
     reason = "one workflow starts fake server, streams blocked stdin, signals mid-stream, and verifies exact bytes"
 )]
 fn client_interleaves_signal_frames_between_stdin_chunks_preserving_stdin_order() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT + 64 * 1024 + 1234))
         .map(|index| u8::try_from((index * 41 + 13) % 251).expect("pattern byte fits u8"))
         .collect();
@@ -6442,7 +6486,7 @@ fn client_interleaves_signal_frames_between_stdin_chunks_preserving_stdin_order(
         );
     });
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg("/bin/true")
         .stdin(Stdio::piped())
@@ -6497,11 +6541,12 @@ fn client_interleaves_signal_frames_between_stdin_chunks_preserving_stdin_order(
 
 #[test]
 fn client_exits_sigpipe_and_server_terminates_group_when_stdout_pipe_breaks() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "broken-stdout",
+        &host_shell(),
         r#"printf '%s\n' "$$" > child.pid
 sh -c 'exec sleep 30' &
 printf '%s\n' "$!" > bg.pid
@@ -6509,11 +6554,11 @@ printf '%s\n' "$!" > bg.pid
 while [ ! -e go ]; do sleep 0.01; done
 while :; do printf 'flood\n'; done"#,
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let context = "input: client stdout pipe read end closed while command floods stdout";
 
     let mut running = {
-        let mut command = client(&root);
+        let mut command = client(&workspace, &root);
         command.current_dir(&root).arg(&script);
         command
     };
@@ -6570,9 +6615,14 @@ while :; do printf 'flood\n'; done"#,
         &format!("{context}; expected server to terminate child group on disconnect"),
     );
 
-    let follow_up = write_script(&root, "after-broken-stdout", "printf 'served\\n'");
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-broken-stdout",
+        &host_shell(),
+        "printf 'served\\n'",
+    );
     let after = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after broken stdout disconnect",
     );
     assert_success(&after, context);
@@ -6585,11 +6635,12 @@ while :; do printf 'flood\n'; done"#,
 
 #[test]
 fn client_exits_sigpipe_and_server_terminates_group_when_stderr_pipe_breaks() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "broken-stderr",
+        &host_shell(),
         r#"printf '%s\n' "$$" > child.pid
 sh -c 'exec sleep 30' &
 printf '%s\n' "$!" > bg.pid
@@ -6597,10 +6648,10 @@ printf '%s\n' "$!" > bg.pid
 while [ ! -e go ]; do sleep 0.01; done
 while :; do printf 'flood\n' >&2; done"#,
     );
-    let server = Server::start(&root);
+    let server = Server::start(&workspace, &root);
     let context = "input: client stderr pipe read end closed while command floods stderr";
 
-    let mut command = client(&root);
+    let mut command = client(&workspace, &root);
     command.current_dir(&root).arg(&script);
     let mut child = command
         .stdin(Stdio::null())
@@ -6650,9 +6701,14 @@ while :; do printf 'flood\n' >&2; done"#,
         &format!("{context}; expected server to terminate child group on disconnect"),
     );
 
-    let follow_up = write_script(&root, "after-broken-stderr", "printf 'served\\n'");
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-broken-stderr",
+        &host_shell(),
+        "printf 'served\\n'",
+    );
     let after = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after broken stderr disconnect",
     );
     assert_success(&after, context);
@@ -6665,21 +6721,22 @@ while :; do printf 'flood\n' >&2; done"#,
 
 #[test]
 fn client_forwards_catchable_synchronous_fatal_signal() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "forward-segv",
+        &host_shell(),
         r#"trap 'printf "shell-segv\n" >> segv.log; exit 0' SEGV
 : > ready
 while :; do :; done"#,
     );
-    let _server = Server::start(&root);
+    let _server = Server::start(&workspace, &root);
     let context = "input: SIGSEGV sent to moat client";
 
     let running = RunningClient::spawn(
         {
-            let mut command = client(&root);
+            let mut command = client(&workspace, &root);
             command.current_dir(&root).arg(&script);
             command
         },
@@ -6698,13 +6755,14 @@ while :; do :; done"#,
 
 #[test]
 fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_command() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let marker = root.join("malformed-env-marker");
     let marker_value = marker.to_string_lossy().into_owned();
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "must-not-run-malformed-env",
+        &host_shell(),
         &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
     );
     let cases: [(&str, &[&str]); 4] = [
@@ -6716,7 +6774,10 @@ fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_com
 
     for (label, args) in cases {
         let output = run_command(
-            client(&root).current_dir(&root).args(args).arg(&script),
+            client(&workspace, &root)
+                .current_dir(&root)
+                .args(args)
+                .arg(&script),
             "moat client should run",
         );
         let context = format!("input: {label} before command");
@@ -6755,7 +6816,7 @@ fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_com
     }
 
     let quoted_output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--env")
             .arg("='quoted")
@@ -6779,10 +6840,10 @@ fn client_rejects_malformed_env_entries_with_clap_usage_error_before_running_com
 
 #[test]
 fn client_rejects_env_overrides_over_command_frame_limit_before_connecting() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
 
-    let mut command = client(&root);
+    let mut command = client(&workspace, &root);
     command.current_dir(&root);
     for index in 0..11 {
         command
@@ -6813,10 +6874,14 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
         "1.5",
         "999999999999999999999999999999999999999",
     ] {
-        let workspace = TempWorkspace::new();
-        let root = workspace.project_root();
-        let mut server =
-            Server::spawn_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", value)], Stdio::null());
+        let workspace = Workspace::new();
+        let root = workspace.create_project("project");
+        let mut server = Server::spawn_with(
+            &workspace,
+            &root,
+            &[("NIX_MOAT_PROBE_TIMEOUT", value)],
+            Stdio::null(),
+        );
         let context = format!("input: NIX_MOAT_PROBE_TIMEOUT={value:?}");
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
@@ -6871,10 +6936,15 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
 
 #[test]
 fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(&root, "idle-cat", "exec cat");
-    let _server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "idle-cat", &host_shell(), "exec cat");
+    let _server = Server::start_with(
+        &workspace,
+        &root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        Stdio::null(),
+    );
     let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
     assert_eq!(
         hello_kind,
@@ -6957,14 +7027,20 @@ fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
 
 #[test]
 fn server_terminates_process_group_when_client_misses_probe() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "liveness-pgroup",
+        &host_shell(),
         "echo $$ > child.pid\nsleep 30 >/dev/null 2>&1 &\necho $! > bg.pid\nwait",
     );
-    let server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        Stdio::null(),
+    );
     let (mut stream, _) = raw_handshake(&root, wire::VERSION);
     stream
         .write_all(&frame(
@@ -7054,15 +7130,26 @@ fn server_terminates_process_group_when_client_misses_probe() {
 
 #[test]
 fn server_cleans_up_command_immediately_on_client_socket_eof() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "eof-pgroup",
+        &host_shell(),
         "echo $$ > child.pid\nsleep 30 >/dev/null 2>&1 &\necho $! > bg.pid\nwait",
     );
-    let follow_up = write_script(&root, "after-eof-cleanup", "printf 'served\\n'");
-    let server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "30")], Stdio::null());
+    let follow_up = workspace.install_script_in(
+        &root,
+        "after-eof-cleanup",
+        &host_shell(),
+        "printf 'served\\n'",
+    );
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "30")],
+        Stdio::null(),
+    );
     let (mut stream, _) = raw_handshake(&root, wire::VERSION);
     stream
         .write_all(&frame(
@@ -7106,7 +7193,7 @@ fn server_cleans_up_command_immediately_on_client_socket_eof() {
     );
 
     let output = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run after EOF cleanup",
     );
     assert_success(&output, "server must keep serving after client EOF cleanup");
@@ -7119,16 +7206,17 @@ fn server_cleans_up_command_immediately_on_client_socket_eof() {
 
 #[test]
 fn live_client_answers_probes_while_stdout_blocked_and_survives() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let source = root.join("blocked-liveness-output.bin");
     let payload: Vec<u8> = (0..(wire::INITIAL_CREDIT * 2 + 1234))
         .map(|index| u8::try_from((index * 19 + 5) % 251).expect("pattern byte fits u8"))
         .collect();
     fs::write(&source, &payload).expect("test should write blocked output source");
-    let script = write_script(
+    let script = workspace.install_script_in(
         &root,
         "stdout-blocked-liveness",
+        &host_shell(),
         concat!(
             ": > output.started\n",
             "(sleep 2.5; : > liveness-survived) &\n",
@@ -7136,9 +7224,14 @@ fn live_client_answers_probes_while_stdout_blocked_and_survives() {
             "wait\n"
         ),
     );
-    let _server = Server::start_with(&root, &[("NIX_MOAT_PROBE_TIMEOUT", "1")], Stdio::null());
+    let _server = Server::start_with(
+        &workspace,
+        &root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        Stdio::null(),
+    );
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg(&script)
         .arg(&source)
@@ -7185,8 +7278,8 @@ fn live_client_answers_probes_while_stdout_blocked_and_survives() {
 
 #[test]
 fn client_answers_probe_while_stdin_credit_blocked() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
     let fake = bind_fake_server(&root, |mut stream| {
         server_handshake_on_stream(&mut stream);
         read_command_on_stream(&mut stream);
@@ -7231,7 +7324,7 @@ fn client_answers_probe_while_stdin_credit_blocked() {
             .expect("fake server should send exit status after pong");
     });
 
-    let mut child = client(&root)
+    let mut child = client(&workspace, &root)
         .current_dir(&root)
         .arg("/bin/true")
         .stdin(Stdio::piped())
@@ -7275,16 +7368,18 @@ fn client_answers_probe_while_stdin_credit_blocked() {
     reason = "one concurrent workflow checks fixed handshake and command timeouts for enabled and disabled probing"
 )]
 fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_probe_config() {
-    let disabled_workspace = TempWorkspace::new();
-    let disabled_root = disabled_workspace.project_root();
+    let disabled_workspace = Workspace::new();
+    let disabled_root = disabled_workspace.create_project("project");
     let disabled_server = Server::start_with(
+        &disabled_workspace,
         &disabled_root,
         &[("NIX_MOAT_PROBE_TIMEOUT", "0")],
         Stdio::null(),
     );
-    let enabled_workspace = TempWorkspace::new();
-    let enabled_root = enabled_workspace.project_root();
+    let enabled_workspace = Workspace::new();
+    let enabled_root = enabled_workspace.create_project("project");
     let enabled_server = Server::start_with(
+        &enabled_workspace,
         &enabled_root,
         &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
@@ -7322,9 +7417,10 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         &enabled_root,
         "input: probe timeout 1s incomplete command frame",
     );
-    let slow_drip_workspace = TempWorkspace::new();
-    let slow_drip_root = slow_drip_workspace.project_root();
+    let slow_drip_workspace = Workspace::new();
+    let slow_drip_root = slow_drip_workspace.create_project("project");
     let slow_drip_server = Server::start_with(
+        &slow_drip_workspace,
         &slow_drip_root,
         &[("NIX_MOAT_PROBE_TIMEOUT", "0")],
         Stdio::null(),
@@ -7334,7 +7430,12 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
         "input: probe disabled slow-drip handshake and command frame",
     );
 
-    let idle_script = write_script(&disabled_root, "no-probe-cat", "exec cat");
+    let idle_script = disabled_workspace.install_script_in(
+        &disabled_root,
+        "no-probe-cat",
+        &host_shell(),
+        "exec cat",
+    );
     let (mut idle_stream, _) = raw_handshake(&disabled_root, wire::VERSION);
     idle_stream
         .write_all(&frame(
@@ -7462,14 +7563,16 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
 
 #[test]
 fn client_forwards_literal_env_override_and_short_alias() {
-    let workspace = TempWorkspace::new();
-    let root = workspace.project_root();
-    let script = write_script(
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
         &root,
         "show-literal-env",
+        &host_shell(),
         "printf '%s|%s\\n' \"$MOAT_LITERAL\" \"$MOAT_PAIR\"",
     );
     let server = Server::start_with(
+        &workspace,
         &root,
         &[
             ("MOAT_LITERAL", "server-literal"),
@@ -7479,7 +7582,7 @@ fn client_forwards_literal_env_override_and_short_alias() {
     );
 
     let output = run_command(
-        client(&root)
+        client(&workspace, &root)
             .current_dir(&root)
             .arg("--env")
             .arg("MOAT_LITERAL=client-literal")
@@ -7513,13 +7616,14 @@ fn client_forwards_literal_env_override_and_short_alias() {
         "{context}; server logs must never contain env override values with '='",
     );
 
-    let follow_up = write_script(
+    let follow_up = workspace.install_script_in(
         &root,
         "show-server-env-after-override",
+        &host_shell(),
         "printf '%s|%s\\n' \"$MOAT_LITERAL\" \"$MOAT_PAIR\"",
     );
     let after = run_command(
-        client(&root).current_dir(&root).arg(&follow_up),
+        client(&workspace, &root).current_dir(&root).arg(&follow_up),
         "moat client should run",
     );
     assert_success(
