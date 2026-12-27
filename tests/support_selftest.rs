@@ -7,15 +7,16 @@ mod support;
 
 use std::env;
 use std::fs;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use support::process::{
-    DEFAULT_TIMEOUT, RunningChild, StdinInput, run_command, run_command_with_stdin,
-    run_command_with_timeout,
+    ChildIo, DEFAULT_TIMEOUT, OutputTarget, RunningChild, StdinInput, run_command,
+    run_command_with_stdin, run_command_with_timeout,
 };
 
 fn shell_script(script: &str) -> Command {
@@ -148,6 +149,27 @@ fn one_shot_run_drains_stdout_and_stderr_above_pipe_buffer() {
         output.stderr.iter().all(|&byte| byte == 0),
         "input: pipe-pressure stderr of {PRESSURE_BYTES} zero bytes; expected: every byte is zero; actual: first non-zero at index {:?}",
         output.stderr.iter().position(|&byte| byte != 0)
+    );
+}
+
+#[test]
+fn one_shot_run_accepts_preconfigured_stdin_stdio() {
+    let input_path = TempPath::new("stdin-file");
+    fs::write(input_path.path(), b"file-stdin\n")
+        .expect("preconfigured stdin fixture should be writable");
+    let input = fs::File::open(input_path.path()).expect("preconfigured stdin fixture should open");
+    let mut command = shell_script("cat");
+    let output = run_command_with_stdin(
+        &mut command,
+        StdinInput::Stdio(Stdio::from(input)),
+        Duration::from_secs(5),
+        "preconfigured stdin self-test",
+    );
+    assert_success(&output, "preconfigured stdin self-test");
+    assert_eq!(
+        output.stdout, b"file-stdin\n",
+        "input: preconfigured file stdin; expected: {:?}; actual: {:?}",
+        b"file-stdin\n", output.stdout
     );
 }
 
@@ -302,6 +324,58 @@ fn interactive_wait_uses_default_deadline() {
         "input: default wait stderr; expected: empty; actual: {:?}",
         output.stderr
     );
+}
+
+#[test]
+fn interactive_handle_redirects_live_output_to_files_and_kills_on_request() {
+    let stdout_path = TempPath::new("stdout-log");
+    let stderr_path = TempPath::new("stderr-log");
+    let stdout_file =
+        fs::File::create(stdout_path.path()).expect("stdout log fixture should be creatable");
+    let stderr_file =
+        fs::File::create(stderr_path.path()).expect("stderr log fixture should be creatable");
+    let mut command = shell_script("printf 'live-out'; printf 'live-err' >&2; exec sleep 30");
+    let mut child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_file)),
+            stderr: OutputTarget::Stdio(Stdio::from(stderr_file)),
+        },
+        "file output self-test",
+    );
+    let pid = child.pid();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stdout = fs::read(stdout_path.path()).unwrap_or_default();
+        let stderr = fs::read(stderr_path.path()).unwrap_or_default();
+        if stdout == b"live-out" && stderr == b"live-err" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "input: file-redirected child output; expected live bytes in log files within 5s; actual stdout: {stdout:?}, stderr: {stderr:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => panic!(
+            "input: file-redirected child still sleeping; expected running; actual status: {status:?}"
+        ),
+        Err(error) => panic!(
+            "input: file-redirected child status; expected poll success; actual error: {error}"
+        ),
+    }
+    let status = child.kill_and_reap().unwrap_or_else(|error| {
+        panic!("input: file-redirected child kill; expected reap success; actual error: {error}")
+    });
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGKILL),
+        "input: file-redirected child kill; expected SIGKILL status; actual: {status:?}"
+    );
+    wait_until_process_gone(pid, "file output self-test");
 }
 
 #[test]
