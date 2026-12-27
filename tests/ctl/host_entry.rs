@@ -1,3 +1,5 @@
+//! Host devshell entry lifecycle, container reuse, and project identity handling.
+
 use super::*;
 
 fn assert_host_devshell_entry_ignores_inherited_identity(

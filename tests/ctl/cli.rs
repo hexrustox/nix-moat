@@ -1,3 +1,5 @@
+//! `moat-ctl` command-line parsing, help, version, and usage errors.
+
 use super::*;
 
 #[test]

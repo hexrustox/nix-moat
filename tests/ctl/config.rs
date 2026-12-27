@@ -1,3 +1,5 @@
+//! `moat-ctl` configuration loading, validation, and child-environment isolation.
+
 use super::*;
 
 #[test]

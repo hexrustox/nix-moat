@@ -1,3 +1,5 @@
+//! `moat-ctl teardown` lifecycle behavior and moat devshell cache preservation.
+
 use super::*;
 
 #[test]

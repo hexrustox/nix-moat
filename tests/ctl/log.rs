@@ -1,3 +1,5 @@
+//! Container log streaming through `moat-ctl log`.
+
 use super::*;
 
 #[test]

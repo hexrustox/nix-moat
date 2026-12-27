@@ -1,3 +1,5 @@
+//! `moat-ctl restart` lifecycle behavior.
+
 use super::*;
 
 use crate::harness::assert_no_podman_wait_call;
