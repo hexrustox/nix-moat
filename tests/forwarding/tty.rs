@@ -14,11 +14,11 @@ use std::time::Duration;
 use crate::harness::{
     POLL_INTERVAL, PanicRelease, SERVER_READ_TIMEOUT, Server, WAIT_TIMEOUT, assert_contains,
     assert_empty_stdout, assert_exit_code, assert_not_contains, assert_success, bind_fake_server,
-    client, collect_data, controlled_pipe, count_occurrences, credit_payload, exit_status_payload,
-    frame, host_shell, ignore_job_control_signals, process_stat, raw_exit_code, raw_handshake,
-    raw_session, read_command_on_stream, read_test_frame, server_handshake_on_stream,
-    server_hello_payload, signal_test_process, tty_command_payload, wait_for_path,
-    wait_for_stderr_contains, window_size_payload,
+    client, collect_data, controlled_pipe, count_occurrences, credit_payload, error_payload,
+    exit_status_payload, frame, host_shell, ignore_job_control_signals, process_stat,
+    raw_exit_code, raw_handshake, raw_session, read_command_on_stream, read_test_frame,
+    server_handshake_on_stream, server_hello_payload, signal_test_process, tty_command_payload,
+    wait_for_path, wait_for_stderr_contains, window_size_payload,
 };
 use crate::pty_harness::{Pty, spawn_with_pty};
 use crate::support::polling::wait_until;
@@ -96,12 +96,6 @@ fn wait_for_terminal_restored(pty: &Pty, saved: &libc::termios, context: &str) {
             ))
         }
     });
-}
-
-fn error_payload(kind: u8, message: &str) -> Vec<u8> {
-    let mut payload = vec![kind];
-    payload.extend_from_slice(message.as_bytes());
-    payload
 }
 
 fn filled_pipe(context: &str) -> (std::fs::File, std::fs::File) {
@@ -324,7 +318,7 @@ fn tty_session_restores_terminal_before_runtime_failure_diagnostic() {
         let mut discarded = Vec::new();
         let _ = stream.read_to_end(&mut discarded);
     });
-    let context = "input: TTY session runtime failure while client stderr pipe is full";
+    let context = "input: runtime failure in TTY mode while client stderr pipe is full";
     let pty = Pty::open(context);
     let saved_termios = pty.termios(context);
     let (mut stderr_reader, stderr_writer) = filled_pipe(context);
@@ -957,7 +951,7 @@ fn client_sends_window_size_frame_on_sigwinch_in_tty_session() {
             .expect("fake resize server should send exit status");
     });
 
-    let context = "input: client TTY session resized from 24x80 to 42x132";
+    let context = "input: client resized from 24x80 to 42x132 in TTY mode";
     let pty = Pty::open(context);
     pty.set_window_size(24, 80, context);
     let mut command = client(&workspace, &root);
@@ -1148,7 +1142,7 @@ fn client_sends_resize_frame_while_stdin_credit_is_exhausted() {
             .expect("fake resize server should send exit status");
     });
 
-    let context = "input: client TTY session fills stdin credit then resizes to 60x160";
+    let context = "input: client fills stdin credit then resizes to 60x160 in TTY mode";
     let pty = Pty::open(context);
     let saved_termios = pty.termios(context);
     pty.set_raw(context);
@@ -1274,7 +1268,7 @@ fn client_rejects_stderr_frame_in_tty_session() {
             .expect("fake TTY server should send stderr frame");
     });
 
-    let context = "input: fake server sends stderr frame during TTY session";
+    let context = "input: fake server sends stderr frame in TTY mode";
     let pty = Pty::open(context);
     pty.set_window_size(21, 77, context);
     let mut command = client(&workspace, &root);
@@ -1294,7 +1288,7 @@ fn client_rejects_stderr_frame_in_tty_session() {
     );
     assert_contains(
         &output.stderr,
-        "stderr frames are not valid in a TTY session",
+        "stderr frames are not valid in TTY mode",
         &format!("{context}; expected diagnostic naming the TTY-mode restriction"),
     );
 }
@@ -1369,6 +1363,50 @@ fn server_runs_raw_tty_command_with_initial_size_and_merged_stdout_only() {
         b"err-marker",
         &format!("{context}; merged terminal stderr must not be logged"),
     );
+}
+
+#[test]
+fn server_applies_partial_initial_tty_dimensions_before_child_starts() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "partial-initial-size",
+        &host_shell(),
+        "printf 'size='; stty size",
+    );
+    let _server = Server::start(&workspace, &root);
+
+    for (rows, cols, expected) in [(0_u16, 80_u16, "size=0 80"), (24_u16, 0_u16, "size=24 0")] {
+        let context = format!("input: raw TTY command with partial initial size {rows}x{cols}");
+        let responses = raw_session(
+            &root,
+            &[frame(
+                wire::KIND_COMMAND,
+                &tty_command_payload(
+                    &[script.as_os_str().as_bytes()],
+                    root.as_os_str().as_bytes(),
+                    &[],
+                    rows,
+                    cols,
+                ),
+            )],
+        );
+        let stdout = collect_data(&responses, wire::KIND_STDOUT_DATA);
+        assert_contains(
+            &stdout,
+            expected,
+            &format!(
+                "{context}; expected initial rows and columns to be applied even when one dimension is zero"
+            ),
+        );
+        assert_eq!(
+            raw_exit_code(&responses),
+            Some(0),
+            "{context}; expected exit status 0; actual: {:?}",
+            raw_exit_code(&responses)
+        );
+    }
 }
 
 #[test]
@@ -1837,8 +1875,8 @@ fn server_rejects_misplaced_window_size_frame_in_stream_mode_and_keeps_serving()
     );
     wait_for_stderr_contains(
         &server,
-        "window size frame is not valid in stream mode",
-        &format!("{context}; server must reject window-size frame in stream mode"),
+        "window size frame is not valid in byte-stream mode",
+        &format!("{context}; server must reject window-size frame in byte-stream mode"),
     );
 
     let output = run_command(
@@ -1919,7 +1957,7 @@ fn server_rejects_sigwinch_signal_frame_in_tty_session_and_keeps_serving() {
 }
 
 #[test]
-fn server_reports_pty_allocation_failure_and_keeps_serving() {
+fn server_reports_pty_preparation_failure_and_keeps_serving() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
     let script = workspace.install_script_in(
@@ -1931,7 +1969,7 @@ fn server_reports_pty_allocation_failure_and_keeps_serving() {
     let server = Server::start_configured(&workspace, &root, &[], Stdio::null(), |command| {
         apply_open_file_limit(command, 10);
     });
-    let context = "input: TTY command when server cannot open PTY slave under fd limit";
+    let context = "input: TTY command when server cannot prepare PTY under fd limit";
     let pty = Pty::open(context);
     let mut command = client(&workspace, &root);
     command.current_dir(&root).arg(&script);
@@ -1942,12 +1980,12 @@ fn server_reports_pty_allocation_failure_and_keeps_serving() {
     assert_contains(
         &output.stderr,
         "moat: cannot run '",
-        &format!("{context}; PTY allocation failure must use structured runtime diagnostic"),
+        &format!("{context}; PTY preparation failure must use structured runtime diagnostic"),
     );
     wait_for_stderr_contains(
         &server,
-        "failed to start: cannot allocate PTY",
-        &format!("{context}; server must log PTY allocation failure"),
+        "failed to start: cannot prepare PTY",
+        &format!("{context}; server must log PTY preparation failure"),
     );
 
     let (stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
@@ -2100,6 +2138,54 @@ fn tty_mode_implicitly_forwards_host_term_unless_overridden() {
             ),
         );
     }
+}
+
+#[test]
+fn tty_mode_honors_cwd_and_raw_environment_overrides() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let subdir = root.join("nested").join("tty-work");
+    fs::create_dir_all(&subdir).expect("nested TTY working directory should be creatable");
+    let script = workspace.install_script_in(
+        &root,
+        "inspect-tty-cwd-env",
+        &host_shell(),
+        "pwd -P\nprintf 'env=%s\\n' \"$MOAT_TTY_MODE_ENV\"",
+    );
+    let _server = Server::start(&workspace, &root);
+    let context = "input: TTY mode with --cwd relative path and -e environment override";
+    let pty = Pty::open(context);
+    let mut command = client(&workspace, &root);
+    command
+        .current_dir(&root)
+        .arg("--cwd")
+        .arg("nested/tty-work")
+        .arg("-e")
+        .arg("MOAT_TTY_MODE_ENV=from-tty-override")
+        .arg(&script);
+    let child = spawn_with_pty(command, &pty, context);
+    let mut pty = pty;
+    let mut transcript = Vec::new();
+    pty.read_until_contains(&mut transcript, b"env=from-tty-override", context);
+    let output = child.wait_for(WAIT_TIMEOUT, context);
+
+    let expected_cwd = fs::canonicalize(&subdir).expect("nested cwd should canonicalize");
+    assert_success(&output, context);
+    assert_contains(
+        &transcript,
+        &expected_cwd.to_string_lossy(),
+        &format!("{context}; expected child cwd {expected_cwd:?} in terminal output"),
+    );
+    assert_contains(
+        &transcript,
+        "env=from-tty-override",
+        &format!("{context}; expected raw environment override in child environment"),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{context}; expected empty client stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -2283,7 +2369,7 @@ fn server_ignores_tty_stdin_frames_after_eof_and_drains_output() {
         responses
             .iter()
             .all(|(kind, _)| *kind != wire::KIND_STDERR_DATA),
-        "{context}; TTY session must not emit stderr data frames; actual frames: {responses:?}"
+        "{context}; TTY mode must not emit stderr data frames; actual frames: {responses:?}"
     );
     let actual = fs::read(&recorded).expect("test should read recorded TTY stdin");
     assert_eq!(
@@ -2816,13 +2902,13 @@ fn client_automatic_tty_requires_both_stdin_and_stdout_terminals() {
     assert_eq!(
         output.stdout,
         b"notty0 notty1 notty2 out-marker",
-        "{context}; stdin-only terminal must stay in stream mode; actual stdout: {:?}",
+        "{context}; stdin-only terminal must stay in byte-stream mode; actual stdout: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(
         output.stderr,
         b"err-marker",
-        "{context}; stream mode must keep separate stderr; actual stderr: {:?}",
+        "{context}; byte-stream mode must keep separate stderr; actual stderr: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_termios_matches(
@@ -2865,7 +2951,7 @@ fn client_automatic_tty_requires_both_stdin_and_stdout_terminals() {
     assert_eq!(
         output.stderr,
         b"err-marker",
-        "{context}; stdout-only terminal must stay in stream mode with separate stderr; actual stderr: {:?}",
+        "{context}; stdout-only terminal must stay in byte-stream mode with separate stderr; actual stderr: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_not_contains(

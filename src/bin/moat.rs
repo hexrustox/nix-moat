@@ -274,6 +274,8 @@ fn forward(
     }
 
     let local_terminal = Arc::new(LocalTerminal::new());
+    // Keep the guard in this scope so restoration happens after the session
+    // drains its output writers and before diagnostics or signal re-raise.
     let _terminal_guard = LocalTerminalGuard::new(Arc::clone(&local_terminal));
     if tty && let Err(error) = local_terminal.enter_raw() {
         signal_watchers.deactivate();
