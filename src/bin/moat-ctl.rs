@@ -52,6 +52,8 @@ struct Cli {
 enum CliCommand {
     /// Ensure the moat container is current and running and print project identity exports
     ShellHook,
+    /// Ensure the moat container is current, running, and ready without printing exports
+    Start,
     /// Stop a running moat container while preserving it and the moat devshell cache
     Stop,
     /// Remove the moat container while preserving the moat devshell cache
@@ -109,6 +111,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         CliCommand::ShellHook => run_host_devshell(invocation_env),
+        CliCommand::Start => run_start(&invocation_env),
         CliCommand::Stop => run_stop(&invocation_env),
         CliCommand::Teardown => run_teardown(&invocation_env),
     };
@@ -215,10 +218,35 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
         project_root: _inherited_project_root,
         container: _inherited_container,
     } = invocation_env;
+    let config = load_lifecycle_config(ctl_config.as_deref())?;
+    let identity = resolve_shell_hook(env::current_dir)?;
+    ensure_prepared_container(&config, identity.project_root(), identity.container())?;
+    print_assignments(&identity)
+}
+
+fn run_start(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
+    let identity = match resolve_management_target(invocation_env, RootRequirement::Required)? {
+        ManagementTarget::Project(identity) => identity,
+        ManagementTarget::ContainerOnly(_) => {
+            return Err(Failure::cannot("resolve", "project root")
+                .cause(Detail::new("project root is required for start")));
+        }
+    };
+    ensure_prepared_container(&config, identity.project_root(), identity.container())
+}
+
+fn load_lifecycle_config(ctl_config: Option<&OsStr>) -> Result<Config, Failure> {
     let config = parse_config(ctl_config)?;
     validate_podman_create_options(&config.podman_create_options)?;
-    let identity = resolve_shell_hook(env::current_dir)?;
-    let root = identity.project_root();
+    Ok(config)
+}
+
+fn ensure_prepared_container(
+    config: &Config,
+    root: &Path,
+    container: &ContainerName,
+) -> Result<(), Failure> {
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let fingerprints = Fingerprints {
         moat_dev_shell_fingerprint: watch_files.fingerprint(root, &config.moat_dev_shell_name)?,
@@ -229,14 +257,7 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
         &config.watch_files,
         &fingerprints.moat_dev_shell_fingerprint,
     )?;
-    ensure_container(
-        &config,
-        root,
-        identity.container(),
-        &fingerprints,
-        &launcher_config,
-    )?;
-    print_assignments(&identity)
+    ensure_container(config, root, container, &fingerprints, &launcher_config)
 }
 
 fn build_launcher_config(
@@ -263,7 +284,7 @@ fn build_launcher_config(
     )
 }
 
-fn parse_config(value: Option<OsString>) -> Result<Config, Failure> {
+fn parse_config(value: Option<&OsStr>) -> Result<Config, Failure> {
     let value = value.ok_or_else(|| {
         Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}"))
             .cause(Detail::new("value is not set"))
@@ -376,17 +397,7 @@ fn decide_existing_container(
 ) -> Result<LifecycleDecision, Failure> {
     let running = podman::container_running(container.as_str())
         .map_err(|error| inspect_failure(container, error))?;
-    let current = match &fingerprints.moat_dev_shell_fingerprint {
-        MoatDevShellFingerprint::Empty => false,
-        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
-            let current_moat_dev_shell_fingerprint =
-                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
-            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-            current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint)
-                && current_options.as_deref() == Some(fingerprints.options.as_str())
-        }
-    };
-    if !current {
+    if !container_is_current(container, fingerprints)? {
         return Ok(LifecycleDecision::Recreate { running });
     }
     if running {
@@ -399,6 +410,24 @@ fn decide_existing_container(
         HandshakeMode::None
     };
     Ok(LifecycleDecision::Start { handshake })
+}
+
+fn container_is_current(
+    container: &ContainerName,
+    fingerprints: &Fingerprints,
+) -> Result<bool, Failure> {
+    match &fingerprints.moat_dev_shell_fingerprint {
+        MoatDevShellFingerprint::Empty => Ok(false),
+        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
+            let current_moat_dev_shell_fingerprint =
+                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
+            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
+            Ok(
+                current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint)
+                    && current_options.as_deref() == Some(fingerprints.options.as_str()),
+            )
+        }
+    }
 }
 
 fn inspect_failure(container: &ContainerName, error: podman::Error) -> Failure {
