@@ -72,6 +72,7 @@ impl Session {
         signal_watchers: SignalWatchers,
         io: Arc<dyn SessionIo>,
         mode: SessionMode,
+        local_terminal: Arc<LocalTerminal>,
     ) -> Result<Self, Failure> {
         let mut session = Self {
             stream,
@@ -85,7 +86,7 @@ impl Session {
             broken_pipe: Arc::new(AtomicBool::new(false)),
             stdin_failure: Arc::new(Mutex::new(None)),
             io,
-            local_terminal: Arc::new(LocalTerminal::new()),
+            local_terminal,
             signal_forwarding: None,
             stdout_thread: None,
             stderr_thread: None,
@@ -242,6 +243,7 @@ impl Session {
         if let Some(mut signal_forwarding) = self.signal_forwarding.take() {
             signal_forwarding.close();
         }
+        self.local_terminal.restore();
 
         let mut output_results = Vec::with_capacity(2);
         for (stream, thread) in [
@@ -501,12 +503,11 @@ fn run_signal_forwarding(
                 break;
             }
             local_terminal.before_self_stop();
-            // SAFETY: `getpid` takes no arguments and returns the current pid.
-            let pid = unsafe { libc::getpid() };
-            // SAFETY: `pid` is this process and `SIGSTOP` stops it after the
+            // SAFETY: `raise(SIGSTOP)` delivers `SIGSTOP` to the calling
+            // thread and stops the process before it returns, after the
             // job-control signal frame has been written and flushed and the
-            // local-terminal lifecycle has prepared for suspension.
-            let result = unsafe { libc::kill(pid, libc::SIGSTOP) };
+            // local-terminal lifecycle has restored the terminal.
+            let result = unsafe { libc::raise(libc::SIGSTOP) };
             if result != 0 {
                 break;
             }
