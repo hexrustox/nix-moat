@@ -6,12 +6,12 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,10 +22,17 @@ use std::time::{Duration, Instant};
 )]
 mod common;
 
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
+mod support;
+
 use common::{
     expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name,
     launcher_state_frame,
 };
+use support::process::{RunningChild, run_command};
 
 const LAUNCHER_BIN: &str = env!("CARGO_BIN_EXE_moat-launcher");
 const GENERATING_CACHE_PHRASE: &str = "generating moat devshell cache";
@@ -312,10 +319,14 @@ impl Workspace {
     }
 
     fn prime_cache(&self, fingerprint: &str, profile_target: &Path, closure_path: &Path) {
-        let output = self
-            .launcher_with_fingerprint_and_store_paths(fingerprint, profile_target, closure_path)
-            .output()
-            .expect("moat-launcher should run");
+        let output = run_command(
+            &mut self.launcher_with_fingerprint_and_store_paths(
+                fingerprint,
+                profile_target,
+                closure_path,
+            ),
+            "moat-launcher should run",
+        );
         assert_success(&output, "first start should generate the cache");
         self.clear_logs();
     }
@@ -656,12 +667,13 @@ fn cache_miss_sends_one_launcher_state_frame_before_snapshot_creation() {
         (listener, frame)
     });
 
-    let output = workspace
-        .launcher()
-        .env("FAKE_STATE_RECEIVED_MARKER", &marker)
-        .env(
-            "FAKE_NIX_BEFORE_HOOK",
-            r#"if [ "$1" = "flake" ] && [ "$2" = "archive" ]; then
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("FAKE_STATE_RECEIVED_MARKER", &marker)
+            .env(
+                "FAKE_NIX_BEFORE_HOOK",
+                r#"if [ "$1" = "flake" ] && [ "$2" = "archive" ]; then
   count=0
   while [ ! -e "$FAKE_STATE_RECEIVED_MARKER" ]; do
     count=$((count + 1))
@@ -672,9 +684,9 @@ fn cache_miss_sends_one_launcher_state_frame_before_snapshot_creation() {
     sleep 0.01
   done
 fi"#,
-        )
-        .output()
-        .expect("moat-launcher should run");
+            ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -715,10 +727,7 @@ fi"#,
 #[test]
 fn cache_miss_without_startup_listener_still_starts_moat_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(&mut workspace.launcher(), "moat-launcher should run");
 
     assert_success(
         &output,
@@ -743,14 +752,14 @@ fn cache_hit_sends_no_launcher_state_frame() {
     workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     let listener = bind_startup_listener(&workspace.project);
 
-    let output = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let output = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -786,10 +795,7 @@ fn cache_miss_ignores_unconnectable_startup_socket() {
     let listener = bind_startup_listener(&workspace.project);
     drop(listener);
 
-    let output = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(&mut workspace.launcher(), "moat-launcher should run");
 
     assert_success(
         &output,
@@ -912,9 +918,11 @@ if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
   printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
 fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
-if [ "${FAKE_SERVER_WAIT_FOR_INPUT:-0}" = "1" ]; then
-  printf 'server-ready\n'
-  IFS= read -r _ || true
+if [ "${FAKE_SERVER_WAIT_FOR_RELEASE:-0}" = "1" ]; then
+  printf 'server-ready\n' > "${FAKE_SERVER_READY_FILE:?}"
+  while [ ! -e "${FAKE_SERVER_RELEASE_FILE:?}" ]; do
+    sleep 0.01
+  done
 fi
 printf 'variable=%s\n' "${FAKE_DEVSHELL_VARIABLE:-<unset>}"
 printf 'plain=%s\n' "${FAKE_DEVSHELL_PLAIN:-<unset>}"
@@ -1296,10 +1304,7 @@ fn assert_mode(path: &Path, expected: u32, context: &str) {
 #[test]
 fn first_start_sources_devshell_environment_and_starts_moat_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(&mut workspace.launcher(), "moat-launcher should run");
 
     assert_success(&output, "first start with no cache should succeed");
     assert_eq!(
@@ -1332,10 +1337,7 @@ fn first_start_sources_devshell_environment_and_starts_moat_server() {
 #[test]
 fn first_start_generates_devshell_cache_with_nix_and_nix_store() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(&mut workspace.launcher(), "moat-launcher should run");
     assert_success(&output, "first start with no cache should succeed");
 
     let moat_dir = workspace.project.join(".nix-moat");
@@ -1420,10 +1422,10 @@ fn first_start_generates_devshell_cache_with_nix_and_nix_store() {
 #[test]
 fn custom_moat_devshell_name_selects_that_flake_output() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher_with_moat_devshell_name("my-moat")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        &mut workspace.launcher_with_moat_devshell_name("my-moat"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -1453,11 +1455,12 @@ fn custom_moat_devshell_name_selects_that_flake_output() {
 #[test]
 fn missing_moat_devshell_output_fails_without_starting_moat_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher_with_moat_devshell_name("missing-shell")
-        .env("FAKE_NIX_AVAILABLE_OUTPUT", "moat")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_moat_devshell_name("missing-shell")
+            .env("FAKE_NIX_AVAILABLE_OUTPUT", "moat"),
+        "moat-launcher should run",
+    );
 
     assert_failure(
         &output,
@@ -1496,10 +1499,7 @@ fn missing_moat_devshell_output_fails_without_starting_moat_server() {
 #[test]
 fn first_start_publishes_env_closure_profile_and_metadata() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(&mut workspace.launcher(), "moat-launcher should run");
     assert_success(&output, "first start with no cache should succeed");
 
     let moat_dir = workspace.project.join(".nix-moat");
@@ -1563,16 +1563,15 @@ fn first_start_publishes_env_closure_profile_and_metadata() {
 #[test]
 fn missing_launcher_config_fails_without_running_tools() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher_without_config()
-        .args([
+    let output = run_command(
+        workspace.launcher_without_config().args([
             "--moat-devshell-fingerprint",
             MOAT_DEV_SHELL_FINGERPRINT,
             "--watch-file",
             "flake.lock",
-        ])
-        .output()
-        .expect("moat-launcher should run");
+        ]),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "missing launcher configuration must fail");
     assert_eq!(
@@ -1600,11 +1599,12 @@ fn missing_launcher_config_fails_without_running_tools() {
 fn invalid_launcher_config_fails_without_touching_cache_or_running_tools() {
     for (label, value, expected_detail) in invalid_launcher_config_cases() {
         let workspace = Workspace::new();
-        let output = workspace
-            .launcher_without_config()
-            .env("NIX_MOAT_LAUNCHER_CONFIG", &value)
-            .output()
-            .expect("moat-launcher should run");
+        let output = run_command(
+            workspace
+                .launcher_without_config()
+                .env("NIX_MOAT_LAUNCHER_CONFIG", &value),
+            "moat-launcher should run",
+        );
 
         assert_failure(&output, &format!("{label} must fail startup"));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1646,11 +1646,12 @@ fn invalid_launcher_config_leaves_existing_cache_untouched() {
         })
         .collect();
 
-    let output = workspace
-        .launcher_without_config()
-        .env("NIX_MOAT_LAUNCHER_CONFIG", "{")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_without_config()
+            .env("NIX_MOAT_LAUNCHER_CONFIG", "{"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "invalid launcher configuration must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1698,7 +1699,7 @@ fn launcher_ignores_command_line_arguments() {
         "positional",
     ]);
 
-    let output = command.output().expect("moat-launcher should run");
+    let output = run_command(&mut command, "moat-launcher should run");
 
     assert_success(
         &output,
@@ -1722,14 +1723,14 @@ fn child_processes_never_inherit_launcher_environment() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
 
-    let first = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(&first, "first start should succeed");
     workspace.assert_children_did_not_inherit_launcher_environment("first start");
     assert!(
@@ -1749,14 +1750,14 @@ fn child_processes_never_inherit_launcher_environment() {
     );
 
     workspace.clear_logs();
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(&second, "cache-hit start should succeed");
     workspace.assert_children_did_not_inherit_launcher_environment("cache-hit start");
     assert!(
@@ -1790,15 +1791,15 @@ fn launcher_config_watch_files_support_json_special_characters() {
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[(watch_file, Some("special-content"))]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
+    let output = run_command(
+        &mut workspace.launcher_with_watch_files_and_store_paths(
             &fingerprint,
             &[watch_file],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -1819,11 +1820,10 @@ fn launcher_config_watch_files_support_json_special_characters() {
 #[test]
 fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_FAIL", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace.launcher().env("FAKE_NIX_FAIL", "1"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed nix flake archive must fail startup");
     assert_eq!(
@@ -1878,15 +1878,16 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
 fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let output = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            MOAT_DEV_SHELL_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_FAIL_PRINT_DEV_ENV", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_fingerprint_and_store_paths(
+                MOAT_DEV_SHELL_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_FAIL_PRINT_DEV_ENV", "1"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed nix print-dev-env must fail startup");
     assert_eq!(
@@ -1941,11 +1942,10 @@ fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() 
 #[test]
 fn failed_nix_store_export_leaves_no_usable_cache_or_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_STORE_FAIL_EXPORT", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace.launcher().env("FAKE_NIX_STORE_FAIL_EXPORT", "1"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed profile export must fail startup");
     let expected = format!(
@@ -1969,11 +1969,12 @@ fn failed_nix_store_export_leaves_no_usable_cache_or_server() {
 #[test]
 fn failed_gc_root_registration_leaves_no_usable_cache_or_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_STORE_FAIL_ADD_ROOT", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("FAKE_NIX_STORE_FAIL_ADD_ROOT", "1"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed GC-root registration must fail startup");
     let profile_root = workspace.project.join(".nix-moat/profile");
@@ -2005,10 +2006,7 @@ fn failed_publication_leaves_no_usable_cache_and_does_not_start_moat_server() {
         .expect(".nix-moat should be private");
     fs::create_dir(moat_dir.join("closure-paths")).expect("blocking directory should be creatable");
 
-    let output = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(&mut workspace.launcher(), "moat-launcher should run");
 
     assert_failure(&output, "failed cache publication must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2037,11 +2035,10 @@ fn failed_publication_leaves_no_usable_cache_and_does_not_start_moat_server() {
 #[test]
 fn failed_environment_sourcing_reports_error_and_does_not_start_moat_server() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_FAIL_ENV", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace.launcher().env("FAKE_NIX_FAIL_ENV", "1"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed environment sourcing must fail startup");
     let env_script = workspace.project.join(".nix-moat/env.sh");
@@ -2063,12 +2060,13 @@ fn failed_environment_sourcing_reports_error_and_does_not_start_moat_server() {
 #[test]
 fn failed_environment_sourcing_propagates_status_and_quotes_path_with_single_quote() {
     let workspace = Workspace::with_project_name("project's");
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_FAIL_ENV", "1")
-        .env("FAKE_NIX_FAIL_ENV_STATUS", "7")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("FAKE_NIX_FAIL_ENV", "1")
+            .env("FAKE_NIX_FAIL_ENV_STATUS", "7"),
+        "moat-launcher should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -2096,11 +2094,12 @@ fn failed_environment_sourcing_propagates_status_and_quotes_path_with_single_quo
 fn missing_configured_server_fails_after_sourcing_without_cache_regeneration_hint() {
     let workspace = Workspace::new();
     let missing_server = workspace.root.join("missing-server");
-    let output = workspace
-        .launcher()
-        .env("NIX_MOAT_SERVER_PATH", &missing_server)
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("NIX_MOAT_SERVER_PATH", &missing_server),
+        "moat-launcher should run",
+    );
 
     assert_eq!(
         output.status.code(),
@@ -2128,13 +2127,14 @@ fn missing_configured_server_fails_after_sourcing_without_cache_regeneration_hin
 fn external_command_failure_preserves_raw_stderr_between_diagnostic_and_hint() {
     let workspace = Workspace::new();
     let raw_stderr = "\n  indented line\n\tTabbed\n\n";
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_FAIL", "1")
-        .env("FAKE_NIX_FAIL_STATUS", "23")
-        .env("FAKE_NIX_FAIL_STDERR", raw_stderr)
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("FAKE_NIX_FAIL", "1")
+            .env("FAKE_NIX_FAIL_STATUS", "23")
+            .env("FAKE_NIX_FAIL_STDERR", raw_stderr),
+        "moat-launcher should run",
+    );
 
     assert_failure(
         &output,
@@ -2153,12 +2153,13 @@ fn external_command_failure_preserves_raw_stderr_between_diagnostic_and_hint() {
 #[test]
 fn external_command_failure_without_hint_preserves_unterminated_stderr() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_FAIL_PRINT_DEV_ENV", "1")
-        .env("FAKE_NIX_PRINT_DEV_ENV_STDERR", "unterminated")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("FAKE_NIX_FAIL_PRINT_DEV_ENV", "1")
+            .env("FAKE_NIX_PRINT_DEV_ENV_STDERR", "unterminated"),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed nix print-dev-env must fail startup");
     assert_eq!(
@@ -2174,12 +2175,13 @@ fn external_command_failure_without_hint_preserves_unterminated_stderr() {
 #[test]
 fn external_command_failure_omits_empty_stderr_block() {
     let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_FAIL", "1")
-        .env("FAKE_NIX_FAIL_STDERR", "")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher()
+            .env("FAKE_NIX_FAIL", "1")
+            .env("FAKE_NIX_FAIL_STDERR", ""),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "failed nix flake archive must fail startup");
     assert_eq!(
@@ -2197,11 +2199,10 @@ fn missing_external_tool_reports_run_failure_with_os_cause() {
     let workspace = Workspace::new();
     let empty_bin = workspace.root.join("empty-bin");
     fs::create_dir(&empty_bin).expect("empty PATH directory should be creatable");
-    let output = workspace
-        .launcher()
-        .env("PATH", &empty_bin)
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace.launcher().env("PATH", &empty_bin),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "missing nix tool must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2215,10 +2216,7 @@ fn missing_external_tool_reports_run_failure_with_os_cause() {
 #[test]
 fn devshell_shell_hook_runs_exactly_once_on_every_start() {
     let workspace = Workspace::new();
-    let first = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let first = run_command(&mut workspace.launcher(), "moat-launcher should run");
     assert_success(&first, "first start should succeed");
     assert_eq!(
         workspace.hook_log(),
@@ -2228,10 +2226,7 @@ fn devshell_shell_hook_runs_exactly_once_on_every_start() {
 
     fs::write(&workspace.server_log, "").expect("server log should be truncatable");
     fs::write(&workspace.hook_log, "").expect("hook log should be truncatable");
-    let second = workspace
-        .launcher()
-        .output()
-        .expect("moat-launcher should run");
+    let second = run_command(&mut workspace.launcher(), "moat-launcher should run");
     assert_success(&second, "second start should succeed");
     assert_eq!(
         workspace.hook_log(),
@@ -2257,14 +2252,14 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
 
     workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(&second, "cache hit should still start moat-server");
     assert!(
@@ -2308,15 +2303,15 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
         "primed cache should have a normal fingerprint before the empty-watchFiles run; actual: {primed:?}"
     );
 
-    let first = workspace
-        .launcher_with_optional_fingerprint_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_optional_fingerprint_and_store_paths(
             None,
             &[],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(
         &first,
         "empty watchFiles must regenerate instead of restoring the primed cache",
@@ -2337,15 +2332,15 @@ fn empty_watch_files_always_regenerates_cache_without_fingerprint_metadata() {
     );
 
     workspace.clear_logs();
-    let second = workspace
-        .launcher_with_optional_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_optional_fingerprint_and_store_paths(
             None,
             &[],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(
         &second,
         "empty watchFiles must regenerate again even after publishing a cache",
@@ -2376,16 +2371,16 @@ fn empty_watch_files_with_configured_name_always_regenerate_without_fingerprint(
     let (profile_target, closure_path) = workspace.create_store_paths();
 
     for attempt in ["first", "second"] {
-        let output = workspace
-            .launcher_with_optional_fingerprint_and_name_and_store_paths(
+        let output = run_command(
+            &mut workspace.launcher_with_optional_fingerprint_and_name_and_store_paths(
                 "my-moat",
                 None,
                 &[],
                 &profile_target,
                 &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
+            ),
+            "moat-launcher should run",
+        );
         assert_success(
             &output,
             &format!(
@@ -2431,14 +2426,14 @@ fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_
         "simulated fresh container should retain the project-mounted profile root symlink"
     );
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2502,15 +2497,15 @@ fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
         .expect("watch file should be writable");
     let original_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
-    let first = workspace
-        .launcher_with_watch_files_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_watch_files_and_store_paths(
             &original_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(&first, "first watched start should generate the cache");
     workspace.clear_logs();
 
@@ -2518,15 +2513,15 @@ fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
         .expect("watch file should be writable");
     let changed_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
-    let second = workspace
-        .launcher_with_watch_files_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_watch_files_and_store_paths(
             &changed_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(&second, "changed fingerprint should regenerate the cache");
     assert_eq!(
@@ -2564,16 +2559,16 @@ fn changing_only_moat_devshell_name_misses_cache_and_regenerates_selected_output
         "changing only the moat devshell name must change the fingerprint"
     );
 
-    let first = workspace
-        .launcher_with_name_watch_files_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_name_watch_files_and_store_paths(
             "moat",
             &original_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(
         &first,
         "first name-selected start should generate the cache",
@@ -2600,16 +2595,16 @@ fn changing_only_moat_devshell_name_misses_cache_and_regenerates_selected_output
     );
     workspace.clear_logs();
 
-    let second = workspace
-        .launcher_with_name_watch_files_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_name_watch_files_and_store_paths(
             "my-moat",
             &renamed_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(
         &second,
         "changing only the moat devshell name should miss the cache and regenerate",
@@ -2651,32 +2646,32 @@ fn unchanged_moat_devshell_name_and_watch_files_reuse_cache_entry() {
         .expect("watch file should be writable");
     let fingerprint =
         expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
-    let first = workspace
-        .launcher_with_name_watch_files_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_name_watch_files_and_store_paths(
             "my-moat",
             &fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(
         &first,
         "first configured moat devshell name start should generate the cache",
     );
     workspace.clear_logs();
 
-    let second = workspace
-        .launcher_with_name_watch_files_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_name_watch_files_and_store_paths(
             "my-moat",
             &fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2709,14 +2704,14 @@ fn compatible_cache_from_another_nix_moat_version_is_reused() {
     }
     fs::write(&metadata_path, reordered_metadata).expect("reordered metadata should be writable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2749,14 +2744,14 @@ fn metadata_truncated_at_line_boundary_regenerates_cache() {
     }
     fs::write(&metadata_path, truncated_metadata).expect("truncated metadata should be writable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2790,14 +2785,14 @@ fn incompatible_cache_format_version_regenerates_cache() {
     )
     .expect("metadata should be writable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2830,14 +2825,14 @@ fn previous_cache_format_version_two_is_treated_as_incompatible_and_regenerated(
     )
     .expect("metadata should be writable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2870,14 +2865,14 @@ fn old_fingerprint_metadata_key_is_treated_as_incompatible_and_regenerated() {
     )
     .expect("metadata should be writable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2913,14 +2908,14 @@ fn missing_cache_files_regenerate_cache() {
         fs::remove_file(&entry_path)
             .unwrap_or_else(|error| panic!("cache entry {entry} should be removable: {error}"));
 
-        let second = workspace
-            .launcher_with_fingerprint_and_store_paths(
+        let second = run_command(
+            &mut workspace.launcher_with_fingerprint_and_store_paths(
                 MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
+            ),
+            "moat-launcher should run",
+        );
 
         assert_success(
             &second,
@@ -2947,14 +2942,14 @@ fn manually_deleted_cache_directory_is_regenerated() {
     let moat_dir = workspace.project.join(".nix-moat");
     fs::remove_dir_all(&moat_dir).expect("cache directory should be removable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -2994,14 +2989,14 @@ fn truncated_or_corrupt_cache_files_regenerate_cache() {
         fs::write(workspace.project.join(".nix-moat").join(entry), contents)
             .unwrap_or_else(|error| panic!("{label}: cache entry should be writable: {error}"));
 
-        let second = workspace
-            .launcher_with_fingerprint_and_store_paths(
+        let second = run_command(
+            &mut workspace.launcher_with_fingerprint_and_store_paths(
                 MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
+            ),
+            "moat-launcher should run",
+        );
 
         assert_success(&second, &format!("{label} should regenerate the cache"));
         assert_eq!(
@@ -3031,14 +3026,14 @@ fn missing_or_corrupted_profile_gc_root_is_restored_without_evaluating_devshell(
                 .expect("corrupt profile GC root should be creatable");
         }
 
-        let second = workspace
-            .launcher_with_fingerprint_and_store_paths(
+        let second = run_command(
+            &mut workspace.launcher_with_fingerprint_and_store_paths(
                 MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
+            ),
+            "moat-launcher should run",
+        );
 
         assert_success(
             &second,
@@ -3116,14 +3111,14 @@ fn unavailable_store_paths_are_restored_from_cache_on_cache_hit() {
         fs::remove_dir_all(removed)
             .unwrap_or_else(|error| panic!("{missing} should be removable: {error}"));
 
-        let second = workspace
-            .launcher_with_fingerprint_and_store_paths(
+        let second = run_command(
+            &mut workspace.launcher_with_fingerprint_and_store_paths(
                 MOAT_DEV_SHELL_FINGERPRINT,
                 &profile_target,
                 &closure_path,
-            )
-            .output()
-            .expect("moat-launcher should run");
+            ),
+            "moat-launcher should run",
+        );
 
         assert_success(
             &second,
@@ -3169,15 +3164,16 @@ fn failed_realization_falls_back_to_regeneration() {
     workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     fs::remove_dir_all(&closure_path).expect("closure path should be removable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            MOAT_DEV_SHELL_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_STORE_FAIL_REALISE", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let second = run_command(
+        workspace
+            .launcher_with_fingerprint_and_store_paths(
+                MOAT_DEV_SHELL_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_STORE_FAIL_REALISE", "1"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -3221,15 +3217,16 @@ fn failed_profile_import_falls_back_to_regeneration() {
     workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
     fs::remove_dir_all(&profile_target).expect("profile target should be removable");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            MOAT_DEV_SHELL_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_STORE_FAIL_IMPORT", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let second = run_command(
+        workspace
+            .launcher_with_fingerprint_and_store_paths(
+                MOAT_DEV_SHELL_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_STORE_FAIL_IMPORT", "1"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -3274,15 +3271,16 @@ fn failed_gc_root_restoration_falls_back_to_regeneration() {
     fs::remove_dir_all(&closure_path).expect("closure path should be removable");
     let moat_dir = workspace.project.join(".nix-moat");
 
-    let second = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            MOAT_DEV_SHELL_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_STORE_FAIL_ADD_ROOT_ONCE", "1")
-        .output()
-        .expect("moat-launcher should run");
+    let second = run_command(
+        workspace
+            .launcher_with_fingerprint_and_store_paths(
+                MOAT_DEV_SHELL_FINGERPRINT,
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_STORE_FAIL_ADD_ROOT_ONCE", "1"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -3364,7 +3362,7 @@ fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server()
             }
         }
 
-        let second = command.output().expect("moat-launcher should run");
+        let second = run_command(&mut command, "moat-launcher should run");
         assert_failure(
             &second,
             &format!("failed {label} restoration and regeneration must fail startup"),
@@ -3405,28 +3403,47 @@ fn failed_restoration_and_regeneration_reports_error_and_does_not_start_server()
 fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerates() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let mut child = workspace
-        .launcher_with_fingerprint_and_store_paths(
-            MOAT_DEV_SHELL_FINGERPRINT,
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_SERVER_WAIT_FOR_INPUT", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat-launcher should spawn");
-    let mut stdin = child.stdin.take().expect("launcher stdin should be piped");
-    let stdout = child
-        .stdout
-        .take()
-        .expect("launcher stdout should be piped");
-    let mut stdout = BufReader::new(stdout);
-    let mut ready = String::new();
-    stdout
-        .read_line(&mut ready)
-        .expect("server-ready line should be readable");
+    let ready_file = workspace.root.join("server-ready");
+    let release_file = workspace.root.join("server-release");
+    let mut command = workspace.launcher_with_fingerprint_and_store_paths(
+        MOAT_DEV_SHELL_FINGERPRINT,
+        &profile_target,
+        &closure_path,
+    );
+    command
+        .env("FAKE_SERVER_WAIT_FOR_RELEASE", "1")
+        .env("FAKE_SERVER_READY_FILE", &ready_file)
+        .env("FAKE_SERVER_RELEASE_FILE", &release_file);
+    let mut child = RunningChild::spawn(&mut command, "moat-launcher should spawn");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        if let Ok(contents) = fs::read_to_string(&ready_file)
+            && contents == "server-ready\n"
+        {
+            break contents;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child.wait("fake moat-server should signal readiness before exiting");
+                panic!(
+                    "fake moat-server exited before signaling readiness; status: {:?}, stdout: {:?}, stderr: {:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            Ok(None) => {}
+            Err(error) => panic!(
+                "input: fake moat-server readiness wait; expected readable process status; actual error: {error}"
+            ),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "input: fake moat-server readiness; expected: {ready_file:?} to contain \"server-ready\\n\" within 30s; actual: {:?}",
+            fs::read_to_string(&ready_file).ok()
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     assert_eq!(
         ready, "server-ready\n",
         "fake moat-server should signal readiness before the cache is deleted"
@@ -3434,21 +3451,16 @@ fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerat
 
     let moat_dir = workspace.project.join(".nix-moat");
     fs::remove_dir_all(&moat_dir).expect("running server cache should be removable");
-    stdin
-        .write_all(b"\n")
-        .expect("running server should be releasable");
-    drop(stdin);
-    let status = child.wait().expect("launcher should finish");
+    fs::write(&release_file, "release\n").expect("running server should be releasable");
+    let output = child.wait("launcher should finish");
     assert!(
-        status.success(),
-        "deleting cache while moat-server runs must not disturb it; status: {status:?}"
+        output.status.success(),
+        "deleting cache while moat-server runs must not disturb it; status: {:?}",
+        output.status
     );
-    let mut output = String::new();
-    stdout
-        .read_to_string(&mut output)
-        .expect("remaining server output should be readable");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
-        output,
+        stdout,
         "variable=from-devshell\nplain=plain-devshell\nfunction:from-server\nhook-count=1\n",
         "running moat-server must still complete with its cached devshell environment"
     );
@@ -3459,14 +3471,14 @@ fn deleting_cache_while_server_runs_does_not_disturb_it_and_next_start_regenerat
     );
 
     workspace.clear_logs();
-    let next = workspace
-        .launcher_with_fingerprint_and_store_paths(
+    let next = run_command(
+        &mut workspace.launcher_with_fingerprint_and_store_paths(
             MOAT_DEV_SHELL_FINGERPRINT,
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &next,
@@ -3493,19 +3505,20 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("live-lock"))]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["flake.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env(
-            "FAKE_NIX_SNAPSHOT_HOOK",
-            "printf 'snapshot-lock' > flake.lock",
-        )
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["flake.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env(
+                "FAKE_NIX_SNAPSHOT_HOOK",
+                "printf 'snapshot-lock' > flake.lock",
+            ),
+        "moat-launcher should run",
+    );
 
     assert_failure(&output, "snapshot fingerprint mismatch must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3562,15 +3575,15 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
         .expect("watch file should be writable");
     let first_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
-    let first = workspace
-        .launcher_with_watch_files_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_watch_files_and_store_paths(
             &first_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(&first, "first watched start should generate the cache");
     workspace.clear_logs();
     let moat_dir = workspace.project.join(".nix-moat");
@@ -3584,16 +3597,17 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
         .expect("watch file should be writable");
     let second_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
-    let second = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &second_fingerprint,
-            &["flake.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_SNAPSHOT_HOOK", "printf 'version-3' > flake.lock")
-        .output()
-        .expect("moat-launcher should run");
+    let second = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &second_fingerprint,
+                &["flake.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_SNAPSHOT_HOOK", "printf 'version-3' > flake.lock"),
+        "moat-launcher should run",
+    );
 
     assert_failure(
         &second,
@@ -3655,16 +3669,16 @@ fn snapshot_fingerprint_verification_includes_moat_devshell_name_and_preserves_c
         .expect("watch file should be writable");
     let published_fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
-    let first = workspace
-        .launcher_with_name_watch_files_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_name_watch_files_and_store_paths(
             "moat",
             &published_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(&first, "first watched start should publish the cache");
     workspace.clear_logs();
     let moat_dir = workspace.project.join(".nix-moat");
@@ -3684,16 +3698,16 @@ fn snapshot_fingerprint_verification_includes_moat_devshell_name_and_preserves_c
         mismatched_fingerprint, snapshot_fingerprint,
         "snapshot verification must distinguish fingerprints computed with different names"
     );
-    let second = workspace
-        .launcher_with_name_watch_files_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_name_watch_files_and_store_paths(
             "my-moat",
             &mismatched_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_failure(
         &second,
@@ -3740,30 +3754,30 @@ fn cache_hit_restores_without_snapshot_or_fingerprint_verification() {
         .expect("watch file should be writable");
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
-    let first = workspace
-        .launcher_with_watch_files_and_store_paths(
+    let first = run_command(
+        &mut workspace.launcher_with_watch_files_and_store_paths(
             &fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
     assert_success(&first, "first watched start should generate the cache");
     workspace.clear_logs();
     fs::remove_dir_all(&workspace.snapshot_root).expect("snapshots should be removable");
 
     fs::write(workspace.project.join("flake.lock"), "changed-after-prime")
         .expect("watch file should be writable");
-    let second = workspace
-        .launcher_with_watch_files_and_store_paths(
+    let second = run_command(
+        &mut workspace.launcher_with_watch_files_and_store_paths(
             &fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
-        )
-        .output()
-        .expect("moat-launcher should run");
+        ),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &second,
@@ -3805,7 +3819,7 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
         &closure_path,
     );
 
-    let output = command.output().expect("moat-launcher should run");
+    let output = run_command(&mut command, "moat-launcher should run");
 
     assert_success(&output, "matching snapshot should generate the cache");
     assert!(
@@ -3868,16 +3882,17 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_
         let fingerprint =
             expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", initial_lock)]);
 
-        let output = workspace
-            .launcher_with_watch_files_and_store_paths(
-                &fingerprint,
-                &["flake.lock"],
-                &profile_target,
-                &closure_path,
-            )
-            .env("FAKE_NIX_LOCK_FAIL", "1")
-            .output()
-            .expect("moat-launcher should run");
+        let output = run_command(
+            workspace
+                .launcher_with_watch_files_and_store_paths(
+                    &fingerprint,
+                    &["flake.lock"],
+                    &profile_target,
+                    &closure_path,
+                )
+                .env("FAKE_NIX_LOCK_FAIL", "1"),
+            "moat-launcher should run",
+        );
 
         assert_failure(
             &output,
@@ -3930,16 +3945,17 @@ fn ignored_watch_file_omitted_from_flake_source_is_copied_into_snapshot() {
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("ignored-content"))]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["ignored.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -f ignored.lock")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["ignored.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -f ignored.lock"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -3972,19 +3988,20 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_conten
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("live-content"))]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["ignored.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env(
-            "FAKE_NIX_SNAPSHOT_HOOK",
-            "printf 'snapshot-content' > ignored.lock",
-        )
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["ignored.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env(
+                "FAKE_NIX_SNAPSHOT_HOOK",
+                "printf 'snapshot-content' > ignored.lock",
+            ),
+        "moat-launcher should run",
+    );
 
     assert_failure(
         &output,
@@ -4021,16 +4038,17 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("original-content"))]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["ignored.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -f ignored.lock")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["ignored.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -f ignored.lock"),
+        "moat-launcher should run",
+    );
 
     assert_failure(
         &output,
@@ -4064,16 +4082,17 @@ fn missing_watch_file_remains_absent_in_snapshot_and_fingerprints_as_missing() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     let fingerprint = expected_moat_dev_shell_fingerprint("moat", &[("missing.lock", None)]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["missing.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_SNAPSHOT_HOOK", "printf 'stale' > missing.lock")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["missing.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_SNAPSHOT_HOOK", "printf 'stale' > missing.lock"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -4112,16 +4131,17 @@ fn nested_ignored_watch_file_is_copied_with_missing_parent_directories() {
         &[("nested/ignored.lock", Some("nested-content"))],
     );
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["nested/ignored.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -rf nested")
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["nested/ignored.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env("FAKE_NIX_SNAPSHOT_HOOK", "rm -rf nested"),
+        "moat-launcher should run",
+    );
 
     assert_success(
         &output,
@@ -4154,19 +4174,20 @@ fn read_only_flake_source_is_copied_and_reimported_with_ignored_watch_file() {
     let fingerprint =
         expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("ignored-content"))]);
 
-    let output = workspace
-        .launcher_with_watch_files_and_store_paths(
-            &fingerprint,
-            &["ignored.lock"],
-            &profile_target,
-            &closure_path,
-        )
-        .env(
-            "FAKE_NIX_SNAPSHOT_HOOK",
-            "rm -f ignored.lock && chmod 555 .",
-        )
-        .output()
-        .expect("moat-launcher should run");
+    let output = run_command(
+        workspace
+            .launcher_with_watch_files_and_store_paths(
+                &fingerprint,
+                &["ignored.lock"],
+                &profile_target,
+                &closure_path,
+            )
+            .env(
+                "FAKE_NIX_SNAPSHOT_HOOK",
+                "rm -f ignored.lock && chmod 555 .",
+            ),
+        "moat-launcher should run",
+    );
 
     let snapshot = workspace.snapshot_root.join("snapshot-1");
     let _ = fs::set_permissions(&snapshot, Permissions::from_mode(0o755));
