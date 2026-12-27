@@ -12,6 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
     devshell_cache::{DevshellCache, NixDevshellStore, StagedCache},
+    devshell_name::MoatDevShellSelector,
     ensure_gitignore, ensure_moat_dir,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
@@ -29,7 +30,7 @@ const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
 struct Config {
     moat_dev_shell_fingerprint: MoatDevShellFingerprint,
     watch_files: Vec<OsString>,
-    moat_dev_shell_name: String,
+    moat_dev_shell_name: MoatDevShellSelector,
 }
 
 fn main() -> ExitCode {
@@ -67,7 +68,7 @@ fn run() -> Result<(), Failure> {
     let snapshot = EvaluationSnapshot::create(
         &root,
         &watch_files,
-        &config.moat_dev_shell_name,
+        config.moat_dev_shell_name.as_str(),
         &config.moat_dev_shell_fingerprint,
         staged.scratch_dir(),
         &NixSnapshotStore,
@@ -103,7 +104,7 @@ fn parse_config() -> Result<Config, Failure> {
     Ok(Config {
         moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().clone(),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
-        moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
+        moat_dev_shell_name: config.moat_dev_shell_selector().clone(),
     })
 }
 
@@ -111,7 +112,7 @@ fn generate_cache(
     root: &Path,
     snapshot: &Path,
     staged: &StagedCache,
-    moat_dev_shell_name: &str,
+    moat_dev_shell_name: &MoatDevShellSelector,
 ) -> Result<PathBuf, Failure> {
     let env_script = staged.create_env_script()?;
     run_nix_print_dev_env(
@@ -134,11 +135,9 @@ fn run_nix_print_dev_env(
     snapshot: &Path,
     staging_profile: &Path,
     env_script: File,
-    moat_dev_shell_name: &str,
+    moat_dev_shell_name: &MoatDevShellSelector,
 ) -> Result<(), Failure> {
-    let mut installable = snapshot.as_os_str().to_owned();
-    installable.push("#");
-    installable.push(moat_dev_shell_name);
+    let installable = moat_dev_shell_name.installable(snapshot);
     let output = Command::new("nix")
         .arg("print-dev-env")
         .arg("--profile")

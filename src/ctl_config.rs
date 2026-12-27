@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 use crate::config_json;
-use crate::devshell_name::validate_devshell_name;
+use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure};
 
 /// Environment variable carrying the host lifecycle-manager configuration.
@@ -17,7 +17,7 @@ pub struct CtlConfig {
     image_path: String,
     image_drv: String,
     watch_files: Vec<String>,
-    moat_dev_shell_name: String,
+    moat_dev_shell_name: MoatDevShellSelector,
     podman_create_options: Vec<String>,
 }
 
@@ -27,7 +27,7 @@ impl CtlConfig {
     /// # Errors
     ///
     /// Returns an error when any required string field or list entry is empty
-    /// or when the moat devshell name is invalid.
+    /// or when the moat devshell selector is invalid.
     pub fn new(
         image_ref: String,
         image_path: String,
@@ -59,7 +59,7 @@ impl CtlConfig {
         ensure_non_empty("imagePath", &image_path)?;
         ensure_non_empty("imageDrv", &image_drv)?;
         ensure_non_empty_entries("watchFiles", &watch_files)?;
-        validate_devshell_name(&moat_dev_shell_name)?;
+        let moat_dev_shell_name = MoatDevShellSelector::parse(moat_dev_shell_name)?;
         ensure_non_empty_entries("podmanCreateOptions", &podman_create_options)?;
         Ok(Self {
             image_ref,
@@ -95,10 +95,10 @@ impl CtlConfig {
         &self.watch_files
     }
 
-    /// Returns the configured moat devshell flake output name.
+    /// Returns the canonical configured moat devshell selector.
     #[must_use]
     pub fn moat_dev_shell_name(&self) -> &str {
-        &self.moat_dev_shell_name
+        self.moat_dev_shell_name.as_str()
     }
 
     /// Returns the configured Podman creation options in their original order.
@@ -268,6 +268,26 @@ mod tests {
     }
 
     #[test]
+    fn parse_canonicalizes_root_selector_spellings() {
+        for (configured, canonical) in [
+            ("./", "default"),
+            ("./#default", "default"),
+            ("./#moat", "moat"),
+            ("./#my-moat", "my-moat"),
+        ] {
+            let value = VALID_CONFIG_JSON.replace("\"moat\"", &format!("\"{configured}\""));
+            let config = CtlConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+                panic!("selector {configured:?} must be accepted: {error}")
+            });
+            assert_eq!(
+                config.moat_dev_shell_name(),
+                canonical,
+                "parsed configuration must retain canonical selector {canonical:?}"
+            );
+        }
+    }
+
+    #[test]
     fn new_returns_structured_validation_failure() {
         let error = CtlConfig::new(
             "image".to_owned(),
@@ -300,7 +320,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid control configuration: moatDevShellName must match \"[A-Za-z_][A-Za-z0-9_'-]*\"",
+            "invalid control configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or the project-root selector './' or './#<name>' where <name> matches the same pattern",
             "direct validation must render a structured configuration failure"
         );
     }

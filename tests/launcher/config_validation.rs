@@ -241,7 +241,7 @@ fn invalid_launcher_watch_files_schema_cases() -> Vec<InvalidLauncherConfigCase>
 
 fn invalid_launcher_moat_devshell_name_schema_cases() -> Vec<InvalidLauncherConfigCase> {
     let empty = empty_fingerprint_json();
-    vec![
+    let mut cases = vec![
         (
             "missing moatDevShellName field",
             OsString::from(format!(
@@ -256,56 +256,35 @@ fn invalid_launcher_moat_devshell_name_schema_cases() -> Vec<InvalidLauncherConf
             )),
             "expected a string",
         ),
-        (
-            "empty moatDevShellName",
+    ];
+    for (label, value) in [
+        ("empty moatDevShellName", ""),
+        ("dotted moatDevShellName", "my.moat"),
+        ("whitespace moatDevShellName", "my moat"),
+        ("hash moatDevShellName", "moat#shell"),
+        ("quoted moatDevShellName", "moat\"shell"),
+        ("control-character moatDevShellName", "moat\nshell"),
+        ("leading-digit moatDevShellName", "1moat"),
+        ("dot moatDevShellName", "."),
+        ("absolute moatDevShellName", "/etc/flake"),
+        ("parent moatDevShellName", "../flake"),
+        ("escaping root moatDevShellName", "./.."),
+        ("empty fragment moatDevShellName", "./#"),
+        ("dotted fragment moatDevShellName", "./#my.moat"),
+        ("leading-digit fragment moatDevShellName", "./#1moat"),
+        ("nested moatDevShellName", "./sub"),
+    ] {
+        let serialized =
+            serde_json::to_string(value).expect("test selector should serialize as JSON");
+        cases.push((
+            label,
             OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":""}}"#
+                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":{serialized}}}"#
             )),
             "moatDevShellName",
-        ),
-        (
-            "dotted moatDevShellName",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"my.moat"}}"#
-            )),
-            "moatDevShellName",
-        ),
-        (
-            "whitespace moatDevShellName",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"my moat"}}"#
-            )),
-            "moatDevShellName",
-        ),
-        (
-            "hash moatDevShellName",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"moat#shell"}}"#
-            )),
-            "moatDevShellName",
-        ),
-        (
-            "quoted moatDevShellName",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"moat\"shell"}}"#
-            )),
-            "moatDevShellName",
-        ),
-        (
-            "control-character moatDevShellName",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"moat\nshell"}}"#
-            )),
-            "moatDevShellName",
-        ),
-        (
-            "leading-digit moatDevShellName",
-            OsString::from(format!(
-                r#"{{"moatDevShellFingerprint":{empty},"watchFiles":[],"moatDevShellName":"1moat"}}"#
-            )),
-            "moatDevShellName",
-        ),
-    ]
+        ));
+    }
+    cases
 }
 
 fn invalid_launcher_config_cases() -> Vec<InvalidLauncherConfigCase> {
