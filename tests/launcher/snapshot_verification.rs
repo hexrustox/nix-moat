@@ -1,4 +1,4 @@
-//! Snapshot construction and fingerprint verification behavior.
+//! Evaluation snapshot construction and moat devshell fingerprint verification behavior.
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;

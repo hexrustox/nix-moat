@@ -1,3 +1,5 @@
+//! Server-start handshake waiting, frame handling, and socket cleanup.
+
 use super::*;
 
 use crate::harness::assert_no_podman_wait_call;

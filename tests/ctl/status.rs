@@ -1,3 +1,5 @@
+//! `moat-ctl status` reporting for container freshness and runtime state.
+
 use super::*;
 
 #[test]

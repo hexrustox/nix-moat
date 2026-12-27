@@ -1,4 +1,4 @@
-//! signals forwarding integration tests.
+//! `signals` forwarding integration tests.
 
 use std::fs;
 use std::io::Write;

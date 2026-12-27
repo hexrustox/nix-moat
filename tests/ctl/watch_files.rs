@@ -1,3 +1,5 @@
+//! Watch files and moat devshell name fingerprinting during container refresh.
+
 use super::*;
 
 #[test]

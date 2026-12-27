@@ -1,3 +1,5 @@
+//! Project root discovery, container naming, and exported project identity.
+
 use super::*;
 
 #[test]

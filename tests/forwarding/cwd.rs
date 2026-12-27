@@ -1,4 +1,4 @@
-//! cwd forwarding integration tests.
+//! `cwd` forwarding integration tests.
 
 use std::fs;
 use std::io::Write;
