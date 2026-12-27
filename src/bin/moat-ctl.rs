@@ -53,11 +53,15 @@ struct Cli {
 enum CliCommand {
     /// Ensure the moat container is current and running and print project identity exports
     ShellHook,
+    /// Ensure the moat container is current, running, and ready without printing exports
+    Start,
     /// Stop a running moat container while preserving it and the moat devshell cache
     Stop,
     /// Stream logs from the moat container
     #[command(alias = "logs")]
     Log(LogArgs),
+    /// Remove the moat container while preserving the moat devshell cache
+    Teardown,
 }
 
 #[derive(Debug, Args)]
@@ -121,11 +125,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         CliCommand::ShellHook => finish_failure(run_host_devshell(invocation_env)),
+        CliCommand::Start => finish_failure(run_start(&invocation_env)),
         CliCommand::Stop => finish_failure(run_stop(&invocation_env)),
         CliCommand::Log(args) => match run_log(&invocation_env, &args) {
             Ok(status) => exit_code_from_status(status),
             Err(failure) => render_failure(&failure),
         },
+        CliCommand::Teardown => finish_failure(run_teardown(&invocation_env)),
     }
 }
 
@@ -193,9 +199,10 @@ fn resolve_management_target(
     )
 }
 
-fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
-    stop_management_container(target.container())
+enum ManagementContainerState {
+    Absent,
+    Stopped,
+    Running,
 }
 
 fn run_log(invocation_env: &InvocationEnv, args: &LogArgs) -> Result<ExitStatus, Failure> {
@@ -209,7 +216,9 @@ fn run_log(invocation_env: &InvocationEnv, args: &LogArgs) -> Result<ExitStatus,
     )
 }
 
-fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
+fn inspect_management_container(
+    container: &ContainerName,
+) -> Result<ManagementContainerState, Failure> {
     let exists = podman::container_exists(container.as_str()).map_err(|error| {
         error.into_failure(
             "check",
@@ -217,16 +226,48 @@ fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
         )
     })?;
     if !exists {
-        return Ok(());
+        return Ok(ManagementContainerState::Absent);
     }
     let running = podman::container_running(container.as_str())
         .map_err(|error| inspect_failure(container, error))?;
-    if !running {
-        return Ok(());
+    Ok(if running {
+        ManagementContainerState::Running
+    } else {
+        ManagementContainerState::Stopped
+    })
+}
+
+fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    match inspect_management_container(target.container())? {
+        ManagementContainerState::Absent | ManagementContainerState::Stopped => Ok(()),
+        ManagementContainerState::Running => stop_management_container(target.container()),
     }
+}
+
+fn run_teardown(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    match inspect_management_container(target.container())? {
+        ManagementContainerState::Absent => Ok(()),
+        ManagementContainerState::Stopped => remove_management_container(target.container()),
+        ManagementContainerState::Running => {
+            stop_management_container(target.container())?;
+            remove_management_container(target.container())
+        }
+    }
+}
+
+fn stop_management_container(container: &ContainerName) -> Result<(), Failure> {
     print_state_message(&format!("stopping moat container {}", quote(container)));
     podman::stop(container.as_str())
         .map_err(|error| error.into_failure("stop", format!("moat container {}", quote(container))))
+}
+
+fn remove_management_container(container: &ContainerName) -> Result<(), Failure> {
+    print_state_message(&format!("removing moat container {}", quote(container)));
+    podman::remove(container.as_str()).map_err(|error| {
+        error.into_failure("remove", format!("moat container {}", quote(container)))
+    })
 }
 
 fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
@@ -237,10 +278,35 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
         project_root: _inherited_project_root,
         container: _inherited_container,
     } = invocation_env;
+    let config = load_lifecycle_config(ctl_config.as_deref())?;
+    let identity = resolve_shell_hook(env::current_dir)?;
+    ensure_prepared_container(&config, identity.project_root(), identity.container())?;
+    print_assignments(&identity)
+}
+
+fn run_start(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
+    let identity = match resolve_management_target(invocation_env, RootRequirement::Required)? {
+        ManagementTarget::Project(identity) => identity,
+        ManagementTarget::ContainerOnly(_) => {
+            return Err(Failure::cannot("resolve", "project root")
+                .cause(Detail::new("project root is required for start")));
+        }
+    };
+    ensure_prepared_container(&config, identity.project_root(), identity.container())
+}
+
+fn load_lifecycle_config(ctl_config: Option<&OsStr>) -> Result<Config, Failure> {
     let config = parse_config(ctl_config)?;
     validate_podman_create_options(&config.podman_create_options)?;
-    let identity = resolve_shell_hook(env::current_dir)?;
-    let root = identity.project_root();
+    Ok(config)
+}
+
+fn ensure_prepared_container(
+    config: &Config,
+    root: &Path,
+    container: &ContainerName,
+) -> Result<(), Failure> {
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let fingerprints = Fingerprints {
         moat_dev_shell_fingerprint: watch_files.fingerprint(root, &config.moat_dev_shell_name)?,
@@ -251,14 +317,7 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
         &config.watch_files,
         &fingerprints.moat_dev_shell_fingerprint,
     )?;
-    ensure_container(
-        &config,
-        root,
-        identity.container(),
-        &fingerprints,
-        &launcher_config,
-    )?;
-    print_assignments(&identity)
+    ensure_container(config, root, container, &fingerprints, &launcher_config)
 }
 
 fn build_launcher_config(
@@ -285,7 +344,7 @@ fn build_launcher_config(
     )
 }
 
-fn parse_config(value: Option<OsString>) -> Result<Config, Failure> {
+fn parse_config(value: Option<&OsStr>) -> Result<Config, Failure> {
     let value = value.ok_or_else(|| {
         Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}"))
             .cause(Detail::new("value is not set"))
@@ -398,17 +457,7 @@ fn decide_existing_container(
 ) -> Result<LifecycleDecision, Failure> {
     let running = podman::container_running(container.as_str())
         .map_err(|error| inspect_failure(container, error))?;
-    let current = match &fingerprints.moat_dev_shell_fingerprint {
-        MoatDevShellFingerprint::Empty => false,
-        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
-            let current_moat_dev_shell_fingerprint =
-                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
-            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-            current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint)
-                && current_options.as_deref() == Some(fingerprints.options.as_str())
-        }
-    };
-    if !current {
+    if !container_is_current(container, fingerprints)? {
         return Ok(LifecycleDecision::Recreate { running });
     }
     if running {
@@ -421,6 +470,24 @@ fn decide_existing_container(
         HandshakeMode::None
     };
     Ok(LifecycleDecision::Start { handshake })
+}
+
+fn container_is_current(
+    container: &ContainerName,
+    fingerprints: &Fingerprints,
+) -> Result<bool, Failure> {
+    match &fingerprints.moat_dev_shell_fingerprint {
+        MoatDevShellFingerprint::Empty => Ok(false),
+        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
+            let current_moat_dev_shell_fingerprint =
+                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
+            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
+            Ok(
+                current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint)
+                    && current_options.as_deref() == Some(fingerprints.options.as_str()),
+            )
+        }
+    }
 }
 
 fn inspect_failure(container: &ContainerName, error: podman::Error) -> Failure {
