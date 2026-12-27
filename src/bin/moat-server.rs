@@ -1,5 +1,8 @@
 //! `moat-server` owns the socket under `.nix-moat/` in the project root and runs forwarded commands.
 
+#[path = "moat-server/child_io.rs"]
+mod child_io;
+
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
@@ -9,23 +12,24 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use child_io::{ChildInput, ChildIoParts, ChildOutput, ChildOutputKind, InputWrite};
+
 const GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 const GROUP_KILL_WAIT: Duration = Duration::from_secs(5);
 const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const FORWARDED_SIGNAL_GRACE: Duration = Duration::from_millis(500);
 const OUTPUT_POLL_TIMEOUT: libc::c_int = 25;
-const STDIN_WRITE_POLL_TIMEOUT: libc::c_int = 25;
 const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -392,6 +396,7 @@ impl CommandRegistry {
         if state.shutting_down.is_some() {
             return Ok(None);
         }
+        command.process_group(0);
         let (child, status_receiver) = reaper.spawn(command)?;
         let active = Arc::new(ActiveCommand {
             id,
@@ -1032,53 +1037,6 @@ fn send_and_record_activity(
     result
 }
 
-const JOB_CONTROL_SIGNALS: [libc::c_int; 4] =
-    [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT];
-
-fn reset_job_control_signals() -> io::Result<()> {
-    // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
-    // are filled in before `sigaction` is called.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = libc::SIG_DFL;
-    action.sa_flags = 0;
-    // SAFETY: `action.sa_mask` is a valid `sigset_t` field and `sigemptyset`
-    // only initializes that field.
-    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for signal in JOB_CONTROL_SIGNALS {
-        // SAFETY: `action` is initialized and remains valid for the call;
-        // passing a null old-action pointer is permitted.
-        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-
-    // SAFETY: an all-zero `sigset_t` is a valid starting point whose fields
-    // are filled in before `sigprocmask` is called.
-    let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `blocked` is a valid `sigset_t` and `sigemptyset` only
-    // initializes it.
-    if unsafe { libc::sigemptyset(&raw mut blocked) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for signal in JOB_CONTROL_SIGNALS {
-        // SAFETY: `blocked` is a valid `sigset_t` and `signal` is a valid
-        // signal number.
-        if unsafe { libc::sigaddset(&raw mut blocked, signal) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    // SAFETY: `blocked` is an initialized signal set and `sigprocmask` only
-    // updates the calling thread's signal mask.
-    if unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &raw const blocked, std::ptr::null_mut()) }
-        != 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn build_child_command(command: &CommandFrame, cwd: &Path) -> Command {
     let mut child_command = Command::new(OsStr::from_bytes(&command.argv[0]));
     for argument in &command.argv[1..] {
@@ -1091,16 +1049,6 @@ fn build_child_command(command: &CommandFrame, cwd: &Path) -> Command {
             OsStr::from_bytes(&entry.value),
         );
     }
-    // SAFETY: the pre-exec closure runs between fork and exec and only calls
-    // async-signal-safe libc signal-state functions without allocating.
-    unsafe {
-        child_command.pre_exec(reset_job_control_signals);
-    }
-    child_command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
     child_command
 }
 
@@ -1188,6 +1136,16 @@ fn execute_forwarded_command(
     }
 
     let mut child_command = build_child_command(command, cwd);
+    let prepared = match child_io::prepare_pipe(&mut child_command) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            let detail = format!("cannot prepare child I/O: {}", log_text(&error.to_string()));
+            let reply_error =
+                send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
+            log_start_failure(command_id, LogLevel::Error, &detail, reply_error.as_ref());
+            return;
+        }
+    };
     let SpawnedCommand {
         mut child,
         status_receiver,
@@ -1229,36 +1187,47 @@ fn execute_forwarded_command(
         }
     };
 
+    let child_io = match prepared.attach(&mut child) {
+        Ok(child_io) => child_io,
+        Err(error) => {
+            drop(child);
+            active.terminate();
+            let _ = status_receiver.recv();
+            let detail = format!("cannot attach child I/O: {}", log_text(&error.to_string()));
+            let reply_error =
+                send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
+            registry.finish_cleanup(&active);
+            log_start_failure(command_id, LogLevel::Error, &detail, reply_error.as_ref());
+            registry.finish_reporting(&active);
+            return;
+        }
+    };
+    let ChildIoParts {
+        input,
+        outputs,
+        control,
+    } = child_io.parts();
     let child_pid = active.pgid;
     let stop = Arc::new(AtomicBool::new(false));
     let connection = Arc::new(ConnectionState::new());
     let output_credits = Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES));
     let input_allowance = Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES));
-    let stdout_thread = child.stdout.take().and_then(|stdout| {
-        spawn_pipe_forwarder(
-            stdout,
-            OutputChannel::Stdout,
+    let mut output_threads = Vec::new();
+    for output in outputs {
+        if let Some(handle) = spawn_output_forwarder(
+            output,
             Arc::clone(writer),
             Arc::clone(&connection),
             Arc::clone(&output_credits),
             Arc::clone(&stop),
             command_id,
-        )
-    });
-    let stderr_thread = child.stderr.take().and_then(|stderr| {
-        spawn_pipe_forwarder(
-            stderr,
-            OutputChannel::Stderr,
-            Arc::clone(writer),
-            Arc::clone(&connection),
-            Arc::clone(&output_credits),
-            Arc::clone(&stop),
-            command_id,
-        )
-    });
+        ) {
+            output_threads.push(handle);
+        }
+    }
     let mut input = spawn_input_forwarding(
         stream,
-        child.stdin.take(),
+        input,
         InputForwardingContext {
             writer: Arc::clone(writer),
             connection: Arc::clone(&connection),
@@ -1279,14 +1248,12 @@ fn execute_forwarded_command(
         output_credits.close();
         let _ = shutdown_stream.shutdown(Shutdown::Both);
     }
-    if let Some(handle) = stdout_thread {
-        let _ = handle.join();
-    }
-    if let Some(handle) = stderr_thread {
+    for handle in output_threads {
         let _ = handle.join();
     }
     output_credits.close();
     input.close_writer();
+    control.close();
     if outcome.waits_for_reap() {
         let _ = status_receiver.recv();
     }
@@ -1765,6 +1732,13 @@ enum OutputChannel {
 }
 
 impl OutputChannel {
+    fn from_kind(kind: ChildOutputKind) -> Self {
+        match kind {
+            ChildOutputKind::Stdout => Self::Stdout,
+            ChildOutputKind::Stderr => Self::Stderr,
+        }
+    }
+
     fn frame(self, bytes: Vec<u8>) -> ServerFrame {
         match self {
             Self::Stdout => ServerFrame::StdoutData(bytes),
@@ -1780,15 +1754,15 @@ impl OutputChannel {
     }
 }
 
-fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
-    mut pipe: R,
-    channel: OutputChannel,
+fn spawn_output_forwarder(
+    mut output: Box<dyn ChildOutput>,
     writer: Arc<ServerFrameWriter<UnixStream>>,
     connection: Arc<ConnectionState>,
     credits: Arc<CreditWindow>,
     stop: Arc<AtomicBool>,
     command_id: CommandId,
 ) -> Option<JoinHandle<()>> {
+    let channel = OutputChannel::from_kind(output.kind());
     let result = thread::Builder::new()
         .name(format!("moat-output-{}", channel.thread_name()))
         .spawn(move || {
@@ -1801,27 +1775,27 @@ fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
                     stop_deadline = Some(Instant::now() + POST_STOP_DRAIN_TIMEOUT);
                 }
                 if stop_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    return;
+                    break;
                 }
                 let timeout = if stop_requested {
                     0
                 } else {
                     OUTPUT_POLL_TIMEOUT
                 };
-                let bytes_read = match wait_for_pipe_readable(&pipe, timeout) {
-                    Ok(true) => match pipe.read(&mut buffer) {
-                        Ok(0) => return,
+                let bytes_read = match output.wait_readable(timeout) {
+                    Ok(true) => match output.read(&mut buffer) {
+                        Ok(0) => break,
                         Ok(bytes_read) => bytes_read,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => return,
+                        Err(_) => break,
                     },
                     Ok(false) => {
                         if stop_requested {
-                            return;
+                            break;
                         }
                         continue;
                     }
-                    Err(_) => return,
+                    Err(_) => break,
                 };
                 if !connected {
                     continue;
@@ -1855,6 +1829,7 @@ fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
                     *deadline += forwarding_started.elapsed();
                 }
             }
+            output.close();
         });
     match result {
         Ok(handle) => Some(handle),
@@ -1906,7 +1881,7 @@ struct InputForwardingContext {
 
 fn spawn_input_forwarding(
     stream: UnixStream,
-    stdin: Option<ChildStdin>,
+    input: Box<dyn ChildInput>,
     context: InputForwardingContext,
 ) -> InputForwarding {
     let InputForwardingContext {
@@ -1929,7 +1904,7 @@ fn spawn_input_forwarding(
             .name("moat-command-stdin-writer".to_owned())
             .spawn(move || {
                 run_stdin_writer(
-                    stdin,
+                    input,
                     &queue,
                     &input_allowance,
                     &writer,
@@ -1989,64 +1964,8 @@ fn spawn_input_forwarding(
     }
 }
 
-enum StdinWrite {
-    Written,
-    Closed,
-    Stopped,
-}
-
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    // SAFETY: `fcntl` with `F_GETFL` reads the open descriptor's status flags.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is open and `flags` came from `F_GETFL`; `F_SETFL` updates
-    // the descriptor status flags.
-    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn write_stdin_all(fd: RawFd, bytes: &[u8], stop: &AtomicBool) -> StdinWrite {
-    let mut offset = 0_usize;
-    while offset < bytes.len() {
-        if stop.load(Ordering::Acquire) {
-            return StdinWrite::Stopped;
-        }
-        let remaining = &bytes[offset..];
-        // SAFETY: `fd` is the open child stdin pipe descriptor and `remaining`
-        // is a valid byte slice for the length passed.
-        let result = unsafe { libc::write(fd, remaining.as_ptr().cast(), remaining.len()) };
-        if result > 0 {
-            let Ok(written) = usize::try_from(result) else {
-                return StdinWrite::Closed;
-            };
-            offset += written;
-            continue;
-        }
-        if result == 0 {
-            return StdinWrite::Closed;
-        }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => {}
-            io::ErrorKind::WouldBlock => {
-                if forwarding::poll_fd(fd, libc::POLLOUT, STDIN_WRITE_POLL_TIMEOUT).is_err() {
-                    return StdinWrite::Closed;
-                }
-            }
-            _ => return StdinWrite::Closed,
-        }
-    }
-    StdinWrite::Written
-}
-
 fn run_stdin_writer(
-    mut child_stdin: Option<ChildStdin>,
+    mut input: Box<dyn ChildInput>,
     queue: &ByteQueue,
     allowance: &CreditAllowance,
     writer: &ServerFrameWriter<UnixStream>,
@@ -2054,9 +1973,7 @@ fn run_stdin_writer(
     stop: &AtomicBool,
     command_id: CommandId,
 ) {
-    if let Some(pipe) = child_stdin.as_ref()
-        && let Err(error) = set_nonblocking(pipe.as_raw_fd())
-    {
+    if let Err(error) = input.configure() {
         log(
             LogLevel::Error,
             Some(command_id),
@@ -2065,29 +1982,34 @@ fn run_stdin_writer(
                 log_text(&error.to_string())
             ),
         );
-        child_stdin = None;
+        input.close();
     }
     loop {
         if stop.load(Ordering::Acquire) {
+            input.close();
             return;
         }
         match queue.take() {
-            None => return,
+            None => {
+                input.close();
+                return;
+            }
             Some(ByteQueueItem::Eof) => {
-                drop(child_stdin);
+                input.finish();
                 return;
             }
             Some(ByteQueueItem::Data(bytes)) => {
                 let length = bytes.len();
-                let outcome = child_stdin.as_ref().map_or(StdinWrite::Closed, |pipe| {
-                    write_stdin_all(pipe.as_raw_fd(), &bytes, stop)
-                });
-                match outcome {
-                    StdinWrite::Written => {}
-                    StdinWrite::Closed => child_stdin = None,
-                    StdinWrite::Stopped => return,
+                match input.write(&bytes, stop) {
+                    InputWrite::Written => {}
+                    InputWrite::Closed => input.close(),
+                    InputWrite::Stopped => {
+                        input.close();
+                        return;
+                    }
                 }
                 if stop.load(Ordering::Acquire) {
+                    input.close();
                     return;
                 }
                 if let Some(grant) = allowance.consume(length) {
@@ -2097,10 +2019,6 @@ fn run_stdin_writer(
             }
         }
     }
-}
-
-fn wait_for_pipe_readable<R: AsRawFd>(pipe: &R, timeout: libc::c_int) -> io::Result<bool> {
-    forwarding::poll_fd(pipe.as_raw_fd(), libc::POLLIN, timeout).map(|revents| revents != 0)
 }
 
 fn disconnect_connection(connection: &ConnectionState, output_credits: &CreditWindow) {
