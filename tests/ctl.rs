@@ -31,6 +31,8 @@ mod log;
 mod podman_options;
 #[path = "ctl/restart.rs"]
 mod restart;
+#[path = "ctl/root_selectors.rs"]
+mod root_selectors;
 #[path = "ctl/start.rs"]
 mod start;
 #[path = "ctl/startup_handshake.rs"]
