@@ -288,6 +288,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_canonicalizes_nested_selector_spellings() {
+        for (configured, canonical) in [
+            ("./sub", "./sub"),
+            ("./sub#default", "./sub"),
+            ("./sub/", "./sub"),
+            ("./sub/.", "./sub"),
+            ("./a/../sub", "./sub"),
+            ("./sub#moat", "./sub#moat"),
+        ] {
+            let value = VALID_CONFIG_JSON.replace("\"moat\"", &format!("\"{configured}\""));
+            let config = CtlConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+                panic!("selector {configured:?} must be accepted: {error}")
+            });
+            assert_eq!(
+                config.moat_dev_shell_name(),
+                canonical,
+                "parsed configuration must retain canonical selector {canonical:?}"
+            );
+        }
+    }
+
+    #[test]
     fn new_returns_structured_validation_failure() {
         let error = CtlConfig::new(
             "image".to_owned(),
@@ -320,7 +342,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid control configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or the project-root selector './' or './#<name>' where <name> matches the same pattern",
+            "invalid control configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or a project-root-relative selector starting with './' and optionally ending with '#<name>', where <name> matches the same pattern",
             "direct validation must render a structured configuration failure"
         );
     }

@@ -29,6 +29,8 @@ mod failure_diagnostics;
 mod first_start;
 #[path = "launcher/harness.rs"]
 mod harness;
+#[path = "launcher/nested_selectors.rs"]
+mod nested_selectors;
 #[path = "launcher/root_selectors.rs"]
 mod root_selectors;
 #[path = "launcher/snapshot_verification.rs"]

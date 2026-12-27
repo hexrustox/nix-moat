@@ -588,6 +588,37 @@ mod tests {
     }
 
     #[test]
+    fn launcher_config_canonicalizes_and_serializes_nested_selector_spellings() {
+        for (configured, canonical) in [
+            ("./sub", "./sub"),
+            ("./sub#default", "./sub"),
+            ("./sub/", "./sub"),
+            ("./sub/.", "./sub"),
+            ("./a/../sub", "./sub"),
+            ("./sub#moat", "./sub#moat"),
+        ] {
+            let value = format!(
+                r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{configured}"}}"#
+            );
+            let config = LauncherConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+                panic!("selector {configured:?} must be accepted: {error}")
+            });
+            assert_eq!(
+                config.moat_dev_shell_name(),
+                canonical,
+                "parsed configuration must retain canonical selector {canonical:?}"
+            );
+            let json = config
+                .to_json()
+                .expect("canonicalized configuration should serialize");
+            assert!(
+                json.contains(&format!("\"moatDevShellName\":\"{canonical}\"")),
+                "serialized configuration must record canonical selector {canonical:?}; actual: {json}"
+            );
+        }
+    }
+
+    #[test]
     fn launcher_config_new_validates_moat_devshell_name() {
         let error = LauncherConfig::new(
             "my.moat".to_owned(),
@@ -598,7 +629,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid launcher configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or the project-root selector './' or './#<name>' where <name> matches the same pattern",
+            "invalid launcher configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or a project-root-relative selector starting with './' and optionally ending with '#<name>', where <name> matches the same pattern",
             "direct validation must render a structured launcher configuration failure"
         );
     }
