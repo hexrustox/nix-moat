@@ -4,9 +4,10 @@
 //! the payload bytes. Data and control frame payloads are capped at 64 KiB;
 //! command frames are capped at 1 MiB in total including the frame header.
 
-use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::{Condvar, Mutex, PoisonError};
+
+use thiserror::Error;
 
 /// Current forwarding protocol version exchanged in the handshake.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -71,52 +72,25 @@ pub struct Frame {
 }
 
 /// A framing, validation, or frame I/O error.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ProtocolError {
     /// An underlying stream I/O error.
-    Io(io::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
     /// The frame payload was structurally invalid.
+    #[error("malformed frame: {0}")]
     Malformed(String),
     /// The stream ended before a complete frame arrived.
+    #[error("truncated frame")]
     Truncated,
     /// The frame exceeded the limit for its kind.
+    #[error("oversized frame kind 0x{kind:02x} (payload limit {limit} bytes)")]
     Oversized {
         /// Frame kind of the oversized frame.
         kind: u8,
         /// Maximum permitted payload length for the kind.
         limit: usize,
     },
-}
-
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "I/O error: {error}"),
-            Self::Malformed(reason) => write!(formatter, "malformed frame: {reason}"),
-            Self::Truncated => formatter.write_str("truncated frame"),
-            Self::Oversized { kind, limit } => {
-                write!(
-                    formatter,
-                    "oversized frame kind 0x{kind:02x} (payload limit {limit} bytes)"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for ProtocolError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Malformed(_) | Self::Truncated | Self::Oversized { .. } => None,
-        }
-    }
-}
-
-impl From<io::Error> for ProtocolError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
 }
 
 /// Serializes frame writes for one connection.

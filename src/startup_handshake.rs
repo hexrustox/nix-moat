@@ -4,10 +4,11 @@
 //! sends one framed message per connection. A frame is a one-byte message kind,
 //! a little-endian 32-bit payload length, and the payload bytes.
 
-use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
+
+use thiserror::Error;
 
 use crate::failure::{Failure, quote};
 
@@ -68,31 +69,14 @@ pub enum HandshakeOutcome {
 }
 
 /// Failure to receive one startup handshake connection.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ReceiveError {
     /// Configuring the connection's read timeout failed.
-    ConfigureTimeout(io::Error),
+    #[error("failed to configure startup handshake read timeout")]
+    ConfigureTimeout(#[source] io::Error),
     /// Reading handshake bytes from the connection failed.
-    Read(io::Error),
-}
-
-impl Display for ReceiveError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ConfigureTimeout(_) => {
-                formatter.write_str("failed to configure startup handshake read timeout")
-            }
-            Self::Read(_) => formatter.write_str("failed to read startup handshake"),
-        }
-    }
-}
-
-impl std::error::Error for ReceiveError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::ConfigureTimeout(error) | Self::Read(error) => Some(error),
-        }
-    }
+    #[error("failed to read startup handshake")]
+    Read(#[source] io::Error),
 }
 
 /// Encodes one framed launcher state notification.
