@@ -11,6 +11,63 @@ pub(crate) const SERVER_READY_KIND: u8 = 0x02;
 pub(crate) const MAX_HANDSHAKE_PAYLOAD: usize = 4096;
 pub(crate) const SERVER_READY_FRAME: &[u8] = &[SERVER_READY_KIND, 0x00, 0x00, 0x00, 0x00];
 
+pub(crate) const ROOT_SELECTOR_CANONICALIZATION_CASES: &[(&str, &str)] = &[
+    ("./", "default"),
+    ("./#default", "default"),
+    ("./#moat", "moat"),
+    ("./#my-moat", "my-moat"),
+    ("././", "default"),
+    ("./sub/../", "default"),
+];
+
+pub(crate) const NESTED_SELECTOR_CANONICALIZATION_CASES: &[(&str, &str)] = &[
+    ("./sub", "./sub"),
+    ("./sub#default", "./sub"),
+    ("./sub/", "./sub"),
+    ("./sub/.", "./sub"),
+    ("./a/../sub", "./sub"),
+    ("./sub#moat", "./sub#moat"),
+    ("./nested/sub#my-moat", "./nested/sub#my-moat"),
+    ("./a/../sub/#moat", "./sub#moat"),
+    ("./spaced dir", "./spaced dir"),
+    ("./spaced dir#moat", "./spaced dir#moat"),
+];
+
+pub(crate) const INVALID_MOAT_DEV_SHELL_SELECTOR_CASES: &[(&str, &str)] = &[
+    ("empty moatDevShellName", ""),
+    ("dotted moatDevShellName", "my.moat"),
+    ("whitespace moatDevShellName", "my moat"),
+    ("hash moatDevShellName", "moat#shell"),
+    ("quoted moatDevShellName", "moat\"shell"),
+    ("control-character moatDevShellName", "moat\nshell"),
+    ("leading-digit moatDevShellName", "1moat"),
+    ("dot moatDevShellName", "."),
+    ("absolute moatDevShellName", "/etc/flake"),
+    ("parent moatDevShellName", "../flake"),
+    ("escaping root moatDevShellName", "./.."),
+    ("empty fragment moatDevShellName", "./#"),
+    ("dotted fragment moatDevShellName", "./#my.moat"),
+    ("leading-digit fragment moatDevShellName", "./#1moat"),
+    ("empty nested fragment moatDevShellName", "./sub#"),
+    ("dotted nested fragment moatDevShellName", "./sub#my.moat"),
+    (
+        "leading-digit nested fragment moatDevShellName",
+        "./sub#1moat",
+    ),
+    ("extra nested fragment moatDevShellName", "./sub#moat#extra"),
+    ("escaping nested moatDevShellName", "./sub/../../escape"),
+];
+
+pub(crate) fn assert_selector_error_describes_accepted_forms(stderr: &str, context: &str) {
+    assert!(
+        stderr.contains("moatDevShellName")
+            && stderr.contains("project-root-relative selector")
+            && stderr.contains("'./'")
+            && stderr.contains("'#<name>'"),
+        "{context}: invalid selector error must name moatDevShellName and describe accepted selector forms; actual: {stderr:?}"
+    );
+}
+
 /// Builds a startup handshake frame from the test-owned wire layout: one-byte
 /// kind, little-endian 32-bit payload length, and payload bytes.
 pub(crate) fn handshake_frame(kind: u8, payload: &[u8]) -> Vec<u8> {

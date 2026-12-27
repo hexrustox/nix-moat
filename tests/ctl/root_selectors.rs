@@ -1,15 +1,13 @@
 //! Root-flake selector spellings accepted by `moatDevShellName`.
 
 use super::*;
+use crate::common::{
+    ROOT_SELECTOR_CANONICALIZATION_CASES, assert_selector_error_describes_accepted_forms,
+};
 
 #[test]
 fn root_selector_spellings_canonicalize_in_fingerprint_and_launcher_config() {
-    for (configured, canonical) in [
-        ("./#moat", "moat"),
-        ("./#default", "default"),
-        ("./", "default"),
-        ("./#my-moat", "my-moat"),
-    ] {
+    for &(configured, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
         let container = expected_container_name("project", &project);
@@ -158,13 +156,7 @@ fn invalid_root_selectors_fail_with_accepted_forms_before_tooling() {
 
     assert_failure(&output, "empty root selector name must be rejected");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("moatDevShellName")
-            && stderr.contains("project-root-relative selector")
-            && stderr.contains("'./'")
-            && stderr.contains("'#<name>'"),
-        "invalid selector error must name moatDevShellName and describe accepted selector forms; actual: {stderr:?}"
-    );
+    assert_selector_error_describes_accepted_forms(&stderr, "invalid selector error");
     assert!(
         workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
         "invalid selector must fail before invoking podman or nix-store"
