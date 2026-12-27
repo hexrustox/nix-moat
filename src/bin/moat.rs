@@ -1,5 +1,8 @@
 //! `moat` forwards a command to the project's moat server and streams its session.
 
+#[path = "moat/local_terminal.rs"]
+mod local_terminal;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -12,6 +15,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+
+use local_terminal::LocalTerminal;
 
 use clap::{CommandFactory, Parser};
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
@@ -230,8 +235,13 @@ fn forward(
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let mut signal_forwarding =
-        spawn_signal_forwarding(signal_watchers, Arc::clone(&writer), Arc::clone(&stop))?;
+    let local_terminal = Arc::new(LocalTerminal::new());
+    let mut signal_forwarding = spawn_signal_forwarding(
+        signal_watchers,
+        Arc::clone(&writer),
+        Arc::clone(&stop),
+        local_terminal,
+    )?;
     let session = SessionState {
         writer,
         input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
@@ -453,6 +463,7 @@ fn spawn_signal_forwarding(
     watchers: SignalWatchers,
     writer: Arc<ClientFrameWriter<UnixStream>>,
     stop: Arc<AtomicBool>,
+    local_terminal: Arc<LocalTerminal>,
 ) -> Result<SignalForwarding, Failure> {
     let SignalWatchers {
         mut signals,
@@ -465,7 +476,9 @@ fn spawn_signal_forwarding(
     let signal_stop = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("moat-signals".to_owned())
-        .spawn(move || run_signal_forwarding(&mut signals, &signal_writer, &signal_stop))
+        .spawn(move || {
+            run_signal_forwarding(&mut signals, &signal_writer, &signal_stop, &local_terminal);
+        })
         .map_err(|error| {
             RAW_SIGNAL_WAKE_FD.store(-1, Ordering::SeqCst);
             Failure::cannot("start", "signal forwarding").cause(error)
@@ -535,6 +548,7 @@ fn run_signal_forwarding(
     signals: &mut Signals,
     writer: &ClientFrameWriter<UnixStream>,
     stop: &AtomicBool,
+    local_terminal: &LocalTerminal,
 ) {
     for signal in signals.forever() {
         if stop.load(Ordering::Acquire) {
@@ -547,14 +561,17 @@ fn run_signal_forwarding(
             if stop.load(Ordering::Acquire) {
                 break;
             }
+            local_terminal.before_self_stop();
             // SAFETY: `getpid` takes no arguments and returns the current pid.
             let pid = unsafe { libc::getpid() };
             // SAFETY: `pid` is this process and `SIGSTOP` stops it after the
-            // job-control signal frame has been written and flushed.
+            // job-control signal frame has been written and flushed and the
+            // local-terminal lifecycle has prepared for suspension.
             let result = unsafe { libc::kill(pid, libc::SIGSTOP) };
             if result != 0 {
                 break;
             }
+            local_terminal.after_resume();
         }
     }
 }
