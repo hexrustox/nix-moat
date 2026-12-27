@@ -117,6 +117,7 @@ pub mod forwarding;
 pub mod launcher_config;
 pub mod moat_dev_shell_fingerprint;
 pub mod podman;
+pub mod project_identity;
 pub mod protocol;
 pub mod server_start_wait;
 pub mod startup_handshake;
