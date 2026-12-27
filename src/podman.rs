@@ -1,0 +1,221 @@
+//! Captured-output adapter for one-shot `podman` invocations.
+//!
+//! The adapter owns `podman` argv construction, inspect templates, and exit
+//! status conventions. Callers convert adapter errors with their own action
+//! and object wording through [`Error::into_failure`].
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use crate::failure::{Failure, spawn_failure};
+
+/// Failure from a `podman` invocation expected to succeed.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Spawning `podman` or collecting its output failed.
+    #[error("could not run 'podman'")]
+    Spawn(#[source] io::Error),
+    /// `podman` exited unsuccessfully and its captured output is retained.
+    #[error("'podman' exited unsuccessfully")]
+    Exit(Output),
+}
+
+impl Error {
+    /// Converts this adapter error into a structured [`Failure`].
+    ///
+    /// Spawn failures become `cannot run 'podman'` failures. Unsuccessful exits
+    /// use the caller-provided `action` and `object` and retain Podman's exit
+    /// status and captured stderr.
+    #[must_use]
+    pub fn into_failure(self, action: impl Into<String>, object: impl Into<String>) -> Failure {
+        match self {
+            Self::Spawn(error) => spawn_failure("podman", error),
+            Self::Exit(output) => {
+                Failure::cannot(action, object).command_failure("podman", &output)
+            }
+        }
+    }
+}
+
+/// Request to create a managed moat container.
+#[derive(Debug)]
+pub struct CreateRequest<'a> {
+    /// Container name passed to `--name`.
+    pub container: &'a str,
+    /// Canonical project root mounted into the container and used as its workdir.
+    pub project_root: &'a Path,
+    /// Extra Podman creation options in configured order.
+    pub extra_options: &'a [OsString],
+    /// Container labels in creation order.
+    pub labels: &'a [(String, String)],
+    /// Container environment entries in creation order.
+    pub environment: &'a [(String, String)],
+    /// Image reference used to create the container.
+    pub image: &'a OsStr,
+    /// Launcher path executed as the container command.
+    pub launcher: &'a OsStr,
+}
+
+/// Reports whether a container exists.
+///
+/// Podman's exit status 1 means the container is absent.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits with a status
+/// other than 0 or 1.
+pub fn container_exists(container: &str) -> Result<bool, Error> {
+    let output = run(&[
+        OsString::from("container"),
+        OsString::from("exists"),
+        OsString::from(container),
+    ])?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    Err(Error::Exit(output))
+}
+
+/// Reports whether a container is running.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or `podman inspect`
+/// exits unsuccessfully.
+pub fn container_running(container: &str) -> Result<bool, Error> {
+    let inspect = inspect(container, "{{.State.Running}}")?;
+    Ok(String::from_utf8_lossy(&inspect.stdout).trim() == "true")
+}
+
+/// Reads a container label, returning `None` when the label is absent.
+///
+/// The returned value is trimmed of surrounding whitespace and treats Podman's
+/// missing-label output as absence.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or `podman inspect`
+/// exits unsuccessfully.
+pub fn container_label(container: &str, label: &str) -> Result<Option<String>, Error> {
+    let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
+    let inspect = inspect(container, &format)?;
+    let output = String::from_utf8_lossy(&inspect.stdout);
+    let value = output.trim();
+    if value.is_empty() || value == "<no value>" {
+        Ok(None)
+    } else {
+        Ok(Some(value.to_owned()))
+    }
+}
+
+fn inspect(container: &str, format: &str) -> Result<Output, Error> {
+    let output = run(&[
+        OsString::from("inspect"),
+        OsString::from("--format"),
+        OsString::from(format),
+        OsString::from(container),
+    ])?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(Error::Exit(output))
+    }
+}
+
+/// Creates a managed moat container from a typed request.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits unsuccessfully.
+pub fn create(request: &CreateRequest<'_>) -> Result<(), Error> {
+    let root = request.project_root.display();
+    let volume = format!("{root}:{root}:rw");
+    let mut arguments = vec![
+        OsString::from("create"),
+        OsString::from("--name"),
+        OsString::from(request.container),
+        OsString::from("--init"),
+        OsString::from("--workdir"),
+        request.project_root.as_os_str().to_os_string(),
+        OsString::from("--volume"),
+        OsString::from(volume),
+    ];
+    arguments.extend(request.extra_options.iter().cloned());
+    for (key, value) in request.labels {
+        arguments.push(OsString::from("--label"));
+        arguments.push(OsString::from(format!("{key}={value}")));
+    }
+    for (key, value) in request.environment {
+        arguments.push(OsString::from("--env"));
+        arguments.push(OsString::from(format!("{key}={value}")));
+    }
+    arguments.push(request.image.to_os_string());
+    arguments.push(request.launcher.to_os_string());
+    run_checked(&arguments)
+}
+
+/// Starts a container.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits unsuccessfully.
+pub fn start(container: &str) -> Result<(), Error> {
+    run_container_command("start", container)
+}
+
+/// Stops a container.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits unsuccessfully.
+pub fn stop(container: &str) -> Result<(), Error> {
+    run_container_command("stop", container)
+}
+
+/// Removes a container.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits unsuccessfully.
+pub fn remove(container: &str) -> Result<(), Error> {
+    run_container_command("rm", container)
+}
+
+/// Loads an image archive into Podman.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits unsuccessfully.
+pub fn load_image(image_path: &Path) -> Result<(), Error> {
+    run_checked(&[
+        OsString::from("load"),
+        OsString::from("-i"),
+        image_path.as_os_str().to_os_string(),
+    ])
+}
+
+fn run_container_command(subcommand: &str, container: &str) -> Result<(), Error> {
+    run_checked(&[OsString::from(subcommand), OsString::from(container)])
+}
+
+fn run_checked(arguments: &[OsString]) -> Result<(), Error> {
+    let output = run(arguments)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(Error::Exit(output))
+    }
+}
+
+fn run(arguments: &[OsString]) -> Result<Output, Error> {
+    Command::new("podman")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(Error::Spawn)
+}
