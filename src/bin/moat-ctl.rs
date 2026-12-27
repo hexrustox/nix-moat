@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use clap::{Parser, Subcommand};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
@@ -34,6 +35,23 @@ use nix_moat::{
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
 const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "moat-ctl",
+    version,
+    about = "Host-side lifecycle manager for a project's moat container"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: CliCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum CliCommand {
+    /// Ensure the moat container is current and running and print project identity exports
+    ShellHook,
+}
 
 struct Config {
     reference: OsString,
@@ -79,11 +97,15 @@ impl InvocationEnv {
 
 fn main() -> ExitCode {
     // Capture and discharge all consumed environment variables once at entry,
-    // before any subcommand work, configuration validation, or child process,
-    // so no child inherits them. Validation happens later during configuration
-    // parsing and identity resolution.
+    // before CLI parsing, any subcommand work, configuration validation, or
+    // child process, so no child inherits them. Validation happens later
+    // during configuration parsing and identity resolution.
     let invocation_env = InvocationEnv::capture();
-    match run_host_devshell(invocation_env) {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        CliCommand::ShellHook => run_host_devshell(invocation_env),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
