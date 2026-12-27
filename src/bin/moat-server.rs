@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -23,7 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use child_io::{ChildInput, ChildIoParts, ChildOutput, ChildOutputKind, InputWrite};
+use child_io::{
+    ChildInput, ChildIoControl, ChildIoParts, ChildOutput, ChildOutputKind, InputWrite,
+};
 
 const GROUP_TERM_GRACE: Duration = Duration::from_secs(2);
 const GROUP_KILL_WAIT: Duration = Duration::from_secs(5);
@@ -396,7 +398,6 @@ impl CommandRegistry {
         if state.shutting_down.is_some() {
             return Ok(None);
         }
-        command.process_group(0);
         let (child, status_receiver) = reaper.spawn(command)?;
         let active = Arc::new(ActiveCommand {
             id,
@@ -1147,11 +1148,20 @@ fn execute_forwarded_command(
     }
 
     let mut child_command = build_child_command(command, cwd);
-    let prepared = match child_io::prepare_pipe(&mut child_command) {
+    let prepared = match if command.tty {
+        child_io::prepare_pty(&mut child_command, command.initial_size)
+    } else {
+        child_io::prepare_pipe(&mut child_command)
+    } {
         Ok(prepared) => prepared,
         Err(error) => {
-            let (detail, reply_error) =
-                send_child_io_start_failure(writer, "cannot prepare child I/O", &error);
+            let message = error.to_string();
+            let detail = if command.tty {
+                format!("cannot allocate PTY: {}", log_text(&message))
+            } else {
+                format!("cannot prepare child I/O: {}", log_text(&message))
+            };
+            let reply_error = send_forward_error(writer, ForwardErrorKind::Runtime, message);
             log_start_failure(command_id, LogLevel::Error, &detail, reply_error.as_ref());
             return;
         }
@@ -1163,6 +1173,7 @@ fn execute_forwarded_command(
     } = match registry.spawn(command_id, reaper, &mut child_command) {
         Ok(Some(spawned)) => spawned,
         Ok(None) => {
+            drop(child_command);
             let reply_error = send_forward_error(
                 writer,
                 ForwardErrorKind::Runtime,
@@ -1177,6 +1188,7 @@ fn execute_forwarded_command(
             return;
         }
         Err(error) => {
+            drop(child_command);
             let (kind, message) = classify_spawn_failure(cwd, &error);
             let detail = if kind == ForwardErrorKind::Chdir {
                 format!(
@@ -1196,6 +1208,7 @@ fn execute_forwarded_command(
             return;
         }
     };
+    drop(child_command);
 
     let child_io = match prepared.attach(&mut child) {
         Ok(child_io) => child_io,
@@ -1245,6 +1258,8 @@ fn execute_forwarded_command(
             output_credits: Arc::clone(&output_credits),
             child_pid,
             command_id,
+            tty: command.tty,
+            control: Arc::clone(&control),
         },
     );
     drop(child);
@@ -1740,7 +1755,7 @@ fn send_output_data(
     bytes: &[u8],
 ) -> Result<(), ProtocolError> {
     match channel {
-        ChildOutputKind::Stdout => writer.send_stdout_data(bytes),
+        ChildOutputKind::Stdout | ChildOutputKind::Terminal => writer.send_stdout_data(bytes),
         ChildOutputKind::Stderr => writer.send_stderr_data(bytes),
     }
 }
@@ -1866,6 +1881,8 @@ struct InputForwardingContext {
     output_credits: Arc<CreditWindow>,
     child_pid: u32,
     command_id: CommandId,
+    tty: bool,
+    control: Arc<dyn ChildIoControl>,
 }
 
 fn spawn_input_forwarding(
@@ -1881,6 +1898,8 @@ fn spawn_input_forwarding(
         output_credits,
         child_pid,
         command_id,
+        tty,
+        control,
     } = context;
     let queue = Arc::new(ByteQueue::new());
 
@@ -1918,6 +1937,7 @@ fn spawn_input_forwarding(
     let reader_connection = Arc::clone(&connection);
     let reader_result = {
         let queue = Arc::clone(&queue);
+        let reader_control = control;
         thread::Builder::new()
             .name("moat-command-stdin".to_owned())
             .spawn(move || {
@@ -1932,6 +1952,8 @@ fn spawn_input_forwarding(
                         stop: &stop,
                         child_pid,
                         command_id,
+                        tty,
+                        control: &*reader_control,
                     },
                 );
             })
@@ -2049,6 +2071,8 @@ struct InputReaderContext<'a> {
     stop: &'a AtomicBool,
     child_pid: u32,
     command_id: CommandId,
+    tty: bool,
+    control: &'a dyn ChildIoControl,
 }
 
 fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
@@ -2141,7 +2165,28 @@ fn process_input_frame(
             context.queue.finish();
         }
         ClientFrame::Signal(signal) => {
+            if context.tty && signal == libc::SIGWINCH {
+                reject_client_frame(
+                    "rejected frame during command: malformed frame: SIGWINCH signal frame is not valid in TTY mode"
+                        .to_owned(),
+                    context.connection,
+                    context.output_credits,
+                );
+                return false;
+            }
             relay_signal(signal, context.child_pid, context.command_id);
+        }
+        ClientFrame::WindowSize(size) => {
+            if !context.tty {
+                reject_client_frame(
+                    "rejected frame during command: malformed frame: window size frame is not valid in stream mode"
+                        .to_owned(),
+                    context.connection,
+                    context.output_credits,
+                );
+                return false;
+            }
+            context.control.resize(size);
         }
         ClientFrame::Pong => {}
         ClientFrame::Credit(credit) => context.output_credits.grant(credit),

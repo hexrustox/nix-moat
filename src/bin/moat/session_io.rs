@@ -6,6 +6,8 @@
 
 use std::io::{self, Read, Write};
 
+use nix_moat::protocol::WindowSize;
+
 /// One of the moat client's local output streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputStream {
@@ -30,17 +32,6 @@ impl OutputStream {
 pub(crate) enum InputEof {
     /// Forward a protocol stdin EOF frame to the moat server.
     SendStdinEof,
-}
-
-/// Terminal window size reserved for a future TTY resize adapter.
-#[expect(
-    dead_code,
-    reason = "window size is reserved for the future TTY resize adapter"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WindowSize {
-    pub(crate) rows: u16,
-    pub(crate) cols: u16,
 }
 
 /// Supplies the session pump with local input, output, EOF, and resize behavior.
