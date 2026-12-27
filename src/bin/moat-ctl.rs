@@ -9,11 +9,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
@@ -59,8 +60,21 @@ enum CliCommand {
     Status,
     /// Stop a running moat container while preserving it and the moat devshell cache
     Stop,
+    /// Stream logs from the moat container
+    #[command(alias = "logs")]
+    Log(LogArgs),
     /// Remove the moat container while preserving the moat devshell cache
     Teardown,
+}
+
+#[derive(Debug, Args)]
+struct LogArgs {
+    /// Follow log output as new lines are produced
+    #[arg(short = 'f', long = "follow")]
+    follow: bool,
+    /// Maximum number of trailing lines to show
+    #[arg(long, value_name = "N")]
+    tail: Option<u32>,
 }
 
 struct Config {
@@ -112,20 +126,55 @@ fn main() -> ExitCode {
     // during configuration parsing and identity resolution.
     let invocation_env = InvocationEnv::capture();
     let cli = Cli::parse();
-    let result = match cli.command {
-        CliCommand::ShellHook => run_host_devshell(invocation_env),
-        CliCommand::Start => run_start(&invocation_env),
-        CliCommand::Status => run_status(&invocation_env),
-        CliCommand::Stop => run_stop(&invocation_env),
-        CliCommand::Teardown => run_teardown(&invocation_env),
-    };
+    match cli.command {
+        CliCommand::ShellHook => finish_failure(run_host_devshell(invocation_env)),
+        CliCommand::Start => finish_failure(run_start(&invocation_env)),
+        CliCommand::Status => finish_failure(run_status(&invocation_env)),
+        CliCommand::Stop => finish_failure(run_stop(&invocation_env)),
+        CliCommand::Log(args) => match run_log(&invocation_env, &args) {
+            Ok(status) => exit_code_from_status(status),
+            Err(failure) => render_failure(&failure),
+        },
+        CliCommand::Teardown => finish_failure(run_teardown(&invocation_env)),
+    }
+}
+
+fn finish_failure(result: Result<(), Failure>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => {
-            let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
-            let _ = io::stderr().lock().write_all(&rendered);
-            ExitCode::from(failure.exit_code())
-        }
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+fn render_failure(failure: &Failure) -> ExitCode {
+    let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
+    let _ = io::stderr().lock().write_all(&rendered);
+    ExitCode::from(failure.exit_code())
+}
+
+fn exit_code_from_status(status: ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from);
+    }
+    if let Some(signal) = status.signal() {
+        mirror_signal(signal);
+    }
+    ExitCode::FAILURE
+}
+
+fn mirror_signal(signal: i32) {
+    if signal <= 0 {
+        return;
+    }
+    // SAFETY: `signal` is a valid positive signal number restored to its
+    // default disposition before it is raised again.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+    }
+    // SAFETY: `signal` is the same valid positive signal number raised in the
+    // current process to mirror termination.
+    unsafe {
+        libc::raise(signal);
     }
 }
 
@@ -169,6 +218,17 @@ impl ManagementContainerState {
             Self::Running => "running",
         }
     }
+}
+
+fn run_log(invocation_env: &InvocationEnv, args: &LogArgs) -> Result<ExitStatus, Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    podman::logs(
+        target.container().as_str(),
+        &podman::LogsOptions {
+            follow: args.follow,
+            tail: args.tail,
+        },
+    )
 }
 
 fn inspect_management_container(
