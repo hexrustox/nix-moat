@@ -63,7 +63,7 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
         stream
             .write_all(&frame(
                 wire::KIND_SERVER_HELLO,
-                &server_hello_payload(wire::VERSION + 1),
+                &server_hello_payload(wire::VERSION - 1),
             ))
             .expect("fake server should send mismatched server hello");
     });
@@ -77,7 +77,7 @@ fn client_reports_server_protocol_version_mismatch_and_exits_one() {
     fake.join()
         .expect("fake version-mismatch server should finish");
 
-    let context = "input: server sends protocol version 2";
+    let context = "input: server sends protocol version 1";
     assert_exit_code(&output, 1, context);
     assert_empty_stdout(&output, context);
     let stderr = String::from_utf8_lossy(&output.stderr);

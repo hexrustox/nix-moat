@@ -6,7 +6,7 @@
     reason = "complete test-owned wire fact table documents every frame kind"
 )]
 
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 pub(super) const MAGIC: &[u8; 8] = b"nix-moat";
 pub(super) const HEADER_BYTES: usize = 5;
 pub(super) const MAX_PAYLOAD: usize = 64 * 1024;
@@ -24,6 +24,7 @@ pub(super) const KIND_ERROR: u8 = 0x0a;
 pub(super) const KIND_PROBE: u8 = 0x0b;
 pub(super) const KIND_PONG: u8 = 0x0c;
 pub(super) const KIND_CREDIT: u8 = 0x0d;
+pub(super) const KIND_WINDOW_SIZE: u8 = 0x0e;
 
 pub(super) const INITIAL_CREDIT: usize = 256 * 1024;
 pub(super) const OUTPUT_BYTES_OVER_WINDOW: usize = 512 * 1024;

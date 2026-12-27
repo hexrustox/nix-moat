@@ -26,7 +26,8 @@ use nix_moat::protocol::{
 };
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 
-use session::Session;
+use local_terminal::LocalTerminal;
+use session::{Session, SessionMode};
 use session_io::{PipeSessionIo, SessionIo};
 
 #[derive(Debug, Parser)]
@@ -198,6 +199,12 @@ fn forward(
     let program = command
         .first()
         .map_or(&[][..], |argument| argument.as_bytes());
+    let tty = LocalTerminal::interactive();
+    let initial_size = if tty {
+        LocalTerminal::window_size().unwrap_or_default()
+    } else {
+        protocol::WindowSize::default()
+    };
     let command_frame = ClientFrame::Command(CommandFrame {
         argv: command
             .iter()
@@ -205,6 +212,8 @@ fn forward(
             .collect(),
         cwd: command_cwd.as_os_str().as_bytes().to_vec(),
         env,
+        tty,
+        initial_size,
     });
     command_frame
         .validate()
@@ -234,7 +243,12 @@ fn forward(
     }
 
     let io: Arc<dyn SessionIo> = Arc::new(PipeSessionIo::new());
-    let session = Session::start(stream, writer, signal_watchers, io)?;
+    let mode = if tty {
+        SessionMode::Tty
+    } else {
+        SessionMode::Stream
+    };
+    let session = Session::start(stream, writer, signal_watchers, io, mode)?;
     session.run(program, &command_cwd)
 }
 
