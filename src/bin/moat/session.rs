@@ -2,8 +2,8 @@
 //!
 //! The session owns frame dispatch, input and output credit accounting, the
 //! stop flag, output queues, broken-pipe detection, worker draining, and
-//! session teardown. Local input, output, EOF, and resize behavior come from
-//! the session-I/O seam, and the session composes the shared local-terminal
+//! session teardown. Local input, output, and EOF behavior come from the
+//! session-I/O seam, and the session composes the shared local-terminal
 //! lifecycle used by signal forwarding.
 
 use std::io::{self, Read};
@@ -243,16 +243,15 @@ impl Session {
         if let Some(mut signal_forwarding) = self.signal_forwarding.take() {
             signal_forwarding.close();
         }
-        self.local_terminal.restore();
 
+        // Drain both output writers before returning so queued terminal output
+        // is written while the local terminal is still in raw mode. The
+        // outer local-terminal guard restores the terminal after this returns.
         let mut output_results = Vec::with_capacity(2);
         for (stream, thread) in [
             (OutputStream::Stdout, self.stdout_thread.take()),
             (OutputStream::Stderr, self.stderr_thread.take()),
         ] {
-            if self.broken_pipe.load(Ordering::Acquire) {
-                return Ok(ClientOutcome::BrokenPipe);
-            }
             if let Some(handle) = thread {
                 output_results.push(join_output_writer(handle.join(), stream.as_str()));
             }
@@ -695,7 +694,7 @@ fn unexpected_server_frame_failure(kind: FrameKind) -> Failure {
 
 fn unexpected_stderr_in_tty_failure() -> Failure {
     Failure::cannot("interpret", "stderr frame from moat server")
-        .cause(Detail::new("stderr frames are not valid in a TTY session"))
+        .cause(Detail::new("stderr frames are not valid in TTY mode"))
 }
 
 fn failure_from_server(error: ErrorFrame, program: &[u8], requested_cwd: &Path) -> Failure {

@@ -1157,7 +1157,7 @@ fn execute_forwarded_command(
         Err(error) => {
             let message = error.to_string();
             let detail = if command.tty {
-                format!("cannot allocate PTY: {}", log_text(&message))
+                format!("cannot prepare PTY: {}", log_text(&message))
             } else {
                 format!("cannot prepare child I/O: {}", log_text(&message))
             };
@@ -1273,16 +1273,16 @@ fn execute_forwarded_command(
         output_credits.close();
         let _ = shutdown_stream.shutdown(Shutdown::Both);
     }
-    let drain_guard = if shutdown && !connection_broken {
-        CloseCreditsAfterDelay::start(Arc::clone(&output_credits), command_id)
+    let credit_close_timer = if shutdown && !connection_broken {
+        CloseOutputCreditsAtDrainDeadline::start(Arc::clone(&output_credits), command_id)
     } else {
         None
     };
     for handle in output_threads {
         let _ = handle.join();
     }
-    if let Some(guard) = drain_guard {
-        guard.finish();
+    if let Some(timer) = credit_close_timer {
+        timer.finish();
     }
     output_credits.close();
     input.close_writer();
@@ -1305,17 +1305,17 @@ fn execute_forwarded_command(
     registry.finish_reporting(&active);
 }
 
-struct CloseCreditsAfterDelay {
+struct CloseOutputCreditsAtDrainDeadline {
     cancel: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
-impl CloseCreditsAfterDelay {
+impl CloseOutputCreditsAtDrainDeadline {
     fn start(credits: Arc<CreditWindow>, command_id: CommandId) -> Option<Self> {
         let (cancel, receiver) = mpsc::channel();
         let fallback_credits = Arc::clone(&credits);
         let worker = thread::Builder::new()
-            .name("moat-output-drain".to_owned())
+            .name("moat-output-credit-close".to_owned())
             .spawn(move || {
                 if matches!(
                     receiver.recv_timeout(POST_STOP_DRAIN_TIMEOUT),
@@ -1329,7 +1329,7 @@ impl CloseCreditsAfterDelay {
                     LogLevel::Error,
                     Some(command_id),
                     format_args!(
-                        "failed to start output drain timer: {}",
+                        "failed to start output credit close timer: {}",
                         log_text(&error.to_string())
                     ),
                 );
@@ -2237,7 +2237,7 @@ fn process_input_frame(
         ClientFrame::WindowSize(size) => {
             if !context.tty {
                 reject_client_frame(
-                    "rejected frame during command: malformed frame: window size frame is not valid in stream mode"
+                    "rejected frame during command: malformed frame: window size frame is not valid in byte-stream mode"
                         .to_owned(),
                     context.connection,
                     context.output_credits,

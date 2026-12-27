@@ -30,7 +30,7 @@ enum TerminalMode {
     Suspended,
 }
 
-/// Restores the local terminal when the moat client exits a session.
+/// Restores the local terminal when the moat client leaves its session scope.
 #[derive(Debug)]
 pub(crate) struct LocalTerminalGuard {
     terminal: Arc<LocalTerminal>,
@@ -125,14 +125,10 @@ impl LocalTerminal {
     }
 }
 
-impl Drop for LocalTerminal {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
 impl LocalTerminalGuard {
-    /// Guards a local terminal and restores it when dropped.
+    /// Guards a local terminal and restores it when dropped, after any session
+    /// output writers have been joined and before the caller writes diagnostics
+    /// or re-raises a signal.
     pub(crate) fn new(terminal: Arc<LocalTerminal>) -> Self {
         Self { terminal }
     }
