@@ -1,18 +1,13 @@
 //! Nested-flake path selectors accepted by `moatDevShellName`.
 
 use super::*;
+use crate::common::{
+    NESTED_SELECTOR_CANONICALIZATION_CASES, assert_selector_error_describes_accepted_forms,
+};
 
 #[test]
 fn nested_selector_spellings_canonicalize_in_fingerprint_and_launcher_config() {
-    for (configured, canonical) in [
-        ("./sub", "./sub"),
-        ("./sub#default", "./sub"),
-        ("./sub/", "./sub"),
-        ("./sub/.", "./sub"),
-        ("./a/../sub", "./sub"),
-        ("./sub#moat", "./sub#moat"),
-        ("./nested/sub#my-moat", "./nested/sub#my-moat"),
-    ] {
+    for &(configured, canonical) in NESTED_SELECTOR_CANONICALIZATION_CASES {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
         let container = expected_container_name("project", &project);
@@ -189,12 +184,9 @@ fn invalid_nested_selectors_fail_with_accepted_forms_before_tooling() {
             &format!("invalid nested selector {invalid:?} must be rejected"),
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("moatDevShellName")
-                && stderr.contains("project-root-relative selector")
-                && stderr.contains("'./'")
-                && stderr.contains("'#<name>'"),
-            "invalid selector {invalid:?} error must name moatDevShellName and describe accepted selector forms; actual: {stderr:?}"
+        assert_selector_error_describes_accepted_forms(
+            &stderr,
+            &format!("invalid selector {invalid:?} error"),
         );
         assert!(
             workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),

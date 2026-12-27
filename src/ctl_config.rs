@@ -168,6 +168,9 @@ mod tests {
     use std::error::Error;
 
     use super::CtlConfig;
+    use crate::test_support::{
+        NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
+    };
 
     const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}"#;
 
@@ -269,12 +272,7 @@ mod tests {
 
     #[test]
     fn parse_canonicalizes_root_selector_spellings() {
-        for (configured, canonical) in [
-            ("./", "default"),
-            ("./#default", "default"),
-            ("./#moat", "moat"),
-            ("./#my-moat", "my-moat"),
-        ] {
+        for &(configured, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
             let value = VALID_CONFIG_JSON.replace("\"moat\"", &format!("\"{configured}\""));
             let config = CtlConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
                 panic!("selector {configured:?} must be accepted: {error}")
@@ -289,14 +287,7 @@ mod tests {
 
     #[test]
     fn parse_canonicalizes_nested_selector_spellings() {
-        for (configured, canonical) in [
-            ("./sub", "./sub"),
-            ("./sub#default", "./sub"),
-            ("./sub/", "./sub"),
-            ("./sub/.", "./sub"),
-            ("./a/../sub", "./sub"),
-            ("./sub#moat", "./sub#moat"),
-        ] {
+        for &(configured, canonical) in NESTED_SELECTOR_CANONICALIZATION_CASES {
             let value = VALID_CONFIG_JSON.replace("\"moat\"", &format!("\"{configured}\""));
             let config = CtlConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
                 panic!("selector {configured:?} must be accepted: {error}")

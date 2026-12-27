@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::common::expected_moat_dev_shell_fingerprint;
+use crate::common::{NESTED_SELECTOR_CANONICALIZATION_CASES, expected_moat_dev_shell_fingerprint};
 use crate::harness::{
     FLAKE_NIX_CONTENT, MOAT_DEV_SHELL_FINGERPRINT, WATCH_FILES, Workspace, assert_failure,
     assert_success,
@@ -18,14 +18,18 @@ fn create_nested_flake(project: &Path, relative_directory: &str) {
         .unwrap_or_else(|error| panic!("nested flake.nix should be writable: {error}"));
 }
 
-fn expected_installable(snapshot: &Path, canonical: &str) -> String {
+fn selector_parts(canonical: &str) -> (&str, Option<&str>) {
     let relative = canonical
         .strip_prefix("./")
         .expect("nested canonical selector should begin with ./");
-    let (path, name) = match relative.split_once('#') {
+    match relative.split_once('#') {
         Some((path, name)) => (path, Some(name)),
         None => (relative, None),
-    };
+    }
+}
+
+fn expected_installable(snapshot: &Path, canonical: &str) -> String {
+    let (path, name) = selector_parts(canonical);
     let mut installable = snapshot.join(path).display().to_string();
     if let Some(name) = name {
         installable.push('#');
@@ -36,28 +40,9 @@ fn expected_installable(snapshot: &Path, canonical: &str) -> String {
 
 #[test]
 fn nested_selector_spellings_canonicalize_the_print_dev_env_installable() {
-    for (configured, canonical) in [
-        ("./sub", "./sub"),
-        ("./sub#default", "./sub"),
-        ("./sub/", "./sub"),
-        ("./sub/.", "./sub"),
-        ("./a/../sub", "./sub"),
-        ("./sub#moat", "./sub#moat"),
-        ("./a/../sub/#moat", "./sub#moat"),
-        ("./spaced dir", "./spaced dir"),
-        ("./spaced dir#moat", "./spaced dir#moat"),
-    ] {
+    for &(configured, canonical) in NESTED_SELECTOR_CANONICALIZATION_CASES {
         let workspace = Workspace::new();
-        let relative_directory = match canonical
-            .strip_prefix("./")
-            .expect("canonical nested selector starts with ./")
-            .split_once('#')
-        {
-            Some((path, _)) => path,
-            None => canonical
-                .strip_prefix("./")
-                .expect("nested selector starts with ./"),
-        };
+        let relative_directory = selector_parts(canonical).0;
         create_nested_flake(&workspace.project, relative_directory);
         let fingerprint = expected_moat_dev_shell_fingerprint(
             canonical,

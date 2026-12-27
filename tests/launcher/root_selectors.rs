@@ -2,17 +2,15 @@
 
 use std::fs;
 
-use crate::common::expected_moat_dev_shell_fingerprint;
+use crate::common::{
+    ROOT_SELECTOR_CANONICALIZATION_CASES, assert_selector_error_describes_accepted_forms,
+    expected_moat_dev_shell_fingerprint,
+};
 use crate::harness::{FLAKE_NIX_CONTENT, WATCH_FILES, Workspace, assert_failure, assert_success};
 
 #[test]
 fn root_selector_spellings_canonicalize_the_print_dev_env_installable() {
-    for (configured, canonical) in [
-        ("./", "default"),
-        ("./#default", "default"),
-        ("./#moat", "moat"),
-        ("./#my-moat", "my-moat"),
-    ] {
+    for &(configured, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
         let workspace = Workspace::new();
         let fingerprint = expected_moat_dev_shell_fingerprint(
             canonical,
@@ -155,13 +153,10 @@ fn invalid_root_selector_fails_before_tooling_or_cache_actions() {
     assert_failure(&output, "empty root selector name must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG")
-            && stderr.contains("moatDevShellName")
-            && stderr.contains("project-root-relative selector")
-            && stderr.contains("'./'")
-            && stderr.contains("'#<name>'"),
-        "invalid selector error must name the environment variable, moatDevShellName, and accepted selector forms; actual: {stderr:?}"
+        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG"),
+        "invalid selector error must name NIX_MOAT_LAUNCHER_CONFIG; actual: {stderr:?}"
     );
+    assert_selector_error_describes_accepted_forms(&stderr, "invalid selector error");
     assert!(
         workspace.nix.calls().is_empty()
             && workspace.nix_store.calls().is_empty()

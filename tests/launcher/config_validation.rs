@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
+use crate::common::INVALID_MOAT_DEV_SHELL_SELECTOR_CASES;
 use crate::harness::{MOAT_DEV_SHELL_FINGERPRINT, Workspace, assert_failure};
 
 type InvalidLauncherConfigCase = (&'static str, OsString, &'static str);
@@ -257,30 +258,7 @@ fn invalid_launcher_moat_devshell_name_schema_cases() -> Vec<InvalidLauncherConf
             "expected a string",
         ),
     ];
-    for (label, value) in [
-        ("empty moatDevShellName", ""),
-        ("dotted moatDevShellName", "my.moat"),
-        ("whitespace moatDevShellName", "my moat"),
-        ("hash moatDevShellName", "moat#shell"),
-        ("quoted moatDevShellName", "moat\"shell"),
-        ("control-character moatDevShellName", "moat\nshell"),
-        ("leading-digit moatDevShellName", "1moat"),
-        ("dot moatDevShellName", "."),
-        ("absolute moatDevShellName", "/etc/flake"),
-        ("parent moatDevShellName", "../flake"),
-        ("escaping root moatDevShellName", "./.."),
-        ("empty fragment moatDevShellName", "./#"),
-        ("dotted fragment moatDevShellName", "./#my.moat"),
-        ("leading-digit fragment moatDevShellName", "./#1moat"),
-        ("empty nested fragment moatDevShellName", "./sub#"),
-        ("dotted nested fragment moatDevShellName", "./sub#my.moat"),
-        (
-            "leading-digit nested fragment moatDevShellName",
-            "./sub#1moat",
-        ),
-        ("extra nested fragment moatDevShellName", "./sub#moat#extra"),
-        ("escaping nested moatDevShellName", "./sub/../../escape"),
-    ] {
+    for &(label, value) in INVALID_MOAT_DEV_SHELL_SELECTOR_CASES {
         let serialized =
             serde_json::to_string(value).expect("test selector should serialize as JSON");
         cases.push((
