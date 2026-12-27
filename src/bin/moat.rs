@@ -195,16 +195,18 @@ fn forward(
         Failure::cannot("change working directory to", quote(root.display())).cause(error)
     })?;
 
-    let command_frame = CommandFrame {
+    let program = command
+        .first()
+        .map_or(&[][..], |argument| argument.as_bytes());
+    let command_frame = ClientFrame::Command(CommandFrame {
         argv: command
             .iter()
             .map(|argument| argument.as_bytes().to_vec())
             .collect(),
         cwd: command_cwd.as_os_str().as_bytes().to_vec(),
         env,
-    };
-    let command = ClientFrame::Command(command_frame.clone());
-    command
+    });
+    command_frame
         .validate()
         .map_err(|error| Failure::cannot("encode", "command frame").cause(error))?;
 
@@ -226,14 +228,14 @@ fn forward(
     perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
 
     let signal_watchers = session::install_signal_watchers()?;
-    if let Err(error) = writer.send(&command) {
+    if let Err(error) = writer.send(&command_frame) {
         signal_watchers.deactivate();
         return Err(protocol_failure("send", "command frame", error));
     }
 
     let io: Arc<dyn SessionIo> = Arc::new(PipeSessionIo::new());
     let session = Session::start(stream, writer, signal_watchers, io)?;
-    session.run(&command_frame.argv, &command_cwd)
+    session.run(program, &command_cwd)
 }
 
 fn resolve_command_cwd(host_cwd: &Path, requested: Option<&Path>) -> PathBuf {

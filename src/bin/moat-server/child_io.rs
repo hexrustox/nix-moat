@@ -34,6 +34,16 @@ pub(crate) enum ChildOutputKind {
     Stderr,
 }
 
+impl ChildOutputKind {
+    /// Returns the stream name used in output forwarding thread names.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
 /// Outcome of writing queued input bytes to an attached child input endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputWrite {
@@ -270,23 +280,7 @@ const JOB_CONTROL_SIGNALS: [libc::c_int; 4] =
     [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT];
 
 fn reset_job_control_signals() -> io::Result<()> {
-    // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
-    // are filled in before `sigaction` is called.
-    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = libc::SIG_DFL;
-    action.sa_flags = 0;
-    // SAFETY: `action.sa_mask` is a valid `sigset_t` field and `sigemptyset`
-    // only initializes that field.
-    if unsafe { libc::sigemptyset(&raw mut action.sa_mask) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    for signal in JOB_CONTROL_SIGNALS {
-        // SAFETY: `action` is initialized and remains valid for the call;
-        // passing a null old-action pointer is permitted.
-        if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    forwarding::reset_signal_actions(&JOB_CONTROL_SIGNALS)?;
 
     // SAFETY: an all-zero `sigset_t` is a valid starting point whose fields
     // are filled in before `sigprocmask` is called.
