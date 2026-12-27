@@ -2,17 +2,19 @@
 
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, File, Permissions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Output, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
     ctl_config::{CTL_CONFIG_ENV, CtlConfig},
@@ -54,12 +56,27 @@ enum CliCommand {
     ShellHook,
     /// Ensure the moat container is current, running, and ready without printing exports
     Start,
+    /// Report the project identity, moat container state, and freshness
+    Status,
     /// Stop a running moat container while preserving it and the moat devshell cache
     Stop,
     /// Stop a running moat container and reconcile it toward the configured desired state
     Restart,
+    /// Stream logs from the moat container
+    #[command(alias = "logs")]
+    Log(LogArgs),
     /// Remove the moat container while preserving the moat devshell cache
     Teardown,
+}
+
+#[derive(Debug, Args)]
+struct LogArgs {
+    /// Follow log output as new lines are produced
+    #[arg(short = 'f', long = "follow")]
+    follow: bool,
+    /// Maximum number of trailing lines to show
+    #[arg(long, value_name = "N")]
+    tail: Option<u32>,
 }
 
 struct Config {
@@ -111,20 +128,56 @@ fn main() -> ExitCode {
     // during configuration parsing and identity resolution.
     let invocation_env = InvocationEnv::capture();
     let cli = Cli::parse();
-    let result = match cli.command {
-        CliCommand::ShellHook => run_host_devshell(invocation_env),
-        CliCommand::Start => run_start(&invocation_env),
-        CliCommand::Stop => run_stop(&invocation_env),
-        CliCommand::Restart => run_restart(&invocation_env),
-        CliCommand::Teardown => run_teardown(&invocation_env),
-    };
+    match cli.command {
+        CliCommand::ShellHook => finish_failure(run_host_devshell(invocation_env)),
+        CliCommand::Start => finish_failure(run_start(&invocation_env)),
+        CliCommand::Status => finish_failure(run_status(&invocation_env)),
+        CliCommand::Stop => finish_failure(run_stop(&invocation_env)),
+        CliCommand::Restart => finish_failure(run_restart(&invocation_env)),
+        CliCommand::Log(args) => match run_log(&invocation_env, &args) {
+            Ok(status) => exit_code_from_status(status),
+            Err(failure) => render_failure(&failure),
+        },
+        CliCommand::Teardown => finish_failure(run_teardown(&invocation_env)),
+    }
+}
+
+fn finish_failure(result: Result<(), Failure>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => {
-            let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
-            let _ = io::stderr().lock().write_all(&rendered);
-            ExitCode::from(failure.exit_code())
-        }
+        Err(failure) => render_failure(&failure),
+    }
+}
+
+fn render_failure(failure: &Failure) -> ExitCode {
+    let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
+    let _ = io::stderr().lock().write_all(&rendered);
+    ExitCode::from(failure.exit_code())
+}
+
+fn exit_code_from_status(status: ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from);
+    }
+    if let Some(signal) = status.signal() {
+        mirror_signal(signal);
+    }
+    ExitCode::FAILURE
+}
+
+fn mirror_signal(signal: i32) {
+    if signal <= 0 {
+        return;
+    }
+    // SAFETY: `signal` is a valid positive signal number restored to its
+    // default disposition before it is raised again.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+    }
+    // SAFETY: `signal` is the same valid positive signal number raised in the
+    // current process to mirror termination.
+    unsafe {
+        libc::raise(signal);
     }
 }
 
@@ -153,10 +206,32 @@ fn resolve_management_target(
     )
 }
 
+#[derive(Clone, Copy)]
 enum ManagementContainerState {
     Absent,
     Stopped,
     Running,
+}
+
+impl ManagementContainerState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Stopped => "stopped",
+            Self::Running => "running",
+        }
+    }
+}
+
+fn run_log(invocation_env: &InvocationEnv, args: &LogArgs) -> Result<ExitStatus, Failure> {
+    let target = resolve_management_target(invocation_env, RootRequirement::NotRequired)?;
+    podman::logs(
+        target.container().as_str(),
+        &podman::LogsOptions {
+            follow: args.follow,
+            tail: args.tail,
+        },
+    )
 }
 
 fn inspect_management_container(
@@ -227,15 +302,23 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
     print_assignments(&identity)
 }
 
+fn resolve_required_identity(invocation_env: &InvocationEnv) -> Result<ProjectIdentity, Failure> {
+    match resolve_management_target(invocation_env, RootRequirement::Required)? {
+        ManagementTarget::Project(identity) => Ok(identity),
+        ManagementTarget::ContainerOnly(_) => Err(Failure::cannot("resolve", "project root")
+            .cause(Detail::new("project root is required"))),
+    }
+}
+
 fn run_start(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
-    let identity = resolve_configured_identity(invocation_env, "start")?;
+    let identity = resolve_required_identity(invocation_env)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())
 }
 
 fn run_restart(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
-    let identity = resolve_configured_identity(invocation_env, "restart")?;
+    let identity = resolve_required_identity(invocation_env)?;
     let prepared = prepare_container(&config, identity.project_root())?;
     restart_container(
         &config,
@@ -245,17 +328,38 @@ fn run_restart(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     )
 }
 
-fn resolve_configured_identity(
-    invocation_env: &InvocationEnv,
-    command: &str,
-) -> Result<ProjectIdentity, Failure> {
-    match resolve_management_target(invocation_env, RootRequirement::Required)? {
-        ManagementTarget::Project(identity) => Ok(identity),
-        ManagementTarget::ContainerOnly(_) => Err(Failure::cannot("resolve", "project root")
-            .cause(Detail::new(format!(
-                "project root is required for {command}"
-            )))),
+fn run_status(invocation_env: &InvocationEnv) -> Result<(), Failure> {
+    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
+    let identity = resolve_required_identity(invocation_env)?;
+    let fingerprints = compute_fingerprints(&config, identity.project_root())?;
+    let container = identity.container();
+    let state = inspect_management_container(container)?;
+    let freshness = match state {
+        ManagementContainerState::Absent => None,
+        ManagementContainerState::Stopped | ManagementContainerState::Running => {
+            Some(if container_is_current(container, &fingerprints)? {
+                "current"
+            } else {
+                "stale"
+            })
+        }
+    };
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "project_root: {}",
+        identity.project_root().display()
+    );
+    let _ = writeln!(output, "container: {container}");
+    let _ = writeln!(output, "state: {}", state.as_str());
+    if let Some(freshness) = freshness {
+        let _ = writeln!(output, "freshness: {freshness}");
     }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| Failure::cannot("write", "status output").cause(error))
 }
 
 fn load_lifecycle_config(ctl_config: Option<&OsStr>) -> Result<Config, Failure> {
@@ -264,17 +368,21 @@ fn load_lifecycle_config(ctl_config: Option<&OsStr>) -> Result<Config, Failure> 
     Ok(config)
 }
 
+fn compute_fingerprints(config: &Config, root: &Path) -> Result<Fingerprints, Failure> {
+    let watch_files = WatchFiles::new(&config.watch_files)?;
+    Ok(Fingerprints {
+        moat_dev_shell_fingerprint: watch_files.fingerprint(root, &config.moat_dev_shell_name)?,
+        options: podman_create_options_fingerprint(&config.podman_create_options)?,
+    })
+}
+
 struct PreparedContainer {
     fingerprints: Fingerprints,
     launcher_config: LauncherConfig,
 }
 
 fn prepare_container(config: &Config, root: &Path) -> Result<PreparedContainer, Failure> {
-    let watch_files = WatchFiles::new(&config.watch_files)?;
-    let fingerprints = Fingerprints {
-        moat_dev_shell_fingerprint: watch_files.fingerprint(root, &config.moat_dev_shell_name)?,
-        options: podman_create_options_fingerprint(&config.podman_create_options)?,
-    };
+    let fingerprints = compute_fingerprints(config, root)?;
     let launcher_config = build_launcher_config(
         &config.moat_dev_shell_name,
         &config.watch_files,
