@@ -6,4 +6,5 @@
 //! in the dedicated `support_selftest` integration-test crate so shared modules
 //! never register duplicate tests.
 
+pub(crate) mod polling;
 pub(crate) mod process;
