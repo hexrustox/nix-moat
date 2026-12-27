@@ -1028,9 +1028,9 @@ fn wait_for_session_end(
 fn send_and_record_activity(
     writer: &ServerFrameWriter<UnixStream>,
     connection: &ConnectionState,
-    frame: &ServerFrame,
+    send: impl FnOnce(&ServerFrameWriter<UnixStream>) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
-    let result = writer.send(frame);
+    let result = send(writer);
     if result.is_ok() {
         connection.record_frame();
     }
@@ -1081,6 +1081,17 @@ fn log_start_failure(
         }
     }
     log(level, Some(command_id), format_args!("{event}"));
+}
+
+fn send_child_io_start_failure(
+    writer: &ServerFrameWriter<UnixStream>,
+    operation: &str,
+    error: &io::Error,
+) -> (String, Option<ProtocolError>) {
+    let message = error.to_string();
+    let detail = format!("{operation}: {}", log_text(&message));
+    let reply_error = send_forward_error(writer, ForwardErrorKind::Runtime, message);
+    (detail, reply_error)
 }
 
 #[expect(
@@ -1139,9 +1150,8 @@ fn execute_forwarded_command(
     let prepared = match child_io::prepare_pipe(&mut child_command) {
         Ok(prepared) => prepared,
         Err(error) => {
-            let detail = format!("cannot prepare child I/O: {}", log_text(&error.to_string()));
-            let reply_error =
-                send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
+            let (detail, reply_error) =
+                send_child_io_start_failure(writer, "cannot prepare child I/O", &error);
             log_start_failure(command_id, LogLevel::Error, &detail, reply_error.as_ref());
             return;
         }
@@ -1193,9 +1203,8 @@ fn execute_forwarded_command(
             drop(child);
             active.terminate();
             let _ = status_receiver.recv();
-            let detail = format!("cannot attach child I/O: {}", log_text(&error.to_string()));
-            let reply_error =
-                send_forward_error(writer, ForwardErrorKind::Runtime, error.to_string());
+            let (detail, reply_error) =
+                send_child_io_start_failure(writer, "cannot attach child I/O", &error);
             registry.finish_cleanup(&active);
             log_start_failure(command_id, LogLevel::Error, &detail, reply_error.as_ref());
             registry.finish_reporting(&active);
@@ -1725,32 +1734,14 @@ fn exit_status_frame(status: ExitStatus) -> ExitStatusFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum OutputChannel {
-    Stdout,
-    Stderr,
-}
-
-impl OutputChannel {
-    fn from_kind(kind: ChildOutputKind) -> Self {
-        match kind {
-            ChildOutputKind::Stdout => Self::Stdout,
-            ChildOutputKind::Stderr => Self::Stderr,
-        }
-    }
-
-    fn frame(self, bytes: Vec<u8>) -> ServerFrame {
-        match self {
-            Self::Stdout => ServerFrame::StdoutData(bytes),
-            Self::Stderr => ServerFrame::StderrData(bytes),
-        }
-    }
-
-    fn thread_name(self) -> &'static str {
-        match self {
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-        }
+fn send_output_data(
+    writer: &ServerFrameWriter<UnixStream>,
+    channel: ChildOutputKind,
+    bytes: &[u8],
+) -> Result<(), ProtocolError> {
+    match channel {
+        ChildOutputKind::Stdout => writer.send_stdout_data(bytes),
+        ChildOutputKind::Stderr => writer.send_stderr_data(bytes),
     }
 }
 
@@ -1762,9 +1753,9 @@ fn spawn_output_forwarder(
     stop: Arc<AtomicBool>,
     command_id: CommandId,
 ) -> Option<JoinHandle<()>> {
-    let channel = OutputChannel::from_kind(output.kind());
+    let channel = output.kind();
     let result = thread::Builder::new()
-        .name(format!("moat-output-{}", channel.thread_name()))
+        .name(format!("moat-output-{}", channel.as_str()))
         .spawn(move || {
             let mut buffer = vec![0_u8; protocol::MAX_FRAME_PAYLOAD_BYTES];
             let mut connected = true;
@@ -1808,11 +1799,9 @@ fn spawn_output_forwarder(
                         break;
                     };
                     let (chunk, rest) = remaining.split_at(credit);
-                    if let Err(error) = send_and_record_activity(
-                        &writer,
-                        &connection,
-                        &channel.frame(chunk.to_vec()),
-                    ) {
+                    if let Err(error) = send_and_record_activity(&writer, &connection, |writer| {
+                        send_output_data(writer, channel, chunk)
+                    }) {
                         credits.close();
                         connection.set_termination(Termination::Disconnected {
                             detail: Some(format!(
@@ -2013,8 +2002,9 @@ fn run_stdin_writer(
                     return;
                 }
                 if let Some(grant) = allowance.consume(length) {
-                    let _ =
-                        send_and_record_activity(writer, connection, &ServerFrame::Credit(grant));
+                    let _ = send_and_record_activity(writer, connection, |writer| {
+                        writer.send(&ServerFrame::Credit(grant))
+                    });
                 }
             }
         }
@@ -2064,7 +2054,12 @@ struct InputReaderContext<'a> {
 fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
     let mut stdin_eof = false;
     loop {
-        let frame = match protocol::read_client_frame_with_context(stream) {
+        let read_result = protocol::read_client_frame_with_context(stream);
+        let kind_rejection = read_result
+            .as_ref()
+            .err()
+            .is_some_and(FrameReadError::is_frame_kind_rejection);
+        let frame = match read_result {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 if peer_closed_socket(stream) {
@@ -2097,22 +2092,15 @@ fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
                     continue;
                 }
                 context.connection.record_frame();
-                match kind {
-                    FrameKind::StdinData
-                    | FrameKind::StdinEof
-                    | FrameKind::Signal
-                    | FrameKind::Pong
-                    | FrameKind::Credit => {
-                        reject_protocol_frame(&error, context.connection, context.output_credits);
-                    }
-                    _ => {
-                        reject_client_frame(
-                            "rejected frame during command: malformed frame: unexpected frame kind"
-                                .to_owned(),
-                            context.connection,
-                            context.output_credits,
-                        );
-                    }
+                if kind_rejection || matches!(kind, FrameKind::ClientHello | FrameKind::Command) {
+                    reject_client_frame(
+                        "rejected frame during command: malformed frame: unexpected frame kind"
+                            .to_owned(),
+                        context.connection,
+                        context.output_credits,
+                    );
+                } else {
+                    reject_protocol_frame(&error, context.connection, context.output_credits);
                 }
                 return;
             }

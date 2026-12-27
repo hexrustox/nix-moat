@@ -288,10 +288,28 @@ pub fn install_signal_actions(
     handler: extern "C" fn(libc::c_int),
     flags: libc::c_int,
 ) -> io::Result<()> {
+    install_signal_action(signals, signal_handler(handler), flags)
+}
+
+/// Resets every signal in `signals` to its default disposition.
+///
+/// # Errors
+///
+/// Returns an operating-system error when initializing the signal mask or
+/// installing an action fails.
+pub fn reset_signal_actions(signals: &[libc::c_int]) -> io::Result<()> {
+    install_signal_action(signals, libc::SIG_DFL, 0)
+}
+
+fn install_signal_action(
+    signals: &[libc::c_int],
+    handler: libc::sighandler_t,
+    flags: libc::c_int,
+) -> io::Result<()> {
     // SAFETY: an all-zero `sigaction` is a valid starting point whose fields
     // are filled in before `sigaction` is called.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-    action.sa_sigaction = signal_handler(handler);
+    action.sa_sigaction = handler;
     action.sa_flags = flags;
     // SAFETY: `sa_mask` is a valid `sigset_t` field and `sigemptyset` only
     // initializes that field.

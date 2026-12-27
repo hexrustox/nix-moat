@@ -42,19 +42,11 @@ pub(crate) struct Session {
     stop: Arc<AtomicBool>,
     broken_pipe: Arc<AtomicBool>,
     stdin_failure: Arc<Mutex<Option<io::Error>>>,
-    #[expect(
-        dead_code,
-        reason = "the session owns its I/O adapter for future TTY lifecycle and resize hooks"
-    )]
     io: Arc<dyn SessionIo>,
-    #[expect(
-        dead_code,
-        reason = "the session owns the shared local-terminal lifecycle for future entry and restore hooks"
-    )]
     local_terminal: Arc<LocalTerminal>,
-    signal_forwarding: SignalForwarding,
-    stdout_thread: JoinHandle<io::Result<()>>,
-    stderr_thread: JoinHandle<io::Result<()>>,
+    signal_forwarding: Option<SignalForwarding>,
+    stdout_thread: Option<JoinHandle<io::Result<()>>>,
+    stderr_thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Session {
@@ -70,92 +62,87 @@ impl Session {
         signal_watchers: SignalWatchers,
         io: Arc<dyn SessionIo>,
     ) -> Result<Self, Failure> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let local_terminal = Arc::new(LocalTerminal::new());
-        let signal_forwarding = spawn_signal_forwarding(
-            signal_watchers,
-            Arc::clone(&writer),
-            Arc::clone(&stop),
-            Arc::clone(&local_terminal),
-        )?;
-        let input_credits = Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES));
-        let output_allowance = Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES));
-        let stdout_queue = Arc::new(ByteQueue::new());
-        let stderr_queue = Arc::new(ByteQueue::new());
-        let broken_pipe = Arc::new(AtomicBool::new(false));
-        let stdin_failure = Arc::new(Mutex::new(None));
-        let stdout_shutdown = stream
-            .try_clone()
-            .map_err(|error| Failure::cannot("prepare", "'stdout' forwarding").cause(error))?;
-        let stderr_shutdown = stream
-            .try_clone()
-            .map_err(|error| Failure::cannot("prepare", "'stderr' forwarding").cause(error))?;
-        let stdin_shutdown = stream
-            .try_clone()
-            .map_err(|error| Failure::cannot("prepare", "'stdin' forwarding").cause(error))?;
-        let stdout_thread = spawn_output_writer(
-            OutputWriterContext {
-                stream: OutputStream::Stdout,
-                queue: Arc::clone(&stdout_queue),
-                allowance: Arc::clone(&output_allowance),
-                writer: Arc::clone(&writer),
-                stop: Arc::clone(&stop),
-                broken_pipe: Arc::clone(&broken_pipe),
-                io: Arc::clone(&io),
-            },
-            stdout_shutdown,
-        )?;
-        let stderr_thread = spawn_output_writer(
-            OutputWriterContext {
-                stream: OutputStream::Stderr,
-                queue: Arc::clone(&stderr_queue),
-                allowance: Arc::clone(&output_allowance),
-                writer: Arc::clone(&writer),
-                stop: Arc::clone(&stop),
-                broken_pipe: Arc::clone(&broken_pipe),
-                io: Arc::clone(&io),
-            },
-            stderr_shutdown,
-        )?;
-        spawn_stdin_forwarder(
-            Arc::clone(&writer),
-            Arc::clone(&input_credits),
-            Arc::clone(&stop),
-            Arc::clone(&stdin_failure),
-            stdin_shutdown,
-            Arc::clone(&io),
-        )?;
-        Ok(Self {
+        let mut session = Self {
             stream,
             writer,
-            input_credits,
-            output_allowance,
-            stdout_queue,
-            stderr_queue,
-            stop,
-            broken_pipe,
-            stdin_failure,
+            input_credits: Arc::new(CreditWindow::new(protocol::INITIAL_CREDIT_BYTES)),
+            output_allowance: Arc::new(CreditAllowance::new(protocol::INITIAL_CREDIT_BYTES)),
+            stdout_queue: Arc::new(ByteQueue::new()),
+            stderr_queue: Arc::new(ByteQueue::new()),
+            stop: Arc::new(AtomicBool::new(false)),
+            broken_pipe: Arc::new(AtomicBool::new(false)),
+            stdin_failure: Arc::new(Mutex::new(None)),
             io,
-            local_terminal,
-            signal_forwarding,
-            stdout_thread,
-            stderr_thread,
-        })
+            local_terminal: Arc::new(LocalTerminal::new()),
+            signal_forwarding: None,
+            stdout_thread: None,
+            stderr_thread: None,
+        };
+        session.start_workers(signal_watchers)?;
+        Ok(session)
+    }
+
+    fn start_workers(&mut self, signal_watchers: SignalWatchers) -> Result<(), Failure> {
+        self.signal_forwarding = Some(spawn_signal_forwarding(
+            signal_watchers,
+            Arc::clone(&self.writer),
+            Arc::clone(&self.stop),
+            Arc::clone(&self.local_terminal),
+        )?);
+        let stdout_queue = Arc::clone(&self.stdout_queue);
+        self.stdout_thread = Some(self.spawn_output_stream(OutputStream::Stdout, stdout_queue)?);
+        let stderr_queue = Arc::clone(&self.stderr_queue);
+        self.stderr_thread = Some(self.spawn_output_stream(OutputStream::Stderr, stderr_queue)?);
+        let stdin_shutdown = self
+            .stream
+            .try_clone()
+            .map_err(|error| Failure::cannot("prepare", "'stdin' forwarding").cause(error))?;
+        spawn_stdin_forwarder(
+            Arc::clone(&self.writer),
+            Arc::clone(&self.input_credits),
+            Arc::clone(&self.stop),
+            Arc::clone(&self.stdin_failure),
+            stdin_shutdown,
+            Arc::clone(&self.io),
+        )?;
+        Ok(())
+    }
+
+    fn spawn_output_stream(
+        &self,
+        stream: OutputStream,
+        queue: Arc<ByteQueue>,
+    ) -> Result<JoinHandle<io::Result<()>>, Failure> {
+        let shutdown = self.stream.try_clone().map_err(|error| {
+            Failure::cannot("prepare", format!("'{}' forwarding", stream.as_str())).cause(error)
+        })?;
+        spawn_output_writer(
+            OutputWriterContext {
+                stream,
+                queue,
+                allowance: Arc::clone(&self.output_allowance),
+                writer: Arc::clone(&self.writer),
+                stop: Arc::clone(&self.stop),
+                broken_pipe: Arc::clone(&self.broken_pipe),
+                io: Arc::clone(&self.io),
+            },
+            shutdown,
+        )
     }
 
     /// Pumps server frames until a session result is available, then tears down.
     pub(crate) fn run(
         mut self,
-        argv: &[Vec<u8>],
+        program: &[u8],
         requested_cwd: &Path,
     ) -> Result<ClientOutcome, Failure> {
-        let result = self.read_response(argv, requested_cwd);
+        let result = self.read_response(program, requested_cwd);
         self.finish(result)
     }
 
     fn read_response(
         &mut self,
-        argv: &[Vec<u8>],
+        program: &[u8],
         requested_cwd: &Path,
     ) -> Result<ExitStatusFrame, Failure> {
         loop {
@@ -204,7 +191,7 @@ impl Session {
                 }
                 ServerFrame::Error(error) => {
                     self.stop.store(true, Ordering::Release);
-                    return Err(failure_from_server(error, argv, requested_cwd));
+                    return Err(failure_from_server(error, program, requested_cwd));
                 }
                 ServerFrame::Probe => {
                     let _ = self.writer.send(&ClientFrame::Pong);
@@ -235,23 +222,28 @@ impl Session {
         self.input_credits.close();
         self.stdout_queue.close();
         self.stderr_queue.close();
-        self.signal_forwarding.close();
-        if self.broken_pipe.load(Ordering::Acquire) {
-            return Ok(ClientOutcome::BrokenPipe);
+        if let Some(mut signal_forwarding) = self.signal_forwarding.take() {
+            signal_forwarding.close();
         }
 
-        let stdout_result =
-            join_output_writer(self.stdout_thread.join(), OutputStream::Stdout.as_str());
+        let mut output_results = Vec::with_capacity(2);
+        for (stream, thread) in [
+            (OutputStream::Stdout, self.stdout_thread.take()),
+            (OutputStream::Stderr, self.stderr_thread.take()),
+        ] {
+            if self.broken_pipe.load(Ordering::Acquire) {
+                return Ok(ClientOutcome::BrokenPipe);
+            }
+            if let Some(handle) = thread {
+                output_results.push(join_output_writer(handle.join(), stream.as_str()));
+            }
+        }
         if self.broken_pipe.load(Ordering::Acquire) {
             return Ok(ClientOutcome::BrokenPipe);
         }
-        let stderr_result =
-            join_output_writer(self.stderr_thread.join(), OutputStream::Stderr.as_str());
-        if self.broken_pipe.load(Ordering::Acquire) {
-            return Ok(ClientOutcome::BrokenPipe);
+        for output_result in output_results {
+            output_result?;
         }
-        stdout_result?;
-        stderr_result?;
         result.map(ClientOutcome::Status)
     }
 }
@@ -597,10 +589,7 @@ fn spawn_stdin_forwarder(
                                 return;
                             };
                             let (chunk, rest) = remaining.split_at(credit);
-                            if writer
-                                .send(&ClientFrame::StdinData(chunk.to_vec()))
-                                .is_err()
-                            {
+                            if writer.send_stdin_data(chunk).is_err() {
                                 return;
                             }
                             remaining = rest;
@@ -650,13 +639,12 @@ fn invalid_server_frame_failure(kind: FrameKind, error: ProtocolError) -> Failur
         FrameKind::Error => {
             Failure::cannot("interpret", "error response from moat server").cause(error)
         }
-        FrameKind::Probe => {
-            let detail = match error {
-                ProtocolError::Malformed(reason) => reason,
-                error => error.to_string(),
-            };
-            Failure::cannot("interpret", "probe from moat server").cause(Detail::new(detail))
-        }
+        FrameKind::Probe => match error {
+            ProtocolError::Malformed(reason) => {
+                Failure::cannot("interpret", "probe from moat server").cause(Detail::new(reason))
+            }
+            error => Failure::cannot("interpret", "probe from moat server").cause(error),
+        },
         FrameKind::StdoutData | FrameKind::StderrData => {
             Failure::cannot("interpret", "moat server response").cause(error)
         }
@@ -671,10 +659,8 @@ fn unexpected_server_frame_failure(kind: FrameKind) -> Failure {
     )))
 }
 
-fn failure_from_server(error: ErrorFrame, argv: &[Vec<u8>], requested_cwd: &Path) -> Failure {
-    let program = argv.first().map_or_else(String::new, |argument| {
-        String::from_utf8_lossy(argument).into_owned()
-    });
+fn failure_from_server(error: ErrorFrame, program: &[u8], requested_cwd: &Path) -> Failure {
+    let program = String::from_utf8_lossy(program).into_owned();
     match error.kind {
         ForwardErrorKind::Runtime => {
             attach_remote_cause(Failure::cannot("run", quote(program)), error.message)
