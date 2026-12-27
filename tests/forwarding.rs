@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -319,12 +319,6 @@ impl RunningClient {
     }
 }
 
-fn read_pipe_to_end(mut pipe: impl Read) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let _ = pipe.read_to_end(&mut bytes);
-    bytes
-}
-
 struct PanicRelease {
     path: PathBuf,
 }
@@ -348,45 +342,51 @@ fn wait_for_path(path: &Path, context: &str) {
 fn wait_for_path_within(path: &Path, timeout: Duration, context: &str) {
     let wait_context =
         format!("{context}; input: path {path:?}; expected: exists within {timeout:?}");
-    wait_until(timeout, POLL_INTERVAL, &wait_context, || path.exists());
+    wait_until(timeout, POLL_INTERVAL, &wait_context, || {
+        if path.exists() {
+            Ok(())
+        } else {
+            Err(format!("path {path:?} does not exist"))
+        }
+    });
 }
 
 fn wait_for_file_contains(path: &Path, needle: &str, context: &str) -> String {
     let wait_context = format!(
         "{context}; input: file {path:?}; expected: contains {needle:?} within {WAIT_TIMEOUT:?}"
     );
-    let mut found = None;
-    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return false;
-        };
-        if contents.contains(needle) {
-            found = Some(contents);
-            true
-        } else {
-            false
-        }
-    });
-    found.expect("matched file contents should be recorded before wait succeeds")
+    wait_until(
+        WAIT_TIMEOUT,
+        POLL_INTERVAL,
+        &wait_context,
+        || match fs::read_to_string(path) {
+            Ok(contents) if contents.contains(needle) => Ok(contents),
+            Ok(contents) => Err(format!("file contents: {contents:?}")),
+            Err(error) => Err(format!("file read error: {error}")),
+        },
+    )
 }
 
 fn wait_for_file_occurrences(path: &Path, needle: &str, minimum: usize, context: &str) -> String {
     let wait_context = format!(
         "{context}; input: file {path:?}; expected: contains {needle:?} at least {minimum} times within {WAIT_TIMEOUT:?}"
     );
-    let mut found = None;
-    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return false;
-        };
-        if contents.matches(needle).count() >= minimum {
-            found = Some(contents);
-            true
-        } else {
-            false
-        }
-    });
-    found.expect("matched file contents should be recorded before wait succeeds")
+    wait_until(
+        WAIT_TIMEOUT,
+        POLL_INTERVAL,
+        &wait_context,
+        || match fs::read_to_string(path) {
+            Ok(contents) => {
+                let count = contents.matches(needle).count();
+                if count >= minimum {
+                    Ok(contents)
+                } else {
+                    Err(format!("occurrences: {count}; file contents: {contents:?}"))
+                }
+            }
+            Err(error) => Err(format!("file read error: {error}")),
+        },
+    )
 }
 
 fn wait_for_process_state<F>(
@@ -398,20 +398,21 @@ fn wait_for_process_state<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let deadline = Instant::now() + WAIT_TIMEOUT;
-    loop {
+    let wait_context = format!(
+        "{context}; input: process {pid}; expected state: {description} within {WAIT_TIMEOUT:?}"
+    );
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
         if let Some(stat) = process_stat(pid)
             && predicate(&stat.state)
         {
-            return stat;
+            Ok(stat)
+        } else {
+            Err(format!(
+                "actual /proc/{pid}/stat: {:?}",
+                fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+            ))
         }
-        assert!(
-            Instant::now() < deadline,
-            "{context}; expected process {pid} state to be {description} within 10s; actual /proc/{pid}/stat: {:?}",
-            fs::read_to_string(format!("/proc/{pid}/stat")).ok()
-        );
-        thread::sleep(POLL_INTERVAL);
-    }
+    })
 }
 
 fn host_shell() -> PathBuf {
@@ -469,31 +470,36 @@ fn read_pid_file(path: &Path, context: &str) -> u32 {
     })
 }
 
-fn default_pipe_capacity(context: &str) -> usize {
+struct ControlledPipe {
+    reader: File,
+    writer: File,
+}
+
+fn controlled_pipe(context: &str) -> ControlledPipe {
     let mut fds = [-1_i32; 2];
-    // SAFETY: `fds` points to two valid integer slots for `pipe` to write.
-    let result = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    // SAFETY: `fds` points to two valid integer slots for `pipe2` to write;
+    // `O_CLOEXEC` keeps unrelated child processes from inheriting the pipe.
+    let result = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
     assert_eq!(
         result,
         0,
-        "{context}; expected default pipe creation result 0; actual: {result}, error: {:?}",
+        "{context}; expected pipe creation result 0; actual: {result}, error: {:?}",
         io::Error::last_os_error()
     );
-    // SAFETY: `fds[0]` is an open pipe read descriptor and `F_GETPIPE_SZ` reads
-    // its capacity without further arguments.
-    let capacity = unsafe { libc::fcntl(fds[0], libc::F_GETPIPE_SZ) };
-    // SAFETY: `fds[0]` is an open descriptor returned by `pipe` above.
-    let closed_read = unsafe { libc::close(fds[0]) };
-    // SAFETY: `fds[1]` is an open descriptor returned by `pipe` above.
-    let closed_write = unsafe { libc::close(fds[1]) };
-    assert_eq!(
-        closed_read, 0,
-        "{context}; expected default pipe read end close result 0; actual: {closed_read}"
-    );
-    assert_eq!(
-        closed_write, 0,
-        "{context}; expected default pipe write end close result 0; actual: {closed_write}"
-    );
+    // SAFETY: `pipe` succeeded and `fds[0]` is a fresh open read descriptor
+    // owned by this helper.
+    let reader = unsafe { File::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe` succeeded and `fds[1]` is a fresh open write descriptor
+    // owned by this helper.
+    let writer = unsafe { File::from_raw_fd(fds[1]) };
+    ControlledPipe { reader, writer }
+}
+
+fn default_pipe_capacity(context: &str) -> usize {
+    let pipe = controlled_pipe(context);
+    // SAFETY: `pipe.reader` owns an open pipe read descriptor and
+    // `F_GETPIPE_SZ` reads its capacity without further arguments.
+    let capacity = unsafe { libc::fcntl(pipe.reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
     assert!(
         capacity > 0,
         "{context}; expected positive default pipe capacity; actual: {capacity}"
@@ -530,7 +536,11 @@ fn wait_until_process_gone(pid: u32, timeout: Duration, context: &str) {
     let wait_context =
         format!("{context}; input: process {pid}; expected: gone within {timeout:?}");
     wait_until(timeout, POLL_INTERVAL, &wait_context, || {
-        !process_exists(pid)
+        if process_exists(pid) {
+            Err(format!("/proc/{pid} still exists"))
+        } else {
+            Ok(())
+        }
     });
 }
 
@@ -1202,21 +1212,19 @@ fn accept_with_deadline(listener: &UnixListener, context: &str) -> UnixStream {
     listener
         .set_nonblocking(true)
         .expect("dummy listener should become nonblocking");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match listener.accept() {
-            Ok((stream, _address)) => return stream,
+    let wait_context = format!("{context}; expected client connection within 10s");
+    wait_until(
+        WAIT_TIMEOUT,
+        POLL_INTERVAL,
+        &wait_context,
+        || match listener.accept() {
+            Ok((stream, _address)) => Ok(stream),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let timed_out = Instant::now() >= deadline;
-                assert!(
-                    !timed_out,
-                    "{context}; expected client connection within 10s; actual: timed out"
-                );
-                thread::sleep(Duration::from_millis(5));
+                Err("no client connection before deadline".to_owned())
             }
             Err(error) => panic!("{context}; dummy listener failed to accept client: {error}"),
-        }
-    }
+        },
+    )
 }
 
 #[test]
@@ -2186,7 +2194,6 @@ fn client_forwards_stdin_raw_bytes_until_eof_and_closes_child_stdin() {
     let output = run_command_with_stdin(
         client(&workspace, &root).current_dir(&root).arg(&script),
         StdinInput::Bytes(payload.clone()),
-        Duration::from_secs(5),
         context,
     );
 
@@ -2614,7 +2621,6 @@ fn client_reports_stdin_read_error_as_structured_exit_one_and_sends_eof() {
             .current_dir(&root)
             .arg("/bin/true"),
         StdinInput::Stdio(Stdio::from(directory_stdin)),
-        Duration::from_secs(5),
         context,
     );
     fake.join().expect("fake stdin-error server should finish");
@@ -2809,7 +2815,12 @@ fn wait_for_stderr_contains(server: &Server, needle: &str, context: &str) {
         server.stderr_log
     );
     wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
-        server.stderr_text().contains(needle)
+        let stderr = server.stderr_text();
+        if stderr.contains(needle) {
+            Ok(())
+        } else {
+            Err(format!("actual server stderr: {stderr:?}"))
+        }
     });
 }
 
@@ -2820,7 +2831,16 @@ fn wait_for_stderr_occurrences(server: &Server, needle: &[u8], minimum: usize, c
         server.stderr_log
     );
     wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
-        count_occurrences(&server.stderr_bytes(), needle) >= minimum
+        let stderr = server.stderr_bytes();
+        let count = count_occurrences(&stderr, needle);
+        if count >= minimum {
+            Ok(())
+        } else {
+            Err(format!(
+                "actual occurrences: {count}; actual server stderr: {:?}",
+                String::from_utf8_lossy(&stderr)
+            ))
+        }
     });
 }
 
@@ -4160,10 +4180,6 @@ fn server_bounds_output_to_initial_credit_until_client_grants_more() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "wire workflow checks initial window, blocking, replenishment, and exit"
-)]
 fn client_bounds_stdin_to_initial_credit_until_server_grants_more() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
@@ -4237,30 +4253,13 @@ fn client_bounds_stdin_to_initial_credit_until_server_grants_more() {
             .expect("fake server should send exit status");
     });
 
-    let mut child = client(&workspace, &root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
-    let mut stdin = child.stdin.take().expect("client stdin should be piped");
-    let input_writer = thread::spawn(move || {
-        let chunk = vec![b'a'; 16 * 1024];
-        for _ in 0..256 {
-            if stdin.write_all(&chunk).is_err() {
-                break;
-            }
-        }
-    });
-
-    let output = child
-        .wait_with_output()
-        .expect("moat client should exit after fake server exit frame");
-    input_writer
-        .join()
-        .expect("test stdin writer thread should finish");
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg("/bin/true");
+    let output = run_command_with_stdin(
+        &mut command,
+        StdinInput::Bytes(vec![b'a'; 256 * 16 * 1024]),
+        "moat client should exit after fake server exit frame",
+    );
     fake.join().expect("fake credit server should finish");
 
     assert_exit_code(
@@ -4326,25 +4325,29 @@ fn client_answers_probe_while_output_blocked_and_ignores_frames_after_exit() {
         let _ = stream.write_all(&frame(0x7f, b"unexpected-after-exit"));
     });
 
-    let mut child = client(&workspace, &root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
+    let pipe = controlled_pipe("client blocked stdout probe");
+    let mut stdout = pipe.reader;
+    let stdout_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg("/bin/true");
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_writer)),
+            stderr: OutputTarget::Capture,
+        },
+        "moat client should spawn",
+    );
+    drop(command);
     fake.join()
         .expect("fake probe server should finish while client output is blocked");
 
-    let mut stdout = child.stdout.take().expect("client stdout should be piped");
     let mut actual_output = Vec::new();
     stdout
         .read_to_end(&mut actual_output)
         .expect("test should read blocked client stdout after probe handling");
-    let output = child
-        .wait_with_output()
-        .expect("moat client should exit after stdout drains");
+    let output = child.wait_for(WAIT_TIMEOUT, "moat client should exit after stdout drains");
 
     assert_exit_code(
         &output,
@@ -4381,21 +4384,29 @@ fn slow_stdin_producer_backpressures_and_preserves_byte_order() {
         .collect();
     let _server = Server::start(&workspace, &root);
 
-    let mut child = client(&workspace, &root)
+    let pipe = controlled_pipe("slow stdin producer");
+    let stdin_reader = pipe.reader;
+    let mut stdin_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command
         .current_dir(&root)
         .arg(&script)
         .arg(&marker)
-        .arg(&recorded)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
-    let mut stdin = child.stdin.take().expect("client stdin should be piped");
+        .arg(&recorded);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Stdio(Stdio::from(stdin_reader)),
+            stdout: OutputTarget::Stdio(Stdio::null()),
+            stderr: OutputTarget::Capture,
+        },
+        "moat client should spawn",
+    );
+    drop(command);
     let writer_payload = payload.clone();
     let (done_tx, done_rx) = mpsc::channel();
     let input_writer = thread::spawn(move || {
-        let result = stdin.write_all(&writer_payload);
+        let result = stdin_writer.write_all(&writer_payload);
         let _ = done_tx.send(result.is_ok());
     });
 
@@ -4422,9 +4433,7 @@ fn slow_stdin_producer_backpressures_and_preserves_byte_order() {
         .join()
         .expect("test stdin writer thread should finish");
 
-    let output = child
-        .wait_with_output()
-        .expect("moat client should finish after stdin EOF");
+    let output = child.wait_for(WAIT_TIMEOUT, "moat client should finish after stdin EOF");
     assert_success(
         &output,
         "input: large patterned stdin after reader becomes ready",
@@ -4462,17 +4471,26 @@ fn slow_stdout_consumer_backpressures_without_losing_bytes() {
     let done = root.join("output-done");
     let _server = Server::start(&workspace, &root);
 
-    let mut child = client(&workspace, &root)
+    let pipe = controlled_pipe("slow stdout consumer");
+    let mut stdout = pipe.reader;
+    let stdout_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command
         .current_dir(&root)
         .arg(&script)
         .arg(&started)
         .arg(&done)
-        .arg(&source)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
+        .arg(&source);
+    let mut child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_writer)),
+            stderr: OutputTarget::Capture,
+        },
+        "moat client should spawn",
+    );
+    drop(command);
     wait_for_path(&started, "child should start writing output");
     let observation_started = Instant::now();
     let observation_deadline = observation_started + Duration::from_millis(300);
@@ -4497,14 +4515,14 @@ fn slow_stdout_consumer_backpressures_without_losing_bytes() {
         thread::sleep(Duration::from_millis(5));
     }
 
-    let mut stdout = child.stdout.take().expect("client stdout should be piped");
     let mut actual = Vec::new();
     stdout
         .read_to_end(&mut actual)
         .expect("test should drain blocked client stdout");
-    let output = child
-        .wait_with_output()
-        .expect("moat client should finish after stdout is consumed");
+    let output = child.wait_for(
+        WAIT_TIMEOUT,
+        "moat client should finish after stdout is consumed",
+    );
 
     assert_success(
         &output,
@@ -6486,56 +6504,35 @@ fn client_interleaves_signal_frames_between_stdin_chunks_preserving_stdin_order(
         );
     });
 
-    let mut child = client(&workspace, &root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg("/bin/true");
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Bytes(payload),
+            stdout: OutputTarget::Stdio(Stdio::null()),
+            stderr: OutputTarget::Capture,
+        },
+        "moat client should spawn",
+    );
     pid_tx
-        .send(child.id())
+        .send(child.pid())
         .expect("test should publish client pid to fake server");
-    let mut stdin = child.stdin.take().expect("client stdin should be piped");
-    let writer_payload = payload;
-    let input_writer = thread::spawn(move || {
-        let _ = stdin.write_all(&writer_payload);
-    });
-    let mut stderr = child.stderr.take().expect("client stderr should be piped");
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
     fake.join().expect("fake interleaving server should finish");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("client status should be readable") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("input: signal interleaving during stdin; expected client to exit within 10s");
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    input_writer
-        .join()
-        .expect("test stdin writer thread should finish");
-    let stderr_bytes = stderr_reader
-        .join()
-        .expect("test stderr reader thread should finish");
-    assert!(
-        status.success(),
-        "input: signal interleaving during stdin; expected exit 0; actual status: {status:?}, stderr: {:?}",
-        String::from_utf8_lossy(&stderr_bytes)
+    let output = child.wait_for(
+        WAIT_TIMEOUT,
+        "input: signal interleaving during stdin; expected client to exit within 10s",
     );
     assert!(
-        stderr_bytes.is_empty(),
+        output.status.success(),
+        "input: signal interleaving during stdin; expected exit 0; actual status: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
         "input: signal interleaving during stdin; expected empty stderr; actual: {:?}",
-        String::from_utf8_lossy(&stderr_bytes)
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -6557,23 +6554,24 @@ while :; do printf 'flood\n'; done"#,
     let server = Server::start(&workspace, &root);
     let context = "input: client stdout pipe read end closed while command floods stdout";
 
-    let mut running = {
-        let mut command = client(&workspace, &root);
-        command.current_dir(&root).arg(&script);
-        command
-    };
-    // Spawn manually so the closed stdout pipe is established before the
-    // command is released to write.
-    let mut child = running
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
-    let stdout = child.stdout.take().expect("client stdout should be piped");
-    let stderr = child.stderr.take().expect("client stderr should be piped");
-    drop(stdout);
-    let stderr_reader = thread::spawn(move || read_pipe_to_end(stderr));
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    // Controlled stdout pipe so the read end can close before the command
+    // floods output, exercising SIGPIPE through the shared child handle.
+    let pipe = controlled_pipe(context);
+    let stdout_reader = pipe.reader;
+    let stdout_writer = pipe.writer;
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_writer)),
+            stderr: OutputTarget::Capture,
+        },
+        "moat client should spawn",
+    );
+    drop(command);
+    drop(stdout_reader);
     wait_for_path(&root.join("ready"), context);
     let child_pid = read_pid_file(&root.join("child.pid"), context);
     let background_pid = read_pid_file(&root.join("bg.pid"), context);
@@ -6581,31 +6579,21 @@ while :; do printf 'flood\n'; done"#,
     let _background_guard = ProcessGuard::new(background_pid);
     fs::write(root.join("go"), b"").expect("test should release command output");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("client status should be readable") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{context}; expected client to exit after broken stdout within 10s");
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    let stderr = stderr_reader
-        .join()
-        .expect("client stderr reader thread should finish");
+    let output = child.wait_for(
+        WAIT_TIMEOUT,
+        &format!("{context}; expected client to exit after broken stdout within 10s"),
+    );
     assert_eq!(
-        status.signal(),
+        output.status.signal(),
         Some(libc::SIGPIPE),
-        "{context}; expected client terminated by SIGPIPE; actual status: {status:?}, stderr: {:?}",
-        String::from_utf8_lossy(&stderr)
+        "{context}; expected client terminated by SIGPIPE; actual status: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        stderr.is_empty(),
+        output.stderr.is_empty(),
         "{context}; expected no structured diagnostic on broken stdout; actual stderr: {:?}",
-        String::from_utf8_lossy(&stderr)
+        String::from_utf8_lossy(&output.stderr)
     );
     wait_until_process_gone(child_pid, Duration::from_secs(4), context);
     wait_until_process_gone(background_pid, Duration::from_secs(4), context);
@@ -6653,16 +6641,22 @@ while :; do printf 'flood\n' >&2; done"#,
 
     let mut command = client(&workspace, &root);
     command.current_dir(&root).arg(&script);
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
-    let stdout = child.stdout.take().expect("client stdout should be piped");
-    let stderr = child.stderr.take().expect("client stderr should be piped");
-    let stdout_reader = thread::spawn(move || read_pipe_to_end(stdout));
-    drop(stderr);
+    // Controlled stderr pipe so the read end can close before the command
+    // floods stderr, exercising SIGPIPE through the shared child handle.
+    let pipe = controlled_pipe(context);
+    let stderr_reader = pipe.reader;
+    let stderr_writer = pipe.writer;
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Capture,
+            stderr: OutputTarget::Stdio(Stdio::from(stderr_writer)),
+        },
+        "moat client should spawn",
+    );
+    drop(command);
+    drop(stderr_reader);
     let child_pid_marker = root.join("child.pid");
     let ready = root.join("ready");
     wait_for_path(&ready, context);
@@ -6672,26 +6666,16 @@ while :; do printf 'flood\n' >&2; done"#,
     let _background_guard = ProcessGuard::new(background_pid);
     fs::write(root.join("go"), b"").expect("test should release command output");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("client status should be readable") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{context}; expected client to exit after broken stderr within 10s");
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    let stdout = stdout_reader
-        .join()
-        .expect("client stdout reader thread should finish");
+    let output = child.wait_for(
+        WAIT_TIMEOUT,
+        &format!("{context}; expected client to exit after broken stderr within 10s"),
+    );
     assert_eq!(
-        status.signal(),
+        output.status.signal(),
         Some(libc::SIGPIPE),
-        "{context}; expected client terminated by SIGPIPE; actual status: {status:?}, stdout: {:?}",
-        String::from_utf8_lossy(&stdout)
+        "{context}; expected client terminated by SIGPIPE; actual status: {:?}, stdout: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
     );
     wait_until_process_gone(child_pid, Duration::from_secs(4), context);
     wait_until_process_gone(background_pid, Duration::from_secs(4), context);
@@ -6883,22 +6867,16 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
             Stdio::null(),
         );
         let context = format!("input: NIX_MOAT_PROBE_TIMEOUT={value:?}");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = server
-                .child
-                .try_wait()
-                .unwrap_or_else(|error| panic!("{context}; status read error: {error}"))
-            {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{context}; expected server to fail startup within 5s; actual still running; stderr: {:?}",
-                server.stderr_text()
-            );
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = wait_until(
+            Duration::from_secs(5),
+            POLL_INTERVAL,
+            &format!("{context}; expected server to fail startup within 5s"),
+            || match server.child.try_wait() {
+                Ok(Some(status)) => Ok(status),
+                Ok(None) => Err(format!("still running; stderr: {:?}", server.stderr_text())),
+                Err(error) => panic!("{context}; status read error: {error}"),
+            },
+        );
         assert!(
             !status.success(),
             "{context}; expected nonzero exit status; actual: {status:?}, stderr: {:?}",
@@ -7231,15 +7209,21 @@ fn live_client_answers_probes_while_stdout_blocked_and_survives() {
         Stdio::null(),
     );
 
-    let mut child = client(&workspace, &root)
-        .current_dir(&root)
-        .arg(&script)
-        .arg(&source)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
+    let pipe = controlled_pipe("blocked stdout liveness probe");
+    let mut stdout = pipe.reader;
+    let stdout_writer = pipe.writer;
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script).arg(&source);
+    let child = RunningChild::spawn_with_io(
+        &mut command,
+        ChildIo {
+            stdin: StdinInput::Null,
+            stdout: OutputTarget::Stdio(Stdio::from(stdout_writer)),
+            stderr: OutputTarget::Capture,
+        },
+        "moat client should spawn",
+    );
+    drop(command);
     wait_for_path(
         &root.join("output.started"),
         "blocked-output liveness command should start",
@@ -7250,14 +7234,14 @@ fn live_client_answers_probes_while_stdout_blocked_and_survives() {
         "client must answer probes while stdout is blocked so command survives past 2 probe intervals",
     );
 
-    let mut stdout = child.stdout.take().expect("client stdout should be piped");
     let mut actual = Vec::new();
     stdout
         .read_to_end(&mut actual)
         .expect("test should drain blocked client stdout");
-    let output = child
-        .wait_with_output()
-        .expect("moat client should finish after stdout drains");
+    let output = child.wait_for(
+        WAIT_TIMEOUT,
+        "moat client should finish after stdout drains",
+    );
     assert_success(
         &output,
         "input: client survived probes with blocked stdout then drained",
@@ -7324,30 +7308,13 @@ fn client_answers_probe_while_stdin_credit_blocked() {
             .expect("fake server should send exit status after pong");
     });
 
-    let mut child = client(&workspace, &root)
-        .current_dir(&root)
-        .arg("/bin/true")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("moat client should spawn");
-    let mut stdin = child.stdin.take().expect("client stdin should be piped");
-    let input_writer = thread::spawn(move || {
-        let chunk = vec![b'b'; 16 * 1024];
-        for _ in 0..256 {
-            if stdin.write_all(&chunk).is_err() {
-                break;
-            }
-        }
-    });
-
-    let output = child
-        .wait_with_output()
-        .expect("moat client should exit after fake server exit frame");
-    input_writer
-        .join()
-        .expect("test stdin writer thread should finish");
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg("/bin/true");
+    let output = run_command_with_stdin(
+        &mut command,
+        StdinInput::Bytes(vec![b'b'; 256 * 16 * 1024]),
+        "moat client should exit after fake server exit frame",
+    );
     fake.join()
         .expect("fake stdin-blocked probe server should finish");
     assert_exit_code(

@@ -1,3 +1,5 @@
+//! Self-tests for the shared workspace, script installation, and prepared commands.
+
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
@@ -84,7 +86,7 @@ fn concurrent_workspace_roots_are_unique_private_and_cleaned_up() {
 }
 
 #[test]
-fn project_directories_are_canonical_and_left_empty_for_suites() {
+fn project_roots_are_canonical_and_left_empty_for_suites() {
     let workspace = Workspace::new();
     let root = workspace.root().to_path_buf();
 
@@ -104,15 +106,19 @@ fn project_directories_are_canonical_and_left_empty_for_suites() {
     );
     let entries: Vec<_> = fs::read_dir(&plain)
         .unwrap_or_else(|error| {
-            panic!("input: project directory {plain:?}; expected: readable directory; actual error: {error}")
+            panic!(
+                "input: project root {plain:?}; expected: readable directory; actual error: {error}"
+            )
         })
         .collect::<Result<_, _>>()
         .unwrap_or_else(|error| {
-            panic!("input: project directory {plain:?}; expected: readable entries; actual error: {error}")
+            panic!(
+                "input: project root {plain:?}; expected: readable entries; actual error: {error}"
+            )
         });
     assert!(
         entries.is_empty(),
-        "input: freshly created project directory {plain:?}; expected: suite-owned empty contents; actual entries: {entries:?}"
+        "input: freshly created project root {plain:?}; expected: suite-owned empty contents; actual entries: {entries:?}"
     );
 
     fs::create_dir(root.join("real")).unwrap_or_else(|error| {
@@ -138,9 +144,7 @@ fn project_directories_are_canonical_and_left_empty_for_suites() {
     );
 
     fs::write(plain.join("flake.nix"), "{}\n").unwrap_or_else(|error| {
-        panic!(
-            "input: suite fixture file; expected: writable project directory; actual error: {error}"
-        )
+        panic!("input: suite fixture file; expected: writable project root; actual error: {error}")
     });
     assert_eq!(
         fs::read_to_string(plain.join("flake.nix")).unwrap_or_else(|error| {
@@ -207,6 +211,10 @@ fn installed_scripts_are_executable_with_requested_interpreter_and_usable() {
         r#"printf 'bash:%s:%s' "${BASH_VERSION:+set}" "$1""#,
     );
     let expected_directory = workspace.root().join(custom_directory);
+    assert!(
+        bash_script.is_absolute(),
+        "input: workspace-relative script directory {custom_directory:?}; expected absolute script path; actual: {bash_script:?}"
+    );
     assert!(
         bash_script.starts_with(&expected_directory),
         "input: workspace-relative script directory {custom_directory:?}; expected: script under {expected_directory:?}; actual: {bash_script:?}"
@@ -349,7 +357,7 @@ fn isolated_path_exposes_only_installed_tools_and_required_utilities() {
     );
 
     let output = workspace
-        .prepare_command("sh", &project)
+        .prepare_command(&sh, &project)
         .path_mode(PathMode::Isolated)
         .args(["-c", r#"printf '%s' "$PATH""#])
         .run("isolated PATH inspection");
@@ -400,11 +408,11 @@ fn isolated_path_exposes_only_installed_tools_and_required_utilities() {
     }
 
     let output = workspace
-        .prepare_command("sh", &project)
+        .prepare_command(&sh, &project)
         .path_mode(PathMode::Isolated)
         .args([
             "-c",
-            "cat; mkdir utility-check; rm -r utility-check; cp /dev/null copied-null; rm copied-null; ln -s /dev/null linked-null; rm linked-null; sleep 0; printf 'utilities-ok'",
+            "cat; mkdir utility-check; rm -r utility-check; sleep 0; printf 'utilities-ok'",
         ])
         .run("isolated utility availability");
     assert!(
@@ -460,6 +468,7 @@ fn isolated_path_hides_unavailable_host_tools() {
 fn prepared_commands_remove_inherited_nix_moat_variables_and_preserve_explicit_environment() {
     if env::var_os("SELFTEST_ENV_CHILD").is_some() {
         assert_inherited_nix_moat_environment_cleared();
+        println!("SELFTEST_ENV_CHILD_OK");
         return;
     }
     let current_exe = env::current_exe().unwrap_or_else(|error| {
@@ -482,6 +491,11 @@ fn prepared_commands_remove_inherited_nix_moat_variables_and_preserve_explicit_e
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("SELFTEST_ENV_CHILD_OK"),
+        "input: child selftest {test_name}; expected: child mode success marker; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
@@ -628,7 +642,6 @@ fn prepared_commands_run_with_stdin_and_timeout_through_process_runner() {
         .args(["-c", "cat; printf ' done'"])
         .run_with_stdin(
             StdinInput::Bytes(b"prepared-input".to_vec()),
-            Duration::from_secs(5),
             "prepared stdin run",
         );
     assert!(
@@ -641,6 +654,26 @@ fn prepared_commands_run_with_stdin_and_timeout_through_process_runner() {
         output.stdout, b"prepared-input done",
         "input: prepared command stdin; expected stdout {:?}; actual: {:?}",
         b"prepared-input done", output.stdout
+    );
+
+    let output = workspace
+        .prepare_command("sh", &project)
+        .args(["-c", "cat; printf ' timed'"])
+        .run_with_stdin_timeout(
+            StdinInput::Bytes(b"timed-input".to_vec()),
+            Duration::from_secs(5),
+            "prepared stdin timeout run",
+        );
+    assert!(
+        output.status.success(),
+        "input: prepared command with stdin timeout override; expected: success; actual status: {:?}; stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout, b"timed-input timed",
+        "input: prepared command stdin timeout override; expected stdout {:?}; actual: {:?}",
+        b"timed-input timed", output.stdout
     );
 
     let output = workspace

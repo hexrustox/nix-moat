@@ -4,15 +4,18 @@
 //! `stderr` bytes concurrently by default, and guarantees cleanup on explicit
 //! kill, timeout, and drop. [`ChildIo`] can redirect streams to preconfigured
 //! `Stdio` handles for live file or device observation. The one-shot helpers
-//! [`run_command`], [`run_command_with_timeout`], and
-//! [`run_command_with_stdin`] are thin wrappers over the same handle so
-//! interactive and one-shot execution share pipe draining, deadlines, and
-//! kill/reap behavior.
+//! [`run_command`], [`run_command_with_timeout`], [`run_command_with_stdin`],
+//! and [`run_command_with_stdin_timeout`] are thin wrappers over the same
+//! handle so interactive and one-shot execution share pipe draining, deadlines,
+//! and kill/reap behavior.
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +23,8 @@ use std::time::{Duration, Instant};
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const PIPE_POLL_INTERVAL_MILLIS: i32 = 5;
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Raw standard input configuration for a spawned child.
 #[derive(Debug)]
@@ -63,14 +68,25 @@ impl ChildIo {
     }
 }
 
+struct CapturedPipe {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+struct StdinWriter {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<io::Result<()>>,
+}
+
 /// One spawned direct child with concurrently drained raw output pipes.
 pub(crate) struct RunningChild {
     child: Option<Child>,
     pid: u32,
     command: String,
-    stdout: Option<JoinHandle<Vec<u8>>>,
-    stderr: Option<JoinHandle<Vec<u8>>>,
-    stdin: Option<JoinHandle<io::Result<()>>>,
+    stdout: Option<CapturedPipe>,
+    stderr: Option<CapturedPipe>,
+    stdin: Option<StdinWriter>,
 }
 
 impl fmt::Debug for RunningChild {
@@ -162,26 +178,20 @@ impl RunningChild {
             let pipe = child.stdout.take().unwrap_or_else(|| {
                 panic!("{context}: spawned command {description} did not provide piped stdout")
             });
-            thread::spawn(move || read_pipe_to_end(pipe))
+            spawn_pipe_reader(pipe)
         });
         let stderr = capture_stderr.then(|| {
             let pipe = child.stderr.take().unwrap_or_else(|| {
                 panic!("{context}: spawned command {description} did not provide piped stderr")
             });
-            thread::spawn(move || read_pipe_to_end(pipe))
+            spawn_pipe_reader(pipe)
         });
-        let stdin = match stdin_bytes {
-            None => None,
-            Some(bytes) => {
-                let mut child_stdin = child.stdin.take().unwrap_or_else(|| {
-                    panic!("{context}: spawned command {description} did not provide piped stdin")
-                });
-                Some(thread::spawn(move || -> io::Result<()> {
-                    child_stdin.write_all(&bytes)?;
-                    child_stdin.flush()
-                }))
-            }
-        };
+        let stdin = stdin_bytes.map(|bytes| {
+            let child_stdin = child.stdin.take().unwrap_or_else(|| {
+                panic!("{context}: spawned command {description} did not provide piped stdin")
+            });
+            spawn_stdin_writer(child_stdin, bytes)
+        });
         Self {
             child: Some(child),
             pid,
@@ -202,12 +212,16 @@ impl RunningChild {
     /// # Errors
     ///
     /// Returns an I/O error when the operating system cannot report the child's
-    /// status.
+    /// status or when the direct child handle was already released by
+    /// [`RunningChild::kill_and_reap`] or a completed wait.
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        match self.child.as_mut() {
-            Some(child) => child.try_wait(),
-            None => Ok(None),
-        }
+        let Some(child) = self.child.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct child handle was already released",
+            ));
+        };
+        child.try_wait()
     }
 
     /// Waits for the child with the default 30-second relative deadline.
@@ -222,6 +236,10 @@ impl RunningChild {
 
     /// Waits for the child with a relative deadline and returns its final output.
     ///
+    /// Output draining is bounded even if a descendant keeps captured pipes
+    /// open; partial output collected before the drain grace expires is
+    /// returned instead of waiting indefinitely for end-of-file.
+    ///
     /// # Panics
     ///
     /// Panics with `context`, the command argv, status when available, and
@@ -234,19 +252,47 @@ impl RunningChild {
                 Ok(Some(status)) => break status,
                 Ok(None) => {}
                 Err(error) => {
+                    let status = self.kill_and_describe_status();
+                    let stdout = join_captured_pipe(
+                        self.stdout.take(),
+                        context,
+                        &self.command,
+                        "stdout",
+                        PIPE_DRAIN_GRACE,
+                    );
+                    let stderr = join_captured_pipe(
+                        self.stderr.take(),
+                        context,
+                        &self.command,
+                        "stderr",
+                        PIPE_DRAIN_GRACE,
+                    );
+                    self.stop_stdin_writer();
+                    let stdout = String::from_utf8_lossy(&stdout);
+                    let stderr = String::from_utf8_lossy(&stderr);
                     panic!(
-                        "{context}: failed to poll command {}: {error}",
+                        "{context}: failed to poll command {}: {error}; exit status after kill: {status}; partial stdout: {stdout:?}; partial stderr: {stderr:?}",
                         self.command
                     );
                 }
             }
             if Instant::now() >= deadline {
                 let status = self.kill_and_describe_status();
-                let stdout =
-                    join_captured_pipe(self.stdout.take(), context, &self.command, "stdout");
-                let stderr =
-                    join_captured_pipe(self.stderr.take(), context, &self.command, "stderr");
-                self.abandon_stdin_writer();
+                let stdout = join_captured_pipe(
+                    self.stdout.take(),
+                    context,
+                    &self.command,
+                    "stdout",
+                    PIPE_DRAIN_GRACE,
+                );
+                let stderr = join_captured_pipe(
+                    self.stderr.take(),
+                    context,
+                    &self.command,
+                    "stderr",
+                    PIPE_DRAIN_GRACE,
+                );
+                self.stop_stdin_writer();
                 let stdout = String::from_utf8_lossy(&stdout);
                 let stderr = String::from_utf8_lossy(&stderr);
                 panic!(
@@ -257,9 +303,21 @@ impl RunningChild {
             thread::sleep(POLL_INTERVAL);
         };
         self.child = None;
-        let stdout = join_captured_pipe(self.stdout.take(), context, &self.command, "stdout");
-        let stderr = join_captured_pipe(self.stderr.take(), context, &self.command, "stderr");
-        self.finish_stdin_writer(context);
+        let stdout = join_captured_pipe(
+            self.stdout.take(),
+            context,
+            &self.command,
+            "stdout",
+            PIPE_DRAIN_GRACE,
+        );
+        let stderr = join_captured_pipe(
+            self.stderr.take(),
+            context,
+            &self.command,
+            "stderr",
+            PIPE_DRAIN_GRACE,
+        );
+        self.finish_stdin_writer(context, PIPE_DRAIN_GRACE);
         Output {
             status,
             stdout,
@@ -267,7 +325,7 @@ impl RunningChild {
         }
     }
 
-    /// Kills the direct child, reaps it, and joins its pipe readers.
+    /// Kills the direct child, reaps it, and stops its pipe readers.
     pub(crate) fn kill(mut self) {
         self.cleanup();
     }
@@ -275,7 +333,7 @@ impl RunningChild {
     /// Kills the direct child and reaps it, returning its wait status.
     ///
     /// Kill errors are ignored so the child can still be reaped. Output pipes
-    /// remain owned by this handle until a wait or drop joins them.
+    /// remain owned by this handle until a wait or drop stops and joins them.
     ///
     /// # Errors
     ///
@@ -313,11 +371,14 @@ impl RunningChild {
         }
     }
 
-    fn finish_stdin_writer(&mut self, context: &str) {
-        let Some(handle) = self.stdin.take() else {
+    fn finish_stdin_writer(&mut self, context: &str, grace: Duration) {
+        let Some(writer) = self.stdin.take() else {
             return;
         };
-        let Ok(result) = handle.join() else {
+        wait_for_writer(&writer.handle, grace, || {
+            writer.stop.store(true, Ordering::Relaxed);
+        });
+        let Ok(result) = writer.handle.join() else {
             panic!(
                 "{context}: stdin writer for command {} panicked",
                 self.command
@@ -335,21 +396,23 @@ impl RunningChild {
         }
     }
 
-    fn abandon_stdin_writer(&mut self) {
-        if let Some(handle) = self.stdin.take() {
-            let _ = handle.join();
-        }
+    fn stop_stdin_writer(&mut self) {
+        let Some(writer) = self.stdin.take() else {
+            return;
+        };
+        writer.stop.store(true, Ordering::Relaxed);
+        let _ = writer.handle.join();
     }
 
     fn cleanup(&mut self) {
         let _ = self.kill_and_reap();
-        if let Some(handle) = self.stdout.take() {
-            let _ = handle.join();
+        for pipe in [self.stdout.take(), self.stderr.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = finish_captured_pipe(pipe, Duration::ZERO);
         }
-        if let Some(handle) = self.stderr.take() {
-            let _ = handle.join();
-        }
-        self.abandon_stdin_writer();
+        self.stop_stdin_writer();
     }
 }
 
@@ -366,7 +429,7 @@ impl Drop for RunningChild {
 /// Panics with `context`, the command argv, status when available, and partial
 /// output on spawn failure or timeout.
 pub(crate) fn run_command(command: &mut Command, context: &str) -> Output {
-    run_command_with_stdin(command, StdinInput::Null, DEFAULT_TIMEOUT, context)
+    run_command_with_timeout(command, DEFAULT_TIMEOUT, context)
 }
 
 /// Runs `command` to completion with null stdin and a relative timeout override.
@@ -380,16 +443,32 @@ pub(crate) fn run_command_with_timeout(
     timeout: Duration,
     context: &str,
 ) -> Output {
-    run_command_with_stdin(command, StdinInput::Null, timeout, context)
+    run_command_with_stdin_timeout(command, StdinInput::Null, timeout, context)
 }
 
-/// Runs `command` to completion with configurable stdin and a relative timeout.
+/// Runs `command` to completion with configurable stdin and the default
+/// 30-second relative deadline.
 ///
 /// # Panics
 ///
 /// Panics with `context`, the command argv, status when available, and partial
 /// output on spawn failure or timeout.
 pub(crate) fn run_command_with_stdin(
+    command: &mut Command,
+    stdin: StdinInput,
+    context: &str,
+) -> Output {
+    run_command_with_stdin_timeout(command, stdin, DEFAULT_TIMEOUT, context)
+}
+
+/// Runs `command` to completion with configurable stdin and a relative timeout
+/// override.
+///
+/// # Panics
+///
+/// Panics with `context`, the command argv, status when available, and partial
+/// output on spawn failure or timeout.
+pub(crate) fn run_command_with_stdin_timeout(
     command: &mut Command,
     stdin: StdinInput,
     timeout: Duration,
@@ -406,27 +485,166 @@ fn command_description(command: &Command) -> String {
     )
 }
 
-fn read_pipe_to_end(mut pipe: impl Read) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let _ = pipe.read_to_end(&mut bytes);
-    bytes
+fn spawn_pipe_reader(pipe: impl Read + AsRawFd + Send + 'static) -> CapturedPipe {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_bytes = Arc::clone(&bytes);
+    let thread_stop = Arc::clone(&stop);
+    let handle = thread::spawn(move || read_pipe_until_stopped(pipe, &thread_bytes, &thread_stop));
+    CapturedPipe {
+        bytes,
+        stop,
+        handle,
+    }
+}
+
+fn read_pipe_until_stopped(
+    mut pipe: impl Read + AsRawFd,
+    bytes: &Mutex<Vec<u8>>,
+    stop: &AtomicBool,
+) {
+    let fd = pipe.as_raw_fd();
+    let _ = set_nonblocking(fd);
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match poll_fd(fd, libc::POLLIN, PIPE_POLL_INTERVAL_MILLIS) {
+            Ok(false) => {}
+            Ok(true) => match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let mut collected = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                    collected.extend_from_slice(&chunk[..count]);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            },
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_stdin_writer(stdin: ChildStdin, bytes: Vec<u8>) -> StdinWriter {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = thread::spawn(move || write_stdin_until_stopped(stdin, &bytes, &thread_stop));
+    StdinWriter { stop, handle }
+}
+
+fn write_stdin_until_stopped(
+    mut stdin: ChildStdin,
+    bytes: &[u8],
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let fd = stdin.as_raw_fd();
+    let _ = set_nonblocking(fd);
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !poll_fd(fd, libc::POLLOUT, PIPE_POLL_INTERVAL_MILLIS)? {
+            continue;
+        }
+        match stdin.write(&bytes[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write stdin bytes",
+                ));
+            }
+            Ok(count) => offset += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    stdin.flush()
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is an open descriptor owned by the pipe handle and
+    // `F_GETFL` reads its status flags without further arguments.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is an open descriptor and `flags` was returned by
+    // `F_GETFL`; `F_SETFL` updates its status flags with `O_NONBLOCK`.
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn poll_fd(fd: RawFd, events: libc::c_short, timeout_millis: i32) -> io::Result<bool> {
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // SAFETY: `poll_fd` is a valid single-entry pollfd array and the timeout
+    // is non-negative.
+    let result = unsafe { libc::poll(&raw mut poll_fd, 1, timeout_millis) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(result > 0
+        && poll_fd.revents & (events | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
+}
+
+fn wait_for_writer(handle: &JoinHandle<io::Result<()>>, grace: Duration, stop: impl FnOnce()) {
+    let deadline = Instant::now() + grace;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
+    if !handle.is_finished() {
+        stop();
+    }
+}
+
+fn finish_captured_pipe(pipe: CapturedPipe, grace: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + grace;
+    while !pipe.handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
+    if !pipe.handle.is_finished() {
+        pipe.stop.store(true, Ordering::Relaxed);
+    }
+    let joined = pipe.handle.join().is_ok();
+    let mut collected = pipe.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+    let bytes = std::mem::take(&mut *collected);
+    joined.then_some(bytes)
 }
 
 fn join_captured_pipe(
-    handle: Option<JoinHandle<Vec<u8>>>,
+    pipe: Option<CapturedPipe>,
     context: &str,
     command: &str,
     stream: &str,
+    grace: Duration,
 ) -> Vec<u8> {
-    let Some(handle) = handle else {
+    let Some(pipe) = pipe else {
         // A missing reader handle means the stream was redirected to a
         // preconfigured `Stdio` target instead of captured.
         return Vec::new();
     };
-    let Ok(bytes) = handle.join() else {
-        panic!("{context}: {stream} reader for command {command} panicked");
-    };
-    bytes
+    finish_captured_pipe(pipe, grace)
+        .unwrap_or_else(|| panic!("{context}: {stream} reader for command {command} panicked"))
 }
 
 fn describe_exit_status(status: ExitStatus) -> String {
