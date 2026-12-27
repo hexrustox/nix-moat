@@ -22,7 +22,7 @@ use nix_moat::{
     hex_encode,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    quote, server_start_wait, spawn_failure,
+    podman, quote, server_start_wait, spawn_failure,
     startup_handshake::{
         STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
     },
@@ -282,20 +282,14 @@ fn decide_lifecycle(
     container: &str,
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
-    let exists = podman(&[
-        OsStr::new("container"),
-        OsStr::new("exists"),
-        OsStr::new(container),
-    ])?;
-    if exists.status.success() {
-        return decide_existing_container(container, fingerprints);
-    }
-    if exists.status.code() != Some(1) {
-        return Err(Failure::cannot(
+    let exists = podman::container_exists(container).map_err(|error| {
+        error.into_failure(
             "check",
             format!("whether moat container {} exists", quote(container)),
         )
-        .command_failure("podman", &exists));
+    })?;
+    if exists {
+        return decide_existing_container(container, fingerprints);
     }
     Ok(LifecycleDecision::Create)
 }
@@ -304,15 +298,16 @@ fn decide_existing_container(
     container: &str,
     fingerprints: &Fingerprints,
 ) -> Result<LifecycleDecision, Failure> {
-    let running = inspect_running(container)?;
+    let running =
+        podman::container_running(container).map_err(|error| inspect_failure(container, error))?;
     let current = match &fingerprints.moat_dev_shell_fingerprint {
         MoatDevShellFingerprint::Empty => false,
         MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
             let current_moat_dev_shell_fingerprint =
                 inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
             let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-            current_moat_dev_shell_fingerprint == *moat_dev_shell_fingerprint
-                && current_options == fingerprints.options
+            current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint)
+                && current_options.as_deref() == Some(fingerprints.options.as_str())
         }
     };
     if !current {
@@ -322,12 +317,20 @@ fn decide_existing_container(
         return Ok(LifecycleDecision::NoAction);
     }
     let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
-    let handshake = if handshake_version == STARTUP_HANDSHAKE_VERSION {
+    let handshake = if handshake_version.as_deref() == Some(STARTUP_HANDSHAKE_VERSION) {
         HandshakeMode::Required
     } else {
         HandshakeMode::None
     };
     Ok(LifecycleDecision::Start { handshake })
+}
+
+fn inspect_failure(container: &str, error: podman::Error) -> Failure {
+    error.into_failure("inspect", format!("moat container {}", quote(container)))
+}
+
+fn inspect_label(container: &str, label: &str) -> Result<Option<String>, Failure> {
+    podman::container_label(container, label).map_err(|error| inspect_failure(container, error))
 }
 
 struct StartTransaction<'a> {
@@ -390,52 +393,48 @@ impl StartTransaction<'_> {
 
     fn create(&self) -> Result<(), Failure> {
         realize_image(self.config)?;
-        load_image(self.config)?;
+        podman::load_image(&self.config.store_path).map_err(|error| {
+            error.into_failure(
+                "load",
+                format!(
+                    "pinned image {} into Podman",
+                    quote(self.config.image_ref())
+                ),
+            )
+        })?;
 
-        let volume = format!("{}:{}:rw", self.root.display(), self.root.display());
-        let moat_dev_shell_fingerprint_label = match &self.fingerprints.moat_dev_shell_fingerprint {
-            MoatDevShellFingerprint::Active(fingerprint) => {
-                Some(format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"))
-            }
-            MoatDevShellFingerprint::Empty => None,
-        };
-        let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={}", self.fingerprints.options);
-        let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
-        let launcher_environment =
-            format!("{LAUNCHER_CONFIG_ENV}={}", self.launcher_config.to_json()?);
-        let mut arguments = vec![
-            OsStr::new("create"),
-            OsStr::new("--name"),
-            OsStr::new(self.container),
-            OsStr::new("--init"),
-            OsStr::new("--workdir"),
-            self.root.as_os_str(),
-            OsStr::new("--volume"),
-            OsStr::new(&volume),
-        ];
-        arguments.extend(
-            self.config
-                .podman_create_options
-                .iter()
-                .map(OsString::as_os_str),
-        );
-        if let Some(label) = &moat_dev_shell_fingerprint_label {
-            arguments.push(OsStr::new("--label"));
-            arguments.push(OsStr::new(label));
+        let mut labels = Vec::new();
+        if let MoatDevShellFingerprint::Active(fingerprint) =
+            &self.fingerprints.moat_dev_shell_fingerprint
+        {
+            labels.push((
+                MOAT_DEV_SHELL_FINGERPRINT_LABEL.to_owned(),
+                fingerprint.clone(),
+            ));
         }
-        arguments.extend([
-            OsStr::new("--label"),
-            OsStr::new(&options_label),
-            OsStr::new("--label"),
-            OsStr::new(&handshake_label),
-            OsStr::new("--env"),
-            OsStr::new(&launcher_environment),
-            self.config.reference.as_os_str(),
-            OsStr::new(LAUNCHER_PATH),
-        ]);
-        let create = podman(&arguments)?;
-        if !create.status.success() {
-            return Err(Failure::cannot(
+        labels.push((
+            OPTIONS_FINGERPRINT_LABEL.to_owned(),
+            self.fingerprints.options.clone(),
+        ));
+        labels.push((
+            STARTUP_HANDSHAKE_LABEL.to_owned(),
+            STARTUP_HANDSHAKE_VERSION.to_owned(),
+        ));
+        let environment = vec![(
+            LAUNCHER_CONFIG_ENV.to_owned(),
+            self.launcher_config.to_json()?,
+        )];
+        podman::create(&podman::CreateRequest {
+            container: self.container,
+            project_root: self.root,
+            extra_options: &self.config.podman_create_options,
+            labels: &labels,
+            environment: &environment,
+            image: self.config.reference.as_os_str(),
+            launcher: OsStr::new(LAUNCHER_PATH),
+        })
+        .map_err(|error| {
+            error.into_failure(
                 "create",
                 format!(
                     "moat container {} from image {}",
@@ -443,17 +442,14 @@ impl StartTransaction<'_> {
                     quote(self.config.image_ref())
                 ),
             )
-            .command_failure("podman", &create));
-        }
+        })?;
 
-        let start = podman(&[OsStr::new("start"), OsStr::new(self.container)])?;
-        if !start.status.success() {
-            return Err(Failure::cannot(
+        podman::start(self.container).map_err(|error| {
+            error.into_failure(
                 "start",
                 format!("newly created moat container {}", quote(self.container)),
             )
-            .command_failure("podman", &start));
-        }
+        })?;
         Ok(())
     }
 
@@ -466,14 +462,12 @@ impl StartTransaction<'_> {
     }
 
     fn start_existing(&self) -> Result<(), Failure> {
-        let start = podman(&[OsStr::new("start"), OsStr::new(self.container)])?;
-        if !start.status.success() {
-            return Err(Failure::cannot(
+        podman::start(self.container).map_err(|error| {
+            error.into_failure(
                 "start",
                 format!("existing moat container {}", quote(self.container)),
             )
-            .command_failure("podman", &start));
-        }
+        })?;
         Ok(())
     }
 }
@@ -616,55 +610,22 @@ fn probe_existing_socket(socket_path: &Path) -> Result<ExistingSocket, Failure> 
     }
 }
 
-fn inspect_running(container: &str) -> Result<bool, Failure> {
-    let inspect = inspect(container, "{{.State.Running}}")?;
-    Ok(String::from_utf8_lossy(&inspect.stdout).trim() == "true")
-}
-
-fn inspect_label(container: &str, label: &str) -> Result<String, Failure> {
-    let format = format!("{{{{index .Config.Labels \"{label}\"}}}}");
-    let inspect = inspect(container, &format)?;
-    Ok(String::from_utf8_lossy(&inspect.stdout).trim().to_owned())
-}
-
-fn inspect(container: &str, format: &str) -> Result<Output, Failure> {
-    let inspect = podman(&[
-        OsStr::new("inspect"),
-        OsStr::new("--format"),
-        OsStr::new(format),
-        OsStr::new(container),
-    ])?;
-    if !inspect.status.success() {
-        return Err(
-            Failure::cannot("inspect", format!("moat container {}", quote(container)))
-                .command_failure("podman", &inspect),
-        );
-    }
-    Ok(inspect)
-}
-
 fn stop_container(container: &str) -> Result<(), Failure> {
-    let stop = podman(&[OsStr::new("stop"), OsStr::new(container)])?;
-    if !stop.status.success() {
-        return Err(Failure::cannot(
+    podman::stop(container).map_err(|error| {
+        error.into_failure(
             "stop",
             format!("outdated moat container {}", quote(container)),
         )
-        .command_failure("podman", &stop));
-    }
-    Ok(())
+    })
 }
 
 fn remove_container(container: &str) -> Result<(), Failure> {
-    let remove = podman(&[OsStr::new("rm"), OsStr::new(container)])?;
-    if !remove.status.success() {
-        return Err(Failure::cannot(
+    podman::remove(container).map_err(|error| {
+        error.into_failure(
             "remove",
             format!("outdated moat container {}", quote(container)),
         )
-        .command_failure("podman", &remove));
-    }
-    Ok(())
+    })
 }
 
 fn realize_image(config: &Config) -> Result<(), Failure> {
@@ -685,26 +646,6 @@ fn realize_image(config: &Config) -> Result<(), Failure> {
         .command_failure("nix-store", &output));
     }
     Ok(())
-}
-
-fn load_image(config: &Config) -> Result<(), Failure> {
-    let output = podman(&[
-        OsStr::new("load"),
-        OsStr::new("-i"),
-        config.store_path.as_os_str(),
-    ])?;
-    if !output.status.success() {
-        return Err(Failure::cannot(
-            "load",
-            format!("pinned image {} into Podman", quote(config.image_ref())),
-        )
-        .command_failure("podman", &output));
-    }
-    Ok(())
-}
-
-fn podman(arguments: &[&OsStr]) -> Result<Output, Failure> {
-    run_tool("podman", arguments).map_err(|error| spawn_failure("podman", error))
 }
 
 fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
