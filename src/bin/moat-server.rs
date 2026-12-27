@@ -34,8 +34,8 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
 use nix_moat::protocol::{
-    self, CommandFrame, CreditAllowance, CreditWindow, ErrorFrame, ExitStatusFrame,
-    ForwardErrorKind, FrameWriter, ProtocolError,
+    self, ClientFrame, CommandFrame, CreditAllowance, CreditWindow, ErrorFrame, ExitStatusFrame,
+    ForwardErrorKind, ProtocolError, ServerFrame, ServerFrameWriter,
 };
 use nix_moat::{
     MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir,
@@ -711,14 +711,14 @@ fn handle_connection(
             return;
         }
     };
-    let writer = Arc::new(FrameWriter::new(write_stream));
+    let writer = Arc::new(ServerFrameWriter::new(write_stream));
     if !perform_handshake(&mut stream, &writer, request_deadline) {
         return;
     }
 
     let read_result = {
         let mut request_reader = DeadlineReader::new(&mut stream, request_deadline);
-        protocol::read_frame(&mut request_reader)
+        protocol::read_client_frame(&mut request_reader)
     };
     let frame = match read_result {
         Ok(Some(frame)) => frame,
@@ -736,20 +736,13 @@ fn handle_connection(
             return;
         }
     };
-    if frame.kind != protocol::KIND_COMMAND {
+    let ClientFrame::Command(command) = frame else {
         log(
             LogLevel::Warning,
             None,
             format_args!("rejected connection: malformed frame: expected command frame"),
         );
         return;
-    }
-    let command = match CommandFrame::decode(&frame.payload) {
-        Ok(command) => command,
-        Err(error) => {
-            log_rejected_protocol_error(&error);
-            return;
-        }
     };
     if let Err(error) = stream.set_read_timeout(None) {
         log(
@@ -776,6 +769,21 @@ fn log_rejected_protocol_error(error: &ProtocolError) {
     );
 }
 
+fn log_rejected_handshake_frame_error(error: &ProtocolError) {
+    match error {
+        ProtocolError::Malformed(reason) if !reason.starts_with("client hello") => {
+            log(
+                LogLevel::Warning,
+                None,
+                format_args!(
+                    "rejected connection: malformed frame: expected client magic/version frame"
+                ),
+            );
+        }
+        _ => log_rejected_protocol_error(error),
+    }
+}
+
 fn is_read_timeout(error: &ProtocolError) -> bool {
     matches!(
         error,
@@ -789,12 +797,12 @@ fn is_read_timeout(error: &ProtocolError) -> bool {
 
 fn perform_handshake(
     stream: &mut UnixStream,
-    writer: &FrameWriter<UnixStream>,
+    writer: &ServerFrameWriter<UnixStream>,
     deadline: Instant,
 ) -> bool {
     let read_result = {
         let mut reader = DeadlineReader::new(stream, deadline);
-        protocol::read_frame(&mut reader)
+        protocol::read_client_frame(&mut reader)
     };
     let frame = match read_result {
         Ok(Some(frame)) => frame,
@@ -809,12 +817,15 @@ fn perform_handshake(
                     ),
                 );
             } else {
-                log_rejected_protocol_error(&error);
+                log_rejected_handshake_frame_error(&error);
             }
             return false;
         }
     };
-    if frame.kind != protocol::KIND_CLIENT_HELLO {
+    let ClientFrame::Hello {
+        version: client_version,
+    } = frame
+    else {
         log(
             LogLevel::Warning,
             None,
@@ -823,19 +834,11 @@ fn perform_handshake(
             ),
         );
         return false;
-    }
-    let client_version = match protocol::decode_client_hello(&frame.payload) {
-        Ok(version) => version,
-        Err(error) => {
-            log_rejected_protocol_error(&error);
-            return false;
-        }
     };
     if client_version != protocol::PROTOCOL_VERSION {
-        let _ = writer.send(
-            protocol::KIND_SERVER_HELLO,
-            &protocol::encode_server_hello(protocol::PROTOCOL_VERSION),
-        );
+        let _ = writer.send(&ServerFrame::Hello {
+            version: protocol::PROTOCOL_VERSION,
+        });
         log(
             LogLevel::Warning,
             None,
@@ -846,10 +849,9 @@ fn perform_handshake(
         );
         return false;
     }
-    if let Err(error) = writer.send(
-        protocol::KIND_SERVER_HELLO,
-        &protocol::encode_server_hello(protocol::PROTOCOL_VERSION),
-    ) {
+    if let Err(error) = writer.send(&ServerFrame::Hello {
+        version: protocol::PROTOCOL_VERSION,
+    }) {
         log(
             LogLevel::Warning,
             None,
@@ -975,7 +977,7 @@ impl CommandOutcome {
 
 fn wait_for_session_end(
     status_receiver: &Receiver<ExitStatus>,
-    writer: &FrameWriter<UnixStream>,
+    writer: &ServerFrameWriter<UnixStream>,
     connection: &ConnectionState,
     probe_timeout: Option<Duration>,
 ) -> CommandOutcome {
@@ -987,7 +989,7 @@ fn wait_for_session_end(
             match connection.probe_action(timeout, Instant::now()) {
                 ProbeAction::Wait => {}
                 ProbeAction::SendProbe => {
-                    if let Err(error) = writer.send(protocol::KIND_PROBE, &[]) {
+                    if let Err(error) = writer.send(&ServerFrame::Probe) {
                         return CommandOutcome::Disconnected {
                             detail: Some(format!(
                                 "failed to send liveness probe: {}",
@@ -1008,12 +1010,11 @@ fn wait_for_session_end(
 }
 
 fn send_and_record_activity(
-    writer: &FrameWriter<UnixStream>,
+    writer: &ServerFrameWriter<UnixStream>,
     connection: &ConnectionState,
-    kind: u8,
-    payload: &[u8],
+    frame: &ServerFrame,
 ) -> Result<(), ProtocolError> {
-    let result = writer.send(kind, payload);
+    let result = writer.send(frame);
     if result.is_ok() {
         connection.record_frame();
     }
@@ -1129,7 +1130,7 @@ fn log_start_failure(
 )]
 fn execute_forwarded_command(
     stream: UnixStream,
-    writer: &Arc<FrameWriter<UnixStream>>,
+    writer: &Arc<ServerFrameWriter<UnixStream>>,
     command: &CommandFrame,
     reaper: &ProcessReaper,
     registry: &CommandRegistry,
@@ -1225,7 +1226,7 @@ fn execute_forwarded_command(
     let stdout_thread = child.stdout.take().and_then(|stdout| {
         spawn_pipe_forwarder(
             stdout,
-            protocol::KIND_STDOUT_DATA,
+            OutputChannel::Stdout,
             Arc::clone(writer),
             Arc::clone(&connection),
             Arc::clone(&output_credits),
@@ -1236,7 +1237,7 @@ fn execute_forwarded_command(
     let stderr_thread = child.stderr.take().and_then(|stderr| {
         spawn_pipe_forwarder(
             stderr,
-            protocol::KIND_STDERR_DATA,
+            OutputChannel::Stderr,
             Arc::clone(writer),
             Arc::clone(&connection),
             Arc::clone(&output_credits),
@@ -1306,15 +1307,13 @@ fn classify_spawn_failure(cwd: &Path, spawn_error: &io::Error) -> (ForwardErrorK
 }
 
 fn send_command_result(
-    writer: &FrameWriter<UnixStream>,
+    writer: &ServerFrameWriter<UnixStream>,
     outcome: &CommandOutcome,
 ) -> Option<ProtocolError> {
     match outcome {
         CommandOutcome::Exited(status) => {
             let exit_frame = exit_status_frame(*status);
-            writer
-                .send(protocol::KIND_EXIT_STATUS, &exit_frame.encode())
-                .err()
+            writer.send(&ServerFrame::ExitStatus(exit_frame)).err()
         }
         CommandOutcome::ReaperStopped => send_forward_error(
             writer,
@@ -1730,12 +1729,12 @@ fn check_cwd(path: &Path) -> io::Result<()> {
 }
 
 fn send_forward_error(
-    writer: &FrameWriter<UnixStream>,
+    writer: &ServerFrameWriter<UnixStream>,
     kind: ForwardErrorKind,
     message: String,
 ) -> Option<ProtocolError> {
     let frame = ErrorFrame { kind, message };
-    writer.send(protocol::KIND_ERROR, &frame.encode()).err()
+    writer.send(&ServerFrame::Error(frame)).err()
 }
 
 fn exit_status_frame(status: ExitStatus) -> ExitStatusFrame {
@@ -1748,17 +1747,39 @@ fn exit_status_frame(status: ExitStatus) -> ExitStatusFrame {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum OutputChannel {
+    Stdout,
+    Stderr,
+}
+
+impl OutputChannel {
+    fn frame(self, bytes: Vec<u8>) -> ServerFrame {
+        match self {
+            Self::Stdout => ServerFrame::StdoutData(bytes),
+            Self::Stderr => ServerFrame::StderrData(bytes),
+        }
+    }
+
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
 fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
     mut pipe: R,
-    kind: u8,
-    writer: Arc<FrameWriter<UnixStream>>,
+    channel: OutputChannel,
+    writer: Arc<ServerFrameWriter<UnixStream>>,
     connection: Arc<ConnectionState>,
     credits: Arc<CreditWindow>,
     stop: Arc<AtomicBool>,
     command_id: CommandId,
 ) -> Option<JoinHandle<()>> {
     let result = thread::Builder::new()
-        .name(format!("moat-output-{kind:02x}"))
+        .name(format!("moat-output-{}", channel.thread_name()))
         .spawn(move || {
             let mut buffer = vec![0_u8; protocol::MAX_FRAME_PAYLOAD_BYTES];
             let mut connected = true;
@@ -1802,8 +1823,11 @@ fn spawn_pipe_forwarder<R: AsRawFd + Read + Send + 'static>(
                         break;
                     };
                     let (chunk, rest) = remaining.split_at(credit);
-                    if let Err(error) = send_and_record_activity(&writer, &connection, kind, chunk)
-                    {
+                    if let Err(error) = send_and_record_activity(
+                        &writer,
+                        &connection,
+                        &channel.frame(chunk.to_vec()),
+                    ) {
                         credits.close();
                         connection.set_termination(Termination::Disconnected {
                             detail: Some(format!(
@@ -1860,7 +1884,7 @@ impl InputForwarding {
 }
 
 struct InputForwardingContext {
-    writer: Arc<FrameWriter<UnixStream>>,
+    writer: Arc<ServerFrameWriter<UnixStream>>,
     connection: Arc<ConnectionState>,
     stop: Arc<AtomicBool>,
     input_allowance: Arc<CreditAllowance>,
@@ -2014,7 +2038,7 @@ fn run_stdin_writer(
     mut child_stdin: Option<ChildStdin>,
     queue: &ByteQueue,
     allowance: &CreditAllowance,
-    writer: &FrameWriter<UnixStream>,
+    writer: &ServerFrameWriter<UnixStream>,
     connection: &ConnectionState,
     stop: &AtomicBool,
     command_id: CommandId,
@@ -2056,12 +2080,8 @@ fn run_stdin_writer(
                     return;
                 }
                 if let Some(grant) = allowance.consume(length) {
-                    let _ = send_and_record_activity(
-                        writer,
-                        connection,
-                        protocol::KIND_CREDIT,
-                        &protocol::encode_credit(grant),
-                    );
+                    let _ =
+                        send_and_record_activity(writer, connection, &ServerFrame::Credit(grant));
                 }
             }
         }
@@ -2101,6 +2121,15 @@ fn reject_protocol_frame(
     );
 }
 
+fn is_unexpected_client_frame_kind(error: &ProtocolError) -> bool {
+    matches!(
+        error,
+        ProtocolError::Malformed(reason)
+            if reason == "frame kind is not valid in this direction"
+                || reason == "unknown frame kind"
+    )
+}
+
 #[derive(Clone, Copy)]
 struct InputReaderContext<'a> {
     queue: &'a ByteQueue,
@@ -2115,7 +2144,7 @@ struct InputReaderContext<'a> {
 fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
     let mut stdin_eof = false;
     loop {
-        let frame = match protocol::read_frame(stream) {
+        let frame = match protocol::read_client_frame(stream) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 if peer_closed_socket(stream) {
@@ -2139,7 +2168,16 @@ fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
             }
             Err(error) => {
                 if !context.stop.load(Ordering::Acquire) {
-                    reject_protocol_frame(&error, context.connection, context.output_credits);
+                    if is_unexpected_client_frame_kind(&error) {
+                        reject_client_frame(
+                            "rejected frame during command: malformed frame: unexpected frame kind"
+                                .to_owned(),
+                            context.connection,
+                            context.output_credits,
+                        );
+                    } else {
+                        reject_protocol_frame(&error, context.connection, context.output_credits);
+                    }
                 }
                 return;
             }
@@ -2148,77 +2186,43 @@ fn run_input_reader(stream: &mut UnixStream, context: InputReaderContext<'_>) {
             context.connection.record_frame();
         }
         if context.stop.load(Ordering::Acquire) {
-            if frame.kind == protocol::KIND_CREDIT
-                && let Ok(credit) = protocol::decode_credit(&frame.payload)
-            {
+            if let ClientFrame::Credit(credit) = frame {
                 context.output_credits.grant(credit);
             }
             continue;
         }
-        if !process_input_frame(&frame, context, &mut stdin_eof) {
+        if !process_input_frame(frame, context, &mut stdin_eof) {
             return;
         }
     }
 }
 
 fn process_input_frame(
-    frame: &protocol::Frame,
+    frame: ClientFrame,
     context: InputReaderContext<'_>,
     stdin_eof: &mut bool,
 ) -> bool {
-    match frame.kind {
-        protocol::KIND_STDIN_DATA => {
+    match frame {
+        ClientFrame::StdinData(bytes) => {
             if *stdin_eof {
                 return true;
             }
-            if let Err(error) = context.input_allowance.receive(frame.payload.len()) {
+            if let Err(error) = context.input_allowance.receive(bytes.len()) {
                 reject_protocol_frame(&error, context.connection, context.output_credits);
                 return false;
             }
-            context.queue.push(&frame.payload);
+            context.queue.push(&bytes);
         }
-        protocol::KIND_STDIN_EOF => {
-            if frame.payload.is_empty() {
-                *stdin_eof = true;
-                context.queue.finish();
-            } else {
-                reject_client_frame(
-                    "rejected frame during command: malformed frame: stdin EOF payload is not empty"
-                        .to_owned(),
-                    context.connection,
-                    context.output_credits,
-                );
-                return false;
-            }
+        ClientFrame::StdinEof => {
+            *stdin_eof = true;
+            context.queue.finish();
         }
-        protocol::KIND_SIGNAL => {
-            return relay_signal_frame(
-                &frame.payload,
-                context.child_pid,
-                context.output_credits,
-                context.connection,
-                context.command_id,
-            );
+        ClientFrame::Signal(signal) => {
+            relay_signal(signal, context.child_pid, context.command_id);
         }
-        protocol::KIND_PONG => {
-            if !frame.payload.is_empty() {
-                reject_client_frame(
-                    "rejected frame during command: malformed frame: pong payload is not empty"
-                        .to_owned(),
-                    context.connection,
-                    context.output_credits,
-                );
-                return false;
-            }
-        }
-        protocol::KIND_CREDIT => match protocol::decode_credit(&frame.payload) {
-            Ok(credit) => context.output_credits.grant(credit),
-            Err(error) => {
-                reject_protocol_frame(&error, context.connection, context.output_credits);
-                return false;
-            }
-        },
-        _kind => {
+        ClientFrame::Pong => {}
+        ClientFrame::Credit(credit) => context.output_credits.grant(credit),
+        ClientFrame::Hello { .. } | ClientFrame::Command(_) => {
             reject_client_frame(
                 "rejected frame during command: malformed frame: unexpected frame kind".to_owned(),
                 context.connection,
@@ -2230,34 +2234,19 @@ fn process_input_frame(
     true
 }
 
-fn relay_signal_frame(
-    payload: &[u8],
-    child_pid: u32,
-    output_credits: &CreditWindow,
-    connection: &ConnectionState,
-    command_id: CommandId,
-) -> bool {
-    match protocol::decode_signal(payload) {
-        Ok(signal) => {
-            match signal_process_group(child_pid, signal) {
-                Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(error) => {
-                    log(
-                        LogLevel::Error,
-                        Some(command_id),
-                        format_args!(
-                            "failed to signal process group {child_pid}: {}",
-                            log_text(&error.to_string())
-                        ),
-                    );
-                }
-            }
-            true
-        }
+fn relay_signal(signal: i32, child_pid: u32, command_id: CommandId) {
+    match signal_process_group(child_pid, signal) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
         Err(error) => {
-            reject_protocol_frame(&error, connection, output_credits);
-            false
+            log(
+                LogLevel::Error,
+                Some(command_id),
+                format_args!(
+                    "failed to signal process group {child_pid}: {}",
+                    log_text(&error.to_string())
+                ),
+            );
         }
     }
 }
