@@ -48,6 +48,7 @@ Write one **State message** immediately before entering a phase that can block n
 
 ```text
 moat-ctl: creating moat container 'example'
+moat-ctl: stopping moat container 'example'
 moat-ctl: waiting for moat server
 moat-launcher: generating moat devshell cache
 ```
