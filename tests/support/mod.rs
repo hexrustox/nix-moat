@@ -7,3 +7,4 @@
 //! never register duplicate tests.
 
 pub(crate) mod process;
+pub(crate) mod workspace;
