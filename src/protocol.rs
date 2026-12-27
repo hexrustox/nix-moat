@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use thiserror::Error;
 
 /// Current forwarding protocol version exchanged in the handshake.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Magic bytes identifying a client speaking the forwarding protocol.
 pub const PROTOCOL_MAGIC: &[u8; 8] = b"nix-moat";
@@ -70,7 +70,9 @@ pub enum FrameKind {
     Pong,
     /// Flow-control credit grant.
     Credit,
-    /// A wire kind byte that is not part of protocol v1.
+    /// Terminal window-size update.
+    WindowSize,
+    /// A wire kind byte that is not part of protocol v2.
     Unknown(u8),
 }
 
@@ -82,7 +84,7 @@ impl FrameKind {
             .map_or(Self::Unknown(kind), |entry| entry.frame_kind)
     }
 
-    /// Returns the protocol v1 wire kind byte for this frame kind.
+    /// Returns the protocol v2 wire kind byte for this frame kind.
     #[must_use]
     pub fn wire_kind(self) -> u8 {
         match self {
@@ -272,6 +274,36 @@ pub struct EnvOverride {
     pub value: Vec<u8>,
 }
 
+/// Terminal window dimensions in rows and columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindowSize {
+    /// Terminal rows.
+    pub rows: u16,
+    /// Terminal columns.
+    pub cols: u16,
+}
+
+impl WindowSize {
+    fn encode(self) -> [u8; 4] {
+        let rows = self.rows.to_le_bytes();
+        let cols = self.cols.to_le_bytes();
+        [rows[0], rows[1], cols[0], cols[1]]
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        let [row_low, row_high, col_low, col_high] = payload else {
+            return Err(ProtocolError::Malformed(format!(
+                "window size payload length {} is invalid",
+                payload.len()
+            )));
+        };
+        Ok(Self {
+            rows: u16::from_le_bytes([*row_low, *row_high]),
+            cols: u16::from_le_bytes([*col_low, *col_high]),
+        })
+    }
+}
+
 /// Decoded command frame payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandFrame {
@@ -281,6 +313,10 @@ pub struct CommandFrame {
     pub cwd: Vec<u8>,
     /// Raw-byte environment overrides applied over the server environment.
     pub env: Vec<EnvOverride>,
+    /// Whether the server should run the command in a PTY in TTY mode.
+    pub tty: bool,
+    /// Initial terminal dimensions applied before the child executes.
+    pub initial_size: WindowSize,
 }
 
 impl CommandFrame {
@@ -316,12 +352,30 @@ impl CommandFrame {
             validate_env_entry(&key, &value)?;
             env.push(EnvOverride { key, value });
         }
+        let tty = cursor.read_u8("terminal mode")?;
+        let tty = match tty {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(ProtocolError::Malformed(
+                    "command frame terminal mode flag is invalid".to_owned(),
+                ));
+            }
+        };
+        let rows = cursor.read_u16("terminal rows")?;
+        let cols = cursor.read_u16("terminal columns")?;
         if !cursor.is_finished() {
             return Err(ProtocolError::Malformed(
                 "command frame has trailing bytes".to_owned(),
             ));
         }
-        Ok(Self { argv, cwd, env })
+        Ok(Self {
+            argv,
+            cwd,
+            env,
+            tty,
+            initial_size: WindowSize { rows, cols },
+        })
     }
 
     fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
@@ -353,6 +407,9 @@ impl CommandFrame {
             encode_bytes(&mut payload, &entry.key)?;
             encode_bytes(&mut payload, &entry.value)?;
         }
+        payload.push(u8::from(self.tty));
+        payload.extend_from_slice(&self.initial_size.rows.to_le_bytes());
+        payload.extend_from_slice(&self.initial_size.cols.to_le_bytes());
         if payload.len() > MAX_COMMAND_PAYLOAD_BYTES {
             return Err(command_oversized_error());
         }
@@ -499,6 +556,8 @@ pub enum ClientFrame {
     Pong,
     /// Additional flow-control credit for server-to-client output.
     Credit(u32),
+    /// Terminal window-size update for the command's PTY.
+    WindowSize(WindowSize),
 }
 
 /// A frame sent from the moat server to the moat client.
@@ -547,6 +606,7 @@ impl ClientFrame {
             Self::Signal(_) => FrameKind::Signal,
             Self::Pong => FrameKind::Pong,
             Self::Credit(_) => FrameKind::Credit,
+            Self::WindowSize(_) => FrameKind::WindowSize,
         }
     }
 
@@ -571,6 +631,7 @@ impl ClientFrame {
             Self::Signal(signal) => (FrameKind::Signal, Cow::Owned(signal.to_le_bytes().to_vec())),
             Self::Pong => (FrameKind::Pong, Cow::Borrowed(&[])),
             Self::Credit(bytes) => (FrameKind::Credit, Cow::Owned(bytes.to_le_bytes().to_vec())),
+            Self::WindowSize(size) => (FrameKind::WindowSize, Cow::Owned(size.encode().to_vec())),
         })
     }
 }
@@ -989,6 +1050,15 @@ static WIRE_TABLE: &[WireEntry] = &[
             decode_server: decode_server_credit,
         },
     },
+    WireEntry {
+        kind: 0x0e,
+        frame_kind: FrameKind::WindowSize,
+        max_payload: MAX_FRAME_PAYLOAD_BYTES,
+        codec: PayloadCodec::Client {
+            validate: Some(validate_window_size),
+            decode: decode_client_window_size,
+        },
+    },
 ];
 
 fn wire_entry_for_kind(kind: u8) -> Option<&'static WireEntry> {
@@ -1178,6 +1248,16 @@ fn decode_server_credit(payload: Vec<u8>) -> Result<ServerFrame, ProtocolError> 
     Ok(ServerFrame::Credit(credit))
 }
 
+fn validate_window_size(payload: &[u8]) -> Result<(), ProtocolError> {
+    WindowSize::decode(payload).map(|_| ())
+}
+
+fn decode_client_window_size(payload: Vec<u8>) -> Result<ClientFrame, ProtocolError> {
+    let size = WindowSize::decode(&payload)?;
+    drop(payload);
+    Ok(ClientFrame::WindowSize(size))
+}
+
 fn decode_four_bytes(payload: &[u8], name: &str) -> Result<[u8; 4], ProtocolError> {
     payload.try_into().map_err(|_| {
         ProtocolError::Malformed(format!(
@@ -1326,6 +1406,28 @@ impl<'a> PayloadCursor<'a> {
             .map_err(|_| ProtocolError::Malformed(format!("{field} is too large")))
     }
 
+    fn read_u8(&mut self, field: &str) -> Result<u8, ProtocolError> {
+        if self.remaining() < 1 {
+            return Err(ProtocolError::Malformed(format!(
+                "command frame is missing {field}"
+            )));
+        }
+        let value = self.payload[self.position];
+        self.position += 1;
+        Ok(value)
+    }
+
+    fn read_u16(&mut self, field: &str) -> Result<u16, ProtocolError> {
+        if self.remaining() < 2 {
+            return Err(ProtocolError::Malformed(format!(
+                "command frame is missing {field}"
+            )));
+        }
+        let bytes = [self.payload[self.position], self.payload[self.position + 1]];
+        self.position += 2;
+        Ok(u16::from_le_bytes(bytes))
+    }
+
     fn ensure_minimum_items(
         &self,
         count: usize,
@@ -1365,7 +1467,7 @@ mod tests {
         ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ErrorFrame, ExitStatusFrame,
         FRAME_HEADER_BYTES, ForwardErrorKind, FrameKind, FrameReadError, MAX_COMMAND_PAYLOAD_BYTES,
         MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_MAGIC, ProtocolError, ServerFrame, ServerFrameWriter,
-        read_client_frame, read_client_frame_with_context, read_server_frame,
+        WindowSize, read_client_frame, read_client_frame_with_context, read_server_frame,
         read_server_frame_with_context, write_frame,
     };
 
@@ -1404,6 +1506,8 @@ mod tests {
                 key: b"RAW_KEY".to_vec(),
                 value: vec![b'v', 0xfe],
             }],
+            tty: true,
+            initial_size: WindowSize { rows: 37, cols: 91 },
         };
         let frame = ClientFrame::Command(command);
         let mut bytes = Vec::new();
@@ -1442,6 +1546,8 @@ mod tests {
             argv: vec![b"/bin/true".to_vec()],
             cwd: b"relative".to_vec(),
             env: Vec::new(),
+            tty: false,
+            initial_size: WindowSize::default(),
         };
         let mut bytes = Vec::new();
         let encoded = ClientFrameWriter::new(&mut bytes).send(&ClientFrame::Command(relative));
@@ -1461,6 +1567,8 @@ mod tests {
             argv: vec![b"x".to_vec(), vec![b'a'; MAX_COMMAND_PAYLOAD_BYTES - 16]],
             cwd: b"/".to_vec(),
             env: Vec::new(),
+            tty: false,
+            initial_size: WindowSize::default(),
         };
 
         let mut bytes = Vec::new();
@@ -1555,7 +1663,7 @@ mod tests {
         assert_eq!(
             client_bytes.as_slice(),
             b"\x04\x03\x00\x00\x00in\xff".as_slice(),
-            "input: borrowed stdin data; expected: v1 wire bytes; actual: {client_bytes:?}"
+            "input: borrowed stdin data; expected: v2 wire bytes; actual: {client_bytes:?}"
         );
 
         let mut server_bytes = Vec::new();
@@ -1571,7 +1679,7 @@ mod tests {
         assert_eq!(
             server_bytes.as_slice(),
             b"\x06\x03\x00\x00\x00out\x07\x03\x00\x00\x00err".as_slice(),
-            "input: borrowed stdout/stderr data; expected: v1 wire bytes; actual: {server_bytes:?}"
+            "input: borrowed stdout/stderr data; expected: v2 wire bytes; actual: {server_bytes:?}"
         );
 
         let oversized = vec![0_u8; MAX_FRAME_PAYLOAD_BYTES + 1];
@@ -1610,12 +1718,18 @@ mod tests {
                     key: b"RAW_KEY".to_vec(),
                     value: vec![b'v', 0xfe],
                 }],
+                tty: true,
+                initial_size: WindowSize { rows: 24, cols: 80 },
             }),
             ClientFrame::StdinData(b"raw\xffinput".to_vec()),
             ClientFrame::StdinEof,
             ClientFrame::Signal(15),
             ClientFrame::Pong,
             ClientFrame::Credit(4096),
+            ClientFrame::WindowSize(WindowSize {
+                rows: 40,
+                cols: 120,
+            }),
         ];
         let mut bytes = Vec::new();
         {
@@ -1687,7 +1801,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_client_frames_preserve_v1_wire_bytes() {
+    fn typed_client_frames_preserve_v2_wire_bytes() {
         let command = CommandFrame {
             argv: vec![b"/bin/true".to_vec()],
             cwd: b"/".to_vec(),
@@ -1695,6 +1809,8 @@ mod tests {
                 key: b"K".to_vec(),
                 value: b"V".to_vec(),
             }],
+            tty: false,
+            initial_size: WindowSize { rows: 24, cols: 80 },
         };
         let cases = [
             (
@@ -1703,7 +1819,7 @@ mod tests {
             ),
             (
                 ClientFrame::Command(command),
-                b"\x03\x24\x00\x00\x00\x01\x00\x00\x00\x09\x00\x00\x00/bin/true\x01\x00\x00\x00/\x01\x00\x00\x00\x01\x00\x00\x00K\x01\x00\x00\x00V".as_slice(),
+                b"\x03\x29\x00\x00\x00\x01\x00\x00\x00\x09\x00\x00\x00/bin/true\x01\x00\x00\x00/\x01\x00\x00\x00\x01\x00\x00\x00K\x01\x00\x00\x00V\x00\x18\x00\x50\x00".as_slice(),
             ),
             (
                 ClientFrame::StdinData(b"in\xff".to_vec()),
@@ -1725,6 +1841,13 @@ mod tests {
                 ClientFrame::Credit(4096),
                 b"\x0d\x04\x00\x00\x00\x00\x10\x00\x00".as_slice(),
             ),
+            (
+                ClientFrame::WindowSize(WindowSize {
+                    rows: 24,
+                    cols: 80,
+                }),
+                b"\x0e\x04\x00\x00\x00\x18\x00\x50\x00".as_slice(),
+            ),
         ];
         for (frame, expected) in cases {
             let mut bytes = Vec::new();
@@ -1734,10 +1857,10 @@ mod tests {
             assert_eq!(
                 bytes.as_slice(),
                 expected,
-                "input: {frame:?}; expected: v1 wire bytes {expected:?}; actual: {bytes:?}"
+                "input: {frame:?}; expected: v2 wire bytes {expected:?}; actual: {bytes:?}"
             );
             let decoded = read_client_frame(&mut Cursor::new(expected))
-                .expect("client frame should decode from v1 wire bytes")
+                .expect("client frame should decode from v2 wire bytes")
                 .expect("client frame must be present");
             assert_eq!(
                 decoded, frame,
@@ -1747,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_server_frames_preserve_v1_wire_bytes() {
+    fn typed_server_frames_preserve_v2_wire_bytes() {
         let cases = [
             (
                 ServerFrame::Hello { version: 1 },
@@ -1790,10 +1913,10 @@ mod tests {
             assert_eq!(
                 bytes.as_slice(),
                 expected,
-                "input: {frame:?}; expected: v1 wire bytes {expected:?}; actual: {bytes:?}"
+                "input: {frame:?}; expected: v2 wire bytes {expected:?}; actual: {bytes:?}"
             );
             let decoded = read_server_frame(&mut Cursor::new(expected))
-                .expect("server frame should decode from v1 wire bytes")
+                .expect("server frame should decode from v2 wire bytes")
                 .expect("server frame must be present");
             assert_eq!(
                 decoded, frame,
@@ -1875,6 +1998,8 @@ mod tests {
             argv: Vec::new(),
             cwd: b"/".to_vec(),
             env: Vec::new(),
+            tty: false,
+            initial_size: WindowSize::default(),
         });
         let result = ClientFrameWriter::new(&mut bytes).send(&invalid_command);
         assert!(
@@ -2018,6 +2143,71 @@ mod tests {
                 Err(FrameReadError::Framing(ProtocolError::Truncated))
             ),
             "input: truncated pong frame; expected: framing truncation error; actual: {result:?}"
+        );
+    }
+
+    #[test]
+    fn command_frame_rejects_invalid_and_missing_terminal_fields() {
+        let base = CommandFrame {
+            argv: vec![b"/bin/true".to_vec()],
+            cwd: b"/".to_vec(),
+            env: Vec::new(),
+            tty: true,
+            initial_size: WindowSize { rows: 24, cols: 80 },
+        };
+        let mut payload = base.encode().expect("valid command should encode");
+        let flag_index = payload.len() - 5;
+        payload[flag_index] = 2;
+        let invalid_flag = read_client_frame(&mut Cursor::new(raw_frame_bytes(0x03, &payload)));
+        assert!(
+            matches!(
+                invalid_flag,
+                Err(ProtocolError::Malformed(ref reason))
+                    if reason == "command frame terminal mode flag is invalid"
+            ),
+            "input: command tty flag 2; expected: invalid terminal mode error; actual: {invalid_flag:?}"
+        );
+
+        let mut legacy_payload = base.encode().expect("valid command should encode");
+        legacy_payload.truncate(legacy_payload.len() - 5);
+        let missing_fields =
+            read_client_frame(&mut Cursor::new(raw_frame_bytes(0x03, &legacy_payload)));
+        assert!(
+            matches!(missing_fields, Err(ProtocolError::Malformed(_))),
+            "input: command frame without terminal fields; expected: malformed error; actual: {missing_fields:?}"
+        );
+    }
+
+    #[test]
+    fn window_size_frame_rejects_invalid_length_and_wrong_direction() {
+        for payload in [&b"abc"[..], &b"abcde"[..]] {
+            let result = read_client_frame(&mut Cursor::new(raw_frame_bytes(0x0e, payload)));
+            assert!(
+                matches!(result, Err(ProtocolError::Malformed(_))),
+                "input: window size payload {payload:?}; expected: malformed error; actual: {result:?}"
+            );
+        }
+        let valid = raw_frame_bytes(0x0e, &WindowSize { rows: 1, cols: 2 }.encode());
+        let wrong_direction = read_server_frame(&mut Cursor::new(valid));
+        assert!(
+            matches!(wrong_direction, Err(ProtocolError::Malformed(_))),
+            "input: client window size frame read as server frame; expected: malformed error; actual: {wrong_direction:?}"
+        );
+    }
+
+    #[test]
+    fn contextual_reader_classifies_malformed_window_size_with_wire_kind() {
+        let result =
+            read_client_frame_with_context(&mut Cursor::new(raw_frame_bytes(0x0e, &[0, 0])));
+        assert!(
+            matches!(
+                result,
+                Err(FrameReadError::InvalidFrame {
+                    kind: FrameKind::WindowSize,
+                    error: ProtocolError::Malformed(ref reason),
+                }) if reason == "window size payload length 2 is invalid"
+            ),
+            "input: short window size frame; expected: window-size payload error; actual: {result:?}"
         );
     }
 }
