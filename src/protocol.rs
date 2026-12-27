@@ -17,45 +17,16 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const PROTOCOL_MAGIC: &[u8; 8] = b"nix-moat";
 
 /// Fixed frame header length: one kind byte plus a little-endian `u32` length.
-pub const FRAME_HEADER_BYTES: usize = 5;
+const FRAME_HEADER_BYTES: usize = 5;
 
 /// Maximum payload size for data and control frames.
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Maximum total size of a command frame, including its header.
-pub const MAX_COMMAND_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_COMMAND_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Maximum payload size for a command frame.
-pub const MAX_COMMAND_PAYLOAD_BYTES: usize = MAX_COMMAND_FRAME_BYTES - FRAME_HEADER_BYTES;
-
-/// Client magic and protocol version frame: [`PROTOCOL_MAGIC`] plus a
-/// little-endian `u32` version.
-pub const KIND_CLIENT_HELLO: u8 = 0x01;
-/// Server protocol version and hello frame: a little-endian `u32` version.
-pub const KIND_SERVER_HELLO: u8 = 0x02;
-/// Command frame carrying argv, cwd, and raw-byte environment overrides.
-pub const KIND_COMMAND: u8 = 0x03;
-/// Client-to-server stdin bytes.
-pub const KIND_STDIN_DATA: u8 = 0x04;
-/// Client-to-server stdin end-of-file marker with an empty payload.
-pub const KIND_STDIN_EOF: u8 = 0x05;
-/// Server-to-client stdout bytes.
-pub const KIND_STDOUT_DATA: u8 = 0x06;
-/// Server-to-client stderr bytes.
-pub const KIND_STDERR_DATA: u8 = 0x07;
-/// Signal number frame: a little-endian `i32` signal number.
-pub const KIND_SIGNAL: u8 = 0x08;
-/// Child exit status frame: a one-byte kind followed by a little-endian `u32`.
-pub const KIND_EXIT_STATUS: u8 = 0x09;
-/// Structured forwarding failure frame: a one-byte error kind followed by
-/// UTF-8 cause text.
-pub const KIND_ERROR: u8 = 0x0a;
-/// Server liveness probe frame with an empty payload.
-pub const KIND_PROBE: u8 = 0x0b;
-/// Client probe response frame with an empty payload.
-pub const KIND_PONG: u8 = 0x0c;
-/// Flow-control credit frame carrying a little-endian `u32` byte count.
-pub const KIND_CREDIT: u8 = 0x0d;
+const MAX_COMMAND_PAYLOAD_BYTES: usize = MAX_COMMAND_FRAME_BYTES - FRAME_HEADER_BYTES;
 
 /// Implicit credit window available in each data direction at session start.
 pub const INITIAL_CREDIT_BYTES: u32 = 256 * 1024;
@@ -65,11 +36,9 @@ pub const CREDIT_REPLENISH_BYTES: u32 = 64 * 1024;
 
 /// One decoded wire frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
-    /// Frame kind byte.
-    pub kind: u8,
-    /// Raw frame payload.
-    pub payload: Vec<u8>,
+struct RawFrame {
+    kind: u8,
+    payload: Vec<u8>,
 }
 
 /// A framing, validation, or frame I/O error.
@@ -94,30 +63,23 @@ pub enum ProtocolError {
     },
 }
 
-/// Serializes frame writes for one connection.
+/// Serializes frame writes for one connection inside the protocol module.
 ///
 /// Each [`FrameWriter::send`] holds the lock while writing and flushing one
 /// complete frame so concurrent writers never interleave bytes mid-frame.
 #[derive(Debug)]
-pub struct FrameWriter<W> {
+struct FrameWriter<W> {
     writer: Mutex<W>,
 }
 
 impl<W: Write> FrameWriter<W> {
-    /// Wraps `writer` in a serialized frame writer.
-    pub fn new(writer: W) -> Self {
+    fn new(writer: W) -> Self {
         Self {
             writer: Mutex::new(writer),
         }
     }
 
-    /// Writes and flushes one complete frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::Oversized`] when `payload` exceeds the limit
-    /// for `kind`, or [`ProtocolError::Io`] when writing or flushing fails.
-    pub fn send(&self, kind: u8, payload: &[u8]) -> Result<(), ProtocolError> {
+    fn send(&self, kind: u8, payload: &[u8]) -> Result<(), ProtocolError> {
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         write_frame(&mut *writer, kind, payload)
     }
@@ -262,24 +224,11 @@ impl CreditAllowance {
     }
 }
 
-/// Returns the maximum payload length accepted for `kind`.
-#[must_use]
-pub fn max_payload_for(kind: u8) -> usize {
+fn max_payload_for(kind: u8) -> usize {
     wire_entry_for_kind(kind).map_or(MAX_FRAME_PAYLOAD_BYTES, |entry| entry.max_payload)
 }
 
-/// Reads one frame from `reader`.
-///
-/// Returns `Ok(None)` when the stream ends cleanly before any frame header
-/// byte arrives.
-///
-/// # Errors
-///
-/// Returns [`ProtocolError::Malformed`] for invalid framing, [`ProtocolError::Truncated`]
-/// when the stream ends mid-frame, [`ProtocolError::Oversized`] when the frame
-/// exceeds the limit for its kind, and [`ProtocolError::Io`] for other read
-/// failures.
-pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Frame>, ProtocolError> {
+fn read_frame<R: Read>(reader: &mut R) -> Result<Option<RawFrame>, ProtocolError> {
     let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
@@ -293,21 +242,10 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Option<Frame>, ProtocolErro
 
     let mut payload = vec![0_u8; length];
     read_exact_frame(reader, &mut payload)?;
-    Ok(Some(Frame { kind, payload }))
+    Ok(Some(RawFrame { kind, payload }))
 }
 
-/// Writes one complete frame to `writer` and flushes it.
-///
-/// # Errors
-///
-/// Returns [`ProtocolError::Oversized`] when the payload or total command
-/// frame exceeds its limit, or [`ProtocolError::Io`] when writing or flushing
-/// fails.
-pub fn write_frame<W: Write>(
-    writer: &mut W,
-    kind: u8,
-    payload: &[u8],
-) -> Result<(), ProtocolError> {
+fn write_frame<W: Write>(writer: &mut W, kind: u8, payload: &[u8]) -> Result<(), ProtocolError> {
     let limit = max_payload_for(kind);
     if payload.len() > limit {
         return Err(ProtocolError::Oversized { kind, limit });
@@ -355,66 +293,6 @@ fn read_into<R: Read>(
     Ok(true)
 }
 
-/// Encodes the client magic/version hello payload.
-#[must_use]
-pub fn encode_client_hello(version: u32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(PROTOCOL_MAGIC.len() + 4);
-    payload.extend_from_slice(PROTOCOL_MAGIC);
-    payload.extend_from_slice(&version.to_le_bytes());
-    payload
-}
-
-/// Decodes a client magic/version hello payload and returns its version.
-///
-/// # Errors
-///
-/// Returns [`ProtocolError::Malformed`] when the payload length, magic, or
-/// version field is invalid.
-pub fn decode_client_hello(payload: &[u8]) -> Result<u32, ProtocolError> {
-    let expected_length = PROTOCOL_MAGIC.len() + 4;
-    if payload.len() != expected_length {
-        return Err(ProtocolError::Malformed(format!(
-            "client hello payload length {} is invalid",
-            payload.len()
-        )));
-    }
-    if &payload[..PROTOCOL_MAGIC.len()] != PROTOCOL_MAGIC {
-        return Err(ProtocolError::Malformed(
-            "client hello magic does not match".to_owned(),
-        ));
-    }
-    decode_u32_payload(&payload[PROTOCOL_MAGIC.len()..], "client hello version")
-}
-
-/// Encodes the server version/hello payload.
-#[must_use]
-pub fn encode_server_hello(version: u32) -> Vec<u8> {
-    version.to_le_bytes().to_vec()
-}
-
-/// Decodes a server version/hello payload and returns its version.
-///
-/// # Errors
-///
-/// Returns [`ProtocolError::Malformed`] when the payload is not exactly one
-/// little-endian 32-bit version.
-pub fn decode_server_hello(payload: &[u8]) -> Result<u32, ProtocolError> {
-    decode_u32_payload(payload, "server hello")
-}
-
-fn decode_four_bytes(payload: &[u8], name: &str) -> Result<[u8; 4], ProtocolError> {
-    payload.try_into().map_err(|_| {
-        ProtocolError::Malformed(format!(
-            "{name} payload length {} is invalid",
-            payload.len()
-        ))
-    })
-}
-
-fn decode_u32_payload(payload: &[u8], name: &str) -> Result<u32, ProtocolError> {
-    Ok(u32::from_le_bytes(decode_four_bytes(payload, name)?))
-}
-
 /// One raw-byte environment override in a command frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvOverride {
@@ -436,14 +314,7 @@ pub struct CommandFrame {
 }
 
 impl CommandFrame {
-    /// Decodes and validates a command frame payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::Malformed`] for truncated, trailing, or
-    /// invalid fields, including an empty argv, a non-absolute cwd, invalid
-    /// environment entries, or NUL bytes in arguments or paths.
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         let mut cursor = PayloadCursor::new(payload);
         let argument_count = cursor.read_length("argument count")?;
         if argument_count == 0 {
@@ -483,13 +354,7 @@ impl CommandFrame {
         Ok(Self { argv, cwd, env })
     }
 
-    /// Encodes and validates this command frame into a payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::Malformed`] when fields are invalid or
-    /// [`ProtocolError::Oversized`] when the frame exceeds its total limit.
-    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+    fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         if self.argv.is_empty() {
             return Err(ProtocolError::Malformed(
                 "command argument vector is empty".to_owned(),
@@ -520,7 +385,7 @@ impl CommandFrame {
         }
         if payload.len() > MAX_COMMAND_PAYLOAD_BYTES {
             return Err(ProtocolError::Oversized {
-                kind: KIND_COMMAND,
+                kind: PayloadRule::Command.kind(),
                 limit: MAX_COMMAND_PAYLOAD_BYTES,
             });
         }
@@ -538,9 +403,7 @@ pub enum ExitStatusFrame {
 }
 
 impl ExitStatusFrame {
-    /// Encodes the exit status payload.
-    #[must_use]
-    pub fn encode(self) -> Vec<u8> {
+    fn encode(self) -> Vec<u8> {
         let (kind, value) = match self {
             Self::Code(code) => (0_u8, code),
             Self::Signal(signal) => (1_u8, signal),
@@ -551,13 +414,7 @@ impl ExitStatusFrame {
         payload
     }
 
-    /// Decodes and validates an exit status payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::Malformed`] when the payload length or kind is
-    /// invalid.
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         let [kind, value @ ..] = payload else {
             return Err(ProtocolError::Malformed(
                 "exit status payload is empty".to_owned(),
@@ -603,12 +460,8 @@ impl ForwardErrorKind {
             Self::SpawnOther => 3,
         }
     }
-}
 
-impl TryFrom<u8> for ForwardErrorKind {
-    type Error = ProtocolError;
-
-    fn try_from(byte: u8) -> Result<Self, Self::Error> {
+    fn from_byte(byte: u8) -> Result<Self, ProtocolError> {
         match byte {
             0 => Ok(Self::Runtime),
             1 => Ok(Self::Chdir),
@@ -618,12 +471,6 @@ impl TryFrom<u8> for ForwardErrorKind {
                 "unknown error frame kind 0x{byte:02x}"
             ))),
         }
-    }
-}
-
-impl From<ForwardErrorKind> for u8 {
-    fn from(kind: ForwardErrorKind) -> Self {
-        kind.as_byte()
     }
 }
 
@@ -637,71 +484,25 @@ pub struct ErrorFrame {
 }
 
 impl ErrorFrame {
-    /// Encodes the error payload as a kind byte followed by UTF-8 message bytes.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Vec<u8> {
         let mut payload = Vec::with_capacity(1 + self.message.len());
-        payload.push(u8::from(self.kind));
+        payload.push(self.kind.as_byte());
         payload.extend_from_slice(self.message.as_bytes());
         payload
     }
 
-    /// Decodes and validates an error payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtocolError::Malformed`] when the payload is empty, has an
-    /// unknown kind byte, or contains invalid UTF-8.
-    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+    fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
         let Some((&kind_byte, message_bytes)) = payload.split_first() else {
             return Err(ProtocolError::Malformed(
                 "error frame payload is empty".to_owned(),
             ));
         };
-        let kind = ForwardErrorKind::try_from(kind_byte)?;
+        let kind = ForwardErrorKind::from_byte(kind_byte)?;
         let message = std::str::from_utf8(message_bytes)
             .map_err(|_| ProtocolError::Malformed("error frame message is not UTF-8".to_owned()))?
             .to_owned();
         Ok(Self { kind, message })
     }
-}
-
-/// Encodes a signal frame payload.
-#[must_use]
-pub fn encode_signal(signal: i32) -> Vec<u8> {
-    signal.to_le_bytes().to_vec()
-}
-
-/// Decodes and validates a signal frame payload.
-///
-/// # Errors
-///
-/// Returns [`ProtocolError::Malformed`] when the payload length or signal
-/// number is invalid.
-pub fn decode_signal(payload: &[u8]) -> Result<i32, ProtocolError> {
-    let signal = i32::from_le_bytes(decode_four_bytes(payload, "signal")?);
-    if signal <= 0 {
-        return Err(ProtocolError::Malformed(format!(
-            "invalid signal number {signal}"
-        )));
-    }
-    Ok(signal)
-}
-
-/// Encodes a flow-control credit frame payload.
-#[must_use]
-pub fn encode_credit(bytes: u32) -> Vec<u8> {
-    bytes.to_le_bytes().to_vec()
-}
-
-/// Decodes and validates a flow-control credit frame payload.
-///
-/// # Errors
-///
-/// Returns [`ProtocolError::Malformed`] when the payload is not exactly one
-/// little-endian 32-bit byte count.
-pub fn decode_credit(payload: &[u8]) -> Result<u32, ProtocolError> {
-    decode_u32_payload(payload, "credit")
 }
 
 /// A frame sent from the moat client to the moat server.
@@ -749,17 +550,48 @@ pub enum ServerFrame {
 }
 
 impl ClientFrame {
+    /// Validates this frame's payload and size against the wire table without
+    /// writing any bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError::Malformed`] when the frame payload is invalid
+    /// or [`ProtocolError::Oversized`] when the payload exceeds the limit for
+    /// its kind.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.encode_validated().map(|_| ())
+    }
+
+    fn encode_validated(&self) -> Result<(u8, Cow<'_, [u8]>), ProtocolError> {
+        let (kind, payload) = self.encode_wire_payload()?;
+        let entry = wire_entry_for_direction(kind, Direction::ClientToServer)?;
+        entry.validate(&payload)?;
+        Ok((kind, payload))
+    }
+
     fn encode_wire_payload(&self) -> Result<(u8, Cow<'_, [u8]>), ProtocolError> {
         Ok(match self {
             Self::Hello { version } => {
-                (KIND_CLIENT_HELLO, Cow::Owned(encode_client_hello(*version)))
+                let mut payload = Vec::with_capacity(PROTOCOL_MAGIC.len() + 4);
+                payload.extend_from_slice(PROTOCOL_MAGIC);
+                payload.extend_from_slice(&version.to_le_bytes());
+                (PayloadRule::ClientHello.kind(), Cow::Owned(payload))
             }
-            Self::Command(command) => (KIND_COMMAND, Cow::Owned(command.encode()?)),
-            Self::StdinData(bytes) => (KIND_STDIN_DATA, Cow::Borrowed(bytes.as_slice())),
-            Self::StdinEof => (KIND_STDIN_EOF, Cow::Borrowed(&[])),
-            Self::Signal(signal) => (KIND_SIGNAL, Cow::Owned(encode_signal(*signal))),
-            Self::Pong => (KIND_PONG, Cow::Borrowed(&[])),
-            Self::Credit(bytes) => (KIND_CREDIT, Cow::Owned(encode_credit(*bytes))),
+            Self::Command(command) => (PayloadRule::Command.kind(), Cow::Owned(command.encode()?)),
+            Self::StdinData(bytes) => (
+                PayloadRule::StdinData.kind(),
+                Cow::Borrowed(bytes.as_slice()),
+            ),
+            Self::StdinEof => (PayloadRule::StdinEof.kind(), Cow::Borrowed(&[])),
+            Self::Signal(signal) => (
+                PayloadRule::Signal.kind(),
+                Cow::Owned(signal.to_le_bytes().to_vec()),
+            ),
+            Self::Pong => (PayloadRule::Pong.kind(), Cow::Borrowed(&[])),
+            Self::Credit(bytes) => (
+                PayloadRule::Credit.kind(),
+                Cow::Owned(bytes.to_le_bytes().to_vec()),
+            ),
         })
     }
 }
@@ -767,16 +599,35 @@ impl ClientFrame {
 impl ServerFrame {
     fn encode_wire_payload(&self) -> (u8, Cow<'_, [u8]>) {
         match self {
-            Self::Hello { version } => {
-                (KIND_SERVER_HELLO, Cow::Owned(encode_server_hello(*version)))
+            Self::Hello { version } => (
+                PayloadRule::ServerHello.kind(),
+                Cow::Owned(version.to_le_bytes().to_vec()),
+            ),
+            Self::StdoutData(bytes) => (
+                PayloadRule::StdoutData.kind(),
+                Cow::Borrowed(bytes.as_slice()),
+            ),
+            Self::StderrData(bytes) => (
+                PayloadRule::StderrData.kind(),
+                Cow::Borrowed(bytes.as_slice()),
+            ),
+            Self::ExitStatus(status) => {
+                (PayloadRule::ExitStatus.kind(), Cow::Owned(status.encode()))
             }
-            Self::StdoutData(bytes) => (KIND_STDOUT_DATA, Cow::Borrowed(bytes.as_slice())),
-            Self::StderrData(bytes) => (KIND_STDERR_DATA, Cow::Borrowed(bytes.as_slice())),
-            Self::ExitStatus(status) => (KIND_EXIT_STATUS, Cow::Owned(status.encode())),
-            Self::Error(error) => (KIND_ERROR, Cow::Owned(error.encode())),
-            Self::Probe => (KIND_PROBE, Cow::Borrowed(&[])),
-            Self::Credit(bytes) => (KIND_CREDIT, Cow::Owned(encode_credit(*bytes))),
+            Self::Error(error) => (PayloadRule::Error.kind(), Cow::Owned(error.encode())),
+            Self::Probe => (PayloadRule::Probe.kind(), Cow::Borrowed(&[])),
+            Self::Credit(bytes) => (
+                PayloadRule::Credit.kind(),
+                Cow::Owned(bytes.to_le_bytes().to_vec()),
+            ),
         }
+    }
+
+    fn encode_validated(&self) -> Result<(u8, Cow<'_, [u8]>), ProtocolError> {
+        let (kind, payload) = self.encode_wire_payload();
+        let entry = wire_entry_for_direction(kind, Direction::ServerToClient)?;
+        entry.validate(&payload)?;
+        Ok((kind, payload))
     }
 }
 
@@ -806,9 +657,7 @@ impl<W: Write> ClientFrameWriter<W> {
     /// [`ProtocolError::Oversized`] when the payload exceeds the limit for its
     /// kind, or [`ProtocolError::Io`] when writing or flushing fails.
     pub fn send(&self, frame: &ClientFrame) -> Result<(), ProtocolError> {
-        let (kind, payload) = frame.encode_wire_payload()?;
-        let entry = wire_entry_for_direction(kind, Direction::ClientToServer)?;
-        entry.validate(&payload)?;
+        let (kind, payload) = frame.encode_validated()?;
         self.writer.send(kind, payload.as_ref())
     }
 }
@@ -839,9 +688,7 @@ impl<W: Write> ServerFrameWriter<W> {
     /// [`ProtocolError::Oversized`] when the payload exceeds the limit for its
     /// kind, or [`ProtocolError::Io`] when writing or flushing fails.
     pub fn send(&self, frame: &ServerFrame) -> Result<(), ProtocolError> {
-        let (kind, payload) = frame.encode_wire_payload();
-        let entry = wire_entry_for_direction(kind, Direction::ServerToClient)?;
-        entry.validate(&payload)?;
+        let (kind, payload) = frame.encode_validated()?;
         self.writer.send(kind, payload.as_ref())
     }
 }
@@ -919,7 +766,6 @@ enum PayloadRule {
 
 #[derive(Debug, Clone, Copy)]
 struct WireEntry {
-    kind: u8,
     direction: Direction,
     max_payload: usize,
     payload: PayloadRule,
@@ -944,85 +790,71 @@ enum DecodedPayload {
 
 static WIRE_TABLE: &[WireEntry] = &[
     WireEntry {
-        kind: KIND_CLIENT_HELLO,
         direction: Direction::ClientToServer,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::ClientHello,
     },
     WireEntry {
-        kind: KIND_SERVER_HELLO,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::ServerHello,
     },
     WireEntry {
-        kind: KIND_COMMAND,
         direction: Direction::ClientToServer,
         max_payload: MAX_COMMAND_PAYLOAD_BYTES,
         payload: PayloadRule::Command,
     },
     WireEntry {
-        kind: KIND_STDIN_DATA,
         direction: Direction::ClientToServer,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::StdinData,
     },
     WireEntry {
-        kind: KIND_STDIN_EOF,
         direction: Direction::ClientToServer,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::StdinEof,
     },
     WireEntry {
-        kind: KIND_STDOUT_DATA,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::StdoutData,
     },
     WireEntry {
-        kind: KIND_STDERR_DATA,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::StderrData,
     },
     WireEntry {
-        kind: KIND_SIGNAL,
         direction: Direction::ClientToServer,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::Signal,
     },
     WireEntry {
-        kind: KIND_EXIT_STATUS,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::ExitStatus,
     },
     WireEntry {
-        kind: KIND_ERROR,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::Error,
     },
     WireEntry {
-        kind: KIND_PROBE,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::Probe,
     },
     WireEntry {
-        kind: KIND_PONG,
         direction: Direction::ClientToServer,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::Pong,
     },
     WireEntry {
-        kind: KIND_CREDIT,
         direction: Direction::ClientToServer,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::Credit,
     },
     WireEntry {
-        kind: KIND_CREDIT,
         direction: Direction::ServerToClient,
         max_payload: MAX_FRAME_PAYLOAD_BYTES,
         payload: PayloadRule::Credit,
@@ -1030,13 +862,13 @@ static WIRE_TABLE: &[WireEntry] = &[
 ];
 
 fn wire_entry_for_kind(kind: u8) -> Option<&'static WireEntry> {
-    WIRE_TABLE.iter().find(|entry| entry.kind == kind)
+    WIRE_TABLE.iter().find(|entry| entry.payload.kind() == kind)
 }
 
 fn wire_entry(kind: u8, direction: Direction) -> Option<&'static WireEntry> {
     WIRE_TABLE
         .iter()
-        .find(|entry| entry.kind == kind && entry.direction == direction)
+        .find(|entry| entry.payload.kind() == kind && entry.direction == direction)
 }
 
 fn wire_entry_for_direction(
@@ -1046,7 +878,7 @@ fn wire_entry_for_direction(
     if let Some(entry) = wire_entry(kind, direction) {
         return Ok(entry);
     }
-    if WIRE_TABLE.iter().any(|entry| entry.kind == kind) {
+    if WIRE_TABLE.iter().any(|entry| entry.payload.kind() == kind) {
         Err(ProtocolError::Malformed(
             "frame kind is not valid in this direction".to_owned(),
         ))
@@ -1057,6 +889,12 @@ fn wire_entry_for_direction(
 
 impl WireEntry {
     fn validate(&self, payload: &[u8]) -> Result<(), ProtocolError> {
+        if payload.len() > self.max_payload {
+            return Err(ProtocolError::Oversized {
+                kind: self.payload.kind(),
+                limit: self.max_payload,
+            });
+        }
         self.payload.validate(payload)
     }
 
@@ -1066,26 +904,48 @@ impl WireEntry {
 }
 
 impl PayloadRule {
+    fn kind(self) -> u8 {
+        match self {
+            Self::ClientHello => 0x01,
+            Self::ServerHello => 0x02,
+            Self::Command => 0x03,
+            Self::StdinData => 0x04,
+            Self::StdinEof => 0x05,
+            Self::StdoutData => 0x06,
+            Self::StderrData => 0x07,
+            Self::Signal => 0x08,
+            Self::ExitStatus => 0x09,
+            Self::Error => 0x0a,
+            Self::Probe => 0x0b,
+            Self::Pong => 0x0c,
+            Self::Credit => 0x0d,
+        }
+    }
+
     fn validate(self, payload: &[u8]) -> Result<(), ProtocolError> {
         match self {
-            Self::ClientHello => decode_client_hello(payload).map(|_| ()),
-            Self::ServerHello => decode_server_hello(payload).map(|_| ()),
+            Self::ClientHello => Self::decode_client_hello(payload).map(|_| ()),
+            Self::ServerHello => Self::decode_server_hello(payload).map(|_| ()),
             Self::Command => CommandFrame::decode(payload).map(|_| ()),
             Self::StdinData | Self::StdoutData | Self::StderrData => Ok(()),
             Self::StdinEof => validate_empty_payload(payload, "stdin EOF payload is not empty"),
-            Self::Signal => decode_signal(payload).map(|_| ()),
+            Self::Signal => Self::decode_signal(payload).map(|_| ()),
             Self::ExitStatus => ExitStatusFrame::decode(payload).map(|_| ()),
             Self::Error => ErrorFrame::decode(payload).map(|_| ()),
             Self::Probe => validate_empty_payload(payload, "probe frame payload is not empty"),
             Self::Pong => validate_empty_payload(payload, "pong payload is not empty"),
-            Self::Credit => decode_credit(payload).map(|_| ()),
+            Self::Credit => Self::decode_credit(payload).map(|_| ()),
         }
     }
 
     fn decode(self, payload: Vec<u8>) -> Result<DecodedPayload, ProtocolError> {
         match self {
-            Self::ClientHello => decode_client_hello(&payload).map(DecodedPayload::ClientHello),
-            Self::ServerHello => decode_server_hello(&payload).map(DecodedPayload::ServerHello),
+            Self::ClientHello => {
+                Self::decode_client_hello(&payload).map(DecodedPayload::ClientHello)
+            }
+            Self::ServerHello => {
+                Self::decode_server_hello(&payload).map(DecodedPayload::ServerHello)
+            }
             Self::Command => CommandFrame::decode(&payload).map(DecodedPayload::Command),
             Self::StdinData => Ok(DecodedPayload::StdinData(payload)),
             Self::StdinEof => {
@@ -1094,7 +954,7 @@ impl PayloadRule {
             }
             Self::StdoutData => Ok(DecodedPayload::StdoutData(payload)),
             Self::StderrData => Ok(DecodedPayload::StderrData(payload)),
-            Self::Signal => decode_signal(&payload).map(DecodedPayload::Signal),
+            Self::Signal => Self::decode_signal(&payload).map(DecodedPayload::Signal),
             Self::ExitStatus => ExitStatusFrame::decode(&payload).map(DecodedPayload::ExitStatus),
             Self::Error => ErrorFrame::decode(&payload).map(DecodedPayload::Error),
             Self::Probe => {
@@ -1105,8 +965,55 @@ impl PayloadRule {
                 validate_empty_payload(&payload, "pong payload is not empty")?;
                 Ok(DecodedPayload::Pong)
             }
-            Self::Credit => decode_credit(&payload).map(DecodedPayload::Credit),
+            Self::Credit => Self::decode_credit(&payload).map(DecodedPayload::Credit),
         }
+    }
+
+    fn decode_four_bytes(payload: &[u8], name: &str) -> Result<[u8; 4], ProtocolError> {
+        payload.try_into().map_err(|_| {
+            ProtocolError::Malformed(format!(
+                "{name} payload length {} is invalid",
+                payload.len()
+            ))
+        })
+    }
+
+    fn decode_u32_payload(payload: &[u8], name: &str) -> Result<u32, ProtocolError> {
+        Ok(u32::from_le_bytes(Self::decode_four_bytes(payload, name)?))
+    }
+
+    fn decode_client_hello(payload: &[u8]) -> Result<u32, ProtocolError> {
+        let expected_length = PROTOCOL_MAGIC.len() + 4;
+        if payload.len() != expected_length {
+            return Err(ProtocolError::Malformed(format!(
+                "client hello payload length {} is invalid",
+                payload.len()
+            )));
+        }
+        if &payload[..PROTOCOL_MAGIC.len()] != PROTOCOL_MAGIC {
+            return Err(ProtocolError::Malformed(
+                "client hello magic does not match".to_owned(),
+            ));
+        }
+        Self::decode_u32_payload(&payload[PROTOCOL_MAGIC.len()..], "client hello version")
+    }
+
+    fn decode_server_hello(payload: &[u8]) -> Result<u32, ProtocolError> {
+        Self::decode_u32_payload(payload, "server hello")
+    }
+
+    fn decode_signal(payload: &[u8]) -> Result<i32, ProtocolError> {
+        let signal = i32::from_le_bytes(Self::decode_four_bytes(payload, "signal")?);
+        if signal <= 0 {
+            return Err(ProtocolError::Malformed(format!(
+                "invalid signal number {signal}"
+            )));
+        }
+        Ok(signal)
+    }
+
+    fn decode_credit(payload: &[u8]) -> Result<u32, ProtocolError> {
+        Self::decode_u32_payload(payload, "credit")
     }
 }
 
@@ -1194,7 +1101,7 @@ fn validate_env_entry(key: &[u8], value: &[u8]) -> Result<(), ProtocolError> {
 
 fn encode_length(payload: &mut Vec<u8>, length: usize) -> Result<(), ProtocolError> {
     let length = u32::try_from(length).map_err(|_| ProtocolError::Oversized {
-        kind: KIND_COMMAND,
+        kind: PayloadRule::Command.kind(),
         limit: MAX_COMMAND_PAYLOAD_BYTES,
     })?;
     payload.extend_from_slice(&length.to_le_bytes());
@@ -1287,44 +1194,33 @@ mod tests {
 
     use super::{
         CREDIT_REPLENISH_BYTES, ClientFrame, ClientFrameWriter, CommandFrame, CreditAllowance,
-        EnvOverride, ErrorFrame, ExitStatusFrame, ForwardErrorKind, Frame, KIND_CLIENT_HELLO,
-        KIND_CREDIT, KIND_ERROR, KIND_EXIT_STATUS, KIND_PONG, KIND_PROBE, KIND_SERVER_HELLO,
-        KIND_SIGNAL, KIND_STDIN_DATA, KIND_STDIN_EOF, KIND_STDOUT_DATA, MAX_COMMAND_PAYLOAD_BYTES,
-        MAX_FRAME_PAYLOAD_BYTES, ProtocolError, ServerFrame, ServerFrameWriter,
-        decode_client_hello, decode_credit, decode_server_hello, decode_signal,
-        encode_client_hello, encode_credit, encode_server_hello, encode_signal, read_client_frame,
-        read_frame, read_server_frame, write_frame,
+        EnvOverride, ErrorFrame, ExitStatusFrame, ForwardErrorKind, MAX_COMMAND_PAYLOAD_BYTES,
+        MAX_FRAME_PAYLOAD_BYTES, ProtocolError, ServerFrame, ServerFrameWriter, read_client_frame,
+        read_server_frame, write_frame,
     };
-
-    #[test]
-    fn frame_round_trips_through_stream() {
-        let mut bytes = Vec::new();
-        write_frame(&mut bytes, KIND_STDIN_DATA, b"raw\xffbytes").expect("frame write");
-
-        let frame = read_frame(&mut Cursor::new(bytes))
-            .expect("frame read")
-            .expect("frame must be present");
-        let expected = Frame {
-            kind: KIND_STDIN_DATA,
-            payload: b"raw\xffbytes".to_vec(),
-        };
-
-        assert_eq!(
-            frame, expected,
-            "input: raw stdin frame; expected: {expected:?}; actual: {frame:?}"
-        );
-    }
 
     #[test]
     fn non_command_payload_over_limit_is_rejected() {
         let payload = vec![0_u8; MAX_FRAME_PAYLOAD_BYTES + 1];
         let mut bytes = Vec::new();
-        let error = write_frame(&mut bytes, KIND_STDIN_DATA, &payload)
+        let error = ClientFrameWriter::new(&mut bytes)
+            .send(&ClientFrame::StdinData(payload.clone()))
             .expect_err("oversized data frame must be rejected");
 
         assert!(
-            matches!(error, ProtocolError::Oversized { .. }),
+            matches!(
+                error,
+                ProtocolError::Oversized {
+                    kind: 0x04,
+                    limit: MAX_FRAME_PAYLOAD_BYTES,
+                }
+            ),
             "input: payload length {}; expected: oversized error; actual: {error}",
+            payload.len()
+        );
+        assert!(
+            bytes.is_empty(),
+            "input: payload length {}; expected: no wire bytes written; actual: {bytes:?}",
             payload.len()
         );
     }
@@ -1339,13 +1235,19 @@ mod tests {
                 value: vec![b'v', 0xfe],
             }],
         };
+        let frame = ClientFrame::Command(command);
+        let mut bytes = Vec::new();
+        ClientFrameWriter::new(&mut bytes)
+            .send(&frame)
+            .expect("command frame should send");
 
-        let payload = command.encode().expect("command frame should encode");
-        let decoded = CommandFrame::decode(&payload).expect("command frame should decode");
+        let decoded = read_client_frame(&mut Cursor::new(bytes))
+            .expect("command frame should read")
+            .expect("command frame must be present");
 
         assert_eq!(
-            decoded, command,
-            "input: raw argv, cwd, and env command frame; expected: {command:?}; actual: {decoded:?}"
+            decoded, frame,
+            "input: raw argv, cwd, and env command frame; expected: {frame:?}; actual: {decoded:?}"
         );
     }
 
@@ -1359,7 +1261,7 @@ mod tests {
         payload.extend_from_slice(b"relative");
         payload.extend_from_slice(&0_u32.to_le_bytes());
 
-        let error = CommandFrame::decode(&payload)
+        let error = read_client_frame(&mut Cursor::new(raw_frame_bytes(0x03, &payload)))
             .expect_err("relative cwd command frame must be rejected");
 
         assert!(
@@ -1371,10 +1273,15 @@ mod tests {
             cwd: b"relative".to_vec(),
             env: Vec::new(),
         };
-        let encoded = relative.encode();
+        let mut bytes = Vec::new();
+        let encoded = ClientFrameWriter::new(&mut bytes).send(&ClientFrame::Command(relative));
         assert!(
             matches!(encoded, Err(ProtocolError::Malformed(_))),
             "input: relative cwd command encode; expected: malformed encode error; actual: {encoded:?}"
+        );
+        assert!(
+            bytes.is_empty(),
+            "input: relative cwd command encode; expected: no wire bytes written; actual: {bytes:?}"
         );
     }
 
@@ -1386,7 +1293,8 @@ mod tests {
             env: Vec::new(),
         };
 
-        let encoded = command.encode();
+        let mut bytes = Vec::new();
+        let encoded = ClientFrameWriter::new(&mut bytes).send(&ClientFrame::Command(command));
 
         assert!(
             encoded
@@ -1394,59 +1302,26 @@ mod tests {
                 .is_err_and(|error| matches!(error, ProtocolError::Oversized { .. })),
             "input: command payload over 1 MiB cap; expected: oversized error; actual: {encoded:?}"
         );
+        assert!(
+            bytes.is_empty(),
+            "input: command payload over 1 MiB cap; expected: no wire bytes written; actual: {bytes:?}"
+        );
     }
 
     #[test]
-    fn handshake_payloads_round_trip_and_validate_magic() {
-        let hello = encode_client_hello(7);
-        let decoded_version = decode_client_hello(&hello).expect("client hello should decode");
-        assert_eq!(
-            decoded_version, 7,
-            "input: encoded client hello version 7; expected: 7; actual: {decoded_version}"
-        );
-        let mut wrong_magic = hello;
-        wrong_magic[0] ^= 0xff;
-        let magic_result = decode_client_hello(&wrong_magic);
+    fn handshake_frames_validate_magic_and_length() {
+        let wrong_magic = raw_frame_bytes(0x01, b"bad");
+        let magic_result = read_client_frame(&mut Cursor::new(wrong_magic));
         assert!(
             matches!(magic_result, Err(ProtocolError::Malformed(_))),
-            "input: client hello with corrupted magic; expected: malformed error; actual: {magic_result:?}"
+            "input: client hello with bad payload; expected: malformed error; actual: {magic_result:?}"
         );
-        let server = encode_server_hello(3);
-        let server_version = decode_server_hello(&server).expect("server hello should decode");
-        assert_eq!(
-            server_version, 3,
-            "input: encoded server hello version 3; expected: 3; actual: {server_version}"
-        );
-    }
 
-    #[test]
-    fn exit_error_signal_and_credit_frames_validate_payloads() {
-        for status in [ExitStatusFrame::Code(42), ExitStatusFrame::Signal(9)] {
-            let decoded =
-                ExitStatusFrame::decode(&status.encode()).expect("exit status should decode");
-            assert_eq!(
-                decoded, status,
-                "input: exit status frame {status:?}; expected: {status:?}; actual: {decoded:?}"
-            );
-        }
-        let error = ErrorFrame {
-            kind: ForwardErrorKind::SpawnNotFound,
-            message: "No such file or directory".to_owned(),
-        };
-        let decoded_error = ErrorFrame::decode(&error.encode()).expect("error frame should decode");
-        assert_eq!(
-            decoded_error, error,
-            "input: spawn-not-found error frame; expected: {error:?}; actual: {decoded_error:?}"
-        );
-        let signal = decode_signal(&encode_signal(15)).expect("signal should decode");
-        assert_eq!(
-            signal, 15,
-            "input: encoded signal 15; expected: 15; actual: {signal}"
-        );
-        let credit = decode_credit(&encode_credit(1024)).expect("credit should decode");
-        assert_eq!(
-            credit, 1024,
-            "input: encoded credit 1024; expected: 1024; actual: {credit}"
+        let bad_server_hello = raw_frame_bytes(0x02, b"\x01\x00");
+        let server_result = read_server_frame(&mut Cursor::new(bad_server_hello));
+        assert!(
+            matches!(server_result, Err(ProtocolError::Malformed(_))),
+            "input: server hello with short payload; expected: malformed error; actual: {server_result:?}"
         );
     }
 
@@ -1630,6 +1505,13 @@ mod tests {
                 expected,
                 "input: {frame:?}; expected: v1 wire bytes {expected:?}; actual: {bytes:?}"
             );
+            let decoded = read_client_frame(&mut Cursor::new(expected))
+                .expect("client frame should decode from v1 wire bytes")
+                .expect("client frame must be present");
+            assert_eq!(
+                decoded, frame,
+                "input: v1 client wire bytes {expected:?}; expected: {frame:?}; actual: {decoded:?}"
+            );
         }
     }
 
@@ -1678,6 +1560,13 @@ mod tests {
                 bytes.as_slice(),
                 expected,
                 "input: {frame:?}; expected: v1 wire bytes {expected:?}; actual: {bytes:?}"
+            );
+            let decoded = read_server_frame(&mut Cursor::new(expected))
+                .expect("server frame should decode from v1 wire bytes")
+                .expect("server frame must be present");
+            assert_eq!(
+                decoded, frame,
+                "input: v1 server wire bytes {expected:?}; expected: {frame:?}; actual: {decoded:?}"
             );
         }
     }
@@ -1740,7 +1629,7 @@ mod tests {
             matches!(
                 result,
                 Err(ProtocolError::Oversized {
-                    kind: KIND_STDIN_DATA,
+                    kind: 0x04,
                     limit: MAX_FRAME_PAYLOAD_BYTES,
                 })
             ),
@@ -1772,7 +1661,7 @@ mod tests {
             matches!(
                 result,
                 Err(ProtocolError::Oversized {
-                    kind: KIND_STDOUT_DATA,
+                    kind: 0x06,
                     limit: MAX_FRAME_PAYLOAD_BYTES,
                 })
             ),
@@ -1785,15 +1674,42 @@ mod tests {
     }
 
     #[test]
+    fn client_frame_validation_uses_wire_table_without_writing() {
+        let valid = ClientFrame::Hello { version: 1 }.validate();
+        assert!(
+            valid.is_ok(),
+            "input: client hello version 1; expected: valid frame; actual: {valid:?}"
+        );
+
+        let invalid_signal = ClientFrame::Signal(0).validate();
+        assert!(
+            matches!(invalid_signal, Err(ProtocolError::Malformed(_))),
+            "input: client signal 0; expected: malformed error; actual: {invalid_signal:?}"
+        );
+
+        let oversized = ClientFrame::StdinData(vec![0_u8; MAX_FRAME_PAYLOAD_BYTES + 1]).validate();
+        assert!(
+            matches!(
+                oversized,
+                Err(ProtocolError::Oversized {
+                    kind: 0x04,
+                    limit: MAX_FRAME_PAYLOAD_BYTES,
+                })
+            ),
+            "input: oversized stdin data; expected: oversized stdin error; actual: {oversized:?}"
+        );
+    }
+
+    #[test]
     fn typed_readers_validate_payloads_through_wire_table() {
         let bad_signal = (-1_i32).to_le_bytes();
         let short_credit = [0_u8; 3];
         let client_cases: [(&str, u8, &[u8]); 5] = [
-            ("client hello bad payload", KIND_CLIENT_HELLO, b"bad"),
-            ("stdin EOF non-empty", KIND_STDIN_EOF, b"x"),
-            ("pong non-empty", KIND_PONG, b"x"),
-            ("signal non-positive", KIND_SIGNAL, &bad_signal),
-            ("credit short payload", KIND_CREDIT, &short_credit),
+            ("client hello bad payload", 0x01, b"bad"),
+            ("stdin EOF non-empty", 0x05, b"x"),
+            ("pong non-empty", 0x0c, b"x"),
+            ("signal non-positive", 0x08, &bad_signal),
+            ("credit short payload", 0x0d, &short_credit),
         ];
         for (label, kind, payload) in client_cases {
             let result = read_client_frame(&mut Cursor::new(raw_frame_bytes(kind, payload)));
@@ -1806,11 +1722,11 @@ mod tests {
         let bad_error = [0_u8, 0xff];
         let bad_exit = [2_u8, 0, 0, 0, 0];
         let server_cases: [(&str, u8, &[u8]); 5] = [
-            ("server hello bad length", KIND_SERVER_HELLO, b"\x01\x00"),
-            ("probe non-empty", KIND_PROBE, b"x"),
-            ("error invalid UTF-8", KIND_ERROR, &bad_error),
-            ("exit status unknown kind", KIND_EXIT_STATUS, &bad_exit),
-            ("credit short payload", KIND_CREDIT, &short_credit),
+            ("server hello bad length", 0x02, b"\x01\x00"),
+            ("probe non-empty", 0x0b, b"x"),
+            ("error invalid UTF-8", 0x0a, &bad_error),
+            ("exit status unknown kind", 0x09, &bad_exit),
+            ("credit short payload", 0x0d, &short_credit),
         ];
         for (label, kind, payload) in server_cases {
             let result = read_server_frame(&mut Cursor::new(raw_frame_bytes(kind, payload)));
