@@ -54,7 +54,8 @@ impl Config {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let ctl_config = take_env_var(CTL_CONFIG_ENV);
+    match dispatch(ctl_config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
@@ -62,6 +63,22 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
+}
+
+fn take_env_var(name: &str) -> Option<OsString> {
+    let value = env::var_os(name);
+    // SAFETY: `moat-ctl` captures its startup environment once at entry while
+    // single-threaded, before any subcommand or child process exists.
+    unsafe {
+        env::remove_var(name);
+    }
+    value
+}
+
+fn dispatch(ctl_config: Option<OsString>) -> Result<(), Failure> {
+    // Future lifecycle subcommands dispatch here with the already-discharged
+    // process environment so no child inherits host lifecycle configuration.
+    run_host_devshell(ctl_config)
 }
 
 fn print_state_message(phrase: &str) {
@@ -77,8 +94,8 @@ fn print_message(tool: &str, phrase: &str) {
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
-fn run() -> Result<(), Failure> {
-    let config = parse_config()?;
+fn run_host_devshell(ctl_config: Option<OsString>) -> Result<(), Failure> {
+    let config = parse_config(ctl_config)?;
     validate_podman_create_options(&config.podman_create_options)?;
     let root = discover_project_root()?;
     let watch_files = WatchFiles::new(&config.watch_files)?;
@@ -120,20 +137,14 @@ fn build_launcher_config(
     )
 }
 
-fn parse_config() -> Result<Config, Failure> {
-    let value = env::var_os(CTL_CONFIG_ENV).ok_or_else(|| {
+fn parse_config(value: Option<OsString>) -> Result<Config, Failure> {
+    let value = value.ok_or_else(|| {
         Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}"))
             .cause(Detail::new("value is not set"))
             .hint("enter the host devshell")
     })?;
     let config = CtlConfig::parse(value.as_bytes())
         .map_err(|failure| failure.hint("enter the host devshell"))?;
-
-    // SAFETY: `moat-ctl` is single-threaded while reading its startup
-    // configuration, so no other code accesses the process environment.
-    unsafe {
-        env::remove_var(CTL_CONFIG_ENV);
-    }
 
     Ok(Config {
         reference: OsString::from(config.image_ref()),
@@ -683,4 +694,27 @@ fn shell_quote(bytes: &[u8]) -> Vec<u8> {
     }
     quoted.push(b'\'');
     quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::ffi::OsString;
+
+    use super::take_env_var;
+
+    #[test]
+    fn take_env_var_reads_and_removes_the_variable_once() {
+        let name = "NIX_MOAT_TEST_TAKE_ENV_VAR";
+        // SAFETY: This is the only test in this binary that touches this
+        // process-wide variable, and the helper removes it before returning.
+        unsafe {
+            env::set_var(name, "value");
+        }
+
+        assert_eq!(take_env_var(name), Some(OsString::from("value")));
+        assert_eq!(env::var_os(name), None);
+        assert_eq!(take_env_var(name), None);
+        assert_eq!(env::var_os(name), None);
+    }
 }
