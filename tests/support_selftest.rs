@@ -1,0 +1,387 @@
+//! Focused self-tests for the shared black-box test support seams.
+//!
+//! These tests exercise real child processes and shell scripts only, so the
+//! default test pass needs no Nix, Podman, network, or rootless setup.
+
+mod support;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use support::process::{
+    DEFAULT_TIMEOUT, RunningChild, StdinInput, run_command, run_command_with_stdin,
+    run_command_with_timeout,
+};
+
+fn shell_script(script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script);
+    command
+}
+
+struct TempPath {
+    path: PathBuf,
+}
+
+impl TempPath {
+    fn new(label: &str) -> Self {
+        static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "nix-moat-process-selftest-{}-{label}-{id}",
+            std::process::id()
+        ));
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn catch_panic_message(run: impl FnOnce()) -> String {
+    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(()) => panic!("expected child-process helper to panic, but it returned normally"),
+        Err(payload) => payload,
+    };
+    match payload.downcast::<String>() {
+        Ok(message) => *message,
+        Err(payload) => {
+            let Ok(message) = payload.downcast::<&'static str>() else {
+                panic!("expected panic payload to be a string");
+            };
+            (*message).to_owned()
+        }
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn wait_until_process_gone(pid: u32, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while process_exists(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "{context}; input: child process {pid}; expected: killed and reaped within 2s; actual: /proc/{pid} still exists"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn default_deadline_is_thirty_seconds() {
+    assert_eq!(
+        DEFAULT_TIMEOUT,
+        Duration::from_secs(30),
+        "input: shared process default deadline; expected: 30 seconds; actual: {DEFAULT_TIMEOUT:?}"
+    );
+}
+
+#[test]
+fn one_shot_run_returns_success_status_and_captured_output() {
+    let mut command = shell_script("printf 'hello-out'; printf 'hello-err' >&2");
+    let output = run_command(&mut command, "successful one-shot run");
+    assert!(
+        output.status.success(),
+        "input: successful command; expected: exit status 0; actual: {:?}",
+        output.status
+    );
+    assert_eq!(
+        output.stdout, b"hello-out",
+        "input: successful command stdout; expected: {:?}; actual: {:?}",
+        b"hello-out", output.stdout
+    );
+    assert_eq!(
+        output.stderr, b"hello-err",
+        "input: successful command stderr; expected: {:?}; actual: {:?}",
+        b"hello-err", output.stderr
+    );
+}
+
+#[test]
+fn one_shot_run_drains_stdout_and_stderr_above_pipe_buffer() {
+    const PRESSURE_BYTES: usize = 2 * 1024 * 1024;
+    let mut command = shell_script(&format!(
+        "head -c {PRESSURE_BYTES} /dev/zero; head -c {PRESSURE_BYTES} /dev/zero >&2"
+    ));
+    let output = run_command_with_timeout(
+        &mut command,
+        Duration::from_secs(5),
+        "pipe-buffer deadlock self-test",
+    );
+    assert!(
+        output.status.success(),
+        "input: pipe-pressure command; expected: exit status 0; actual: {:?}",
+        output.status
+    );
+    assert_eq!(
+        output.stdout.len(),
+        PRESSURE_BYTES,
+        "input: pipe-pressure stdout; expected: {PRESSURE_BYTES} bytes; actual: {} bytes",
+        output.stdout.len()
+    );
+    assert_eq!(
+        output.stderr.len(),
+        PRESSURE_BYTES,
+        "input: pipe-pressure stderr; expected: {PRESSURE_BYTES} bytes; actual: {} bytes",
+        output.stderr.len()
+    );
+    assert!(
+        output.stdout.iter().all(|&byte| byte == 0),
+        "input: pipe-pressure stdout of {PRESSURE_BYTES} zero bytes; expected: every byte is zero; actual: first non-zero at index {:?}",
+        output.stdout.iter().position(|&byte| byte != 0)
+    );
+    assert!(
+        output.stderr.iter().all(|&byte| byte == 0),
+        "input: pipe-pressure stderr of {PRESSURE_BYTES} zero bytes; expected: every byte is zero; actual: first non-zero at index {:?}",
+        output.stderr.iter().position(|&byte| byte != 0)
+    );
+}
+
+#[test]
+fn one_shot_run_preserves_raw_bytes_and_delivers_stdin() {
+    let input = vec![0x00, 0x01, 0x7f, 0x80, 0xff, b'\n', 0xfe];
+    let expected_stderr = vec![0xff, 0x00, b't', b'a', b'i', b'l'];
+    let mut command = shell_script(r"cat; printf '\377\000tail' >&2");
+    let output = run_command_with_stdin(
+        &mut command,
+        StdinInput::Bytes(input.clone()),
+        Duration::from_secs(5),
+        "raw bytes and stdin self-test",
+    );
+    assert!(
+        output.status.success(),
+        "input: raw-byte command; expected: exit status 0; actual: {:?}",
+        output.status
+    );
+    assert_eq!(
+        output.stdout, input,
+        "input: raw stdin bytes echoed by cat; expected: {:?}; actual: {:?}",
+        input, output.stdout
+    );
+    assert_eq!(
+        output.stderr, expected_stderr,
+        "input: raw stderr bytes; expected: {:?}; actual: {:?}",
+        expected_stderr, output.stderr
+    );
+}
+
+#[test]
+fn one_shot_run_timeout_kills_and_reaps_child_with_diagnostics() {
+    let pid_file = TempPath::new("timeout-pid");
+    let pid_path = pid_file.path();
+    let script = "printf 'partial-out'; printf 'partial-err' >&2; echo $$ > \"$1\"; exec sleep 30";
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).arg("sh").arg(pid_path);
+    let context = "timeout diagnostics self-test";
+    let message = catch_panic_message(|| {
+        let _ = run_command_with_timeout(&mut command, Duration::from_secs(1), context);
+    });
+    let pid_text = fs::read_to_string(pid_path).unwrap_or_else(|error| {
+        panic!("expected timed-out child to record its pid at {pid_path:?}: {error}")
+    });
+    let pid = pid_text.trim().parse::<u32>().unwrap_or_else(|error| {
+        panic!(
+            "expected child pid file {pid_path:?} to contain a pid: {error}; contents: {pid_text:?}"
+        )
+    });
+    wait_until_process_gone(pid, context);
+    assert!(
+        message.contains(context),
+        "input: timeout panic message; expected: context {context:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains("\"sh\""),
+        "input: timeout panic message; expected: command program \"sh\"; actual: {message:?}"
+    );
+    assert!(
+        message.contains("\"-c\""),
+        "input: timeout panic message; expected: command argv option \"-c\"; actual: {message:?}"
+    );
+    assert!(
+        message.contains("exec sleep 30"),
+        "input: timeout panic message; expected: command argv script fragment; actual: {message:?}"
+    );
+    let pid_path = pid_path.display().to_string();
+    assert!(
+        message.contains(&pid_path),
+        "input: timeout panic message; expected: command argv path {pid_path:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains("exit status after kill: terminated by signal 9"),
+        "input: timeout panic message; expected: post-kill status signal 9; actual: {message:?}"
+    );
+    assert!(
+        message.contains("partial-out"),
+        "input: timeout panic message; expected: partial stdout; actual: {message:?}"
+    );
+    assert!(
+        message.contains("partial-err"),
+        "input: timeout panic message; expected: partial stderr; actual: {message:?}"
+    );
+}
+
+#[test]
+fn spawn_failure_includes_context_and_command() {
+    let missing_program = TempPath::new("missing-program");
+    let mut command = Command::new(missing_program.path());
+    command.arg("--missing-flag");
+    let context = "spawn failure self-test";
+    let message = catch_panic_message(|| {
+        let _ = run_command(&mut command, context);
+    });
+    let program = missing_program.path().display().to_string();
+    assert!(
+        message.contains(context),
+        "input: spawn failure panic message; expected: context {context:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains("failed to spawn command"),
+        "input: spawn failure panic message; expected: spawn operation; actual: {message:?}"
+    );
+    assert!(
+        message.contains(&program),
+        "input: spawn failure panic message; expected: command {program:?}; actual: {message:?}"
+    );
+    assert!(
+        message.contains("--missing-flag"),
+        "input: spawn failure panic message; expected: command argv \"--missing-flag\"; actual: {message:?}"
+    );
+}
+
+#[test]
+fn interactive_wait_captures_status_and_output_with_deadline() {
+    let mut command =
+        shell_script("printf 'interactive-out'; printf 'interactive-err' >&2; exit 3");
+    let child = RunningChild::spawn(&mut command, "interactive wait spawn");
+    let output = child.wait_for(Duration::from_secs(5), "interactive wait self-test");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "input: interactive command; expected: exit code 3; actual: {:?}",
+        output.status
+    );
+    assert_eq!(
+        output.stdout, b"interactive-out",
+        "input: interactive stdout; expected: {:?}; actual: {:?}",
+        b"interactive-out", output.stdout
+    );
+    assert_eq!(
+        output.stderr, b"interactive-err",
+        "input: interactive stderr; expected: {:?}; actual: {:?}",
+        b"interactive-err", output.stderr
+    );
+}
+
+#[test]
+fn interactive_wait_uses_default_deadline() {
+    let mut command = shell_script("printf 'default-wait'");
+    let child = RunningChild::spawn(&mut command, "default wait spawn");
+    let output = child.wait("default wait self-test");
+    assert_success(&output, "default wait self-test");
+    assert_eq!(
+        output.stdout, b"default-wait",
+        "input: default wait stdout; expected: {:?}; actual: {:?}",
+        b"default-wait", output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "input: default wait stderr; expected: empty; actual: {:?}",
+        output.stderr
+    );
+}
+
+#[test]
+fn interactive_try_wait_polls_running_and_exited_children_without_panicking() {
+    let mut running_command = Command::new("sleep");
+    running_command.arg("30");
+    let mut running = RunningChild::spawn(&mut running_command, "running poll child");
+    let poll_started = Instant::now();
+    match running.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => panic!(
+            "input: running sleep child; expected: still running; actual exit status: {status:?}"
+        ),
+        Err(error) => panic!(
+            "input: running sleep child; expected: status poll to succeed; actual error: {error}"
+        ),
+    }
+    assert!(
+        poll_started.elapsed() < Duration::from_secs(5),
+        "input: non-blocking status poll on sleep 30; expected: return within 5s; actual: {:?}",
+        poll_started.elapsed()
+    );
+    running.kill();
+
+    let mut exiting_command = shell_script("exit 7");
+    let mut exiting = RunningChild::spawn(&mut exiting_command, "exited poll child");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match exiting.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => panic!(
+                "input: exiting child; expected: status poll to succeed; actual error: {error}"
+            ),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "input: exiting child; expected: exit within 5s; actual: still running"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "input: exiting child; expected: exit code 7; actual: {status:?}"
+    );
+}
+
+#[test]
+fn interactive_kill_reaps_running_child() {
+    let mut command = Command::new("sleep");
+    command.arg("30");
+    let child = RunningChild::spawn(&mut command, "explicit kill child");
+    let pid = child.pid();
+    assert!(
+        process_exists(pid),
+        "input: spawned sleep child {pid}; expected: running before kill; actual: /proc/{pid} missing"
+    );
+    child.kill();
+    wait_until_process_gone(pid, "explicit kill self-test");
+}
+
+#[test]
+fn dropping_running_child_kills_and_reaps_it() {
+    let mut command = Command::new("sleep");
+    command.arg("30");
+    let child = RunningChild::spawn(&mut command, "drop cleanup child");
+    let pid = child.pid();
+    assert!(
+        process_exists(pid),
+        "input: spawned sleep child {pid}; expected: running before drop; actual: /proc/{pid} missing"
+    );
+    drop(child);
+    wait_until_process_gone(pid, "drop cleanup self-test");
+}
+
+fn assert_success(output: &Output, context: &str) {
+    assert!(
+        output.status.success(),
+        "{context}; input: command exit status; expected: success; actual: {:?}",
+        output.status
+    );
+}

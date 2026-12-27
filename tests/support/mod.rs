@@ -1,0 +1,9 @@
+//! Shared black-box test support seams.
+//!
+//! These modules run real child processes and observe real filesystem state
+//! without importing production code or test-owned protocol constants. Ordinary
+//! integration suites include only the helper modules they use; self-tests live
+//! in the dedicated `support_selftest` integration-test crate so shared modules
+//! never register duplicate tests.
+
+pub(crate) mod process;
