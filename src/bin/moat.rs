@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use clap::{CommandFactory, Parser};
+use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem};
 use nix_moat::protocol::{
     self, CommandFrame, CreditAllowance, CreditWindow, EnvOverride, ErrorFrame, ExitStatusFrame,
@@ -921,12 +922,11 @@ fn parse_os_error_number(message: &str) -> Option<i32> {
 
 fn finish_with_status(status: ExitStatusFrame) -> ExitCode {
     match status {
-        ExitStatusFrame::Code(code) => match u8::try_from(code) {
-            Ok(code) => ExitCode::from(code),
-            Err(_) => ExitCode::from(1),
-        },
+        ExitStatusFrame::Code(code) => exit_code_from_code(code),
         ExitStatusFrame::Signal(signal) => {
-            mirror_signal(signal);
+            if let Ok(signal) = i32::try_from(signal) {
+                mirror_signal(signal);
+            }
             ExitCode::from(1)
         }
     }
@@ -935,31 +935,6 @@ fn finish_with_status(status: ExitStatusFrame) -> ExitCode {
 fn finish_with_broken_pipe() -> ExitCode {
     raise_default_signal(libc::SIGPIPE);
     ExitCode::from(1)
-}
-
-fn mirror_signal(signal: u32) {
-    let _ = io::stdout().flush();
-    let _ = io::stderr().flush();
-    let Ok(signal) = i32::try_from(signal) else {
-        return;
-    };
-    raise_default_signal(signal);
-}
-
-fn raise_default_signal(signal: i32) {
-    if signal <= 0 {
-        return;
-    }
-    // SAFETY: `signal` is a valid positive signal number that is restored to
-    // its default disposition before raising.
-    unsafe {
-        libc::signal(signal, libc::SIG_DFL);
-    }
-    // SAFETY: `signal` is the same valid positive signal number raised in the
-    // current process to mirror termination.
-    unsafe {
-        libc::raise(signal);
-    }
 }
 
 fn project_root() -> Result<PathBuf, Failure> {

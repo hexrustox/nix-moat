@@ -29,7 +29,7 @@ use common::{
 use ctl_support::{
     CommandOutputTimeout, EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT,
     FAKE_PODMAN_SCRIPT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN,
-    Workspace, assert_failure, assert_startup_socket_removed, assert_success,
+    Workspace, assert_failure, assert_startup_socket_removed, assert_stdout_empty, assert_success,
     assert_success_with_states, connect_startup_socket, ctl_config_json, expected_container_name,
     expected_create_call, expected_create_call_with_name_and_watch_files,
     expected_create_call_with_watch_files, expected_options_fingerprint, expected_stdout,
@@ -4081,11 +4081,7 @@ fn bare_invocation_requires_a_subcommand_and_exits_2_with_clap_usage() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        output.stdout.is_empty(),
-        "bare moat-ctl must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "bare moat-ctl must not write to stdout");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("Usage: moat-ctl <COMMAND>")
@@ -4202,11 +4198,7 @@ fn unknown_subcommand_prints_clap_usage_error_and_exits_2() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        output.stdout.is_empty(),
-        "unknown subcommand must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "unknown subcommand must not write to stdout");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.starts_with("error: ")
@@ -4240,10 +4232,9 @@ fn shell_hook_rejects_unknown_options_with_clap_usage_error_before_config_or_too
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        output.stdout.is_empty(),
-        "unknown shell-hook option must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "unknown shell-hook option must not write to stdout",
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -4604,11 +4595,7 @@ fn stop_stops_running_container_announces_phase_and_preserves_container_and_cach
         &[&format!("stopping moat container '{container}'")],
         "stop of a running moat container should succeed with one state message",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "stop must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "stop must not write to stdout");
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![
@@ -4655,10 +4642,9 @@ fn stop_succeeds_silently_for_absent_container_without_stopping_it() {
         &output,
         "stop of an absent moat container must succeed silently",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "stop of an absent container must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "stop of an absent container must not write to stdout",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -4698,10 +4684,9 @@ fn stop_succeeds_silently_for_stopped_container_without_stopping_it() {
         &output,
         "stop of an already stopped moat container must succeed silently",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "stop of a stopped container must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "stop of a stopped container must not write to stdout",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -5232,11 +5217,7 @@ fn teardown_stops_then_removes_running_container_announces_phases_and_preserves_
         ],
         "teardown of a running moat container should announce stopping then removing",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "teardown must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "teardown must not write to stdout");
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![
@@ -5288,11 +5269,7 @@ fn teardown_removes_stopped_container_with_only_removing_state_message() {
         &[&format!("removing moat container '{container}'")],
         "teardown of a stopped moat container should announce only removing",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "teardown must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "teardown must not write to stdout");
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![
@@ -5334,10 +5311,9 @@ fn teardown_succeeds_silently_for_absent_container_without_creating_runtime_stat
         &output,
         "teardown of an absent moat container must succeed silently",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "teardown of an absent container must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "teardown of an absent container must not write to stdout",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -5549,15 +5525,6 @@ fn teardown_reports_remove_failure_after_removing_state_message_and_leaves_stopp
     );
 }
 
-fn start_command(workspace: &Workspace, cwd: &Path, watch_files: &[&str]) -> Command {
-    let mut command = workspace.base_command(cwd);
-    command.arg("start").env(
-        "NIX_MOAT_CTL_CONFIG",
-        ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[]),
-    );
-    command
-}
-
 #[test]
 fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdout() {
     let workspace = Workspace::new();
@@ -5565,7 +5532,8 @@ fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdo
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = start_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("start", &project, &[])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -5577,11 +5545,7 @@ fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdo
         ],
         "start of an absent container should create, start, and wait for readiness",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start must not print export assignments");
     assert_eq!(
         workspace.nix_store_calls(),
         vec![string_args(&["--realise", IMAGE_DRV])],
@@ -5615,7 +5579,8 @@ fn start_reuses_running_current_container_silently_without_exporting_identity() 
     workspace.set_current_container(&container, true, &fingerprint);
     let cache = seed_devshell_cache(&project, &fingerprint);
 
-    let output = start_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -5624,10 +5589,9 @@ fn start_reuses_running_current_container_silently_without_exporting_identity() 
         &[],
         "start of a running current container must succeed without state messages",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start of a running current container must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "start of a running current container must not print exports",
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -5671,7 +5635,8 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
     let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("new-lock"))]);
 
     workspace.arm_ready_once(&project);
-    let output = start_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -5683,11 +5648,7 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
         ],
         "start of a stale running container must recreate and wait",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start recreation must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start recreation must not print exports");
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![
@@ -5736,7 +5697,8 @@ fn start_recreates_stale_stopped_container_without_stop_and_waits() {
     workspace.set_current_container(&container, false, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
-    let output = start_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -5748,11 +5710,7 @@ fn start_recreates_stale_stopped_container_without_stop_and_waits() {
         ],
         "start of a stale stopped container must recreate and wait",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start recreation must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start recreation must not print exports");
     let lifecycle = workspace.podman_lifecycle_calls();
     assert!(
         !lifecycle
@@ -5789,7 +5747,8 @@ fn start_starts_stopped_current_v2_container_and_waits_for_handshake() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = start_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -5801,10 +5760,9 @@ fn start_starts_stopped_current_v2_container_and_waits_for_handshake() {
         ],
         "start of a stopped current v2 container must start and wait",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start of a stopped container must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "start of a stopped container must not print exports",
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -5855,7 +5813,8 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
 
-    let output = start_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -5864,11 +5823,7 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
         &[&format!("starting moat container '{container}'")],
         "start of a stopped legacy container must start without waiting",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start must not print exports");
     assert_no_podman_wait_call(&workspace, "start of a stopped legacy container");
     assert!(
         !project.join(".nix-moat").exists(),
@@ -5964,7 +5919,8 @@ fn start_honors_container_override_and_canonicalized_project_root() {
     workspace.set_current_container(&derived_container, true, &fingerprint);
     workspace.set_current_container(override_container, true, &fingerprint);
 
-    let output = start_command(&workspace, &other_project, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &other_project, &["flake.lock"])
         .env("NIX_MOAT_PROJECT_ROOT", &link)
         .env("NIX_MOAT_CONTAINER", override_container)
         .output_with_timeout()
@@ -5975,11 +5931,7 @@ fn start_honors_container_override_and_canonicalized_project_root() {
         &[],
         "start of a running current override container must succeed silently",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start must not print exports");
     assert!(
         workspace
             .podman_lifecycle_calls()
@@ -6010,7 +5962,8 @@ fn start_discovers_project_root_from_nested_current_directory() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = start_command(&workspace, &nested, &["flake.lock"])
+    let output = workspace
+        .command_for("start", &nested, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -6019,11 +5972,7 @@ fn start_discovers_project_root_from_nested_current_directory() {
         &[],
         "start must discover the project root from a nested current directory",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start must not print exports");
     assert!(
         workspace
             .podman_lifecycle_calls()
@@ -6073,7 +6022,8 @@ fn start_rejects_empty_and_malformed_identity_overrides_before_tools() {
     ];
 
     for (case, variable, value, detail) in cases {
-        let output = start_command(&workspace, &project, &[])
+        let output = workspace
+            .command_for("start", &project, &[])
             .env(variable, &value)
             .output_with_timeout()
             .expect("moat-ctl should run");
@@ -6109,7 +6059,8 @@ fn start_hides_consumed_environment_from_child_tools() {
     let container = "start-env-hygiene";
 
     workspace.arm_ready_once(&project);
-    let output = start_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("start", &project, &[])
         .env("NIX_MOAT_PROJECT_ROOT", &project)
         .env("NIX_MOAT_CONTAINER", container)
         .output_with_timeout()
@@ -6123,11 +6074,7 @@ fn start_hides_consumed_environment_from_child_tools() {
         ],
         "start with identity overrides should succeed",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start must not print exports");
     workspace
         .assert_children_did_not_inherit_consumed_environment("start with environment variables");
 }
@@ -6138,7 +6085,8 @@ fn start_early_container_exit_fails_with_status_and_cleans_socket() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = start_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("start", &project, &[])
         .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17")
         .output_with_timeout()
         .expect("moat-ctl should run");
@@ -6155,11 +6103,7 @@ fn start_early_container_exit_fails_with_status_and_cleans_socket() {
         expected_stderr,
         "start early exit must use the existing wait failure diagnostic"
     );
-    assert!(
-        output.stdout.is_empty(),
-        "start early exit must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "start early exit must not write to stdout");
     assert_startup_socket_removed(&project, "start early exit cleanup");
 }
 
@@ -6173,7 +6117,8 @@ fn start_active_startup_listener_fails_before_container_actions() {
     let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
 
-    let output = start_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("start", &project, &[])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -6384,10 +6329,9 @@ fn log_rejects_invalid_or_missing_tail_with_clap_usage_error() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            output.stdout.is_empty(),
-            "{case}: invalid log usage must not write to stdout; actual: {:?}",
-            String::from_utf8_lossy(&output.stdout)
+        assert_stdout_empty(
+            &output,
+            "{case}: invalid log usage must not write to stdout",
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -6692,10 +6636,9 @@ fn log_mirrors_podman_termination_signal() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        output.stdout.is_empty(),
-        "log must not add stdout when mirroring Podman termination; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_stdout_empty(
+        &output,
+        "log must not add stdout when mirroring Podman termination",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
@@ -6709,22 +6652,14 @@ fn log_mirrors_podman_termination_signal() {
     );
 }
 
-fn status_command(workspace: &Workspace, cwd: &Path, watch_files: &[&str]) -> Command {
-    let mut command = workspace.base_command(cwd);
-    command.arg("status").env(
-        "NIX_MOAT_CTL_CONFIG",
-        ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[]),
-    );
-    command
-}
-
 #[test]
 fn status_reports_absent_container_without_freshness_or_runtime_state() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = status_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("status", &project, &[])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -6772,7 +6707,8 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
     let _server_socket = UnixListener::bind(&server_socket_path)
         .expect("fake moat server command socket should be bindable");
 
-    let output = status_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("status", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -6845,7 +6781,8 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
         EMPTY_OPTIONS_FINGERPRINT,
     );
 
-    let output = status_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("status", &project, &[])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -6917,7 +6854,8 @@ fn status_reports_stale_when_either_fingerprint_label_is_mismatched_or_missing()
             workspace.set_options_fingerprint(&container, options_label);
         }
 
-        let output = status_command(&workspace, &project, &["flake.lock"])
+        let output = workspace
+            .command_for("status", &project, &["flake.lock"])
             .output_with_timeout()
             .expect("moat-ctl should run");
 
@@ -7014,7 +6952,8 @@ fn status_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     );
 
     fs::create_dir(project.join("watched-dir")).expect("watched directory should be creatable");
-    let invalid_watch_file = status_command(&workspace, &project, &["watched-dir"])
+    let invalid_watch_file = workspace
+        .command_for("status", &project, &["watched-dir"])
         .output_with_timeout()
         .expect("moat-ctl should run");
     assert_failure(
@@ -7052,7 +6991,8 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     let override_container = "management-target";
     workspace.set_current_container(override_container, true, &fingerprint);
 
-    let output = status_command(&workspace, &other_project, &["flake.lock"])
+    let output = workspace
+        .command_for("status", &other_project, &["flake.lock"])
         .env("NIX_MOAT_PROJECT_ROOT", &link)
         .env("NIX_MOAT_CONTAINER", override_container)
         .output_with_timeout()
@@ -7094,7 +7034,8 @@ fn status_discovers_project_root_from_nested_current_directory() {
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = status_command(&workspace, &nested, &["flake.lock"])
+    let output = workspace
+        .command_for("status", &nested, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7166,7 +7107,8 @@ fn status_rejects_empty_and_malformed_identity_overrides_before_tools() {
     ];
 
     for (case, variable, value, detail) in cases {
-        let output = status_command(&workspace, &project, &[])
+        let output = workspace
+            .command_for("status", &project, &[])
             .env(variable, &value)
             .output_with_timeout()
             .expect("moat-ctl should run");
@@ -7201,7 +7143,8 @@ fn status_reports_container_exists_failure_without_inspecting() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = status_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("status", &project, &[])
         .env("FAKE_PODMAN_EXISTS_STATUS", "2")
         .output_with_timeout()
         .expect("moat-ctl should run");
@@ -7236,7 +7179,8 @@ fn status_reports_inspect_failure_without_printing_fields() {
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = status_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("status", &project, &[])
         .env("FAKE_PODMAN_FAIL_INSPECT", "1")
         .output_with_timeout()
         .expect("moat-ctl should run");
@@ -7307,15 +7251,6 @@ fn status_compares_configured_podman_create_options_fingerprint() {
         "status must compare the configured podman create options fingerprint"
     );
 }
-fn restart_command(workspace: &Workspace, cwd: &Path, watch_files: &[&str]) -> Command {
-    let mut command = workspace.base_command(cwd);
-    command.arg("restart").env(
-        "NIX_MOAT_CTL_CONFIG",
-        ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[]),
-    );
-    command
-}
-
 #[test]
 fn restart_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdout() {
     let workspace = Workspace::new();
@@ -7323,7 +7258,8 @@ fn restart_creates_absent_container_waits_for_handshake_and_prints_nothing_to_st
     let container = expected_container_name("project", &project);
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("restart", &project, &[])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7335,11 +7271,7 @@ fn restart_creates_absent_container_waits_for_handshake_and_prints_nothing_to_st
         ],
         "restart of an absent container should create, start, and wait for readiness",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print export assignments");
     assert_eq!(
         workspace.nix_store_calls(),
         vec![string_args(&["--realise", IMAGE_DRV])],
@@ -7379,7 +7311,8 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
     let cache = seed_devshell_cache(&project, &fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7392,11 +7325,7 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
         ],
         "restart of a running current container must stop, then start and wait",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print export assignments");
     assert!(
         workspace.nix_store_calls().is_empty(),
         "restart of a running current container must not realize the image; actual: {:?}",
@@ -7407,7 +7336,6 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&["stop", &container]),
             string_args(&[
                 "inspect",
                 "--format",
@@ -7426,6 +7354,7 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
                 "{{index .Config.Labels \"nix-moat.startup-handshake\"}}",
                 &container,
             ]),
+            string_args(&["stop", &container]),
             string_args(&["start", &container]),
         ],
         "restart must stop a running current container exactly once and start it without recreating"
@@ -7448,7 +7377,8 @@ fn restart_stops_running_current_legacy_container_then_starts_without_waiting() 
         expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
-    let output = restart_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7460,11 +7390,7 @@ fn restart_stops_running_current_legacy_container_then_starts_without_waiting() 
         ],
         "restart of a running current legacy container must stop then start without waiting",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print export assignments");
     assert_no_podman_wait_call(&workspace, "restart of a running current legacy container");
     assert!(
         !project.join(".nix-moat").exists(),
@@ -7487,7 +7413,8 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
     let cache = seed_devshell_cache(&project, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7500,11 +7427,7 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
         ],
         "restart of a running stale container must stop, then recreate and wait",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print export assignments");
     assert_eq!(
         workspace.nix_store_calls(),
         vec![string_args(&["--realise", IMAGE_DRV])],
@@ -7515,7 +7438,6 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&["stop", &container]),
             string_args(&[
                 "inspect",
                 "--format",
@@ -7528,6 +7450,7 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
                 "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
+            string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
             expected_create_call_with_watch_files(
@@ -7567,7 +7490,8 @@ fn restart_starts_stopped_current_container_without_stopping_it() {
     let cache = seed_devshell_cache(&project, &fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7579,11 +7503,7 @@ fn restart_starts_stopped_current_container_without_stopping_it() {
         ],
         "restart of a stopped current container must start and wait without stopping",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print export assignments");
     assert!(
         workspace.nix_store_calls().is_empty(),
         "restart of a stopped current container must not realize the image; actual: {:?}",
@@ -7633,7 +7553,8 @@ fn restart_recreates_stale_stopped_container_without_stop_and_waits() {
     workspace.set_current_container(&container, false, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &project, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &project, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7645,11 +7566,7 @@ fn restart_recreates_stale_stopped_container_without_stop_and_waits() {
         ],
         "restart of a stale stopped container must recreate and wait",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print export assignments; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print export assignments");
     let lifecycle = workspace.podman_lifecycle_calls();
     assert!(
         !lifecycle
@@ -7754,7 +7671,8 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
     workspace.set_current_container(&derived_container, true, &fingerprint);
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &other_project, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &other_project, &["flake.lock"])
         .env("NIX_MOAT_PROJECT_ROOT", &link)
         .env("NIX_MOAT_CONTAINER", override_container)
         .output_with_timeout()
@@ -7768,11 +7686,7 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
         ],
         "restart of an absent override container must create it",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print exports");
     assert_eq!(
         workspace.nix_store_calls(),
         vec![string_args(&["--realise", IMAGE_DRV])],
@@ -7825,7 +7739,8 @@ fn restart_discovers_project_root_from_nested_current_directory() {
     );
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &nested, &["flake.lock"])
+    let output = workspace
+        .command_for("restart", &nested, &["flake.lock"])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
@@ -7837,11 +7752,7 @@ fn restart_discovers_project_root_from_nested_current_directory() {
         ],
         "restart must discover the project root from a nested current directory",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print exports");
     assert!(
         workspace
             .podman_lifecycle_calls()
@@ -7895,7 +7806,8 @@ fn restart_rejects_empty_and_malformed_identity_overrides_before_tools() {
     ];
 
     for (case, variable, value, detail) in cases {
-        let output = restart_command(&workspace, &project, &[])
+        let output = workspace
+            .command_for("restart", &project, &[])
             .env(variable, &value)
             .output_with_timeout()
             .expect("moat-ctl should run");
@@ -7931,7 +7843,8 @@ fn restart_hides_consumed_environment_from_child_tools() {
     let container = "restart-env-hygiene";
 
     workspace.arm_ready_once(&project);
-    let output = restart_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("restart", &project, &[])
         .env("NIX_MOAT_PROJECT_ROOT", &project)
         .env("NIX_MOAT_CONTAINER", container)
         .output_with_timeout()
@@ -7945,11 +7858,7 @@ fn restart_hides_consumed_environment_from_child_tools() {
         ],
         "restart with identity overrides should succeed",
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart must not print exports; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart must not print exports");
     workspace
         .assert_children_did_not_inherit_consumed_environment("restart with environment variables");
 }
@@ -7961,7 +7870,8 @@ fn restart_reports_stop_failure_after_stopping_state_message_and_leaves_containe
     let container = expected_container_name("project", &project);
     workspace.set_container_running(&container, true);
 
-    let output = restart_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("restart", &project, &[])
         .env("FAKE_PODMAN_FAIL_STOP", "1")
         .output_with_timeout()
         .expect("moat-ctl should run");
@@ -8000,7 +7910,8 @@ fn restart_early_container_exit_fails_with_status_and_cleans_socket() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
 
-    let output = restart_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("restart", &project, &[])
         .env("FAKE_PODMAN_WAIT_CONTAINER_STATUS", "17")
         .output_with_timeout()
         .expect("moat-ctl should run");
@@ -8017,12 +7928,84 @@ fn restart_early_container_exit_fails_with_status_and_cleans_socket() {
         expected_stderr,
         "restart early exit must use the existing wait failure diagnostic"
     );
-    assert!(
-        output.stdout.is_empty(),
-        "restart early exit must not write to stdout; actual: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    assert_stdout_empty(&output, "restart early exit must not write to stdout");
     assert_startup_socket_removed(&project, "restart early exit cleanup");
+}
+
+#[test]
+fn restart_running_container_with_active_startup_listener_fails_before_stopping() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, true, &fingerprint);
+    workspace.set_container_label_for(
+        &container,
+        STARTUP_HANDSHAKE_LABEL,
+        STARTUP_HANDSHAKE_VERSION,
+    );
+    let moat_dir = project.join(".nix-moat");
+    fs::create_dir(&moat_dir).expect(".nix-moat should be creatable");
+    let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
+        .expect("active startup listener should bind");
+
+    let output = workspace
+        .command_for("restart", &project, &["flake.lock"])
+        .output_with_timeout()
+        .expect("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "active startup listener must reject a concurrent moat-ctl restart before stopping a running container",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "moat-ctl: cannot acquire startup handshake socket '.nix-moat/startup.sock': another moat-ctl is already waiting\n",
+        "active startup listener must report the concurrent moat-ctl"
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                &container,
+            ]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.startup-handshake\"}}",
+                &container,
+            ]),
+        ],
+        "active startup listener must fail before stopping or otherwise mutating the container; actual calls: {:?}",
+        workspace.podman_lifecycle_calls()
+    );
+    assert!(
+        workspace.container_exists(&container) && workspace.container_running(&container),
+        "container must remain running after active startup listener failure"
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "active startup listener must fail before invoking nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert!(
+        project.join(STARTUP_SOCKET_PATH).exists(),
+        "restart must not remove another process's active startup socket"
+    );
+    drop(listener);
 }
 
 #[test]
@@ -8035,7 +8018,8 @@ fn restart_active_startup_listener_fails_before_container_actions() {
     let listener = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
 
-    let output = restart_command(&workspace, &project, &[])
+    let output = workspace
+        .command_for("restart", &project, &[])
         .output_with_timeout()
         .expect("moat-ctl should run");
 
