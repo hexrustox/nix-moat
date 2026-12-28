@@ -1,7 +1,7 @@
 //! Command wrapper generation, publication, and shell-hook export behavior.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use super::*;
 
@@ -183,7 +183,7 @@ fn explicit_wrapper_is_generated_after_lifecycle_exported_and_executes_client_ve
     );
     let script = fs::read_to_string(&wrapper_path)
         .unwrap_or_else(|error| panic!("wrapper {wrapper_path:?} should be readable: {error}"));
-    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    let quoted_client = shell_quote(&client_path_text);
     let expected_script = format!(
         "#!/bin/sh\nexec {quoted_client} '--cwd' '/a b' '-e' 'X=it'\\''s' 'echo' 'hello world' 'it'\\''s $HOME; echo pwned' \"$@\"\n"
     );
@@ -412,7 +412,7 @@ fn package_wrappers_are_discovered_from_container_bin_and_forward_arguments() {
         "podman exec must run the shell inspection script against the package bin output path; actual exec call: {exec:?}"
     );
 
-    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    let quoted_client = shell_quote(&client_path_text);
     for name in ["linked-tool", "tool-one"] {
         let wrapper_path = wrapper_dir.join(name);
         let metadata = fs::metadata(&wrapper_path)
@@ -883,6 +883,81 @@ fn wrapper_hash_is_stable_changes_with_relevant_config_and_reuses_completed_dire
         first_dir,
         "unrelated lifecycle fields must not change the wrapper directory hash"
     );
+
+    fs::write(project.join("other.lock"), "locked")
+        .expect("additional watch file should be writable");
+    let watch_fingerprint = expected_moat_dev_shell_fingerprint(
+        "moat",
+        &[
+            ("flake.lock", Some("locked")),
+            ("other.lock", Some("locked")),
+        ],
+    );
+    workspace.set_running_with_labels(
+        &container,
+        true,
+        &watch_fingerprint,
+        EMPTY_OPTIONS_FINGERPRINT,
+    );
+    let changed_watch_files = workspace
+        .base_command(&project)
+        .arg("shell-hook")
+        .env(
+            "NIX_MOAT_CTL_CONFIG",
+            ctl_config_json_with_wrappers(
+                "moat",
+                IMAGE_REF,
+                IMAGE_PATH,
+                IMAGE_DRV,
+                &["flake.lock", "other.lock"],
+                &[],
+                MOAT_CLIENT_PATH,
+                &wrappers,
+            ),
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &changed_watch_files,
+        "changing watch files with a current container should succeed silently",
+    );
+    assert_eq!(
+        wrapper_dir_from_stdout(
+            &changed_watch_files.stdout,
+            "changed watch files wrapper export"
+        ),
+        first_dir,
+        "changing watchFiles must not change the wrapper directory hash"
+    );
+
+    let options = ["--network=host"];
+    let options_fingerprint = expected_options_fingerprint(&options);
+    workspace.set_running_with_labels(&container, true, &watch_fingerprint, &options_fingerprint);
+    let changed_options = workspace
+        .base_command(&project)
+        .arg("shell-hook")
+        .env(
+            "NIX_MOAT_CTL_CONFIG",
+            ctl_config_json_with_wrappers(
+                "moat",
+                IMAGE_REF,
+                IMAGE_PATH,
+                IMAGE_DRV,
+                &["flake.lock", "other.lock"],
+                &options,
+                MOAT_CLIENT_PATH,
+                &wrappers,
+            ),
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &changed_options,
+        "changing Podman creation options with a current container should succeed silently",
+    );
+    assert_eq!(
+        wrapper_dir_from_stdout(&changed_options.stdout, "changed options wrapper export"),
+        first_dir,
+        "changing podmanCreateOptions must not change the wrapper directory hash"
+    );
 }
 
 #[test]
@@ -1014,6 +1089,169 @@ fn wrapper_publication_failure_fails_without_export_publishing_partial_output_or
 }
 
 #[test]
+fn wrapper_write_failure_removes_staging_and_publishes_no_partial_wrappers() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let fingerprint =
+        set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let cache = seed_devshell_cache(&project, &fingerprint);
+    let overlong_name = "a".repeat(300);
+    let wrappers = serde_json::json!([
+        spec_wrapper("good", &["good"], &[]),
+        spec_wrapper(&overlong_name, &["overlong"], &[]),
+    ]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "staged wrapper write failure must fail shell-hook without exporting assignments",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("moat-ctl: cannot write command wrapper "),
+        "staged wrapper write failure must name the wrapper write operation and path; actual: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(COMMAND_WRAPPER_DIR_ENV),
+        "staged wrapper write failure must not export or mention a wrapper directory path; actual: {stderr:?}"
+    );
+    let wrappers_root = project.join(".nix-moat/command-wrappers");
+    assert!(
+        wrappers_root.is_dir(),
+        "staged wrapper write failure should leave the wrapper root directory after cleanup; actual root: {wrappers_root:?}"
+    );
+    let mut entries: Vec<String> = fs::read_dir(&wrappers_root)
+        .unwrap_or_else(|error| {
+            panic!(
+                "wrapper root {wrappers_root:?} should be readable after staged write failure: {error}"
+            )
+        })
+        .map(|entry| {
+            entry
+                .expect("wrapper root entry should be readable")
+                .file_name()
+                .into_string()
+                .expect("wrapper root entry name should be UTF-8")
+        })
+        .collect();
+    entries.sort();
+    assert!(
+        entries.is_empty(),
+        "staged wrapper write failure must remove staging and leave no partial wrapper directories; actual entries: {entries:?}"
+    );
+    cache.assert_intact("staged wrapper write failure");
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "staged wrapper write failure on a running current container must not realize the image"
+    );
+}
+
+#[test]
+fn concurrent_wrapper_publications_publish_one_completed_directory_and_clean_staging() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let wrappers = serde_json::Value::Array(
+        (0..256)
+            .map(|index| {
+                let name = format!("tool-{index}");
+                spec_wrapper(&name, &[name.as_str()], &[])
+            })
+            .collect(),
+    );
+
+    let mut first_command = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .build();
+    let mut second_command = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .build();
+    let first_child = first_command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("first concurrent moat-ctl shell-hook should spawn");
+    let second_child = second_command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("second concurrent moat-ctl shell-hook should spawn");
+    let first_output = first_child
+        .wait_with_output()
+        .expect("first concurrent moat-ctl shell-hook should be waitable");
+    let second_output = second_child
+        .wait_with_output()
+        .expect("second concurrent moat-ctl shell-hook should be waitable");
+
+    assert_success(
+        &first_output,
+        "first concurrent wrapper publication should succeed silently",
+    );
+    assert_success(
+        &second_output,
+        "second concurrent wrapper publication should succeed silently",
+    );
+    let first_dir =
+        wrapper_dir_from_stdout(&first_output.stdout, "first concurrent wrapper export");
+    let second_dir =
+        wrapper_dir_from_stdout(&second_output.stdout, "second concurrent wrapper export");
+    assert_eq!(
+        first_dir, second_dir,
+        "concurrent publications of the same wrapper configuration must agree on one content-addressed directory"
+    );
+    let wrappers_root = project.join(".nix-moat/command-wrappers");
+    let mut root_entries: Vec<String> = fs::read_dir(&wrappers_root)
+        .unwrap_or_else(|error| {
+            panic!("wrapper root {wrappers_root:?} should be readable after concurrent publication: {error}")
+        })
+        .map(|entry| {
+            entry
+                .expect("wrapper root entry should be readable")
+                .file_name()
+                .into_string()
+                .expect("wrapper root entry name should be UTF-8")
+        })
+        .collect();
+    root_entries.sort();
+    assert_eq!(
+        root_entries,
+        vec![
+            first_dir
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .expect("published wrapper bin directory should have a UTF-8 hash parent")
+                .to_owned()
+        ],
+        "concurrent wrapper publication must leave only the completed hash directory and remove all staging directories"
+    );
+    assert!(
+        first_dir.join("tool-255").is_file(),
+        "concurrent wrapper publication should expose every configured wrapper after completion; missing wrapper directory: {first_dir:?}"
+    );
+}
+
+#[test]
 fn lifecycle_failure_prevents_wrapper_generation_and_publication() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
@@ -1112,7 +1350,7 @@ fn mixed_package_and_spec_wrappers_expand_in_declared_order_with_first_wins_dupl
         ],
         "mixed wrappers should include each first-occurring explicit and package-discovered name once"
     );
-    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    let quoted_client = shell_quote(&client_path_text);
     let script = |name: &str| {
         fs::read_to_string(wrapper_dir.join(name)).unwrap_or_else(|error| {
             panic!("wrapper {name:?} should be readable in {wrapper_dir:?}: {error}")
@@ -1184,7 +1422,7 @@ fn reserved_wrapper_names_are_generated_from_explicit_specs_and_package_entries(
         "reserved wrapper names should be accepted and generated without error",
     );
     let wrapper_dir = wrapper_dir_from_stdout(&output.stdout, "reserved wrapper export");
-    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    let quoted_client = shell_quote(&client_path_text);
     for (name, command) in [
         ("moat", "explicit-moat"),
         ("moat-ctl", "explicit-moat-ctl"),
