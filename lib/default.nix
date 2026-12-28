@@ -28,6 +28,7 @@ in
       pkgs,
       packages ? [ ],
       shellHook ? "",
+      forwardEnv ? [ ],
       watchFiles ? [ ],
       moatDevShellName ? "moat",
       podmanOptions ? [ ],
@@ -58,9 +59,13 @@ in
           ;
         podmanCreateOptions = podmanOptions;
       };
+      clientConfig = builtins.toJSON {
+        inherit forwardEnv;
+      };
 
       managedHostShellHook = ''
         export NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
+        export NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
         if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
           exit 1
         fi

@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 pub(crate) const HOST_SHELL: &str = "host";
 pub(crate) const FIXTURE_MOAT_TOOL: &str = "moat-e2e-moat-tool";
 pub(crate) const FIXTURE_MOAT_OUTPUT: &str = "moat-tool";
+pub(crate) const FIXTURE_FORWARDED_ENV: &str =
+    r#"forwarded 'single' "double" $dollar \backslash space"#;
 pub(crate) const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub(crate) const REUSE_ONLY_ENV: &str = "NIX_MOAT_E2E_REUSE_ONLY";
