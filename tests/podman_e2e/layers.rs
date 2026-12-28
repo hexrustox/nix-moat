@@ -67,30 +67,29 @@ struct HostStoreStateSnapshot {
 
 impl HostStoreStateSnapshot {
     fn capture() -> Self {
-        let fixed_paths = [
-            "/nix",
-            "/nix/store",
-            "/nix/store/.links",
-            "/nix/var/nix",
-            "/nix/var/nix/db",
-            "/nix/var/nix/db/db.sqlite",
-            "/nix/var/nix/db/schema",
-            "/nix/var/nix/db/db.sqlite-wal",
-            "/nix/var/nix/db/db.sqlite-shm",
-            "/nix/var/nix/profiles",
-            "/nix/var/nix/profiles/per-user",
-            "/nix/var/nix/temproots",
-            "/nix/var/nix/gcroots",
-            "/nix/var/nix/gcroots/per-user",
+        Self::capture_at(Path::new("/"))
+    }
+
+    fn capture_at(root: &Path) -> Self {
+        // Exclude daemon-owned volatile state that unrelated host Nix clients
+        // change even for read-only operations: the validity database WAL/SHM
+        // files and their directory metadata, lock/reserved files, and
+        // temproots entries.
+        let stable_paths = [
+            "nix",
+            "nix/store",
+            "nix/store/.links",
+            "nix/var/nix",
+            "nix/var/nix/db/db.sqlite",
+            "nix/var/nix/db/schema",
+            "nix/var/nix/profiles",
+            "nix/var/nix/profiles/per-user",
+            "nix/var/nix/gcroots",
+            "nix/var/nix/gcroots/per-user",
         ];
         let mut entries = BTreeMap::new();
-        for path in fixed_paths {
-            capture_host_entry(&mut entries, Path::new(path));
-        }
-        if let Ok(entries_in_db) = fs::read_dir("/nix/var/nix/db") {
-            for entry in entries_in_db.flatten() {
-                capture_host_entry(&mut entries, &entry.path());
-            }
+        for path in stable_paths {
+            capture_host_entry(&mut entries, &root.join(path));
         }
         Self { entries }
     }
@@ -1840,7 +1839,7 @@ fn assert_host_store_state_unchanged(
 ) {
     assert_eq!(
         host_store_after, host_store_before,
-        "warming {} layer in Podman volume '{volume}' with optional read-only host-store substitution must not write the host Nix store or state; host state before: {:?}; after: {:?}",
+        "warming {} layer in Podman volume '{volume}' with optional read-only host-store substitution must not write the host Nix store or stable Nix state paths (daemon-owned volatile state such as 'db.sqlite-wal', 'db.sqlite-shm', and '/nix/var/nix/temproots' is excluded); host state before: {:?}; after: {:?}",
         spec.name, host_store_before.entries, host_store_after.entries
     );
 }
@@ -2327,13 +2326,113 @@ impl Drop for RemoveFileOnDrop {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::path::PathBuf;
     use std::time::UNIX_EPOCH;
 
     use super::{
-        StoreEntryState, VolumeBaseline, VolumeBaselineChange, VolumeInfo, VolumeMutationSnapshot,
-        volume_baseline_change,
+        HostStoreStateSnapshot, StoreEntryState, VolumeBaseline, VolumeBaselineChange, VolumeInfo,
+        VolumeMutationSnapshot, volume_baseline_change,
     };
+
+    struct TempHostStore {
+        root: PathBuf,
+    }
+
+    impl TempHostStore {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("nix-moat-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            for relative in [
+                "nix/store/.links",
+                "nix/var/nix/db",
+                "nix/var/nix/profiles/per-user",
+                "nix/var/nix/temproots",
+                "nix/var/nix/gcroots/per-user",
+            ] {
+                fs::create_dir_all(root.join(relative)).unwrap_or_else(|error| {
+                    panic!(
+                        "failed to create temporary host store directory '{}': {error}",
+                        root.join(relative).display()
+                    )
+                });
+            }
+            fs::write(root.join("nix/var/nix/db/db.sqlite"), b"validity database")
+                .expect("temporary host validity database should be writable");
+            fs::write(root.join("nix/var/nix/db/schema"), b"10")
+                .expect("temporary host validity database schema should be writable");
+            fs::write(root.join("nix/var/nix/db/db.sqlite-wal"), b"wal")
+                .expect("temporary host validity database WAL should be writable");
+            fs::write(root.join("nix/var/nix/db/db.sqlite-shm"), b"shm")
+                .expect("temporary host validity database SHM should be writable");
+            fs::write(root.join("nix/var/nix/temproots/1234"), b"temp root")
+                .expect("temporary host temp root should be writable");
+            Self { root }
+        }
+    }
+
+    impl Drop for TempHostStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn host_store_snapshot_ignores_daemon_owned_volatile_state() {
+        let store = TempHostStore::new("host-store-snapshot-volatile");
+        let before = HostStoreStateSnapshot::capture_at(&store.root);
+
+        let _ = fs::remove_file(store.root.join("nix/var/nix/db/db.sqlite-shm"));
+        fs::write(
+            store.root.join("nix/var/nix/db/db.sqlite-shm"),
+            b"recreated shared memory",
+        )
+        .expect("temporary host validity database SHM should be recreatable");
+        fs::write(
+            store.root.join("nix/var/nix/db/db.sqlite-wal"),
+            b"updated write ahead log",
+        )
+        .expect("temporary host validity database WAL should be writable");
+        fs::write(store.root.join("nix/var/nix/db/big-lock"), b"")
+            .expect("temporary host validity database lock should be writable");
+        let _ = fs::remove_file(store.root.join("nix/var/nix/temproots/1234"));
+        fs::write(
+            store.root.join("nix/var/nix/temproots/5678"),
+            b"new temp root",
+        )
+        .expect("temporary host temp root should be creatable");
+
+        let after = HostStoreStateSnapshot::capture_at(&store.root);
+        assert_eq!(
+            after,
+            before,
+            "input: daemon-owned volatile changes under host store root '{}'; expected: unchanged snapshot; actual before: {:?}; after: {:?}",
+            store.root.display(),
+            before.entries,
+            after.entries
+        );
+    }
+
+    #[test]
+    fn host_store_snapshot_detects_stable_validity_database_changes() {
+        let store = TempHostStore::new("host-store-snapshot-stable");
+        let before = HostStoreStateSnapshot::capture_at(&store.root);
+        fs::write(
+            store.root.join("nix/var/nix/db/db.sqlite"),
+            b"modified validity database",
+        )
+        .expect("temporary host validity database should be writable");
+        let after = HostStoreStateSnapshot::capture_at(&store.root);
+        assert_ne!(
+            after,
+            before,
+            "input: stable host validity database change under host store root '{}'; expected: changed snapshot; actual before: {:?}; after: {:?}",
+            store.root.display(),
+            before.entries,
+            after.entries
+        );
+    }
 
     fn baseline_volume(created_at: &str) -> VolumeInfo {
         VolumeInfo {
