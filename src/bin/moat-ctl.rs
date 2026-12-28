@@ -16,7 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
-    ctl_config::{CTL_CONFIG_ENV, CtlConfig},
+    command_wrappers::{generate as generate_command_wrappers, render_shell_export},
+    ctl_config::{CTL_CONFIG_ENV, CommandWrapper, CtlConfig},
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     fingerprint::Fingerprint,
@@ -86,6 +87,8 @@ struct Config {
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
     podman_create_options: Vec<OsString>,
+    moat_client_path: String,
+    command_wrappers: Vec<CommandWrapper>,
 }
 
 struct Fingerprints {
@@ -292,7 +295,12 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
     let config = load_lifecycle_config(ctl_config.as_deref())?;
     let identity = resolve_shell_hook(env::current_dir)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())?;
-    print_assignments(&identity)
+    let wrapper_dir = generate_command_wrappers(
+        identity.project_root(),
+        &config.moat_client_path,
+        &config.command_wrappers,
+    )?;
+    print_assignments(&identity, wrapper_dir.as_deref())
 }
 
 fn resolve_required_identity(invocation_env: &InvocationEnv) -> Result<ProjectIdentity, Failure> {
@@ -440,6 +448,8 @@ fn parse_config(value: Option<&OsStr>) -> Result<Config, Failure> {
             .iter()
             .map(OsString::from)
             .collect(),
+        moat_client_path: config.moat_client_path().to_owned(),
+        command_wrappers: config.command_wrappers().to_vec(),
     })
 }
 
@@ -947,8 +957,14 @@ fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
         .output()
 }
 
-fn print_assignments(identity: &ProjectIdentity) -> Result<(), Failure> {
-    let output = identity.render_shell_exports();
+fn print_assignments(
+    identity: &ProjectIdentity,
+    wrapper_dir: Option<&Path>,
+) -> Result<(), Failure> {
+    let mut output = identity.render_shell_exports();
+    if let Some(wrapper_dir) = wrapper_dir {
+        output.extend_from_slice(&render_shell_export(wrapper_dir));
+    }
 
     let mut stdout = io::stdout().lock();
     stdout

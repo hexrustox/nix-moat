@@ -134,6 +134,11 @@ pub(crate) fn run() {
     let packages = evaluation::build_base_image_packages(&workspace.project);
 
     evaluation::verify_default_image_unchanged(&evaluation);
+    evaluation::verify_command_wrapper_configs(
+        &workspace.project,
+        &evaluation.fixture.fixture_moat_package_paths,
+    );
+    evaluation::verify_invalid_command_wrappers_fail_evaluation(&workspace.project);
     evaluation::verify_invalid_image_values_fail_evaluation(&workspace.project);
     let (base_tag, alternate_tag) = verify_base_image_tags(&evaluation.base_image_tags);
     evaluation::verify_invalid_base_archives_fail_build(&workspace.project);
