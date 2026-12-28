@@ -15,7 +15,7 @@ use crate::fixture::EvaluatedFixture;
 use crate::harness::{
     FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase, SERVER_READY_TIMEOUT, TestWorkspace,
     VolumeInfo, assert_has_line, assert_nix_store_invocation_count, assert_podman_subcommand_count,
-    inspect_volume, log_line_count, output_text, overlay_volume_spec, path_text,
+    inspect_volume, log_line_count, output_text, output_value, overlay_volume_spec, path_text,
     run_interactive_pty, run_ok, sha256_hex, shell_quote,
 };
 use crate::layers::{
@@ -773,21 +773,7 @@ exit 0
         "host-wrappers devshell entry should reuse the running container",
     );
     let stdout = output_text(&output.stdout);
-    let value_for = |key: &str| -> String {
-        let prefix = format!("{key}=");
-        let line = stdout
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| {
-                panic!(
-                    "host-wrappers output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
-                    output_text(&output.stderr)
-                )
-            });
-        line.strip_prefix(&prefix)
-            .expect("matched output key prefix should strip")
-            .to_owned()
-    };
+    let value_for = |key: &str| output_value(&output, key, "host-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
     assert!(
@@ -1038,21 +1024,7 @@ exit 0
         "host-mixed-wrappers devshell entry should reuse the running container",
     );
     let stdout = output_text(&output.stdout);
-    let value_for = |key: &str| -> String {
-        let prefix = format!("{key}=");
-        let line = stdout
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| {
-                panic!(
-                    "host-mixed-wrappers output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
-                    output_text(&output.stderr)
-                )
-            });
-        line.strip_prefix(&prefix)
-            .expect("matched output key prefix should strip")
-            .to_owned()
-    };
+    let value_for = |key: &str| output_value(&output, key, "host-mixed-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
     assert!(
@@ -1158,21 +1130,7 @@ exit 0
         "host-package-wrappers devshell entry should reuse the running container",
     );
     let stdout = output_text(&output.stdout);
-    let value_for = |key: &str| -> String {
-        let prefix = format!("{key}=");
-        let line = stdout
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| {
-                panic!(
-                    "host-package-wrappers output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
-                    output_text(&output.stderr)
-                )
-            });
-        line.strip_prefix(&prefix)
-            .expect("matched output key prefix should strip")
-            .to_owned()
-    };
+    let value_for = |key: &str| output_value(&output, key, "host-package-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
     assert!(
@@ -1439,21 +1397,7 @@ exit 0
     );
 
     let stdout = output_text(&output.stdout);
-    let value_for = |key: &str| -> String {
-        let prefix = format!("{key}=");
-        let line = stdout
-            .lines()
-            .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| {
-                panic!(
-                    "host-wrappers-alt output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
-                    output_text(&output.stderr)
-                )
-            });
-        line.strip_prefix(&prefix)
-            .expect("matched output key prefix should strip")
-            .to_owned()
-    };
+    let value_for = |key: &str| output_value(&output, key, "host-wrappers-alt");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     assert!(
         wrapper_dir.starts_with(&wrappers_root) && wrapper_dir.ends_with("bin"),

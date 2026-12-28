@@ -45,7 +45,7 @@ pub fn validate_wrapper_name(name: &str) -> Result<(), Detail> {
         Ok(())
     } else {
         Err(Detail::new(format!(
-            "command wrapper name {} must match {}",
+            "name {} must match {}",
             quote(name),
             quote(WRAPPER_NAME_PATTERN)
         )))
@@ -240,17 +240,14 @@ fn inspect_package_bin(container: &str, store_path: &str) -> Result<Vec<String>,
             let mut names = Vec::with_capacity(entries.len());
             for entry in entries {
                 let name = String::from_utf8_lossy(&entry).into_owned();
-                if !is_valid_wrapper_name(&name) {
-                    return Err(Failure::invalid(format!(
+                validate_wrapper_name(&name).map_err(|detail| {
+                    Failure::invalid(format!(
                         "command wrapper name {} for package {}",
                         quote(&name),
                         quote(store_path)
                     ))
-                    .cause(Detail::new(format!(
-                        "must match {}",
-                        quote(WRAPPER_NAME_PATTERN)
-                    ))));
-                }
+                    .cause(detail)
+                })?;
                 names.push(name);
             }
             names.sort();
@@ -492,8 +489,15 @@ mod tests {
         let detail = validate_wrapper_name("bad/name").expect_err("slash name must be rejected");
         assert_eq!(
             detail.to_string(),
-            "command wrapper name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+            "name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
             "validation detail must name the invalid wrapper name and grammar"
+        );
+        let quoted = validate_wrapper_name("bad'name")
+            .expect_err("name with a single quote must be rejected");
+        assert_eq!(
+            quoted.to_string(),
+            "name \"bad'name\" must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+            "validation detail must use double quotes when the invalid name contains a single quote"
         );
     }
 }

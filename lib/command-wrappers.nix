@@ -13,6 +13,13 @@ let
 
   isValidWrapperName = name: builtins.match namePattern name != null;
 
+  quote =
+    value:
+    let
+      text = toString value;
+    in
+    if lib.hasInfix "'" text then "\"${text}\"" else "'${text}'";
+
   invalid = message: throw "nix-moat: ${message}";
 
   normalizeEntry =
@@ -35,7 +42,7 @@ let
         unknownFields = builtins.filter (field: !(builtins.elem field allowedFields)) (
           builtins.attrNames entry
         );
-        command = entry.command or (invalid "${prefix}: missing required field 'command'");
+        command = entry.command or (invalid "${prefix}: missing required field ${quote "command"}");
         commandValid =
           isPlainNonEmptyString command
           || (builtins.isList command && command != [ ] && isPlainNonEmptyStringList command);
@@ -48,7 +55,7 @@ let
             if !isPlainNonEmptyString explicitName then
               invalid "${prefix}.name must be a non-empty plain string without Nix string context"
             else if !isValidWrapperName explicitName then
-              invalid "${prefix}.name '${explicitName}' must match ${namePattern}"
+              invalid "${prefix}.name ${quote explicitName} must match ${quote namePattern}"
             else
               explicitName
           else
@@ -56,7 +63,7 @@ let
               derivedName = builtins.baseNameOf (builtins.head commandTokens);
             in
             if !isValidWrapperName derivedName then
-              invalid "${prefix}: derived wrapper name '${derivedName}' must match ${namePattern}; set an explicit valid 'name'"
+              invalid "${prefix}: derived wrapper name ${quote derivedName} must match ${quote namePattern}; set an explicit valid ${quote "name"}"
             else
               derivedName;
         options =
@@ -69,9 +76,9 @@ let
             [ ];
       in
       if unknownFields != [ ] then
-        invalid "${prefix}: unknown field '${builtins.head unknownFields}'"
+        invalid "${prefix}: unknown field ${quote (builtins.head unknownFields)}"
       else if !(entry ? command) then
-        invalid "${prefix}: missing required field 'command'"
+        invalid "${prefix}: missing required field ${quote "command"}"
       else if !commandValid then
         invalid "${prefix}.command must be a non-empty plain string or a non-empty list of non-empty plain strings without Nix string context"
       else
