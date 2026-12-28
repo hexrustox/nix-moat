@@ -52,6 +52,7 @@
                   ];
                 })
 
+                cargo-nextest
                 clang
                 convco
                 go-task

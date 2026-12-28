@@ -4,7 +4,7 @@ You are a merger subagent merging one ticket into the integration branch. The or
 
 1. In the ticket worktree, if the integration branch advanced after the implementer finished, merge it into the ticket branch with `git merge -m "chore: merge integration branch into ticket <n>" <integration-branch>` and resolve conflicts there.
 2. In the integration worktree, merge the ticket branch into the integration branch with `git merge --no-ff -m "chore: merge ticket <n> <slug>" <ticket-branch>`. The `pre-merge-commit` hook runs `task check:fast`.
-3. In the integration worktree, run the targeted tests for the area the ticket changed, such as `cargo test --locked --test <target>` or `cargo test --locked <filter>`.
+3. In the integration worktree, run the targeted tests for the area the ticket changed, such as `cargo nextest run --locked --test <target>` or `cargo nextest run --locked <filter>`.
 
 Keep commits local.
 

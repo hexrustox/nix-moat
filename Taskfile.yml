@@ -77,8 +77,27 @@ tasks:
       - Cargo.lock
       - '**/Cargo.lock'
       - '.cargo/**/*'
+      - '.config/**/*'
       - '**/*.nix'
       - lib/**/*
       - tests/**/*
     cmds:
-      - cargo test --locked -- --quiet
+      - cargo nextest run --locked
+
+  check:test:flaky:
+    desc: Repeat tests to expose flaky tests
+    vars:
+      STRESS_COUNT: 5
+    sources:
+      - '**/*.rs'
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - '**/Cargo.lock'
+      - '.cargo/**/*'
+      - '.config/**/*'
+      - '**/*.nix'
+      - lib/**/*
+      - tests/**/*
+    cmds:
+      - cargo nextest run --locked --profile stress --stress-count {{.STRESS_COUNT}}
