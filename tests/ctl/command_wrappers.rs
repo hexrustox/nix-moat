@@ -1,0 +1,477 @@
+//! Command wrapper generation, publication, and shell-hook export behavior.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use super::*;
+
+fn wrapper_dir_from_stdout(stdout: &[u8], context: &str) -> PathBuf {
+    let text = String::from_utf8(stdout.to_vec())
+        .unwrap_or_else(|error| panic!("{context}: stdout should be UTF-8: {error}"));
+    let prefix = format!("export {COMMAND_WRAPPER_DIR_ENV}=");
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: expected wrapper directory export with prefix {prefix:?}; actual stdout: {text:?}"
+            )
+        });
+    let quoted = line
+        .strip_prefix(&prefix)
+        .expect("matched prefix should strip");
+    let inner = quoted
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: expected single-quoted wrapper directory path; actual line: {line:?}"
+            )
+        });
+    PathBuf::from(inner.replace("'\\''", "'"))
+}
+
+fn spec_wrapper(name: &str, command: &[&str], options: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "spec",
+        "name": name,
+        "command": command,
+        "options": options,
+    })
+}
+
+fn write_client_script(path: &Path) {
+    let script = r#"#!/bin/sh
+{ printf '%s\0' "$0" "$@"; } > "$FAKE_CLIENT_LOG"
+exit "${FAKE_CLIENT_EXIT:-0}"
+"#;
+    fs::write(path, script)
+        .unwrap_or_else(|error| panic!("fake client script {path:?} should be writable: {error}"));
+    fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap_or_else(|error| {
+        panic!("fake client script {path:?} should be executable: {error}")
+    });
+}
+
+fn set_current_container_for_watch_file(
+    workspace: &Workspace,
+    project: &Path,
+    container: &str,
+    watch_file: &str,
+) -> String {
+    fs::write(project.join(watch_file), "locked").expect("watch file should be writable");
+    let fingerprint = expected_moat_dev_shell_fingerprint("moat", &[(watch_file, Some("locked"))]);
+    workspace.set_current_container(container, true, &fingerprint);
+    fingerprint
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end wrapper contract workflow covers generation, export, script bytes, and execution"
+)]
+fn explicit_wrapper_is_generated_after_lifecycle_exported_and_executes_client_verbatim() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let client_path = workspace.root().join("moat client's path");
+    write_client_script(&client_path);
+    let client_path_text = client_path
+        .to_str()
+        .expect("fake client path should be UTF-8")
+        .to_owned();
+    let wrappers = serde_json::json!([spec_wrapper(
+        "say-hi",
+        &["echo", "hello world", "it's $HOME; echo pwned"],
+        &["--cwd", "/a b", "-e", "X=it's"],
+    )]);
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command_with_wrappers(&project, &client_path_text, &wrappers)
+        .run("moat-ctl should run");
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "explicit command wrapper generation should succeed after lifecycle readiness",
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            string_args(&["start", &container]),
+        ],
+        "explicit wrappers must not run extra podman container commands",
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("exec")),
+        "explicit wrapper generation must not inspect packages with podman exec; calls: {:?}",
+        workspace.podman_calls()
+    );
+
+    let wrapper_dir = wrapper_dir_from_stdout(&output.stdout, "explicit wrapper export");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout_with_wrapper_dir(&project, &container, &wrapper_dir),
+        "shell-hook must export project identity followed by the wrapper directory"
+    );
+    let command_wrappers_root = project.join(".nix-moat/command-wrappers");
+    assert_eq!(
+        wrapper_dir.parent().and_then(Path::parent),
+        Some(command_wrappers_root.as_path()),
+        "wrapper directory must be the bin directory under a content-addressed hash"
+    );
+    let hash_dir = wrapper_dir
+        .parent()
+        .expect("wrapper bin directory should have a hash parent");
+    let hash = hash_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("wrapper hash directory name should be UTF-8");
+    assert_eq!(
+        hash.len(),
+        64,
+        "wrapper hash directory name should be a SHA-256 digest; actual: {hash:?}"
+    );
+    assert!(
+        hash.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "wrapper hash directory name should be lowercase hexadecimal; actual: {hash:?}"
+    );
+    let gitignore = fs::read_to_string(project.join(".nix-moat/.gitignore"))
+        .expect(".nix-moat/.gitignore should be written when publishing wrappers");
+    assert!(
+        gitignore.lines().any(|line| line == "*"),
+        ".nix-moat/.gitignore must ignore wrapper artifacts; actual: {gitignore:?}"
+    );
+
+    let wrapper_path = wrapper_dir.join("say-hi");
+    let metadata = fs::metadata(&wrapper_path)
+        .unwrap_or_else(|error| panic!("wrapper {wrapper_path:?} should exist: {error}"));
+    assert!(
+        metadata.is_file(),
+        "wrapper {wrapper_path:?} should be a regular executable file"
+    );
+    assert_eq!(
+        metadata.permissions().mode() & 0o777,
+        0o755,
+        "wrapper {wrapper_path:?} must be executable with mode 0755"
+    );
+    let script = fs::read_to_string(&wrapper_path)
+        .unwrap_or_else(|error| panic!("wrapper {wrapper_path:?} should be readable: {error}"));
+    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    let expected_script = format!(
+        "#!/bin/sh\nexec {quoted_client} '--cwd' '/a b' '-e' 'X=it'\\''s' 'echo' 'hello world' 'it'\\''s $HOME; echo pwned' \"$@\"\n"
+    );
+    assert_eq!(
+        script, expected_script,
+        "wrapper script must exec the absolute client path with options, command tokens, and forwarded arguments"
+    );
+
+    let log_path = workspace.root().join("fake-client.log");
+    let caller_args = ["arg one", "two'three", "$VAR", "; echo pwned", ""];
+    let status = Command::new(&wrapper_path)
+        .args(caller_args)
+        .env("FAKE_CLIENT_LOG", &log_path)
+        .env("FAKE_CLIENT_EXIT", "23")
+        .status()
+        .unwrap_or_else(|error| panic!("wrapper {wrapper_path:?} should execute: {error}"));
+    assert_eq!(
+        status.code(),
+        Some(23),
+        "wrapper must preserve the invoked client exit status"
+    );
+    let received = fs::read(&log_path).expect("fake client log should be written");
+    let mut fields: Vec<&[u8]> = received.split(|byte| *byte == 0).collect();
+    assert_eq!(
+        fields.pop(),
+        Some(b"".as_slice()),
+        "fake client NUL-separated log should end with a trailing NUL sentinel"
+    );
+    let expected_fields: Vec<&[u8]> = std::iter::once(client_path_text.as_bytes())
+        .chain([b"--cwd".as_slice(), b"/a b", b"-e", b"X=it's"])
+        .chain([
+            b"echo".as_slice(),
+            b"hello world",
+            b"it's $HOME; echo pwned",
+        ])
+        .chain(caller_args.iter().map(|argument| argument.as_bytes()))
+        .collect();
+    assert_eq!(
+        fields, expected_fields,
+        "wrapper must forward options, command tokens, and caller arguments verbatim in order"
+    );
+    assert!(
+        !project.join("pwned").exists(),
+        "wrapper must not evaluate shell metacharacters embedded in tokens or caller arguments"
+    );
+}
+
+#[test]
+fn empty_wrappers_skip_generation_and_do_not_export_or_touch_path_state() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let wrappers = serde_json::json!([]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .env(COMMAND_WRAPPER_DIR_ENV, "/stale/wrapper/dir")
+        .run("moat-ctl should run");
+
+    assert_success_with_states(
+        &output,
+        &[],
+        "empty commandWrappers should reuse the current running container silently",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "empty commandWrappers must export only project identity and no wrapper directory"
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "empty commandWrappers must not create .nix-moat or wrapper directories"
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("exec")),
+        "empty commandWrappers must not invoke podman exec; calls: {:?}",
+        workspace.podman_calls()
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "hash stability, reuse, invalidation, and unrelated configuration checks share one workflow"
+)]
+fn wrapper_hash_is_stable_changes_with_relevant_config_and_reuses_completed_directory() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let wrappers = serde_json::json!([spec_wrapper("tool", &["tool"], &[])]);
+    let command = workspace.command_with_watch_files_and_wrappers(
+        &project,
+        &["flake.lock"],
+        MOAT_CLIENT_PATH,
+        &wrappers,
+    );
+    let first = command.run("moat-ctl should run");
+    assert_success(
+        &first,
+        "initial wrapper publication with a running current container should succeed silently",
+    );
+    let first_dir = wrapper_dir_from_stdout(&first.stdout, "first wrapper export");
+    let first_hash_dir = first_dir
+        .parent()
+        .expect("wrapper bin directory should have a hash parent")
+        .to_path_buf();
+    let marker = first_hash_dir.join("reuse-marker");
+    fs::write(&marker, "preserved\n").expect("marker in wrapper hash directory should be writable");
+    let original_script =
+        fs::read(first_dir.join("tool")).expect("wrapper script should be readable");
+    workspace.clear_logs();
+
+    let second = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &second,
+        "repeating the same wrapper configuration should succeed silently",
+    );
+    assert_eq!(
+        wrapper_dir_from_stdout(&second.stdout, "second wrapper export"),
+        first_dir,
+        "wrapper directory path must be stable for identical configuration"
+    );
+    assert_eq!(
+        fs::read(&marker).expect("reuse marker should remain readable"),
+        b"preserved\n",
+        "an existing completed wrapper directory must be reused without rewriting or cleaning it"
+    );
+    assert_eq!(
+        fs::read(first_dir.join("tool")).expect("wrapper script should remain readable"),
+        original_script,
+        "reusing a completed wrapper directory must leave its scripts unchanged"
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("exec")),
+        "explicit wrapper reuse must not inspect packages with podman exec; calls: {:?}",
+        workspace.podman_calls()
+    );
+
+    let changed_wrappers = serde_json::json!([spec_wrapper("tool", &["other"], &[])]);
+    let changed = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &changed_wrappers,
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &changed,
+        "changing wrapper configuration with a running current container should succeed silently",
+    );
+    let changed_dir = wrapper_dir_from_stdout(&changed.stdout, "changed wrapper export");
+    assert_ne!(
+        changed_dir, first_dir,
+        "changing wrapper-relevant configuration must publish into a different content-addressed directory"
+    );
+    assert!(
+        first_hash_dir.is_dir() && marker.is_file(),
+        "publishing a new wrapper configuration must leave old wrapper directories untouched"
+    );
+
+    let changed_client = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            "/nix/store/44444444444444444444444444444444-nix-moat/bin/moat",
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &changed_client,
+        "changing the moat client path with a running current container should succeed silently",
+    );
+    let changed_client_dir =
+        wrapper_dir_from_stdout(&changed_client.stdout, "changed client wrapper export");
+    assert_ne!(
+        changed_client_dir, first_dir,
+        "changing moatClientPath must change the wrapper directory hash"
+    );
+    assert_ne!(
+        changed_client_dir, changed_dir,
+        "changing moatClientPath must not reuse a directory for different wrapper configuration"
+    );
+
+    let unrelated_change = workspace
+        .base_command(&project)
+        .arg("shell-hook")
+        .env(
+            "NIX_MOAT_CTL_CONFIG",
+            ctl_config_json_with_wrappers(
+                "moat",
+                "nix-moat:unrelated-image",
+                IMAGE_PATH,
+                IMAGE_DRV,
+                &["flake.lock"],
+                &[],
+                MOAT_CLIENT_PATH,
+                &wrappers,
+            ),
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &unrelated_change,
+        "changing unrelated lifecycle configuration with a running current container should succeed silently",
+    );
+    assert_eq!(
+        wrapper_dir_from_stdout(&unrelated_change.stdout, "unrelated change wrapper export"),
+        first_dir,
+        "unrelated lifecycle fields must not change the wrapper directory hash"
+    );
+}
+
+#[test]
+fn wrapper_publication_failure_fails_without_export_publishing_partial_output_or_touching_cache() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let fingerprint =
+        set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let cache = seed_devshell_cache(&project, &fingerprint);
+    fs::write(project.join(".nix-moat/command-wrappers"), "blocked\n")
+        .expect("blocking command-wrappers path should be writable");
+    let wrappers = serde_json::json!([spec_wrapper("tool", &["tool"], &[])]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "wrapper publication failure must fail shell-hook with empty stdout and structured stderr",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("moat-ctl: cannot ") && stderr.contains("command-wrappers"),
+        "publication failure must name the wrapper directory operation and path; actual: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(COMMAND_WRAPPER_DIR_ENV),
+        "publication failure must not export or mention a wrapper directory path; actual: {stderr:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join(".nix-moat/command-wrappers"))
+            .expect("blocking path should remain readable"),
+        "blocked\n",
+        "failed publication must not replace or partially publish over the blocking path"
+    );
+    cache.assert_intact("failed wrapper publication");
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "wrapper publication failure on a running current container must not realize the image"
+    );
+}
+
+#[test]
+fn lifecycle_failure_prevents_wrapper_generation_and_publication() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let wrappers = serde_json::json!([spec_wrapper("tool", &["tool"], &[])]);
+
+    let output = workspace
+        .command_with_wrappers(&project, MOAT_CLIENT_PATH, &wrappers)
+        .env("FAKE_PODMAN_FAIL_CREATE", "1")
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "container creation failure must fail shell-hook before generating wrappers",
+    );
+    assert!(
+        !project.join(".nix-moat/command-wrappers").exists(),
+        "lifecycle failure must not publish or stage command wrappers"
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("exec")),
+        "lifecycle failure must not attempt wrapper package inspection; calls: {:?}",
+        workspace.podman_calls()
+    );
+}

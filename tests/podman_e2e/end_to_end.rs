@@ -19,9 +19,9 @@ use crate::layers::{
     snapshot_volume_for_mutation, verification_container_runs, warm_base_volume_baselines,
 };
 use crate::lifecycle::{
-    verify_fixture_moat_package_and_server, verify_fresh_host_entry,
-    verify_manual_teardown_recreates_container, verify_running_container_reuse,
-    verify_stopped_container_restart,
+    verify_command_wrapper_host_devshell, verify_fixture_moat_package_and_server,
+    verify_fresh_host_entry, verify_manual_teardown_recreates_container,
+    verify_running_container_reuse, verify_stopped_container_restart,
 };
 
 pub(crate) fn run() {
@@ -44,6 +44,7 @@ pub(crate) fn run() {
         "fresh fixture project should not have a pre-existing moat container; unexpected container: '{container}'"
     );
     exercise_lifecycle_scenarios(&workspace, &fixture, &run_volume, &container);
+    verify_command_wrapper_host_devshell(&workspace, &container);
 
     let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
     let binaries_paths = required_layer_store_paths(&fixture, BINARIES_LAYER_INDEX);

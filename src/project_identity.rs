@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::failure::{Detail, Failure, quote};
 use crate::hex_encode;
+use crate::shell_quote;
 
 /// Environment variable carrying the project root exported by the host devshell.
 pub const PROJECT_ROOT_ENV: &str = "NIX_MOAT_PROJECT_ROOT";
@@ -378,18 +379,4 @@ fn cannot_resolve_environment_variable(name: &str, error: io::Error) -> Failure 
     Failure::cannot("resolve", format!("environment variable {name}"))
         .cause(error)
         .hint(HOST_DEVSHELL_HINT)
-}
-
-fn shell_quote(bytes: &[u8]) -> Vec<u8> {
-    let mut quoted = Vec::with_capacity(bytes.len() + 2);
-    quoted.push(b'\'');
-    for &byte in bytes {
-        if byte == b'\'' {
-            quoted.extend_from_slice(b"'\\''");
-        } else {
-            quoted.push(byte);
-        }
-    }
-    quoted.push(b'\'');
-    quoted
 }
