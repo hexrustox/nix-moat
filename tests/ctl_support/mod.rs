@@ -342,6 +342,33 @@ impl Workspace {
         fs::write(container.join("running"), value).expect("fake running state should be writable");
     }
 
+    /// Returns the host path backing a fake container store path used by fake
+    /// `podman exec` package `bin` inspection.
+    pub(crate) fn fake_package_store_dir(&self, store_path: &str) -> PathBuf {
+        self.state_dir
+            .join("fake-store")
+            .join(store_path.trim_start_matches('/'))
+    }
+
+    /// Creates a fake package store directory without a `bin` directory.
+    pub(crate) fn create_fake_package_store(&self, store_path: &str) -> PathBuf {
+        let directory = self.fake_package_store_dir(store_path);
+        fs::create_dir_all(&directory).unwrap_or_else(|error| {
+            panic!("fake package store directory {directory:?} should be creatable: {error}")
+        });
+        directory
+    }
+
+    /// Creates a fake package store directory with a `bin` directory and
+    /// returns the `bin` path.
+    pub(crate) fn create_fake_package_bin(&self, store_path: &str) -> PathBuf {
+        let bin = self.fake_package_store_dir(store_path).join("bin");
+        fs::create_dir_all(&bin).unwrap_or_else(|error| {
+            panic!("fake package bin directory {bin:?} should be creatable: {error}")
+        });
+        bin
+    }
+
     pub(crate) fn set_container_label_for(&self, name: &str, label: &str, value: &str) {
         let container = self.state_dir.join(name);
         fs::create_dir_all(&container).expect("fake container directory should be creatable");
@@ -853,6 +880,27 @@ case "$subcommand" in
       fi
     fi
     exit "${FAKE_PODMAN_LOGS_STATUS:-0}"
+    ;;
+  exec)
+    container=$1
+    shift
+    if [ ! -d "$FAKE_PODMAN_STATE/$container" ]; then
+      fail "no such container: $container"
+    fi
+    read -r running < "$FAKE_PODMAN_STATE/$container/running"
+    if [ "$running" != "true" ]; then
+      fail "container $container is not running"
+    fi
+    if [ "$#" -ne 5 ] || [ "$1" != "sh" ] || [ "$2" != "-c" ] || [ "$4" != "moat-inspect" ]; then
+      fail "unexpected podman exec args: $*"
+    fi
+    if [ "${FAKE_PODMAN_FAIL_EXEC:-0}" = "1" ]; then
+      fail "fake podman exec failure"
+    fi
+    script=$3
+    store_path=$5
+    mapped="$FAKE_PODMAN_STATE/fake-store$store_path"
+    exec sh -c "$script" moat-inspect "$mapped"
     ;;
   rm)
     if [ "${FAKE_PODMAN_FAIL_RM:-0}" = "1" ]; then

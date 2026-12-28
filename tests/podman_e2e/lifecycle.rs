@@ -927,6 +927,258 @@ exit 0
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the package wrapper workflow checks discovery, skipped entries, PATH shadowing, forwarding, and Podman inspection"
+)]
+pub(crate) fn verify_package_command_wrapper_host_devshell(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    container: &str,
+) {
+    let _phase = Phase::new("verify_package_command_wrapper_host_devshell");
+    let container_id = workspace.inspect_container(container, "{{.Id}}");
+    let script = r#"
+printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
+printf 'inventory_tool_path=%s\n' "$(command -v moat-e2e-inventory-tool)"
+printf 'inventory_link_path=%s\n' "$(command -v moat-e2e-inventory-link)"
+if command -v moat-e2e-not-executable >/dev/null 2>&1; then
+  printf 'not_exec_visible=yes\n'
+else
+  printf 'not_exec_visible=no\n'
+fi
+moat-e2e-moat-tool
+moat-e2e-args-tool "package arg" "it's"
+args_status=$?
+printf 'args_status=%s\n' "$args_status"
+moat-e2e-inventory-tool
+moat-e2e-inventory-link
+moat-e2e-exit-tool
+exit_status=$?
+printf 'exit_status=%s\n' "$exit_status"
+exit 0
+"#;
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        "host-package-wrappers",
+        &["bash", "-c", script],
+    );
+    let output = run_ok(
+        &mut command,
+        "host-package-wrappers devshell should enter via nix develop --command and run package wrappers",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "host-package-wrappers devshell entry with a running current container",
+        LifecycleWork::NONE,
+    );
+    assert_container_id(
+        workspace,
+        container,
+        &container_id,
+        "host-package-wrappers devshell entry should reuse the running container",
+    );
+    let stdout = output_text(&output.stdout);
+    let value_for = |key: &str| -> String {
+        let prefix = format!("{key}=");
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| {
+                panic!(
+                    "host-package-wrappers output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
+                    output_text(&output.stderr)
+                )
+            });
+        line.strip_prefix(&prefix)
+            .expect("matched output key prefix should strip")
+            .to_owned()
+    };
+    let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
+    let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
+    assert!(
+        wrapper_dir.starts_with(&expected_wrappers_root) && wrapper_dir.ends_with("bin"),
+        "NIX_MOAT_COMMAND_WRAPPER_DIR should point to the package wrapper bin directory under .nix-moat/command-wrappers; expected root: {expected_wrappers_root:?}; actual: {wrapper_dir:?}"
+    );
+    for wrapper in [
+        "moat-e2e-moat-tool",
+        "moat-e2e-args-tool",
+        "moat-e2e-exit-tool",
+        "moat-e2e-inventory-tool",
+        "moat-e2e-inventory-link",
+    ] {
+        let path = wrapper_dir.join(wrapper);
+        assert!(
+            path.is_file(),
+            "package command wrapper {path:?} should exist after host-package-wrappers devshell entry"
+        );
+    }
+    for skipped in [
+        "moat-e2e-not-executable",
+        "moat-e2e-broken-link",
+        "ignored-dir",
+    ] {
+        let path = wrapper_dir.join(skipped);
+        assert!(
+            !path.exists(),
+            "non-executable, broken symlink, or directory bin entry must not become a package command wrapper: {path:?}"
+        );
+    }
+    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
+    for key in [
+        "moat_tool_path",
+        "inventory_tool_path",
+        "inventory_link_path",
+    ] {
+        let selected = value_for(key);
+        assert!(
+            selected.starts_with(&wrapper_dir_text),
+            "{key} must select the generated package wrapper from {wrapper_dir:?}; actual: {selected:?}"
+        );
+    }
+    let wrapper_script = fs::read_to_string(wrapper_dir.join("moat-e2e-moat-tool"))
+        .unwrap_or_else(|error| panic!("package wrapper script should be readable: {error}"));
+    assert!(
+        wrapper_script.starts_with("#!/bin/sh\nexec '")
+            && wrapper_script.ends_with("' 'moat-e2e-moat-tool' \"$@\"\n"),
+        "package wrapper script must exec the absolute moat client with the discovered command and forward \"$@\"; actual script: {wrapper_script:?}"
+    );
+    assert_has_line(
+        &stdout,
+        "moat-tool",
+        "package wrapper for the fixture moat package should run inside the moat devshell",
+    );
+    assert_has_line(
+        &stdout,
+        "args:package arg it's",
+        "package wrapper must forward arguments verbatim to the wrapped command",
+    );
+    assert_has_line(
+        &stdout,
+        "args_status=0",
+        "package wrapper command should exit successfully",
+    );
+    assert_has_line(
+        &stdout,
+        "not_exec_visible=no",
+        "non-executable bin entries must not expose a command wrapper on PATH",
+    );
+    let inventory_lines = stdout
+        .lines()
+        .filter(|line| line.trim() == "inventory-tool")
+        .count();
+    assert_eq!(
+        inventory_lines, 2,
+        "package wrapper for the inventory executable and its symlink should both run inside the moat devshell; actual stdout: {stdout:?}"
+    );
+    assert_has_line(
+        &stdout,
+        "exit_status=7",
+        "package wrapper must preserve the wrapped command exit status",
+    );
+    assert!(
+        !stdout.lines().any(|line| line.trim() == "host-tool"),
+        "package wrapper must shadow the colliding host package output; actual stdout: {stdout:?}"
+    );
+
+    let podman_log = workspace.podman_log();
+    let exec_count = podman_log
+        .lines()
+        .filter(|line| line.starts_with("exec "))
+        .count();
+    assert_eq!(
+        exec_count, 4,
+        "one host-package-wrappers entry should inspect each of four package entries with podman exec; actual podman log: {podman_log:?}"
+    );
+    let package_path = fixture
+        .fixture_moat_package_paths
+        .first()
+        .unwrap_or_else(|| panic!("fixture moat package paths should include the fixture package"));
+    assert!(
+        podman_log
+            .lines()
+            .any(|line| line.starts_with("exec ") && line.ends_with(package_path)),
+        "podman exec package inspection must pass the package bin output store path {package_path:?} verbatim; actual podman log: {podman_log:?}"
+    );
+}
+
+pub(crate) fn verify_missing_package_command_wrapper_fails_host_entry(
+    workspace: &TestWorkspace,
+    container: &str,
+) {
+    let _phase = Phase::new("verify_missing_package_command_wrapper_fails_host_entry");
+    let wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
+    let wrappers_before = directory_entry_names(&wrappers_root);
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        "host-missing-package-wrapper",
+        &["sh", "-c", "printf 'should-not-run\\n'"],
+    );
+    let output = command.output().unwrap_or_else(|error| {
+        panic!("failed to run nix develop for host-missing-package-wrapper: {error}")
+    });
+    assert!(
+        !output.status.success(),
+        "host-missing-package-wrapper devshell entry should fail when a package output is missing in the moat container; expected: nonzero exit status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr)
+    );
+    let stderr = output_text(&output.stderr);
+    assert!(
+        stderr.contains("moat-ctl: cannot inspect package '/nix/store/")
+            && stderr.contains("-nix-moat-e2e-missing-package-wrapper")
+            && stderr.contains("store path does not exist in the moat container"),
+        "missing package wrapper failure should name the package store path and missing store path cause; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !output_text(&output.stdout).contains("should-not-run"),
+        "host devshell entry must not run shell commands when package wrapper generation fails; actual stdout: {:?}",
+        output_text(&output.stdout)
+    );
+    assert_eq!(
+        directory_entry_names(&wrappers_root),
+        wrappers_before,
+        "missing package wrapper failure must not publish or stage partial wrapper directories"
+    );
+    assert_container_running(
+        workspace,
+        container,
+        "missing package wrapper failure",
+        "the existing moat container must remain running",
+    );
+}
+
+fn directory_entry_names(path: &Path) -> Vec<String> {
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            panic!("failed to read directory {path:?} while checking wrapper publication: {error}")
+        }
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| {
+            entry
+                .unwrap_or_else(|error| {
+                    panic!("failed to read entry in directory {path:?}: {error}")
+                })
+                .file_name()
+                .into_string()
+                .unwrap_or_else(|name| {
+                    panic!("expected UTF-8 entry name in directory {path:?}; actual: {name:?}")
+                })
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 pub(crate) fn verify_fixture_moat_package_and_server(
     workspace: &TestWorkspace,
     container: &str,
@@ -1078,10 +1330,13 @@ struct FixtureInvocationCounts {
 
 impl FixtureInvocationCounts {
     fn from_logs(logs: &str) -> Self {
-        let command_line = format!("command: {FIXTURE_MOAT_TOOL}");
+        let accepted = format!("accepted '{FIXTURE_MOAT_TOOL}' in '");
         Self {
-            commands: log_line_count(logs, &command_line),
-            exits: log_line_count(logs, "child exited: exit status: 0"),
+            commands: logs.lines().filter(|line| line.contains(&accepted)).count(),
+            exits: logs
+                .lines()
+                .filter(|line| line.contains(": exited with status 0"))
+                .count(),
             output_lines: log_line_count(logs, FIXTURE_MOAT_OUTPUT),
         }
     }
@@ -1107,7 +1362,7 @@ fn wait_for_fixture_moat_invocations(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {expected_invocations} fixture moat package invocations in container '{container}'; expected at least {expected_invocations} occurrences of \"command: {FIXTURE_MOAT_TOOL}\" and \"child exited: exit status: 0\"; actual counts: {counts:?}; actual logs: {logs:?}"
+            "timed out waiting for {expected_invocations} fixture moat package invocations in container '{container}'; expected at least {expected_invocations} occurrences of \"accepted '{FIXTURE_MOAT_TOOL}' in '\" and \": exited with status 0\"; actual counts: {counts:?}; actual logs: {logs:?}"
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -1301,7 +1556,7 @@ mod tests {
 
     #[test]
     fn fixture_invocation_log_counts_require_commands_and_exits_and_detect_output_lines() {
-        let logs = "command: moat-e2e-moat-tool\nchild exited: exit status: 0\n";
+        let logs = "2026-01-02T03:04:05.123Z INFO moat-server: command 0: accepted 'moat-e2e-moat-tool' in '/project'\n2026-01-02T03:04:06.123Z INFO moat-server: command 0: exited with status 0\n";
         let counts = FixtureInvocationCounts::from_logs(logs);
         assert!(
             counts.at_least(1),
@@ -1325,7 +1580,7 @@ mod tests {
             output_only_counts.output_lines
         );
 
-        let mixed_logs = "command: moat-e2e-moat-tool\nchild exited: exit status: 0\nmoat-tool\n";
+        let mixed_logs = "2026-01-02T03:04:05.123Z INFO moat-server: command 0: accepted 'moat-e2e-moat-tool' in '/project'\n2026-01-02T03:04:06.123Z INFO moat-server: command 0: exited with status 0\nmoat-tool\n";
         let mixed_counts = FixtureInvocationCounts::from_logs(mixed_logs);
         assert_eq!(
             mixed_counts.output_lines, 1,

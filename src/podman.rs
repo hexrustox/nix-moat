@@ -152,6 +152,35 @@ pub fn container_label(container: &str, label: &str) -> Result<Option<String>, E
     }
 }
 
+const PACKAGE_BIN_INSPECTION_SCRIPT: &str = r#"store_path=$1; bin_path=$store_path/bin; if [ ! -e "$store_path" ]; then printf 'missing-store\000'; exit 0; fi; if [ ! -d "$bin_path" ]; then printf 'missing-bin\000'; exit 0; fi; set --; for entry in "$bin_path"/*; do if [ -f "$entry" ] && [ -x "$entry" ]; then set -- "$@" "${entry##*/}"; fi; done; if [ "$#" -eq 0 ]; then printf 'empty\000'; else printf 'ok\000'; for name in "$@"; do printf '%s\000' "$name"; done; fi"#;
+
+/// Inspects a package output's `bin` directory inside a running container.
+///
+/// Runs the container image's shell with a small inspection script that emits
+/// NUL-delimited records for [`crate::command_wrappers`]. The direct entries
+/// reported are executable regular files and symlinks resolving to executable
+/// regular files; directories and non-executable files are skipped.
+///
+/// # Errors
+///
+/// Returns an [`Error`] when `podman` cannot be spawned or exits unsuccessfully.
+pub fn inspect_package_bin(container: &str, store_path: &str) -> Result<Output, Error> {
+    let output = run(&[
+        OsString::from("exec"),
+        OsString::from(container),
+        OsString::from("sh"),
+        OsString::from("-c"),
+        OsString::from(PACKAGE_BIN_INSPECTION_SCRIPT),
+        OsString::from("moat-inspect"),
+        OsString::from(store_path),
+    ])?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(Error::Exit(output))
+    }
+}
+
 fn inspect(container: &str, format: &str) -> Result<Output, Error> {
     let output = run(&[
         OsString::from("inspect"),
