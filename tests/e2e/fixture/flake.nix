@@ -28,11 +28,164 @@
           printf 'moat-tool\n'
         fi
       '';
+      fixtureArgumentPackage = pkgs.writeShellScriptBin "moat-e2e-args-tool" ''
+        printf 'args:%s\n' "$*"
+      '';
+      fixtureExitPackage = pkgs.writeShellScriptBin "moat-e2e-exit-tool" ''
+        printf 'failing\n'
+        exit 7
+      '';
+      fixtureOptionsPackage = pkgs.writeShellScriptBin "moat-e2e-options-tool" ''
+        printf 'options-pwd:%s\n' "$(pwd -P)"
+        printf 'options-env:%s\n' "''${MOAT_E2E_WRAPPER_ENV-unset}"
+        printf 'options-args:%s\n' "$*"
+      '';
+      fixtureAlternateMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+        printf 'moat-tool-alt\n'
+      '';
+      fixtureHostMoatTool = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+        printf 'host-tool\n'
+      '';
+      fixtureHostArgsTool = pkgs.writeShellScriptBin "moat-e2e-args-tool" ''
+        printf 'host-args-tool\n'
+      '';
+      fixtureHostPackage = pkgs.symlinkJoin {
+        name = "nix-moat-e2e-host-package";
+        paths = [
+          fixtureHostMoatTool
+          fixtureHostArgsTool
+        ];
+      };
+      fixtureHostReservedMoat = pkgs.writeShellScriptBin "moat" ''
+        printf 'host-moat\n'
+      '';
+      fixtureHostReservedMoatCtl = pkgs.writeShellScriptBin "moat-ctl" ''
+        printf 'host-moat-ctl\n'
+      '';
+      fixtureHostReservedPackage = pkgs.symlinkJoin {
+        name = "nix-moat-e2e-host-reserved-package";
+        paths = [
+          fixtureHostReservedMoat
+          fixtureHostReservedMoatCtl
+        ];
+      };
+      fixtureInventoryTool = pkgs.writeShellScriptBin "moat-e2e-inventory-tool" ''
+        printf 'inventory-tool\n'
+      '';
+      fixtureInventoryPackage = pkgs.runCommand "nix-moat-e2e-inventory-package" { } ''
+        mkdir -p $out/bin $out/bin/ignored-dir
+        cp ${fixtureInventoryTool}/bin/moat-e2e-inventory-tool $out/bin/moat-e2e-inventory-tool
+        chmod 755 $out/bin/moat-e2e-inventory-tool
+        ln -s moat-e2e-inventory-tool $out/bin/moat-e2e-inventory-link
+        printf 'not executable\n' > $out/bin/moat-e2e-not-executable
+        chmod 644 $out/bin/moat-e2e-not-executable
+        ln -s missing-target $out/bin/moat-e2e-broken-link
+      '';
+      fixtureInvalidNamePackage = pkgs.runCommand "nix-moat-e2e-invalid-name-package" { } ''
+        mkdir -p $out/bin
+        printf '#!/bin/sh\nprintf "invalid-name-tool\\n"\n' > "$out/bin/bad name"
+        chmod 755 "$out/bin/bad name"
+        printf '#!/bin/sh\nprintf "valid-tool\\n"\n' > $out/bin/good-tool
+        chmod 755 $out/bin/good-tool
+      '';
+      fixtureSplitPackage =
+        pkgs.runCommand "nix-moat-e2e-split-package"
+          {
+            outputs = [
+              "out"
+              "bin"
+            ];
+          }
+          ''
+            mkdir -p $out $bin/bin
+            printf '#!/bin/sh\nprintf "split-tool\\n"\n' > $bin/bin/moat-e2e-split-tool
+            chmod 755 $bin/bin/moat-e2e-split-tool
+          '';
       mkFixtureMoat = extra: nix-moat.lib.nixMoat.mkMoat (mkMoatArgs // extra);
       moat = mkFixtureMoat { };
       moatWithForwardEnv = mkFixtureMoat {
         forwardEnv = [
           "MOAT_E2E_FORWARDED=forwarded 'single' \"double\" $dollar \\backslash space"
+        ];
+      };
+      moatWithCommandWrappers = mkFixtureMoat {
+        packages = [
+          fixtureHostPackage
+          fixtureHostReservedPackage
+        ];
+        commandWrappers = [
+          { command = "moat-e2e-moat-tool"; }
+          { command = "moat-e2e-args-tool"; }
+          { command = "moat-e2e-exit-tool"; }
+          {
+            command = "moat-e2e-options-tool";
+            options = [
+              "--cwd"
+              "/tmp"
+              "-e"
+              "MOAT_E2E_WRAPPER_ENV=from-wrapper-options"
+            ];
+          }
+          { command = "moat"; }
+          { command = "moat-ctl"; }
+        ];
+      };
+      moatWithMixedCommandWrappers = mkFixtureMoat {
+        packages = [ fixtureHostPackage ];
+        commandWrappers = [
+          {
+            name = "moat-e2e-moat-tool";
+            command = "moat-e2e-args-tool";
+          }
+          fixtureMoatPackage
+          fixtureArgumentPackage
+          {
+            name = "moat-e2e-args-tool";
+            command = "moat-e2e-moat-tool";
+          }
+        ];
+      };
+      moatWithPackageCommandWrappers = mkFixtureMoat {
+        packages = [ fixtureHostPackage ];
+        commandWrappers = [
+          fixtureMoatPackage
+          fixtureArgumentPackage
+          fixtureExitPackage
+          fixtureInventoryPackage
+        ];
+      };
+      moatWithSplitPackageCommandWrappers = mkFixtureMoat {
+        commandWrappers = [ fixtureSplitPackage ];
+      };
+      moatWithMissingPackageCommandWrapper = mkFixtureMoat {
+        commandWrappers = [
+          (pkgs.writeShellScriptBin "nix-moat-e2e-missing-package-wrapper" ''
+            printf 'missing\n'
+          '')
+        ];
+      };
+      moatWithInvalidNameCommandWrapper = mkFixtureMoat {
+        commandWrappers = [ fixtureInvalidNamePackage ];
+      };
+      moatWithChangedMoatDevshellCommandWrappers = mkFixtureMoat {
+        moatDevShellName = "moat-alt";
+        packages = [ fixtureHostPackage ];
+        commandWrappers = [
+          { command = "moat-e2e-moat-tool"; }
+          {
+            name = "moat-e2e-alt-tool";
+            command = "moat-e2e-moat-tool";
+          }
+          { command = "moat-e2e-args-tool"; }
+          {
+            command = "moat-e2e-options-tool";
+            options = [
+              "--cwd"
+              "/tmp"
+              "-e"
+              "MOAT_E2E_WRAPPER_ENV=after-change"
+            ];
+          }
         ];
       };
       moatWithBase = mkFixtureMoat { image = baseImage; };
@@ -212,6 +365,20 @@
             path = true;
           };
         };
+      lib = pkgs.lib;
+      lifecycleConfigFromMoat =
+        fixtureMoat:
+        let
+          hook = fixtureMoat.hostDevShell.shellHook;
+          prefix = "export NIX_MOAT_CTL_CONFIG=";
+          line = builtins.head (
+            builtins.filter (candidate: lib.hasPrefix prefix candidate) (lib.splitString "\n" hook)
+          );
+          quoted = lib.removePrefix prefix line;
+          inner = lib.removeSuffix "'" (lib.removePrefix "'" quoted);
+          unescaped = lib.concatStringsSep "'" (lib.splitString "'\\''" inner);
+        in
+        builtins.fromJSON (builtins.unsafeDiscardStringContext unescaped);
       extraDependencyEnabled = builtins.pathExists ./extra-dependency;
       dependencyWarmingFailureEnabled = builtins.pathExists ./fail-dependency-warming;
       controlledDependency = pkgs.writeText "nix-moat-e2e-controlled-dependency" (
@@ -259,8 +426,29 @@
         host-forward-env = moatWithForwardEnv.hostDevShell;
         host-base = moatWithBase.hostDevShell;
         host-base-alternate = moatWithAlternateBase.hostDevShell;
+        host-wrappers = moatWithCommandWrappers.hostDevShell;
+        host-mixed-wrappers = moatWithMixedCommandWrappers.hostDevShell;
+        host-package-wrappers = moatWithPackageCommandWrappers.hostDevShell;
+        host-missing-package-wrapper = moatWithMissingPackageCommandWrapper.hostDevShell;
+        host-invalid-name-wrapper = moatWithInvalidNameCommandWrapper.hostDevShell;
+        host-wrappers-alt = moatWithChangedMoatDevshellCommandWrappers.hostDevShell;
         moat = pkgs.mkShellNoCC {
-          packages = [ fixtureMoatPackage ];
+          packages = [
+            fixtureMoatPackage
+            fixtureArgumentPackage
+            fixtureExitPackage
+            fixtureOptionsPackage
+            fixtureInventoryPackage
+            fixtureInvalidNamePackage
+          ];
+        };
+        moat-alt = pkgs.mkShellNoCC {
+          packages = [
+            fixtureAlternateMoatPackage
+            fixtureArgumentPackage
+            fixtureExitPackage
+            fixtureOptionsPackage
+          ];
         };
       };
       layerKeys.${system} = {
@@ -304,6 +492,261 @@
         list = (mkFixtureMoat { image = [ baseImage ]; }).image.imageTag;
         number = (mkFixtureMoat { image = 42; }).image.imageTag;
         attrset = (mkFixtureMoat { image = { }; }).image.imageTag;
+      };
+      commandWrapperConfigs.${system} = {
+        default = lifecycleConfigFromMoat moat;
+        explicit = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ { command = "cargo"; } ];
+        });
+        absoluteCommand = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ { command = "/usr/bin/cargo"; } ];
+        });
+        listCommand = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = [
+                "/usr/bin/python3"
+                "-m"
+                "pytest"
+              ];
+            }
+          ];
+        });
+        explicitNameAndOptions = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = "python -m pytest";
+              name = "pytest";
+              options = [
+                "--cwd"
+                "/work dir"
+                "-e"
+                "X=it's"
+              ];
+            }
+          ];
+        });
+        multipleSpecs = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = "first";
+              options = [
+                "--cwd"
+                "."
+              ];
+            }
+            {
+              command = [
+                "second"
+                "--flag"
+              ];
+            }
+          ];
+        });
+        package = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ fixtureMoatPackage ];
+        });
+        splitPackage = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ fixtureSplitPackage ];
+        });
+        mixed = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = "before";
+              options = [
+                "--cwd"
+                "."
+              ];
+            }
+            fixtureMoatPackage
+            {
+              name = "after";
+              command = [
+                "python"
+                "-m"
+                "pytest"
+              ];
+            }
+          ];
+        });
+        duplicates = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              name = "shared";
+              command = "first";
+            }
+            {
+              name = "shared";
+              command = [
+                "second"
+                "--flag"
+              ];
+              options = [
+                "--cwd"
+                "/"
+              ];
+            }
+          ];
+        });
+        reserved = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            { command = "moat"; }
+            { command = "moat-ctl"; }
+          ];
+        });
+      };
+      commandWrapperPackagePaths.${system} = {
+        splitOut = builtins.unsafeDiscardStringContext "${fixtureSplitPackage}";
+        splitBin = builtins.unsafeDiscardStringContext "${fixtureSplitPackage.bin}";
+        splitDrv = builtins.unsafeDiscardStringContext fixtureSplitPackage.drvPath;
+        packageWrapperHostDrv = builtins.unsafeDiscardStringContext moatWithPackageCommandWrappers.hostDevShell.drvPath;
+        splitPackageWrapperHostDrv = builtins.unsafeDiscardStringContext moatWithSplitPackageCommandWrappers.hostDevShell.drvPath;
+        packageWrapperPackageDrvs = [
+          (builtins.unsafeDiscardStringContext fixtureMoatPackage.drvPath)
+          (builtins.unsafeDiscardStringContext fixtureArgumentPackage.drvPath)
+          (builtins.unsafeDiscardStringContext fixtureExitPackage.drvPath)
+          (builtins.unsafeDiscardStringContext fixtureInventoryPackage.drvPath)
+        ];
+      };
+      invalidCommandWrappers.${system} = {
+        nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).hostDevShell.shellHook;
+        nonSpecEntry = (mkFixtureMoat { commandWrappers = [ 42 ]; }).hostDevShell.shellHook;
+        unknownField =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                extra = true;
+              }
+            ];
+          }).hostDevShell.shellHook;
+        unknownFieldWithSingleQuote =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                "it's" = true;
+              }
+            ];
+          }).hostDevShell.shellHook;
+        missingCommand = (mkFixtureMoat { commandWrappers = [ { } ]; }).hostDevShell.shellHook;
+        emptyCommand = (mkFixtureMoat { commandWrappers = [ { command = ""; } ]; }).hostDevShell.shellHook;
+        emptyListCommand =
+          (mkFixtureMoat { commandWrappers = [ { command = [ ]; } ]; }).hostDevShell.shellHook;
+        emptyListCommandToken =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = [
+                  "python"
+                  ""
+                ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongCommandType =
+          (mkFixtureMoat { commandWrappers = [ { command = 42; } ]; }).hostDevShell.shellHook;
+        wrongCommandListTokenType =
+          (mkFixtureMoat { commandWrappers = [ { command = [ 42 ]; } ]; }).hostDevShell.shellHook;
+        invalidDerivedName =
+          (mkFixtureMoat { commandWrappers = [ { command = "not a command"; } ]; }).hostDevShell.shellHook;
+        invalidDerivedListName =
+          (mkFixtureMoat { commandWrappers = [ { command = [ "not a command" ]; } ]; })
+          .hostDevShell.shellHook;
+        contextCommand =
+          (mkFixtureMoat { commandWrappers = [ { command = "${pkgs.hello}"; } ]; }).hostDevShell.shellHook;
+        contextListCommand =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = [
+                  "python"
+                  "${pkgs.hello}"
+                ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        emptyOption =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ "" ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongOptionsType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = "--cwd";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongOptionTokenType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ 42 ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        contextOption =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ "${pkgs.hello}" ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongNameType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = 42;
+              }
+            ];
+          }).hostDevShell.shellHook;
+        emptyName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        invalidExplicitName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "bad/name";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        invalidExplicitNameWithSingleQuote =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "bad'name";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        contextName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "${pkgs.hello}/bin/cargo";
+              }
+            ];
+          }).hostDevShell.shellHook;
       };
     };
 }
