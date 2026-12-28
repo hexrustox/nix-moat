@@ -730,6 +730,7 @@ printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'args_tool_path=%s\n' "$(command -v moat-e2e-args-tool)"
 path_before_eval=$PATH
 eval "$shellHook"
+eval "$shellHook"
 path_after_eval=$PATH
 if [ "$path_before_eval" = "$path_after_eval" ]; then
   printf 'path_dedup=same\n'
@@ -794,6 +795,7 @@ exit 0
         "moat-e2e-args-tool",
         "moat-e2e-exit-tool",
         "moat",
+        "moat-ctl",
     ] {
         let path = wrapper_dir.join(wrapper);
         assert!(
@@ -804,13 +806,17 @@ exit 0
     let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
     let moat_path = value_for("moat_path");
     assert!(
-        moat_path.starts_with("/nix/store/") && !moat_path.starts_with(&wrapper_dir_text),
-        "built-in moat must shadow a reserved wrapper named moat; expected /nix/store path outside wrapper directory {wrapper_dir:?}; actual: {moat_path:?}"
+        moat_path.starts_with("/nix/store/")
+            && !moat_path.starts_with(&wrapper_dir_text)
+            && !moat_path.contains("nix-moat-e2e-host-reserved-package"),
+        "built-in moat must shadow both a reserved wrapper named moat and the colliding host package; expected /nix/store built-in path outside wrapper directory {wrapper_dir:?} and host package; actual: {moat_path:?}"
     );
     let moat_ctl_path = value_for("moat_ctl_path");
     assert!(
-        moat_ctl_path.starts_with("/nix/store/") && !moat_ctl_path.starts_with(&wrapper_dir_text),
-        "built-in moat-ctl must remain selected from PATH ahead of wrappers; expected /nix/store path outside wrapper directory {wrapper_dir:?}; actual: {moat_ctl_path:?}"
+        moat_ctl_path.starts_with("/nix/store/")
+            && !moat_ctl_path.starts_with(&wrapper_dir_text)
+            && !moat_ctl_path.contains("nix-moat-e2e-host-reserved-package"),
+        "built-in moat-ctl must remain selected from PATH ahead of reserved wrappers and the colliding host package; expected /nix/store built-in path outside wrapper directory {wrapper_dir:?} and host package; actual: {moat_ctl_path:?}"
     );
     assert_eq!(
         value_for("moat_tool_path"),
@@ -924,6 +930,108 @@ exit 0
         container,
         &container_id,
         "interactive host-wrappers devshell entry should reuse the running container",
+    );
+}
+
+pub(crate) fn verify_mixed_command_wrapper_host_devshell(
+    workspace: &TestWorkspace,
+    container: &str,
+) {
+    let _phase = Phase::new("verify_mixed_command_wrapper_host_devshell");
+    let container_id = workspace.inspect_container(container, "{{.Id}}");
+    let script = r#"
+printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
+printf 'args_tool_path=%s\n' "$(command -v moat-e2e-args-tool)"
+moat-e2e-moat-tool "mixed one"
+moat-e2e-args-tool "mixed two"
+exit 0
+"#;
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        "host-mixed-wrappers",
+        &["bash", "-c", script],
+    );
+    let output = run_ok(
+        &mut command,
+        "host-mixed-wrappers devshell should enter via nix develop --command and resolve mixed wrappers",
+    );
+    assert_lifecycle_work(
+        workspace,
+        "host-mixed-wrappers devshell entry with a running current container",
+        LifecycleWork::NONE,
+    );
+    assert_container_id(
+        workspace,
+        container,
+        &container_id,
+        "host-mixed-wrappers devshell entry should reuse the running container",
+    );
+    let stdout = output_text(&output.stdout);
+    let value_for = |key: &str| -> String {
+        let prefix = format!("{key}=");
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| {
+                panic!(
+                    "host-mixed-wrappers output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
+                    output_text(&output.stderr)
+                )
+            });
+        line.strip_prefix(&prefix)
+            .expect("matched output key prefix should strip")
+            .to_owned()
+    };
+    let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
+    let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
+    assert!(
+        wrapper_dir.starts_with(&expected_wrappers_root) && wrapper_dir.ends_with("bin"),
+        "NIX_MOAT_COMMAND_WRAPPER_DIR should point to the mixed wrapper bin directory under .nix-moat/command-wrappers; expected root: {expected_wrappers_root:?}; actual: {wrapper_dir:?}"
+    );
+    for wrapper in ["moat-e2e-moat-tool", "moat-e2e-args-tool"] {
+        let path = wrapper_dir.join(wrapper);
+        assert!(
+            path.is_file(),
+            "mixed command wrapper {path:?} should exist after host-mixed-wrappers devshell entry"
+        );
+    }
+    assert_eq!(
+        value_for("moat_tool_path"),
+        wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
+        "a first explicit wrapper must shadow both a later package wrapper and a same-named host package on PATH"
+    );
+    assert_eq!(
+        value_for("args_tool_path"),
+        wrapper_dir.join("moat-e2e-args-tool").to_string_lossy(),
+        "a package wrapper declared before an explicit duplicate must be selected on PATH ahead of the host package"
+    );
+    assert_has_line(
+        &stdout,
+        "args:mixed one",
+        "an explicit wrapper before a package entry must win the duplicate name and forward arguments",
+    );
+    assert_has_line(
+        &stdout,
+        "args:mixed two",
+        "a package wrapper before an explicit duplicate must win the name and forward arguments",
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line == "moat-tool" || line == "host-tool" || line == "host-args-tool"),
+        "mixed wrapper collisions must not execute package-shadowed or host-package commands; actual stdout: {stdout:?}"
+    );
+    let podman_log = workspace.podman_log();
+    let exec_count = podman_log
+        .lines()
+        .filter(|line| line.starts_with("exec "))
+        .count();
+    assert_eq!(
+        exec_count, 2,
+        "one host-mixed-wrappers entry should inspect each of two package entries with podman exec; actual podman log: {podman_log:?}"
     );
 }
 
