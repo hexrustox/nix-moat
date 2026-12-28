@@ -49,16 +49,13 @@
                   extensions = [
                     "rust-src"
                     "rust-analyzer"
-                    "llvm-tools-preview"
                   ];
                 })
 
-                cargo-llvm-cov
                 clang
-                git
+                go-task
                 mold
                 nixfmt
-                skills
                 typos
               ];
             };

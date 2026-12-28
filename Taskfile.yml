@@ -1,0 +1,79 @@
+version: '3'
+
+silent: true
+use_gitignore: true
+output:
+  group:
+    error_only: true
+
+tasks:
+  check:
+    desc: Run formatting, lint, and tests
+    sources:
+      - '**/*'
+    cmds:
+      - task: check:fast
+      - task: check:clippy
+      - task: check:test
+
+  check:fast:
+    desc: Run formatting and typo checks
+    sources:
+      - '**/*'
+    cmds:
+      - task: check:fmt
+      - task: check:typos
+      - task: check:nixfmt
+
+  check:fmt:
+    desc: Check Rust formatting
+    sources:
+      - '**/*.rs'
+    cmds:
+      - cargo fmt --check
+
+  check:typos:
+    desc: Check spelling
+    sources:
+      - '**/*'
+    cmds:
+      - typos
+
+  check:nixfmt:
+    desc: Check Nix formatting
+    sources:
+      - flake.nix
+      - dev/flake.nix
+      - lib/default.nix
+      - tests/e2e/fixture/flake.nix
+    cmds:
+      - nixfmt --check flake.nix dev/flake.nix lib/default.nix tests/e2e/fixture/flake.nix
+
+  check:clippy:
+    desc: Run Clippy
+    sources:
+      - '**/*.rs'
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - '**/Cargo.lock'
+      - '.cargo/**/*'
+      - clippy.toml
+      - .clippy.toml
+    cmds:
+      - cargo clippy --all-targets --all-features --locked -- -D warnings
+
+  check:test:
+    desc: Run tests
+    sources:
+      - '**/*.rs'
+      - Cargo.toml
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - '**/Cargo.lock'
+      - '.cargo/**/*'
+      - '**/*.nix'
+      - lib/**/*
+      - tests/**/*
+    cmds:
+      - cargo test --locked -- --quiet

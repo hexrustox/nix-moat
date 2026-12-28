@@ -31,9 +31,9 @@ Branch: <branch> from <integration-branch>
 Scope:
 - <what to implement>
 - <files or seams to touch>
-Checks: run `scripts/check.sh` in the worktree before reporting.
+Checks: run `task check` in the worktree before reporting.
 Rules: follow docs/agents/ticket-workflow.md; keep commits local and leave the issue tracker unchanged.
-Report: files changed, `scripts/check.sh` result, and open problems or decisions.
+Report: files changed, `task check` result, and open problems or decisions.
 ```
 
 Include the worktree path, branch, and scope in the brief. The linked workflow covers worktree setup, checks, and merge rules.
@@ -50,11 +50,11 @@ Include the worktree path, branch, and scope in the brief. The linked workflow c
 The merger runs from the integration worktree.
 
 1. If the integration branch advanced since the ticket started, merge it into the ticket branch and resolve conflicts there.
-2. Merge the ticket branch into the integration branch with `git merge --no-ff ticket/<number>-<slug>`. The `pre-merge-commit` hook runs `scripts/check.sh --fast`.
+2. Merge the ticket branch into the integration branch with `git merge --no-ff ticket/<number>-<slug>`. The `pre-merge-commit` hook runs `task check:fast`.
 3. Run the targeted tests for the area the ticket changed, such as `cargo test --locked --test <target>` or `cargo test --locked <filter>`.
 4. Remove the ticket worktree with the helper.
 
-After the last ticket in a batch or spec merges, run `scripts/check.sh` on the integration tip. Report the work complete only after that full pass succeeds.
+After the last ticket in a batch or spec merges, run `task check` on the integration tip. Report the work complete only after that full pass succeeds.
 
 ## Build caching
 

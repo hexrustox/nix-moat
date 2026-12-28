@@ -4,7 +4,7 @@ nix-moat runs a project's Nix devshell tools inside a persistent, per-project ro
 
 ## Checks
 
-Run `scripts/check.sh` before finishing.
+Run `task check` before finishing.
 
 ### Rootless Podman checks
 

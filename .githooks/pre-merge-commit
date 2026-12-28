@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-exec "$(git rev-parse --show-toplevel)/scripts/check.sh" --fast
+exec task --dir "$(git rev-parse --show-toplevel)" check:fast
