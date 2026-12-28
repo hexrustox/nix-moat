@@ -24,8 +24,27 @@
       fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
         printf 'moat-tool\n'
       '';
+      fixtureArgumentPackage = pkgs.writeShellScriptBin "moat-e2e-args-tool" ''
+        printf 'args:%s\n' "$*"
+      '';
+      fixtureExitPackage = pkgs.writeShellScriptBin "moat-e2e-exit-tool" ''
+        printf 'failing\n'
+        exit 7
+      '';
+      fixtureHostPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+        printf 'host-tool\n'
+      '';
       mkFixtureMoat = extra: nix-moat.lib.nixMoat.mkMoat (mkMoatArgs // extra);
       moat = mkFixtureMoat { };
+      moatWithCommandWrappers = mkFixtureMoat {
+        packages = [ fixtureHostPackage ];
+        commandWrappers = [
+          { command = "moat-e2e-moat-tool"; }
+          { command = "moat-e2e-args-tool"; }
+          { command = "moat-e2e-exit-tool"; }
+          { command = "moat"; }
+        ];
+      };
       moatWithBase = mkFixtureMoat { image = baseImage; };
       moatWithAlternateBase = mkFixtureMoat { image = alternateBaseImage; };
       moatWithBaseMissingEnvKey = mkFixtureMoat { image = missingEnvKeyArchive; };
@@ -203,6 +222,20 @@
             path = true;
           };
         };
+      lib = pkgs.lib;
+      lifecycleConfigFromMoat =
+        fixtureMoat:
+        let
+          hook = fixtureMoat.hostDevShell.shellHook;
+          prefix = "export NIX_MOAT_CTL_CONFIG=";
+          line = builtins.head (
+            builtins.filter (candidate: lib.hasPrefix prefix candidate) (lib.splitString "\n" hook)
+          );
+          quoted = lib.removePrefix prefix line;
+          inner = lib.removeSuffix "'" (lib.removePrefix "'" quoted);
+          unescaped = lib.concatStringsSep "'" (lib.splitString "'\\''" inner);
+        in
+        builtins.fromJSON (builtins.unsafeDiscardStringContext unescaped);
       extraDependencyEnabled = builtins.pathExists ./extra-dependency;
       dependencyWarmingFailureEnabled = builtins.pathExists ./fail-dependency-warming;
       controlledDependency = pkgs.writeText "nix-moat-e2e-controlled-dependency" (
@@ -249,8 +282,13 @@
         host = moat.hostDevShell;
         host-base = moatWithBase.hostDevShell;
         host-base-alternate = moatWithAlternateBase.hostDevShell;
+        host-wrappers = moatWithCommandWrappers.hostDevShell;
         moat = pkgs.mkShellNoCC {
-          packages = [ fixtureMoatPackage ];
+          packages = [
+            fixtureMoatPackage
+            fixtureArgumentPackage
+            fixtureExitPackage
+          ];
         };
       };
       layerKeys.${system} = {
@@ -290,6 +328,37 @@
         list = (mkFixtureMoat { image = [ baseImage ]; }).image.imageTag;
         number = (mkFixtureMoat { image = 42; }).image.imageTag;
         attrset = (mkFixtureMoat { image = { }; }).image.imageTag;
+      };
+      commandWrapperConfigs.${system} = {
+        default = lifecycleConfigFromMoat moat;
+        explicit = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ { command = "cargo"; } ];
+        });
+        absoluteCommand = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ { command = "/usr/bin/cargo"; } ];
+        });
+        package = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [ fixtureMoatPackage ];
+        });
+      };
+      invalidCommandWrappers.${system} = {
+        nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).hostDevShell.shellHook;
+        nonSpecEntry = (mkFixtureMoat { commandWrappers = [ 42 ]; }).hostDevShell.shellHook;
+        unknownField =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                extra = true;
+              }
+            ];
+          }).hostDevShell.shellHook;
+        missingCommand = (mkFixtureMoat { commandWrappers = [ { } ]; }).hostDevShell.shellHook;
+        emptyCommand = (mkFixtureMoat { commandWrappers = [ { command = ""; } ]; }).hostDevShell.shellHook;
+        invalidDerivedName =
+          (mkFixtureMoat { commandWrappers = [ { command = "not a command"; } ]; }).hostDevShell.shellHook;
+        contextCommand =
+          (mkFixtureMoat { commandWrappers = [ { command = "${pkgs.hello}"; } ]; }).hostDevShell.shellHook;
       };
     };
 }
