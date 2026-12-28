@@ -840,6 +840,216 @@ fn client_treats_unset_and_empty_forward_env_configuration_as_empty() {
 }
 
 #[test]
+fn client_rejects_malformed_client_config_before_connecting_or_running_command() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let marker = root.join("malformed-config-marker");
+    let marker_value = marker.to_string_lossy().into_owned();
+    let script = workspace.install_script_in(
+        &root,
+        "must-not-run-malformed-config",
+        &host_shell(),
+        &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
+    );
+    let cases: [(&str, &str, &str); 10] = [
+        ("empty configuration", "", "EOF while parsing"),
+        ("invalid JSON", "{", "EOF while parsing"),
+        (
+            "non-object array configuration",
+            "[]",
+            "invalid type: sequence",
+        ),
+        (
+            "non-object null configuration",
+            "null",
+            "invalid type: null",
+        ),
+        (
+            "non-object string configuration",
+            r#""moat""#,
+            "invalid type: string",
+        ),
+        (
+            "unknown field",
+            r#"{"forwardEnv":[],"extra":true}"#,
+            "unknown field `extra`",
+        ),
+        ("missing field", "{}", "missing field `forwardEnv`"),
+        (
+            "duplicate field",
+            r#"{"forwardEnv":[],"forwardEnv":[]}"#,
+            "duplicate field `forwardEnv`",
+        ),
+        (
+            "wrongly typed field",
+            r#"{"forwardEnv":"KEY"}"#,
+            "invalid type: string",
+        ),
+        (
+            "non-string list entry",
+            r#"{"forwardEnv":["KEY",1]}"#,
+            "invalid type: integer",
+        ),
+    ];
+
+    for (label, config, expected_cause_fragment) in cases {
+        let output = run_command(
+            client(&workspace, &root)
+                .current_dir(&root)
+                .env("NIX_MOAT_CLIENT_CONFIG", config)
+                .arg(&script),
+            "moat client should run",
+        );
+        let context = format!("input: {label} with configuration {config:?}");
+        assert_exit_code(&output, 1, &context);
+        assert_empty_stdout(&output, &context);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected_prefix = "moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: ";
+        assert!(
+            stderr.starts_with(expected_prefix),
+            "{context}; expected structured failure naming NIX_MOAT_CLIENT_CONFIG; expected prefix: {expected_prefix:?}; actual stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains(expected_cause_fragment),
+            "{context}; expected cause containing {expected_cause_fragment:?}; actual stderr: {stderr:?}"
+        );
+        assert_not_contains(
+            &output.stderr,
+            b"cannot connect to socket",
+            &format!(
+                "{context}; expected configuration validation before connecting to the moat server"
+            ),
+        );
+        let marker_exists = marker.exists();
+        assert!(
+            !marker_exists,
+            "{context}; expected marker {marker:?} absent before running command; actual marker_exists: {marker_exists}"
+        );
+    }
+}
+
+#[test]
+fn client_rejects_invalid_configured_env_entry_before_connecting_or_running_command() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let server = Server::start(&workspace, &root);
+    let marker = root.join("invalid-configured-env-marker");
+    let marker_value = marker.to_string_lossy().into_owned();
+    let script = workspace.install_script_in(
+        &root,
+        "must-not-run-invalid-configured-env",
+        &host_shell(),
+        &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
+    );
+    let cases: [(&str, &str, &str, &str); 2] = [
+        (
+            "empty configured entry",
+            r#"{"forwardEnv":[""]}"#,
+            "''",
+            "environment key is empty",
+        ),
+        (
+            "empty configured key",
+            r#"{"forwardEnv":["=secret-config-value"]}"#,
+            "'=secret-config-value'",
+            "environment key is empty",
+        ),
+    ];
+
+    for (label, config, expected_quoted_value, expected_cause_fragment) in cases {
+        let output = run_command(
+            client(&workspace, &root)
+                .current_dir(&root)
+                .env("NIX_MOAT_CLIENT_CONFIG", config)
+                .arg(&script),
+            "moat client should run",
+        );
+        let context = format!("input: {label} with configuration {config:?}");
+        assert_exit_code(&output, 1, &context);
+        assert_empty_stdout(&output, &context);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected_prefix = concat!(
+            "moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: ",
+            "invalid forwardEnv entry ",
+        );
+        assert!(
+            stderr.starts_with(expected_prefix),
+            "{context}; expected structured failure naming NIX_MOAT_CLIENT_CONFIG; expected prefix: {expected_prefix:?}; actual stderr: {stderr:?}"
+        );
+        assert_contains(
+            &output.stderr,
+            &format!("{expected_quoted_value}: {expected_cause_fragment}"),
+            &format!("{context}; expected quoted invalid entry and cause"),
+        );
+        let marker_exists = marker.exists();
+        assert!(
+            !marker_exists,
+            "{context}; expected marker {marker:?} absent before running command; actual marker_exists: {marker_exists}"
+        );
+    }
+
+    let server_stderr = server.stderr_bytes();
+    assert_not_contains(
+        &server_stderr,
+        b"secret-config-value",
+        "invalid configured environment values must not appear in server logs",
+    );
+    assert_not_contains(
+        &server_stderr,
+        b"accepted",
+        "invalid configured environment must fail before any command is accepted by the server",
+    );
+}
+
+#[test]
+fn client_help_and_version_succeed_with_malformed_client_config() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+
+    let help = run_command(
+        client(&workspace, &root)
+            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .env("NIX_MOAT_CLIENT_CONFIG", "{not-json")
+            .arg("--help"),
+        "moat client should run",
+    );
+    let help_context = "input: --help with malformed NIX_MOAT_CLIENT_CONFIG";
+    assert_success(&help, help_context);
+    assert!(
+        help.stderr.is_empty(),
+        "{help_context}; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    assert_contains(
+        &help.stdout,
+        "Usage: moat",
+        &format!("{help_context}; expected client usage output on stdout"),
+    );
+
+    let version = run_command(
+        client(&workspace, &root)
+            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .env("NIX_MOAT_CLIENT_CONFIG", "{not-json")
+            .arg("--version"),
+        "moat client should run",
+    );
+    let version_context = "input: --version with malformed NIX_MOAT_CLIENT_CONFIG";
+    assert_success(&version, version_context);
+    assert!(
+        version.stderr.is_empty(),
+        "{version_context}; expected empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    let expected_version = format!("moat {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout),
+        expected_version,
+        "{version_context}; expected version output on stdout; expected: {expected_version:?}; actual: {:?}",
+        String::from_utf8_lossy(&version.stdout)
+    );
+}
+
+#[test]
 fn client_tty_term_rule_accounts_for_configured_and_command_line_entries() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
