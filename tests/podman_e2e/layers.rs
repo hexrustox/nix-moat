@@ -1323,6 +1323,11 @@ fn host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
     *state == HostStoreSubstitution::Available
 }
 
+pub(crate) fn host_store_substitution_was_available() -> bool {
+    env::var_os(HOST_STORE_DISABLED_ENV).is_none()
+        && *host_store_substitution_state() == HostStoreSubstitution::Available
+}
+
 fn probe_host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
     let _phase = Phase::new("probe_host_store_substitution");
     let probe_path = match validate_host_store_layout() {
