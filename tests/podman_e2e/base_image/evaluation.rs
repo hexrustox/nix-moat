@@ -209,6 +209,167 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
     );
 }
 
+pub(super) fn verify_command_wrapper_configs(
+    project: &Path,
+    fixture_moat_package_paths: &[String],
+) {
+    let _phase = Phase::new("verify_command_wrapper_configs");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#commandWrapperConfigs.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "fixture command wrapper lifecycle configurations should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture command wrapper lifecycle configurations should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(configs) = value else {
+        panic!(
+            "fixture command wrapper lifecycle configurations should be a JSON object; actual: {value:?}"
+        );
+    };
+
+    let default = wrapper_config(&configs, "default");
+    let client_path = default
+        .get("moatClientPath")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "default command wrapper lifecycle configuration should include a string moatClientPath; actual config: {default:?}"
+            )
+        });
+    assert!(
+        client_path.starts_with("/nix/store/") && client_path.ends_with("/bin/moat"),
+        "default command wrapper lifecycle configuration should carry the absolute built moat client path; expected prefix '/nix/store/' and suffix '/bin/moat'; actual moatClientPath: {client_path:?}"
+    );
+    assert_eq!(
+        default.get("commandWrappers"),
+        Some(&Value::Array(Vec::new())),
+        "default commandWrappers should normalize to an empty JSON array; actual config: {default:?}"
+    );
+
+    let explicit = wrapper_config(&configs, "explicit");
+    assert_eq!(
+        explicit.get("moatClientPath"),
+        default.get("moatClientPath"),
+        "explicit command wrapper configuration should carry the same moat client path"
+    );
+    assert_eq!(
+        explicit.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "cargo",
+            "command": ["cargo"],
+            "options": []
+        }])),
+        "a single-string explicit command should normalize to a tagged spec with basename name, single-token command array, and default empty options"
+    );
+
+    let absolute = wrapper_config(&configs, "absoluteCommand");
+    assert_eq!(
+        absolute.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "cargo",
+            "command": ["/usr/bin/cargo"],
+            "options": []
+        }])),
+        "an explicit absolute command path should keep its command token verbatim and default its name from the basename"
+    );
+
+    let package = wrapper_config(&configs, "package");
+    let expected_package_path = fixture_moat_package_paths
+        .first()
+        .unwrap_or_else(|| panic!("fixture moat package paths should contain the fixture package"));
+    assert_eq!(
+        package.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "package",
+            "storePath": expected_package_path
+        }])),
+        "a derivation commandWrappers entry should normalize to a tagged package entry carrying its plain bin output store path; expected package path: {expected_package_path:?}"
+    );
+}
+
+fn wrapper_config<'a>(
+    configs: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a serde_json::Map<String, Value> {
+    match configs.get(key) {
+        Some(Value::Object(config)) => config,
+        other => panic!(
+            "fixture command wrapper configuration '{key}' should be a JSON object; actual: {other:?}"
+        ),
+    }
+}
+
+pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
+    let _phase = Phase::new("verify_invalid_command_wrappers_fail_evaluation");
+    let cases = [
+        (
+            "non-list",
+            ".#invalidCommandWrappers.x86_64-linux.nonList",
+            "expected a list",
+        ),
+        (
+            "non-spec entry",
+            ".#invalidCommandWrappers.x86_64-linux.nonSpecEntry",
+            "expected an explicit wrapper spec",
+        ),
+        (
+            "unknown field",
+            ".#invalidCommandWrappers.x86_64-linux.unknownField",
+            "unknown field 'extra'",
+        ),
+        (
+            "missing command",
+            ".#invalidCommandWrappers.x86_64-linux.missingCommand",
+            "missing required field 'command'",
+        ),
+        (
+            "empty command",
+            ".#invalidCommandWrappers.x86_64-linux.emptyCommand",
+            "non-empty plain string",
+        ),
+        (
+            "invalid derived name",
+            ".#invalidCommandWrappers.x86_64-linux.invalidDerivedName",
+            "derived wrapper name 'not a command'",
+        ),
+        (
+            "context command",
+            ".#invalidCommandWrappers.x86_64-linux.contextCommand",
+            "Nix string context",
+        ),
+    ];
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute, _expected) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_command_wrapper/{label}"));
+            run_nix(project, &["eval", "--raw", attribute])
+        });
+    }
+    for (&(label, _attribute, expected), output) in cases.iter().zip(tasks.run()) {
+        assert!(
+            !output.status.success(),
+            "invalid commandWrappers ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        let stderr = output_text(&output.stderr);
+        assert!(
+            stderr.contains("nix-moat:") && stderr.contains(expected),
+            "invalid commandWrappers ({label}) should fail with a nix-moat error containing {expected:?}; actual stderr: {stderr:?}"
+        );
+    }
+}
+
 pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
     let _phase = Phase::new("verify_invalid_image_values_fail_evaluation");
     let cases = [

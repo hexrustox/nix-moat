@@ -91,6 +91,26 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex_encode(&digest)
 }
 
+/// Quotes arbitrary bytes as one POSIX shell word.
+///
+/// Single quotes wrap the value and embedded single quotes are escaped as
+/// `'\''`, so the result is safe to place in generated shell scripts and
+/// `export` assignments without further escaping.
+#[must_use]
+pub fn shell_quote(bytes: &[u8]) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(bytes.len() + 2);
+    quoted.push(b'\'');
+    for &byte in bytes {
+        if byte == b'\'' {
+            quoted.extend_from_slice(b"'\\''");
+        } else {
+            quoted.push(byte);
+        }
+    }
+    quoted.push(b'\'');
+    quoted
+}
+
 /// Reads and removes an environment variable from the process environment.
 ///
 /// Call this during single-threaded startup before spawning any child process.
@@ -107,6 +127,7 @@ pub fn take_env_var(name: &str) -> Option<OsString> {
 
 mod config_json;
 
+pub mod command_wrappers;
 pub mod ctl_config;
 pub mod devshell_cache;
 pub mod devshell_name;
