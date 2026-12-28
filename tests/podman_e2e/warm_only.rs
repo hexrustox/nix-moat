@@ -17,8 +17,8 @@ use crate::harness::{
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, BootstrapOutcome, CopyMechanism, DEPENDENCIES_LAYER_INDEX,
-    HOST_STORE_DISABLED_ENV, LAYERS, STALE_SENTINEL, StoreEntryState, VolumeBaseline,
-    assert_layer_volume_contents, assert_store_entries_preserved,
+    HOST_STORE_DISABLED_ENV, LAYERS, LayerBootstrapEvidence, STALE_SENTINEL, StoreEntryState,
+    VolumeBaseline, assert_layer_volume_contents, assert_store_entries_preserved,
     assert_volume_store_contents_fresh, bootstrap_and_check_layers,
     bootstrap_layers_with_validation, copy_volume, copy_volume_with_injected_reflink_failure,
     create_matching_labeled_volume, create_stale_labeled_volume, ensure_pinned_image,
@@ -111,6 +111,24 @@ fn existing_volume(workspace: &TestWorkspace, name: &str, context: &str) -> Volu
         .unwrap_or_else(|| panic!("{context}; expected volume '{name}' to exist; actual: missing"))
 }
 
+fn assert_binaries_snapshot_matches_baseline(
+    evidence: &LayerBootstrapEvidence,
+    baseline: &VolumeBaseline,
+    context: &str,
+) {
+    let binaries = &evidence.layers[BINARIES_LAYER_INDEX];
+    let binaries_snapshot = binaries.snapshot.as_ref().unwrap_or_else(|| {
+        panic!(
+            "{context}; reusing valid binaries volume should return its captured mutation snapshot; expected: snapshot present; actual: missing"
+        )
+    });
+    assert_eq!(
+        binaries_snapshot, &baseline.snapshot,
+        "{context}; expected binaries volume mutation snapshot: {:?}; actual: {:?}",
+        baseline.snapshot, binaries_snapshot
+    );
+}
+
 fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
     let _phase = Phase::new("additive_dependency_update_and_stale_binaries");
     let dependency_before = existing_volume(
@@ -157,15 +175,14 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
         &states,
         "warm-only check with an additive dependency update and stale binaries should update dependencies in place and rebuild binaries from the converged dependency volume",
     );
-    let volumes = &evidence.volumes;
     let verifications_run = verification_container_runs() - verifications_before;
     assert!(
         verifications_run >= 2,
         "additive dependency update and binaries replacement should invalidate verification memo for both changed volumes; expected at least 2 container verification runs; actual: {verifications_run}"
     );
 
-    let dependency_after = &volumes[DEPENDENCIES_LAYER_INDEX];
-    let binaries_after = &volumes[BINARIES_LAYER_INDEX];
+    let dependency_after = &evidence.layers[DEPENDENCIES_LAYER_INDEX].volume;
+    let binaries_after = &evidence.layers[BINARIES_LAYER_INDEX].volume;
     assert_eq!(
         dependency_after.created_at, dependency_before.created_at,
         "additive dependency update must preserve dependency volume identity; before CreatedAt: {}, after CreatedAt: {}",
@@ -256,37 +273,32 @@ fn exercise_missing_dependency_volume(workspace: &TestWorkspace, fixture: &Evalu
         &states,
         "warm-only check with a missing dependency volume should create and warm it while reusing the valid binaries volume without layer work",
     );
-    let volumes = &evidence.volumes;
+    let dependency_after = &evidence.layers[DEPENDENCIES_LAYER_INDEX].volume;
+    let binaries_after = &evidence.layers[BINARIES_LAYER_INDEX].volume;
     let verifications_run = verification_container_runs() - verifications_before;
     assert_eq!(
         verifications_run, 1,
         "recreated dependency volume should require fresh verification while unchanged binaries reuse skips verification; expected container verification runs: 1; actual: {verifications_run}"
     );
     assert_ne!(
-        volumes[DEPENDENCIES_LAYER_INDEX].created_at, old_dependency.created_at,
+        dependency_after.created_at, old_dependency.created_at,
         "newly created dependency volume should be a fresh volume incarnation; old CreatedAt: {}, new CreatedAt: {}",
-        old_dependency.created_at, volumes[DEPENDENCIES_LAYER_INDEX].created_at
+        old_dependency.created_at, dependency_after.created_at
     );
     assert_eq!(
-        volumes[DEPENDENCIES_LAYER_INDEX].label, None,
+        dependency_after.label, None,
         "newly created dependency volume '{}' must carry no layer key label; actual label: {:?}",
-        LAYERS[DEPENDENCIES_LAYER_INDEX].volume, volumes[DEPENDENCIES_LAYER_INDEX].label
+        LAYERS[DEPENDENCIES_LAYER_INDEX].volume, dependency_after.label
     );
     assert_eq!(
-        volumes[BINARIES_LAYER_INDEX].created_at, binaries_baseline.volume.created_at,
+        binaries_after.created_at, binaries_baseline.volume.created_at,
         "dependency volume removal and recreation must not recreate valid binaries volume; before CreatedAt: {}, after CreatedAt: {}",
-        binaries_baseline.volume.created_at, volumes[BINARIES_LAYER_INDEX].created_at
+        binaries_baseline.volume.created_at, binaries_after.created_at
     );
-    let binaries_snapshot = evidence.snapshots[BINARIES_LAYER_INDEX]
-        .as_ref()
-        .unwrap_or_else(|| {
-            panic!(
-                "reusing valid binaries volume after dependency volume removal and recreation should return its captured mutation snapshot"
-            )
-        });
-    assert_eq!(
-        binaries_snapshot, &binaries_baseline.snapshot,
-        "dependency volume removal and recreation must not mutate valid binaries volume Nix store or validity database"
+    assert_binaries_snapshot_matches_baseline(
+        &evidence,
+        &binaries_baseline,
+        "dependency volume removal and recreation must not mutate valid binaries volume Nix store or validity database",
     );
 }
 
@@ -627,25 +639,21 @@ fn assert_converged_retry_reuse(
         verification_container_runs()
     );
     assert_eq!(
-        evidence.volumes[DEPENDENCIES_LAYER_INDEX].created_at, dependency_before.created_at,
+        evidence.layers[DEPENDENCIES_LAYER_INDEX].volume.created_at, dependency_before.created_at,
         "retrying failed dependency update must keep the converged dependency volume identity; before CreatedAt: {}, after CreatedAt: {}",
-        dependency_before.created_at, evidence.volumes[DEPENDENCIES_LAYER_INDEX].created_at
+        dependency_before.created_at, evidence.layers[DEPENDENCIES_LAYER_INDEX].volume.created_at
     );
     assert_eq!(
-        evidence.volumes[BINARIES_LAYER_INDEX].created_at, binaries_baseline.volume.created_at,
+        evidence.layers[BINARIES_LAYER_INDEX].volume.created_at,
+        binaries_baseline.volume.created_at,
         "retrying failed dependency update must not recreate valid binaries volume; before CreatedAt: {}, after CreatedAt: {}",
-        binaries_baseline.volume.created_at, evidence.volumes[BINARIES_LAYER_INDEX].created_at
+        binaries_baseline.volume.created_at,
+        evidence.layers[BINARIES_LAYER_INDEX].volume.created_at
     );
-    let binaries_snapshot = evidence.snapshots[BINARIES_LAYER_INDEX]
-        .as_ref()
-        .unwrap_or_else(|| {
-            panic!(
-                "reusing valid binaries volume after failed dependency update retry should return its captured mutation snapshot"
-            )
-        });
-    assert_eq!(
-        binaries_snapshot, &binaries_baseline.snapshot,
-        "retrying failed dependency update must not mutate valid binaries volume Nix store or validity database"
+    assert_binaries_snapshot_matches_baseline(
+        &evidence,
+        binaries_baseline,
+        "retrying failed dependency update must not mutate valid binaries volume Nix store or validity database",
     );
 }
 
@@ -877,7 +885,7 @@ fn assert_successful_binaries_rebuild(
         &scenario.states,
         "warm-only check with a matching binaries label but missing required paths should rebuild binaries from the converged dependency volume after a failed attempt preserves the base",
     )
-    .volumes;
+    .into_volumes();
     let verifications_run = verification_container_runs() - verifications_before_success;
     assert_eq!(
         verifications_run, 1,
