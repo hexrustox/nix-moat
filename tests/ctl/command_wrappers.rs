@@ -962,3 +962,167 @@ fn lifecycle_failure_prevents_wrapper_generation_and_publication() {
         workspace.podman_calls()
     );
 }
+
+#[test]
+fn mixed_package_and_spec_wrappers_expand_in_declared_order_with_first_wins_duplicates() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let package_a = "/nix/store/55555555555555555555555555555555-fixture-package-a";
+    let package_b = "/nix/store/66666666666666666666666666666666-fixture-package-b";
+    for (package, names) in [
+        (package_a, ["alpha", "shared"]),
+        (package_b, ["beta", "gamma"]),
+    ] {
+        let bin = workspace.create_fake_package_bin(package);
+        for name in names {
+            write_executable(&bin.join(name), "#!/bin/sh\nexit 0\n");
+        }
+    }
+    let client_path = workspace.root().join("moat-client");
+    write_client_script(&client_path);
+    let client_path_text = client_path
+        .to_str()
+        .expect("fake client path should be UTF-8")
+        .to_owned();
+    let wrappers = serde_json::json!([
+        spec_wrapper("shared", &["explicit-first"], &[]),
+        package_wrapper(package_a),
+        spec_wrapper("alpha", &["explicit-after-package"], &[]),
+        spec_wrapper("custom", &["custom-command", "--flag"], &["--cwd", "/work"],),
+        package_wrapper(package_b),
+        spec_wrapper("beta", &["later-duplicate"], &[]),
+    ]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            &client_path_text,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "mixed package and explicit command wrappers should generate successfully",
+    );
+    let wrapper_dir = wrapper_dir_from_stdout(&output.stdout, "mixed wrapper export");
+    let mut names: Vec<String> = fs::read_dir(&wrapper_dir)
+        .unwrap_or_else(|error| {
+            panic!("wrapper directory {wrapper_dir:?} should be readable: {error}")
+        })
+        .map(|entry| {
+            entry
+                .expect("wrapper entry should be readable")
+                .file_name()
+                .into_string()
+                .expect("wrapper name should be UTF-8")
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "custom".to_owned(),
+            "gamma".to_owned(),
+            "shared".to_owned(),
+        ],
+        "mixed wrappers should include each first-occurring explicit and package-discovered name once"
+    );
+    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    let script = |name: &str| {
+        fs::read_to_string(wrapper_dir.join(name)).unwrap_or_else(|error| {
+            panic!("wrapper {name:?} should be readable in {wrapper_dir:?}: {error}")
+        })
+    };
+    assert_eq!(
+        script("shared"),
+        format!("#!/bin/sh\nexec {quoted_client} 'explicit-first' \"$@\"\n"),
+        "an explicit wrapper before a package entry must win a duplicate package-discovered name"
+    );
+    assert_eq!(
+        script("alpha"),
+        format!("#!/bin/sh\nexec {quoted_client} 'alpha' \"$@\"\n"),
+        "a package-discovered wrapper before an explicit entry must win the duplicate name"
+    );
+    assert_eq!(
+        script("beta"),
+        format!("#!/bin/sh\nexec {quoted_client} 'beta' \"$@\"\n"),
+        "a package-discovered wrapper must win over a later duplicate explicit wrapper"
+    );
+    assert_eq!(
+        script("gamma"),
+        format!("#!/bin/sh\nexec {quoted_client} 'gamma' \"$@\"\n"),
+        "non-colliding package-discovered names must still be generated"
+    );
+    assert_eq!(
+        script("custom"),
+        format!(
+            "#!/bin/sh\nexec {quoted_client} '--cwd' '/work' 'custom-command' '--flag' \"$@\"\n"
+        ),
+        "explicit wrappers between packages must retain their options and command tokens"
+    );
+}
+
+#[test]
+fn reserved_wrapper_names_are_generated_from_explicit_specs_and_package_entries() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let package = "/nix/store/77777777777777777777777777777777-fixture-reserved-package";
+    let bin = workspace.create_fake_package_bin(package);
+    for name in ["moat", "moat-ctl", "package-tool"] {
+        write_executable(&bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+    let client_path = workspace.root().join("moat-client");
+    write_client_script(&client_path);
+    let client_path_text = client_path
+        .to_str()
+        .expect("fake client path should be UTF-8")
+        .to_owned();
+    let wrappers = serde_json::json!([
+        spec_wrapper("moat", &["explicit-moat"], &[]),
+        spec_wrapper("moat-ctl", &["explicit-moat-ctl"], &[]),
+        package_wrapper(package),
+    ]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            &client_path_text,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "reserved wrapper names should be accepted and generated without error",
+    );
+    let wrapper_dir = wrapper_dir_from_stdout(&output.stdout, "reserved wrapper export");
+    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    for (name, command) in [
+        ("moat", "explicit-moat"),
+        ("moat-ctl", "explicit-moat-ctl"),
+        ("package-tool", "package-tool"),
+    ] {
+        let path = wrapper_dir.join(name);
+        let script = fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("reserved or package wrapper {path:?} should be readable: {error}")
+        });
+        assert_eq!(
+            script,
+            format!("#!/bin/sh\nexec {quoted_client} '{command}' \"$@\"\n"),
+            "reserved wrapper {name:?} should be generated with the first declared command"
+        );
+    }
+    assert!(
+        !wrapper_dir.join("moat-ctl").is_dir(),
+        "reserved names must be regular wrapper scripts"
+    );
+}
