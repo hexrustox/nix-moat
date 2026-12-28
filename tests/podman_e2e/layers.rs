@@ -693,7 +693,7 @@ fn validate_layer_volume_structure(
     Ok(())
 }
 
-pub(crate) fn assert_layer_volume_contents(
+fn inspect_validated_layer_volume(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     layer_index: usize,
@@ -709,12 +709,22 @@ pub(crate) fn assert_layer_volume_contents(
     });
     validate_layer_volume_structure(&existing, fixture, layer_index, context, "layer")
         .unwrap_or_else(|reason| panic!("{reason}"));
+    existing
+}
+
+pub(crate) fn assert_layer_volume_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    context: &str,
+) -> VolumeInfo {
+    let existing = inspect_validated_layer_volume(workspace, fixture, layer_index, context);
     let paths = required_layer_store_paths(fixture, layer_index);
     assert_inspected_volume_contents(
         workspace,
         fixture,
         &existing,
-        spec.volume,
+        LAYERS[layer_index].volume,
         &paths,
         context,
         VerificationPolicy::Memoized,
@@ -779,12 +789,11 @@ pub(crate) fn bootstrap_layers_with_validation(
     bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).volumes
 }
 
-pub(crate) fn reuse_layers_without_work(
+fn reuse_layer_expectations(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     context: &str,
-) -> Vec<VolumeInfo> {
-    let _phase = Phase::new("reuse_layers");
+) -> (Vec<Option<VolumeInfo>>, Vec<BootstrapOutcome>) {
     let states: Vec<Option<VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| inspect_volume(workspace, spec.volume))
@@ -818,7 +827,41 @@ pub(crate) fn reuse_layers_without_work(
         }
         expected.push(BootstrapOutcome::Reused);
     }
+    (states, expected)
+}
+
+pub(crate) fn reuse_layers_without_work(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Vec<VolumeInfo> {
+    let _phase = Phase::new("reuse_layers");
+    let (states, expected) = reuse_layer_expectations(workspace, fixture, context);
     bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).volumes
+}
+
+pub(crate) fn reuse_layers_without_work_without_snapshots_or_verification(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Vec<VolumeInfo> {
+    let _phase = Phase::new("reuse_layers");
+    let (states, expected) = reuse_layer_expectations(workspace, fixture, context);
+    bootstrap_and_check_layers_with_depth(
+        workspace,
+        fixture,
+        &expected,
+        &states,
+        context,
+        LayerCheckDepth::ReuseOnly,
+    )
+    .volumes
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerCheckDepth {
+    Full,
+    ReuseOnly,
 }
 
 pub(crate) fn bootstrap_and_check_layers(
@@ -827,6 +870,24 @@ pub(crate) fn bootstrap_and_check_layers(
     expected: &[BootstrapOutcome],
     initial_volumes: &[Option<VolumeInfo>],
     context: &str,
+) -> LayerBootstrapEvidence {
+    bootstrap_and_check_layers_with_depth(
+        workspace,
+        fixture,
+        expected,
+        initial_volumes,
+        context,
+        LayerCheckDepth::Full,
+    )
+}
+
+fn bootstrap_and_check_layers_with_depth(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    expected: &[BootstrapOutcome],
+    initial_volumes: &[Option<VolumeInfo>],
+    context: &str,
+    depth: LayerCheckDepth,
 ) -> LayerBootstrapEvidence {
     let layer_count = LAYERS.len();
     assert_eq!(
@@ -839,7 +900,10 @@ pub(crate) fn bootstrap_and_check_layers(
         layer_count,
         "{context}; initial volume count should match layer count"
     );
-    let pre_baselines = pre_bootstrap_baselines(expected, initial_volumes);
+    let pre_baselines = match depth {
+        LayerCheckDepth::Full => pre_bootstrap_baselines(expected, initial_volumes),
+        LayerCheckDepth::ReuseOnly => Vec::new(),
+    };
     let mut snapshots: Vec<Option<VolumeMutationSnapshot>> = Vec::with_capacity(layer_count);
     let mut volumes: Vec<VolumeInfo> = Vec::with_capacity(layer_count);
 
@@ -876,48 +940,100 @@ pub(crate) fn bootstrap_and_check_layers(
                 ),
             );
         }
-        if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
-            let podman_log = workspace.podman_log();
-            for forbidden in ["volume export ", "volume import "] {
-                assert!(
-                    !podman_log.lines().any(|line| line.starts_with(forbidden)),
-                    "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
-                    spec.name
-                );
-            }
-        }
+        assert_binaries_rebuild_avoids_export(workspace, spec, expected[index], context);
 
-        let volume = assert_layer_volume_contents(workspace, fixture, index, context);
+        let volume = match depth {
+            LayerCheckDepth::Full => {
+                assert_layer_volume_contents(workspace, fixture, index, context)
+            }
+            LayerCheckDepth::ReuseOnly => {
+                inspect_validated_layer_volume(workspace, fixture, index, context)
+            }
+        };
         assert_dependency_label_unchanged(index, &volume, initial_volumes, expected, context);
         if let Some(marker) = marker {
             marker.assert_copied_to(&volume, spec.name, context);
         }
-        let after_snapshot = assert_layer_outcome_preserved(
-            index,
-            &volume,
-            expected[index],
-            pre_baselines[index].as_ref(),
-            initial_volumes[index].as_ref(),
-            context,
-        );
+        let after_snapshot = match depth {
+            LayerCheckDepth::Full => assert_layer_outcome_preserved(
+                index,
+                &volume,
+                expected[index],
+                pre_baselines[index].as_ref(),
+                initial_volumes[index].as_ref(),
+                context,
+            ),
+            LayerCheckDepth::ReuseOnly => {
+                assert_reused_volume_identity(index, &volume, initial_volumes, expected, context);
+                None
+            }
+        };
 
-        if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
+        if depth == LayerCheckDepth::Full
+            && spec.kind == LayerKind::Binaries
+            && expected[index] == BootstrapOutcome::Rebuilt
+        {
             assert_earlier_layers_unmutated(
                 workspace, index, &volumes, &snapshots, spec.name, context,
             );
         }
 
-        let post_snapshot = after_snapshot.or_else(|| {
-            if needs_baseline {
-                Some(snapshot_volume_for_mutation(&volume))
-            } else {
-                None
-            }
-        });
+        let post_snapshot = match depth {
+            LayerCheckDepth::Full => after_snapshot.or_else(|| {
+                if needs_baseline {
+                    Some(snapshot_volume_for_mutation(&volume))
+                } else {
+                    None
+                }
+            }),
+            LayerCheckDepth::ReuseOnly => None,
+        };
         snapshots.push(post_snapshot);
         volumes.push(volume);
     }
     LayerBootstrapEvidence { volumes, snapshots }
+}
+
+fn assert_binaries_rebuild_avoids_export(
+    workspace: &TestWorkspace,
+    spec: &LayerSpec,
+    expected: BootstrapOutcome,
+    context: &str,
+) {
+    if spec.kind != LayerKind::Binaries || expected != BootstrapOutcome::Rebuilt {
+        return;
+    }
+    let podman_log = workspace.podman_log();
+    for forbidden in ["volume export ", "volume import "] {
+        assert!(
+            !podman_log.lines().any(|line| line.starts_with(forbidden)),
+            "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
+            spec.name
+        );
+    }
+}
+
+fn assert_reused_volume_identity(
+    index: usize,
+    volume: &VolumeInfo,
+    initial_volumes: &[Option<VolumeInfo>],
+    expected: &[BootstrapOutcome],
+    context: &str,
+) {
+    if expected[index] != BootstrapOutcome::Reused {
+        return;
+    }
+    let initial = initial_volumes[index].as_ref().unwrap_or_else(|| {
+        panic!(
+            "{context}; reused {} layer should have existed before bootstrap",
+            LAYERS[index].name
+        )
+    });
+    assert_eq!(
+        volume.created_at, initial.created_at,
+        "{context}; reusing {} volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
+        LAYERS[index].name, initial.created_at, volume.created_at
+    );
 }
 
 fn pre_bootstrap_baselines(
