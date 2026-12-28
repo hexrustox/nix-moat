@@ -31,6 +31,14 @@
         printf 'failing\n'
         exit 7
       '';
+      fixtureOptionsPackage = pkgs.writeShellScriptBin "moat-e2e-options-tool" ''
+        printf 'options-pwd:%s\n' "$(pwd -P)"
+        printf 'options-env:%s\n' "''${MOAT_E2E_WRAPPER_ENV-unset}"
+        printf 'options-args:%s\n' "$*"
+      '';
+      fixtureAlternateMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+        printf 'moat-tool-alt\n'
+      '';
       fixtureHostMoatTool = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
         printf 'host-tool\n'
       '';
@@ -69,6 +77,13 @@
         chmod 644 $out/bin/moat-e2e-not-executable
         ln -s missing-target $out/bin/moat-e2e-broken-link
       '';
+      fixtureInvalidNamePackage = pkgs.runCommand "nix-moat-e2e-invalid-name-package" { } ''
+        mkdir -p $out/bin
+        printf '#!/bin/sh\nprintf "invalid-name-tool\\n"\n' > "$out/bin/bad name"
+        chmod 755 "$out/bin/bad name"
+        printf '#!/bin/sh\nprintf "valid-tool\\n"\n' > $out/bin/good-tool
+        chmod 755 $out/bin/good-tool
+      '';
       fixtureSplitPackage =
         pkgs.runCommand "nix-moat-e2e-split-package"
           {
@@ -93,6 +108,15 @@
           { command = "moat-e2e-moat-tool"; }
           { command = "moat-e2e-args-tool"; }
           { command = "moat-e2e-exit-tool"; }
+          {
+            command = "moat-e2e-options-tool";
+            options = [
+              "--cwd"
+              "/tmp"
+              "-e"
+              "MOAT_E2E_WRAPPER_ENV=from-wrapper-options"
+            ];
+          }
           { command = "moat"; }
           { command = "moat-ctl"; }
         ];
@@ -126,6 +150,30 @@
           (pkgs.writeShellScriptBin "nix-moat-e2e-missing-package-wrapper" ''
             printf 'missing\n'
           '')
+        ];
+      };
+      moatWithInvalidNameCommandWrapper = mkFixtureMoat {
+        commandWrappers = [ fixtureInvalidNamePackage ];
+      };
+      moatWithChangedMoatDevshellCommandWrappers = mkFixtureMoat {
+        moatDevShellName = "moat-alt";
+        packages = [ fixtureHostPackage ];
+        commandWrappers = [
+          { command = "moat-e2e-moat-tool"; }
+          {
+            name = "moat-e2e-alt-tool";
+            command = "moat-e2e-moat-tool";
+          }
+          { command = "moat-e2e-args-tool"; }
+          {
+            command = "moat-e2e-options-tool";
+            options = [
+              "--cwd"
+              "/tmp"
+              "-e"
+              "MOAT_E2E_WRAPPER_ENV=after-change"
+            ];
+          }
         ];
       };
       moatWithBase = mkFixtureMoat { image = baseImage; };
@@ -369,12 +417,24 @@
         host-mixed-wrappers = moatWithMixedCommandWrappers.hostDevShell;
         host-package-wrappers = moatWithPackageCommandWrappers.hostDevShell;
         host-missing-package-wrapper = moatWithMissingPackageCommandWrapper.hostDevShell;
+        host-invalid-name-wrapper = moatWithInvalidNameCommandWrapper.hostDevShell;
+        host-wrappers-alt = moatWithChangedMoatDevshellCommandWrappers.hostDevShell;
         moat = pkgs.mkShellNoCC {
           packages = [
             fixtureMoatPackage
             fixtureArgumentPackage
             fixtureExitPackage
+            fixtureOptionsPackage
             fixtureInventoryPackage
+            fixtureInvalidNamePackage
+          ];
+        };
+        moat-alt = pkgs.mkShellNoCC {
+          packages = [
+            fixtureAlternateMoatPackage
+            fixtureArgumentPackage
+            fixtureExitPackage
+            fixtureOptionsPackage
           ];
         };
       };
