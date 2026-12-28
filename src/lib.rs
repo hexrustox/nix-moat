@@ -107,6 +107,7 @@ pub fn take_env_var(name: &str) -> Option<OsString> {
 
 mod config_json;
 
+pub mod client_config;
 pub mod ctl_config;
 pub mod devshell_cache;
 pub mod devshell_name;

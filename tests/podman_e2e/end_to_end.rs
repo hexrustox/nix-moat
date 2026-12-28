@@ -19,7 +19,7 @@ use crate::layers::{
     snapshot_volume_for_mutation, verification_container_runs, warm_base_volume_baselines,
 };
 use crate::lifecycle::{
-    verify_fixture_moat_package_and_server, verify_fresh_host_entry,
+    verify_fixture_moat_package_and_server, verify_forward_env_delivery, verify_fresh_host_entry,
     verify_manual_teardown_recreates_container, verify_running_container_reuse,
     verify_stopped_container_restart,
 };
@@ -223,6 +223,8 @@ fn exercise_lifecycle_scenarios(
         &fresh_invocation,
     );
 
+    verify_forward_env_delivery(workspace, container, &container_id, "forward-env", 2);
+
     let reuse_invocation = verify_running_container_reuse(
         workspace,
         container,
@@ -233,7 +235,7 @@ fn exercise_lifecycle_scenarios(
         workspace,
         container,
         "running-reuse-fixture-moat-package",
-        2,
+        3,
         None,
         &reuse_invocation,
     );
@@ -248,7 +250,7 @@ fn exercise_lifecycle_scenarios(
         workspace,
         container,
         "restart-fixture-moat-package",
-        3,
+        4,
         None,
         &restart_invocation,
     );

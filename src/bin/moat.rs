@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{CommandFactory, Parser};
+use nix_moat::client_config::{CLIENT_CONFIG_ENV, ClientConfig};
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
 use nix_moat::protocol::{
     self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ExitStatusFrame, FrameKind,
@@ -77,8 +78,8 @@ enum EnvSpec {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let env_specs = parse_env_specs(&cli.env);
-    let env_specs = match env_specs {
+    let cli_env_specs = parse_env_specs(&cli.env);
+    let cli_env_specs = match cli_env_specs {
         Ok(specs) => specs,
         Err(message) => {
             let mut command = Cli::command();
@@ -87,6 +88,21 @@ fn main() -> ExitCode {
                 .exit();
         }
     };
+    let client_config = match env::var_os(CLIENT_CONFIG_ENV) {
+        Some(value) => match ClientConfig::parse(value.as_bytes()) {
+            Ok(config) => config,
+            Err(failure) => return finish_with_failure(&failure),
+        },
+        None => ClientConfig::default(),
+    };
+    let configured_env_specs = match parse_configured_env_specs(&client_config) {
+        Ok(specs) => specs,
+        Err(failure) => return finish_with_failure(&failure),
+    };
+    let env_specs: Vec<EnvSpec> = configured_env_specs
+        .into_iter()
+        .chain(cli_env_specs)
+        .collect();
     let tty = if cli.tty {
         true
     } else if cli.no_tty {
@@ -101,13 +117,15 @@ fn main() -> ExitCode {
     match forward(&cli.command, cli.cwd.as_deref(), env, tty) {
         Ok(ClientOutcome::Status(status)) => finish_with_status(status),
         Ok(ClientOutcome::BrokenPipe) => finish_with_broken_pipe(),
-        Err(failure) => {
-            let _ = io::stderr()
-                .lock()
-                .write_all(&failure.render_cli_line(env!("CARGO_BIN_NAME")));
-            ExitCode::from(failure.exit_code())
-        }
+        Err(failure) => finish_with_failure(&failure),
     }
+}
+
+fn finish_with_failure(failure: &Failure) -> ExitCode {
+    let _ = io::stderr()
+        .lock()
+        .write_all(&failure.render_cli_line(env!("CARGO_BIN_NAME")));
+    ExitCode::from(failure.exit_code())
 }
 
 enum ClientOutcome {
@@ -120,44 +138,65 @@ fn parse_env_specs(values: &[OsString]) -> Result<Vec<EnvSpec>, String> {
 }
 
 fn parse_env_spec(value: &OsString) -> Result<EnvSpec, String> {
-    let bytes = value.as_bytes();
-    let invalid = |reason: &str| {
+    EnvSpec::parse(value.as_bytes()).map_err(|reason| {
         format!(
             "invalid value {} for '--env <ENV>': {reason}",
-            quote(String::from_utf8_lossy(bytes))
+            quote(String::from_utf8_lossy(value.as_bytes()))
         )
-    };
-    if bytes.is_empty() {
-        return Err(invalid("environment key is empty"));
-    }
-    if let Some(equal) = bytes.iter().position(|byte| *byte == b'=') {
-        let key = &bytes[..equal];
-        if key.is_empty() {
-            return Err(invalid("environment key is empty"));
-        }
-        let env_value = &bytes[equal + 1..];
-        if key.contains(&0) || env_value.contains(&0) {
-            return Err(invalid("environment entry contains NUL byte"));
-        }
-        return Ok(EnvSpec::Assignment {
-            key: key.to_vec(),
-            value: env_value.to_vec(),
-        });
-    }
-    if bytes.contains(&0) {
-        return Err(invalid("environment entry contains NUL byte"));
-    }
-    if bytes == b"*" {
-        return Ok(EnvSpec::Prefix { prefix: Vec::new() });
-    }
-    if let Some(prefix) = bytes.strip_suffix(b"*") {
-        return Ok(EnvSpec::Prefix {
-            prefix: prefix.to_vec(),
-        });
-    }
-    Ok(EnvSpec::Copy {
-        key: bytes.to_vec(),
     })
+}
+
+fn parse_configured_env_specs(config: &ClientConfig) -> Result<Vec<EnvSpec>, Failure> {
+    config
+        .forward_env()
+        .iter()
+        .map(|value| {
+            EnvSpec::parse(value.as_bytes()).map_err(|reason| {
+                Failure::invalid(format!("environment variable {CLIENT_CONFIG_ENV}")).cause(
+                    Detail::new(format!(
+                        "invalid forwardEnv entry {}: {reason}",
+                        quote(value)
+                    )),
+                )
+            })
+        })
+        .collect()
+}
+
+impl EnvSpec {
+    fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.is_empty() {
+            return Err("environment key is empty");
+        }
+        if let Some(equal) = bytes.iter().position(|byte| *byte == b'=') {
+            let key = &bytes[..equal];
+            if key.is_empty() {
+                return Err("environment key is empty");
+            }
+            let env_value = &bytes[equal + 1..];
+            if key.contains(&0) || env_value.contains(&0) {
+                return Err("environment entry contains NUL byte");
+            }
+            return Ok(Self::Assignment {
+                key: key.to_vec(),
+                value: env_value.to_vec(),
+            });
+        }
+        if bytes.contains(&0) {
+            return Err("environment entry contains NUL byte");
+        }
+        if bytes == b"*" {
+            return Ok(Self::Prefix { prefix: Vec::new() });
+        }
+        if let Some(prefix) = bytes.strip_suffix(b"*") {
+            return Ok(Self::Prefix {
+                prefix: prefix.to_vec(),
+            });
+        }
+        Ok(Self::Copy {
+            key: bytes.to_vec(),
+        })
+    }
 }
 
 fn resolve_env(specs: &[EnvSpec]) -> Vec<EnvOverride> {
