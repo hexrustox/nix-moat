@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-
-exec task --dir "$(git rev-parse --show-toplevel)" check:fast
