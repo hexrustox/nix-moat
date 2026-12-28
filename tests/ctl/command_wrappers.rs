@@ -232,6 +232,85 @@ fn explicit_wrapper_is_generated_after_lifecycle_exported_and_executes_client_ve
 }
 
 #[test]
+fn wrapper_configuration_does_not_affect_container_labels_fingerprints_image_or_launcher_configuration()
+ {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked")
+        .expect("watch file should be writable for wrapper configuration test");
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let wrappers = serde_json::json!([spec_wrapper(
+        "tool",
+        &["tool", "--flag"],
+        &["--cwd", "/work"],
+    )]);
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "fresh wrapper configuration entry should emit only existing lifecycle State messages",
+    );
+    assert_eq!(
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", IMAGE_DRV])],
+        "wrapper configuration must not realize project packages or change the moat image realization"
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call_with_watch_files(
+                &project,
+                &container,
+                Some(&fingerprint),
+                &[],
+                EMPTY_OPTIONS_FINGERPRINT,
+                &["flake.lock"],
+            ),
+            string_args(&["start", &container]),
+        ],
+        "wrapper configuration must not alter moat container creation arguments, labels, fingerprints, image, or launcher configuration"
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(fingerprint.clone()),
+        "wrapper configuration must not alter the moat devshell fingerprint label"
+    );
+    assert_eq!(
+        workspace.container_options_fingerprint(&container),
+        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
+        "wrapper configuration must not alter the options fingerprint label"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "wrapper configuration must not alter launcher configuration"
+    );
+    let wrapper_dir =
+        wrapper_dir_from_stdout(&output.stdout, "non-impact wrapper configuration export");
+    assert!(
+        wrapper_dir.join("tool").is_file(),
+        "wrapper configuration should still generate command wrappers after container creation; wrapper directory: {wrapper_dir:?}"
+    );
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "one end-to-end package discovery workflow checks inspection, selection, scripts, and forwarding"
