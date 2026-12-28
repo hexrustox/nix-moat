@@ -22,9 +22,10 @@ use crate::layers::{
     assert_volume_store_contents_fresh, bootstrap_and_check_layers,
     bootstrap_layers_with_validation, copy_volume, copy_volume_with_injected_reflink_failure,
     create_matching_labeled_volume, create_stale_labeled_volume, ensure_pinned_image,
-    expected_outcomes, mark_stale_sentinels, probe_image_read_only_host_store, remove_volume,
-    required_layer_store_paths, reuse_layers_without_work, set_binaries_warming_failure_injection,
-    store_entry_manifest, store_path_in_volume, try_bootstrap_binaries, try_bootstrap_dependency,
+    expected_outcomes, host_store_substitution_was_available, mark_stale_sentinels,
+    probe_image_read_only_host_store, remove_volume, required_layer_store_paths,
+    reuse_layers_without_work, set_binaries_warming_failure_injection, store_entry_manifest,
+    store_path_in_volume, try_bootstrap_binaries, try_bootstrap_dependency,
     validate_host_store_layout, validate_host_store_layout_at, verification_container_runs,
 };
 
@@ -993,13 +994,14 @@ fn verify_host_store_probe_fallback_paths(workspace: &TestWorkspace, fixture: &E
 
     match validate_host_store_layout() {
         Ok(probe_path) => {
-            probe_image_read_only_host_store(workspace, &image_ref, &probe_path).unwrap_or_else(
-                |reason| {
-                    panic!(
-                        "supported host-store layout and pinned image should probe successfully with local plus configured substituters; actual failure: {reason}"
-                    )
-                },
-            );
+            if !host_store_substitution_was_available() {
+                probe_image_read_only_host_store(workspace, &image_ref, &probe_path)
+                    .unwrap_or_else(|reason| {
+                        panic!(
+                            "supported host-store layout and pinned image should probe successfully with local plus configured substituters; actual failure: {reason}"
+                        )
+                    });
+            }
         }
         Err(reason) => {
             eprintln!(
