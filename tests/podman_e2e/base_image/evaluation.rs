@@ -281,6 +281,7 @@ pub(super) fn verify_command_wrapper_configs(
         }])),
         "an explicit absolute command path should keep its command token verbatim and default its name from the basename"
     );
+    verify_extended_spec_configs(&configs);
 
     let package = wrapper_config(&configs, "package");
     let expected_package_path = fixture_moat_package_paths
@@ -374,6 +375,52 @@ fn nix_store_requisites(project: &Path, path: &str) -> String {
     output_text(&output.stdout)
 }
 
+fn verify_extended_spec_configs(configs: &serde_json::Map<String, Value>) {
+    let list_command = wrapper_config(configs, "listCommand");
+    assert_eq!(
+        list_command.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "python3",
+            "command": ["/usr/bin/python3", "-m", "pytest"],
+            "options": []
+        }])),
+        "a command token list should normalize to a token array, preserve token order, and derive its name from the first token basename"
+    );
+
+    let explicit_name_and_options = wrapper_config(configs, "explicitNameAndOptions");
+    assert_eq!(
+        explicit_name_and_options.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "pytest",
+            "command": ["python -m pytest"],
+            "options": ["--cwd", "/work dir", "-e", "X=it's"]
+        }])),
+        "an explicit name should override the invalid command-derived name and options should preserve their exact token order"
+    );
+
+    let multiple_specs = wrapper_config(configs, "multipleSpecs");
+    assert_eq!(
+        multiple_specs.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "first",
+                "command": ["first"],
+                "options": ["--cwd", "."]
+            },
+            {
+                "kind": "spec",
+                "name": "second",
+                "command": ["second", "--flag"],
+                "options": []
+            }
+        ])),
+        "multiple explicit specs should normalize in declaration order with default empty options"
+    );
+}
+
 fn wrapper_config<'a>(
     configs: &'a serde_json::Map<String, Value>,
     key: &str,
@@ -386,9 +433,12 @@ fn wrapper_config<'a>(
     }
 }
 
-pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
-    let _phase = Phase::new("verify_invalid_command_wrappers_fail_evaluation");
-    let cases = [
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven invalid command wrapper evaluation cases keep related assertions together"
+)]
+fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 21] {
+    [
         (
             "non-list",
             ".#invalidCommandWrappers.x86_64-linux.nonList",
@@ -415,8 +465,33 @@ pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
             "non-empty plain string",
         ),
         (
+            "empty list command",
+            ".#invalidCommandWrappers.x86_64-linux.emptyListCommand",
+            "non-empty list",
+        ),
+        (
+            "empty list command token",
+            ".#invalidCommandWrappers.x86_64-linux.emptyListCommandToken",
+            "non-empty list",
+        ),
+        (
+            "wrong command type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongCommandType",
+            "command must be",
+        ),
+        (
+            "wrong command list token type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongCommandListTokenType",
+            "command must be",
+        ),
+        (
             "invalid derived name",
             ".#invalidCommandWrappers.x86_64-linux.invalidDerivedName",
+            "derived wrapper name 'not a command'",
+        ),
+        (
+            "invalid derived list name",
+            ".#invalidCommandWrappers.x86_64-linux.invalidDerivedListName",
             "derived wrapper name 'not a command'",
         ),
         (
@@ -424,7 +499,57 @@ pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
             ".#invalidCommandWrappers.x86_64-linux.contextCommand",
             "Nix string context",
         ),
-    ];
+        (
+            "context list command token",
+            ".#invalidCommandWrappers.x86_64-linux.contextListCommand",
+            "Nix string context",
+        ),
+        (
+            "empty option",
+            ".#invalidCommandWrappers.x86_64-linux.emptyOption",
+            "options must be",
+        ),
+        (
+            "wrong options type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongOptionsType",
+            "options must be",
+        ),
+        (
+            "wrong option token type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongOptionTokenType",
+            "options must be",
+        ),
+        (
+            "context option",
+            ".#invalidCommandWrappers.x86_64-linux.contextOption",
+            "Nix string context",
+        ),
+        (
+            "wrong name type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongNameType",
+            "name must be",
+        ),
+        (
+            "empty name",
+            ".#invalidCommandWrappers.x86_64-linux.emptyName",
+            "name must be",
+        ),
+        (
+            "invalid explicit name",
+            ".#invalidCommandWrappers.x86_64-linux.invalidExplicitName",
+            "name 'bad/name' must match",
+        ),
+        (
+            "context name",
+            ".#invalidCommandWrappers.x86_64-linux.contextName",
+            "Nix string context",
+        ),
+    ]
+}
+
+pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
+    let _phase = Phase::new("verify_invalid_command_wrappers_fail_evaluation");
+    let cases = invalid_command_wrapper_cases();
     let mut tasks = BoundedTasks::<Output>::new();
     for &(label, attribute, _expected) in &cases {
         tasks.push(move || {

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::command_wrappers::{WRAPPER_NAME_PATTERN, is_valid_wrapper_name};
 use crate::config_json;
@@ -216,7 +216,8 @@ fn validate_command_wrappers(wrappers: &[CommandWrapper]) -> Result<(), Detail> 
             } => {
                 if !is_valid_wrapper_name(name) {
                     return Err(Detail::new(format!(
-                        "commandWrappers name must match {}",
+                        "commandWrappers name {} must match {}",
+                        quote(name),
                         quote(WRAPPER_NAME_PATTERN)
                     )));
                 }
@@ -253,10 +254,22 @@ struct RawCtlConfig {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawCommandWrapper {
     kind: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
     store_path: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     command: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     options: Option<Vec<String>>,
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<RawCommandWrapper> for CommandWrapper {
@@ -332,7 +345,7 @@ impl TryFrom<RawCtlConfig> for CtlConfig {
 mod tests {
     use std::error::Error;
 
-    use super::CtlConfig;
+    use super::{CommandWrapper, CtlConfig};
 
     const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"/nix/store/moat/bin/moat","commandWrappers":[]}"#;
 
@@ -430,6 +443,28 @@ mod tests {
                 "parsed configuration must preserve the moat devshell name {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_preserves_valid_command_wrappers_in_order() {
+        let value = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"/nix/store/moat/bin/moat","commandWrappers":[{"kind":"spec","name":"pytest","command":["python","-m","pytest"],"options":["--cwd","/work dir"]},{"kind":"package","storePath":"/nix/store/package"}]}"#;
+        let config = CtlConfig::parse(value.as_bytes())
+            .expect("valid extended lifecycle configuration with command wrappers must parse");
+
+        assert_eq!(
+            config.command_wrappers(),
+            &[
+                CommandWrapper::Spec {
+                    name: "pytest".to_owned(),
+                    command: vec!["python".to_owned(), "-m".to_owned(), "pytest".to_owned()],
+                    options: vec!["--cwd".to_owned(), "/work dir".to_owned()],
+                },
+                CommandWrapper::Package {
+                    store_path: "/nix/store/package".to_owned(),
+                },
+            ],
+            "parsed configuration must preserve command wrapper tags, tokens, options, and declaration order"
+        );
     }
 
     #[test]
