@@ -926,6 +926,58 @@ fn is_path_mounted(path: &Path) -> bool {
     })
 }
 
+/// Returns mounted filesystem paths at or under `root`.
+pub(crate) fn mounted_paths_under(root: &Path) -> Vec<PathBuf> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    mountinfo
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(4))
+        .map(unescape_mountinfo_path)
+        .filter(|mountpoint| mountpoint.starts_with(&root))
+        .collect()
+}
+
+/// Returns running `fuse-overlayfs` process IDs whose arguments reference a
+/// path under `root`.
+pub(crate) fn fuse_overlayfs_processes_under(root: &Path) -> Vec<u32> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_text = root.to_string_lossy();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for process in processes.flatten() {
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(cmdline) = fs::read(process.path().join("cmdline")) else {
+            continue;
+        };
+        let arguments: Vec<String> = cmdline
+            .split(|byte| *byte == 0)
+            .filter(|argument| !argument.is_empty())
+            .map(|argument| String::from_utf8_lossy(argument).into_owned())
+            .collect();
+        let is_fuse_overlayfs = arguments
+            .first()
+            .is_some_and(|program| program.contains("fuse-overlayfs"));
+        let references_root = arguments
+            .iter()
+            .any(|argument| argument.contains(root_text.as_ref()));
+        if is_fuse_overlayfs && references_root {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 fn unescape_mountinfo_path(value: &str) -> PathBuf {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
