@@ -169,6 +169,21 @@ pub(crate) enum BootstrapOutcome {
     Rebuilt,
 }
 
+pub(crate) struct LayerEvidence {
+    pub(crate) volume: VolumeInfo,
+    pub(crate) snapshot: Option<VolumeMutationSnapshot>,
+}
+
+pub(crate) struct LayerBootstrapEvidence {
+    pub(crate) layers: Vec<LayerEvidence>,
+}
+
+impl LayerBootstrapEvidence {
+    pub(crate) fn into_volumes(self) -> Vec<VolumeInfo> {
+        self.layers.into_iter().map(|layer| layer.volume).collect()
+    }
+}
+
 pub(crate) fn store_path_in_volume(volume: &VolumeInfo, store_path: &str) -> bool {
     let relative = store_path
         .strip_prefix("/nix/")
@@ -274,6 +289,69 @@ pub(crate) struct VolumeBaseline {
     pub(crate) snapshot: VolumeMutationSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VolumeBaselineChange {
+    Recreated {
+        old_created_at: String,
+        new_created_at: String,
+    },
+    Mutated,
+}
+
+fn created_at_mismatch(baseline: &VolumeInfo, observed: &VolumeInfo) -> Option<(String, String)> {
+    (observed.created_at != baseline.created_at)
+        .then(|| (baseline.created_at.clone(), observed.created_at.clone()))
+}
+
+fn volume_baseline_change(
+    baseline: &VolumeBaseline,
+    observed: &VolumeBaseline,
+) -> Option<VolumeBaselineChange> {
+    if let Some((old_created_at, new_created_at)) =
+        created_at_mismatch(&baseline.volume, &observed.volume)
+    {
+        return Some(VolumeBaselineChange::Recreated {
+            old_created_at,
+            new_created_at,
+        });
+    }
+    (observed.snapshot != baseline.snapshot).then_some(VolumeBaselineChange::Mutated)
+}
+
+fn assert_volume_identity_preserved(
+    baseline: &VolumeInfo,
+    observed: &VolumeInfo,
+    description: &str,
+    context: &str,
+) {
+    if let Some((old_created_at, new_created_at)) = created_at_mismatch(baseline, observed) {
+        panic!(
+            "{context}; {description} should not be recreated; old CreatedAt: {old_created_at}, new CreatedAt: {new_created_at}"
+        );
+    }
+}
+
+fn assert_volume_baseline_preserved(
+    baseline: &VolumeBaseline,
+    observed: &VolumeBaseline,
+    description: &str,
+    context: &str,
+) {
+    match volume_baseline_change(baseline, observed) {
+        None => {}
+        Some(VolumeBaselineChange::Recreated {
+            old_created_at,
+            new_created_at,
+        }) => panic!(
+            "{context}; {description} should not be recreated; old CreatedAt: {old_created_at}, new CreatedAt: {new_created_at}"
+        ),
+        Some(VolumeBaselineChange::Mutated) => panic!(
+            "{context}; {description} Nix store or validity database changed; expected snapshot: {:?}; actual snapshot: {:?}",
+            baseline.snapshot, observed.snapshot
+        ),
+    }
+}
+
 pub(crate) struct BaseVolumeBaselines {
     pub(crate) dependency: VolumeBaseline,
     pub(crate) binaries: VolumeBaseline,
@@ -291,7 +369,7 @@ pub(crate) struct StoreEntryState {
     modified: SystemTime,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VolumeMutationSnapshot {
     store_entries: BTreeMap<String, StoreEntryState>,
     validity_db_dump_sha256: String,
@@ -540,7 +618,7 @@ fn assert_store_paths_in_volume(
 
 fn verify_volume_store_paths(
     workspace: &TestWorkspace,
-    image_ref: &str,
+    fixture: &EvaluatedFixture,
     volume: &VolumeInfo,
     paths: &[&str],
     context: &str,
@@ -554,6 +632,7 @@ fn verify_volume_store_paths(
     if paths_to_verify.is_empty() {
         return;
     }
+    let image_ref = ensure_pinned_image(workspace, fixture);
     let _phase = Phase::new(format!("store_verify/{}", volume.name));
     let volume_mount = format!("{}:/nix", volume.name);
     let mut args: Vec<OsString> = vec![
@@ -561,7 +640,7 @@ fn verify_volume_store_paths(
         "--rm".into(),
         "--volume".into(),
         volume_mount.into(),
-        image_ref.into(),
+        image_ref.as_str().into(),
         "nix".into(),
         "store".into(),
         "verify".into(),
@@ -586,23 +665,6 @@ fn verify_volume_store_paths(
     );
     verification_memo().container_verification_runs += 1;
     remember_volume_verification(key, paths);
-}
-
-pub(crate) fn assert_volume_store_contents(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    volume_name: &str,
-    paths: &[&str],
-    context: &str,
-) -> VolumeInfo {
-    assert_volume_store_contents_with_policy(
-        workspace,
-        fixture,
-        volume_name,
-        paths,
-        context,
-        VerificationPolicy::Memoized,
-    )
 }
 
 pub(crate) fn assert_volume_store_contents_fresh(
@@ -630,22 +692,33 @@ fn assert_volume_store_contents_with_policy(
     context: &str,
     policy: VerificationPolicy,
 ) -> VolumeInfo {
-    let _phase = Phase::new(format!("check_volume/{volume_name}"));
     let volume = match policy {
         VerificationPolicy::Memoized => inspect_volume(workspace, volume_name),
         VerificationPolicy::Fresh => inspect_volume_untraced(workspace, volume_name),
     }
     .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
-    assert_store_paths_in_volume(&volume, volume_name, paths, context);
-    let validity_db = validity_db_path(&volume);
+    assert_inspected_volume_contents(workspace, fixture, &volume, paths, context, policy);
+    volume
+}
+
+fn assert_inspected_volume_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    volume: &VolumeInfo,
+    paths: &[&str],
+    context: &str,
+    policy: VerificationPolicy,
+) {
+    let volume_name = volume.name.as_str();
+    let _phase = Phase::new(format!("check_volume/{volume_name}"));
+    assert_store_paths_in_volume(volume, volume_name, paths, context);
+    let validity_db = validity_db_path(volume);
     assert!(
         validity_db.is_file(),
         "{context}; volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
         validity_db.display()
     );
-    let image_ref = ensure_pinned_image(workspace, fixture);
-    verify_volume_store_paths(workspace, &image_ref, &volume, paths, context, policy);
-    volume
+    verify_volume_store_paths(workspace, fixture, volume, paths, context, policy);
 }
 
 fn validate_layer_volume_structure(
@@ -685,7 +758,7 @@ fn validate_layer_volume_structure(
     Ok(())
 }
 
-pub(crate) fn assert_layer_volume_contents(
+fn inspect_validated_layer_volume(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     layer_index: usize,
@@ -701,8 +774,26 @@ pub(crate) fn assert_layer_volume_contents(
     });
     validate_layer_volume_structure(&existing, fixture, layer_index, context, "layer")
         .unwrap_or_else(|reason| panic!("{reason}"));
+    existing
+}
+
+pub(crate) fn assert_layer_volume_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    layer_index: usize,
+    context: &str,
+) -> VolumeInfo {
+    let existing = inspect_validated_layer_volume(workspace, fixture, layer_index, context);
     let paths = required_layer_store_paths(fixture, layer_index);
-    assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
+    assert_inspected_volume_contents(
+        workspace,
+        fixture,
+        &existing,
+        &paths,
+        context,
+        VerificationPolicy::Memoized,
+    );
+    existing
 }
 
 pub(crate) fn warm_base_volume_baselines(
@@ -759,15 +850,14 @@ pub(crate) fn bootstrap_layers_with_validation(
         .collect();
     let expected = expected_outcomes(fixture, &states);
     mark_stale_sentinels(&states, &expected);
-    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
+    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).into_volumes()
 }
 
-pub(crate) fn reuse_layers_without_work(
+fn reuse_layer_expectations(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     context: &str,
-) -> Vec<VolumeInfo> {
-    let _phase = Phase::new("reuse_layers");
+) -> (Vec<Option<VolumeInfo>>, Vec<BootstrapOutcome>) {
     let states: Vec<Option<VolumeInfo>> = LAYERS
         .iter()
         .map(|spec| inspect_volume(workspace, spec.volume))
@@ -801,7 +891,105 @@ pub(crate) fn reuse_layers_without_work(
         }
         expected.push(BootstrapOutcome::Reused);
     }
-    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
+    (states, expected)
+}
+
+pub(crate) fn reuse_layers_without_work(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Vec<VolumeInfo> {
+    let _phase = Phase::new("reuse_layers");
+    let (states, expected) = reuse_layer_expectations(workspace, fixture, context);
+    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).into_volumes()
+}
+
+pub(crate) fn reuse_layers_without_work_without_snapshots_or_verification(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Vec<VolumeInfo> {
+    let _phase = Phase::new("reuse_layers");
+    let (states, expected) = reuse_layer_expectations(workspace, fixture, context);
+    assert_layer_collection_lengths(&expected, &states, context);
+    let mut layers: Vec<LayerEvidence> = Vec::with_capacity(LAYERS.len());
+    for index in 0..LAYERS.len() {
+        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
+        let volume = inspect_validated_layer_volume(workspace, fixture, index, context);
+        assert_dependency_label_unchanged(index, &volume, &states, &expected, context);
+        if let Some(marker) = marker {
+            marker.assert_copied_to(&volume, LAYERS[index].name, context);
+        }
+        assert_reused_volume_identity(index, &volume, &states, &expected, context);
+        layers.push(LayerEvidence {
+            volume,
+            snapshot: None,
+        });
+    }
+    LayerBootstrapEvidence { layers }.into_volumes()
+}
+
+fn assert_layer_collection_lengths(
+    expected: &[BootstrapOutcome],
+    initial_volumes: &[Option<VolumeInfo>],
+    context: &str,
+) {
+    let layer_count = LAYERS.len();
+    assert_eq!(
+        expected.len(),
+        layer_count,
+        "{context}; expected outcome count should match layer count; expected: {layer_count}; actual: {}",
+        expected.len()
+    );
+    assert_eq!(
+        initial_volumes.len(),
+        layer_count,
+        "{context}; initial volume count should match layer count; expected: {layer_count}; actual: {}",
+        initial_volumes.len()
+    );
+}
+
+fn bootstrap_layer(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    index: usize,
+    expected_outcome: BootstrapOutcome,
+    completed_layers: &[LayerEvidence],
+    context: &str,
+) -> Option<CopyMarker> {
+    let spec = &LAYERS[index];
+    let marker =
+        if expected_outcome == BootstrapOutcome::Rebuilt && spec.kind == LayerKind::Binaries {
+            let source_volume = &completed_layers[DEPENDENCIES_LAYER_INDEX].volume;
+            Some(CopyMarker::write(
+                source_volume,
+                LAYERS[DEPENDENCIES_LAYER_INDEX].name,
+            ))
+        } else {
+            None
+        };
+
+    workspace.reset_podman_log();
+    let outcome = match spec.kind {
+        LayerKind::Dependencies => bootstrap_dependency(workspace, fixture),
+        LayerKind::Binaries => bootstrap_binaries(workspace, fixture),
+    };
+    assert_eq!(
+        outcome, expected_outcome,
+        "{context}; {} layer bootstrap outcome; expected: {:?}; actual: {:?}",
+        spec.name, expected_outcome, outcome
+    );
+    if expected_outcome == BootstrapOutcome::Reused {
+        assert_reuse_without_layer_work(
+            workspace,
+            &format!(
+                "{context}; reusing {} layer must not recreate, copy, or rewarm its volume",
+                spec.name
+            ),
+        );
+    }
+    assert_binaries_rebuild_avoids_export(workspace, spec, expected_outcome, context);
+    marker
 }
 
 pub(crate) fn bootstrap_and_check_layers(
@@ -810,66 +998,15 @@ pub(crate) fn bootstrap_and_check_layers(
     expected: &[BootstrapOutcome],
     initial_volumes: &[Option<VolumeInfo>],
     context: &str,
-) -> Vec<VolumeInfo> {
+) -> LayerBootstrapEvidence {
     let layer_count = LAYERS.len();
-    assert_eq!(
-        expected.len(),
-        layer_count,
-        "{context}; expected outcome count should match layer count"
-    );
-    assert_eq!(
-        initial_volumes.len(),
-        layer_count,
-        "{context}; initial volume count should match layer count"
-    );
+    assert_layer_collection_lengths(expected, initial_volumes, context);
     let pre_baselines = pre_bootstrap_baselines(expected, initial_volumes);
-    let mut baselines: Vec<Option<VolumeBaseline>> = (0..layer_count).map(|_| None).collect();
-    let mut volumes = Vec::with_capacity(layer_count);
+    let mut layers: Vec<LayerEvidence> = Vec::with_capacity(layer_count);
 
     for index in 0..layer_count {
         let spec = &LAYERS[index];
-        let needs_baseline = index + 1 < layer_count;
-        let marker =
-            if expected[index] == BootstrapOutcome::Rebuilt && spec.kind == LayerKind::Binaries {
-                let source_volume = &volumes[DEPENDENCIES_LAYER_INDEX];
-                Some(CopyMarker::write(
-                    source_volume,
-                    LAYERS[DEPENDENCIES_LAYER_INDEX].name,
-                ))
-            } else {
-                None
-            };
-
-        workspace.reset_podman_log();
-        let outcome = match spec.kind {
-            LayerKind::Dependencies => bootstrap_dependency(workspace, fixture),
-            LayerKind::Binaries => bootstrap_binaries(workspace, fixture),
-        };
-        assert_eq!(
-            outcome, expected[index],
-            "{context}; {} layer bootstrap outcome; expected: {:?}; actual: {:?}",
-            spec.name, expected[index], outcome
-        );
-        if expected[index] == BootstrapOutcome::Reused {
-            assert_reuse_without_layer_work(
-                workspace,
-                &format!(
-                    "{context}; reusing {} layer must not recreate, copy, or rewarm its volume",
-                    spec.name
-                ),
-            );
-        }
-        if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
-            let podman_log = workspace.podman_log();
-            for forbidden in ["volume export ", "volume import "] {
-                assert!(
-                    !podman_log.lines().any(|line| line.starts_with(forbidden)),
-                    "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
-                    spec.name
-                );
-            }
-        }
-
+        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
         let volume = assert_layer_volume_contents(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, initial_volumes, expected, context);
         if let Some(marker) = marker {
@@ -883,22 +1020,63 @@ pub(crate) fn bootstrap_and_check_layers(
             initial_volumes[index].as_ref(),
             context,
         );
-
         if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
-            assert_earlier_layers_unmutated(
-                workspace, fixture, index, &baselines, spec.name, context,
-            );
+            assert_earlier_layers_unmutated(workspace, index, &layers, spec.name, context);
         }
-
-        if needs_baseline {
-            baselines[index] = Some(VolumeBaseline {
-                snapshot: after_snapshot.unwrap_or_else(|| snapshot_volume_for_mutation(&volume)),
-                volume: volume.clone(),
-            });
-        }
-        volumes.push(volume);
+        let needs_baseline = index + 1 < layer_count;
+        let snapshot = after_snapshot.or_else(|| {
+            if needs_baseline {
+                Some(snapshot_volume_for_mutation(&volume))
+            } else {
+                None
+            }
+        });
+        layers.push(LayerEvidence { volume, snapshot });
     }
-    volumes
+    LayerBootstrapEvidence { layers }
+}
+
+fn assert_binaries_rebuild_avoids_export(
+    workspace: &TestWorkspace,
+    spec: &LayerSpec,
+    expected: BootstrapOutcome,
+    context: &str,
+) {
+    if spec.kind != LayerKind::Binaries || expected != BootstrapOutcome::Rebuilt {
+        return;
+    }
+    let podman_log = workspace.podman_log();
+    for forbidden in ["volume export ", "volume import "] {
+        assert!(
+            !podman_log.lines().any(|line| line.starts_with(forbidden)),
+            "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
+            spec.name
+        );
+    }
+}
+
+fn assert_reused_volume_identity(
+    index: usize,
+    volume: &VolumeInfo,
+    initial_volumes: &[Option<VolumeInfo>],
+    expected: &[BootstrapOutcome],
+    context: &str,
+) {
+    if expected[index] != BootstrapOutcome::Reused {
+        return;
+    }
+    let initial = initial_volumes[index].as_ref().unwrap_or_else(|| {
+        panic!(
+            "{context}; reused {} layer should have existed before bootstrap",
+            LAYERS[index].name
+        )
+    });
+    assert_volume_identity_preserved(
+        initial,
+        volume,
+        &format!("reusing {} volume", LAYERS[index].name),
+        context,
+    );
 }
 
 fn pre_bootstrap_baselines(
@@ -1008,50 +1186,59 @@ fn assert_reused_layer_unmutated(
             "{context}; reused {layer_name} layer should have existed before bootstrap with a snapshot baseline"
         )
     });
-    assert_eq!(
-        volume.created_at, before.volume.created_at,
-        "{context}; reusing {layer_name} volume must not recreate it; old CreatedAt: {}, new CreatedAt: {}",
-        before.volume.created_at, volume.created_at
+    let observed = VolumeBaseline {
+        volume: volume.clone(),
+        snapshot: snapshot_volume_for_mutation(volume),
+    };
+    assert_volume_baseline_preserved(
+        before,
+        &observed,
+        &format!("reusing {layer_name} layer"),
+        context,
     );
-    let after = snapshot_volume_for_mutation(volume);
-    assert_eq!(
-        after, before.snapshot,
-        "{context}; reusing {layer_name} layer must not mutate its Nix store or validity database"
-    );
-    after
+    observed.snapshot
 }
 
 fn assert_earlier_layers_unmutated(
     workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
     rebuilt_index: usize,
-    baselines: &[Option<VolumeBaseline>],
+    earlier_layers: &[LayerEvidence],
     rebuilt_name: &str,
     context: &str,
 ) {
     for earlier_index in 0..rebuilt_index {
-        let earlier_name = LAYERS[earlier_index].name;
-        let earlier = baselines[earlier_index].as_ref().unwrap_or_else(|| {
+        let spec = &LAYERS[earlier_index];
+        let earlier_name = spec.name;
+        let earlier = &earlier_layers[earlier_index];
+        let earlier_snapshot = earlier.snapshot.as_ref().unwrap_or_else(|| {
             panic!(
                 "{context}; earlier {earlier_name} layer should have a baseline before verifying {rebuilt_name}"
             )
         });
+        let baseline = VolumeBaseline {
+            volume: earlier.volume.clone(),
+            snapshot: earlier_snapshot.clone(),
+        };
         let earlier_context = format!(
             "{context}; rebuilding {rebuilt_name} layer must not mutate {earlier_name} layer"
         );
-        let earlier_volume =
-            assert_layer_volume_contents(workspace, fixture, earlier_index, &earlier_context);
-        assert_eq!(
-            earlier_volume.created_at, earlier.volume.created_at,
-            "{earlier_context}; earlier volume should not be recreated; old CreatedAt: {}, new CreatedAt: {}",
-            earlier.volume.created_at, earlier_volume.created_at
-        );
-        assert_eq!(
-            snapshot_volume_for_mutation(&earlier_volume),
-            earlier.snapshot,
-            "{earlier_context}; earlier volume Nix store or validity database changed"
-        );
+        let observed = inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
+            panic!(
+                "{earlier_context}; {earlier_name} layer volume '{}' should exist after bootstrap",
+                spec.volume
+            )
+        });
+        let observed = VolumeBaseline::capture(observed);
+        assert_earlier_layer_matches_baseline(&baseline, &observed, &earlier_context);
     }
+}
+
+fn assert_earlier_layer_matches_baseline(
+    baseline: &VolumeBaseline,
+    observed: &VolumeBaseline,
+    context: &str,
+) {
+    assert_volume_baseline_preserved(baseline, observed, "earlier volume", context);
 }
 
 fn bootstrap_dependency(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
@@ -1321,6 +1508,11 @@ fn host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
         };
     }
     *state == HostStoreSubstitution::Available
+}
+
+pub(crate) fn host_store_substitution_was_available() -> bool {
+    env::var_os(HOST_STORE_DISABLED_ENV).is_none()
+        && *host_store_substitution_state() == HostStoreSubstitution::Available
 }
 
 fn probe_host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
@@ -2129,5 +2321,104 @@ impl RemoveFileOnDrop {
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::UNIX_EPOCH;
+
+    use super::{
+        StoreEntryState, VolumeBaseline, VolumeBaselineChange, VolumeInfo, VolumeMutationSnapshot,
+        volume_baseline_change,
+    };
+
+    fn baseline_volume(created_at: &str) -> VolumeInfo {
+        VolumeInfo {
+            name: "nix-moat-e2e-test-store-deps".to_owned(),
+            label: None,
+            created_at: created_at.to_owned(),
+            mountpoint: PathBuf::from("/volumes/deps"),
+        }
+    }
+
+    fn snapshot_with(store_len: u64, validity_db_sha256: &str) -> VolumeMutationSnapshot {
+        let mut store_entries = BTreeMap::new();
+        store_entries.insert(
+            "abc123-dependency".to_owned(),
+            StoreEntryState {
+                file_type: "directory",
+                len: store_len,
+                mode: 0o755,
+                modified: UNIX_EPOCH,
+            },
+        );
+        VolumeMutationSnapshot {
+            store_entries,
+            validity_db_dump_sha256: validity_db_sha256.to_owned(),
+        }
+    }
+
+    fn volume_baseline(
+        created_at: &str,
+        store_len: u64,
+        validity_db_sha256: &str,
+    ) -> VolumeBaseline {
+        VolumeBaseline {
+            volume: baseline_volume(created_at),
+            snapshot: snapshot_with(store_len, validity_db_sha256),
+        }
+    }
+
+    #[test]
+    fn earlier_layer_matches_captured_baseline() {
+        let baseline = volume_baseline("2026-01-01T00:00:00Z", 10, "db-sha-1");
+        let observed = volume_baseline("2026-01-01T00:00:00Z", 10, "db-sha-1");
+        let change = volume_baseline_change(&baseline, &observed);
+        assert_eq!(
+            change, None,
+            "input: independently constructed unchanged deps layer baseline and observed state; expected: no baseline change; actual: {change:?}"
+        );
+    }
+
+    #[test]
+    fn earlier_layer_rejects_changed_identity() {
+        let baseline = volume_baseline("2026-01-01T00:00:00Z", 10, "db-sha-1");
+        let observed = volume_baseline("2026-01-02T00:00:00Z", 10, "db-sha-1");
+        let expected = Some(VolumeBaselineChange::Recreated {
+            old_created_at: "2026-01-01T00:00:00Z".to_owned(),
+            new_created_at: "2026-01-02T00:00:00Z".to_owned(),
+        });
+        let change = volume_baseline_change(&baseline, &observed);
+        assert_eq!(
+            change, expected,
+            "input: observed deps layer volume recreated with new CreatedAt; expected: {expected:?}; actual: {change:?}"
+        );
+    }
+
+    #[test]
+    fn earlier_layer_rejects_changed_store_entries() {
+        let baseline = volume_baseline("2026-01-01T00:00:00Z", 10, "db-sha-1");
+        let observed = volume_baseline("2026-01-01T00:00:00Z", 11, "db-sha-1");
+        let expected = Some(VolumeBaselineChange::Mutated);
+        let change = volume_baseline_change(&baseline, &observed);
+        assert_eq!(
+            change, expected,
+            "input: observed deps layer store entry length changed; expected: {expected:?}; actual: {change:?}"
+        );
+    }
+
+    #[test]
+    fn earlier_layer_rejects_changed_validity_database() {
+        let baseline = volume_baseline("2026-01-01T00:00:00Z", 10, "db-sha-1");
+        let observed = volume_baseline("2026-01-01T00:00:00Z", 10, "db-sha-2");
+        let expected = Some(VolumeBaselineChange::Mutated);
+        let change = volume_baseline_change(&baseline, &observed);
+        assert_eq!(
+            change, expected,
+            "input: observed deps layer validity database sha256 changed; expected: {expected:?}; actual: {change:?}"
+        );
     }
 }
