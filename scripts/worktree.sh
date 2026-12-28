@@ -2,13 +2,13 @@
 set -euo pipefail
 
 usage() {
-  printf 'ticket-worktree: invalid invocation: %s\n' "$*" >&2
-  printf 'ticket-worktree: hint: use scripts/ticket-worktree.sh create <number> <slug> [base] or remove <number> <slug> [--delete-branch]\n' >&2
+  printf 'worktree: invalid invocation: %s\n' "$*" >&2
+  printf 'worktree: hint: use scripts/worktree.sh create <number> <slug> [base], create-spec <number> <slug> [base], remove <number> <slug> [--delete-branch], or remove-spec <number> <slug> [--delete-branch]\n' >&2
   exit 2
 }
 
 fail() {
-  printf 'ticket-worktree: %s\n' "$1" >&2
+  printf 'worktree: %s\n' "$1" >&2
   exit 1
 }
 
@@ -19,19 +19,27 @@ slug="$3"
 shift 3
 
 case "$number" in
-  ''|*[!0-9]*) usage "ticket number must be digits" ;;
+  ''|*[!0-9]*) usage "number must be digits" ;;
 esac
 case "$slug" in
-  ''|*[!a-z0-9-]*|-*|*-|*--*) usage "ticket slug must be lowercase words separated by single hyphens" ;;
+  ''|*[!a-z0-9-]*|-*|*-|*--*) usage "slug must be lowercase words separated by single hyphens" ;;
 esac
 
-branch="ticket/${number}-${slug}"
+case "$command" in
+  create) kind=ticket; action=create ;;
+  create-spec) kind=spec; action=create ;;
+  remove) kind=ticket; action=remove ;;
+  remove-spec) kind=spec; action=remove ;;
+  *) usage "unknown command '$command'" ;;
+esac
+
+branch="${kind}/${number}-${slug}"
 common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
 main_root="$(dirname "$common_dir")"
 worktree_base="${NIX_MOAT_WORKTREE_DIR:-$main_root/.worktree}"
-worktree_dir="$worktree_base/ticket-${number}-${slug}"
+worktree_dir="$worktree_base/${kind}-${number}-${slug}"
 
-case "$command" in
+case "$action" in
   create)
     [[ $# -le 1 ]] || usage "too many arguments"
     if [[ $# -eq 1 ]]; then
@@ -62,8 +70,5 @@ case "$command" in
     if [[ "$delete_branch" -eq 1 ]]; then
       git branch -d "$branch"
     fi
-    ;;
-  *)
-    usage "unknown command '$command'"
     ;;
 esac

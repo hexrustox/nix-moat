@@ -1,21 +1,35 @@
 # Ticket workflow
 
-Use this workflow for tickets merged into an integration branch, typically `spec/<number>-<slug>`.
+Use this workflow for a spec (integration branch), typically `spec/<number>-<slug>`, and the tickets merged into it.
 
 ## Worktrees
 
-One ticket has one branch, `ticket/<number>-<slug>`, and one worktree created from the integration branch. Create both with the helper:
+Each spec or ticket has one branch and one worktree. Worktrees default to `.worktree/spec-<number>-<slug>` or `.worktree/ticket-<number>-<slug>` under the repository root; set `NIX_MOAT_WORKTREE_DIR` to use another base. The helper prints the worktree path and branch. In the command examples, replace angle-bracket values with the actual spec or ticket values.
+
+A spec has branch `spec/<number>-<slug>` and is created from `main`:
 
 ```sh
-scripts/ticket-worktree.sh create 162 shared-process-seam spec/150-deduplicate-test-seams
+scripts/worktree.sh create-spec <number> <slug>
 ```
 
-The helper prints the worktree path and branch. Worktrees default to `.worktree/ticket-<number>-<slug>` under the repository root; set `NIX_MOAT_WORKTREE_DIR` to use another base. When run from the integration branch, omit the base argument.
-
-Remove the worktree after the ticket merges:
+When run from `main`, omit the base argument; otherwise pass the base branch as the last argument. Remove the spec worktree after the spec merges:
 
 ```sh
-scripts/ticket-worktree.sh remove 162 shared-process-seam
+scripts/worktree.sh remove-spec <number> <slug>
+```
+
+Add `--delete-branch` to delete the merged spec branch as well.
+
+A ticket has branch `ticket/<number>-<slug>` and is created from the integration branch:
+
+```sh
+scripts/worktree.sh create <number> <slug> <integration-branch>
+```
+
+When run from the integration branch, omit the base argument. Remove the ticket worktree after the ticket merges:
+
+```sh
+scripts/worktree.sh remove <number> <slug>
 ```
 
 Add `--delete-branch` to delete the merged ticket branch as well.
