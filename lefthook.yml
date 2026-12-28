@@ -1,3 +1,5 @@
+output: false
+
 commit-msg:
   commands:
     convco:
