@@ -42,12 +42,16 @@ tasks:
   check:nixfmt:
     desc: Check Nix formatting
     sources:
-      - flake.nix
-      - dev/flake.nix
-      - lib/default.nix
-      - tests/e2e/fixture/flake.nix
+      - '**/*.nix'
     cmds:
-      - nixfmt --check flake.nix dev/flake.nix lib/default.nix tests/e2e/fixture/flake.nix
+      - git ls-files -z --cached --others --exclude-standard -- '*.nix' | xargs -0 -r nixfmt --check
+
+  check:nix-eval:
+    desc: Check that Nix files evaluate
+    sources:
+      - '**/*.nix'
+    cmds:
+      - git ls-files -z --cached --others --exclude-standard -- '*.nix' | xargs -0 -r -n1 nix eval --file >/dev/null
 
   check:clippy:
     desc: Run Clippy
