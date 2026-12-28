@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,27 +85,27 @@ impl FixtureEvaluationKey {
 static FIXTURE_EVALUATIONS: OnceLock<Mutex<HashMap<FixtureEvaluationKey, EvaluatedFixture>>> =
     OnceLock::new();
 
-fn fixture_evaluation_cache() -> &'static Mutex<HashMap<FixtureEvaluationKey, EvaluatedFixture>> {
-    FIXTURE_EVALUATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+fn fixture_evaluation_cache() -> MutexGuard<'static, HashMap<FixtureEvaluationKey, EvaluatedFixture>>
+{
+    FIXTURE_EVALUATIONS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn memoized_fixture_evaluation(
     key: FixtureEvaluationKey,
     evaluate: impl FnOnce() -> EvaluatedFixture,
 ) -> EvaluatedFixture {
-    {
-        let cache = fixture_evaluation_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(fixture) = cache.get(&key) {
-            return fixture.clone();
-        }
+    let cached = {
+        let cache = fixture_evaluation_cache();
+        cache.get(&key).cloned()
+    };
+    if let Some(fixture) = cached {
+        return fixture;
     }
     let fixture = evaluate();
-    let mut cache = fixture_evaluation_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.insert(key, fixture.clone());
+    fixture_evaluation_cache().insert(key, fixture.clone());
     fixture
 }
 
@@ -680,13 +680,39 @@ pub(crate) fn run_git(project: &Path, args: &[&str], context: &str) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
         DEPENDENCY_WARMING_FAILURE_FLAG, EXTRA_DEPENDENCY_FLAG, EvaluatedFixture, EvaluatedLayer,
-        FixtureEvaluationKey, memoized_fixture_evaluation,
+        FixtureEvaluationKey, fixture_evaluation_cache, memoized_fixture_evaluation,
     };
     use crate::harness::unique_name;
+
+    struct FixtureCacheProjectGuard {
+        path: PathBuf,
+    }
+
+    impl FixtureCacheProjectGuard {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(unique_name("nix-moat-fixture-cache"));
+            fs::create_dir_all(&path).expect("fixture cache test project should be creatable");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for FixtureCacheProjectGuard {
+        fn drop(&mut self) {
+            let mut cache = fixture_evaluation_cache();
+            cache.retain(|key, _| key.project != self.path);
+            drop(cache);
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn evaluated_fixture_context_round_trips_for_lock_child() {
@@ -717,14 +743,14 @@ mod tests {
         let decoded = EvaluatedFixture::decode_context(&encoded);
         assert_eq!(
             decoded, fixture,
-            "evaluated fixture context passed to the lock child should round-trip without losing layers, keys, paths, image, or controlled dependency data"
+            "evaluated fixture context passed to the lock child should round-trip; input: {encoded:?}; expected: {fixture:?}; actual: {decoded:?}"
         );
     }
 
     #[test]
     fn fixture_evaluation_reuses_each_flag_state_within_process() {
-        let project = std::env::temp_dir().join(unique_name("nix-moat-fixture-cache"));
-        fs::create_dir_all(&project).expect("fixture cache test project should be creatable");
+        let project = FixtureCacheProjectGuard::new();
+        let project_path = project.path();
         let evaluations = AtomicUsize::new(0);
         let evaluate = || {
             let evaluation = evaluations.fetch_add(1, Ordering::SeqCst) + 1;
@@ -736,64 +762,73 @@ mod tests {
             }
         };
         let evaluate_cached =
-            || memoized_fixture_evaluation(FixtureEvaluationKey::new(&project, None), evaluate);
+            || memoized_fixture_evaluation(FixtureEvaluationKey::new(project_path, None), evaluate);
 
+        // Workflow: walk through base, extra-dependency, extra-dependency-plus-failure,
+        // and back to earlier flag states within one check process to verify caching.
         let base = evaluate_cached();
         assert_eq!(
             base.image_ref, "evaluated-1",
-            "initial base fixture state should evaluate once"
+            "input: initial base fixture state; expected image_ref: 'evaluated-1'; actual image_ref: {:?}",
+            base.image_ref
         );
         let base_again = evaluate_cached();
         assert_eq!(
             base_again.image_ref, "evaluated-1",
-            "repeated base fixture state should reuse the earlier evaluation"
+            "input: repeated base fixture state; expected image_ref: 'evaluated-1'; actual image_ref: {:?}",
+            base_again.image_ref
         );
+        let base_evaluations = evaluations.load(Ordering::SeqCst);
         assert_eq!(
-            evaluations.load(Ordering::SeqCst),
-            1,
-            "repeated base fixture state should not evaluate again"
-        );
-
-        fs::write(project.join(EXTRA_DEPENDENCY_FLAG.file_name), "enabled\n")
-            .expect("extra dependency flag should be writable");
-        let extra = evaluate_cached();
-        assert_eq!(
-            extra.image_ref, "evaluated-2",
-            "extra dependency fixture state should evaluate once"
+            base_evaluations, 1,
+            "input: repeated base fixture state; expected evaluation count: 1; actual evaluation count: {base_evaluations}"
         );
 
         fs::write(
-            project.join(DEPENDENCY_WARMING_FAILURE_FLAG.file_name),
+            project_path.join(EXTRA_DEPENDENCY_FLAG.file_name),
+            "enabled\n",
+        )
+        .expect("extra dependency flag should be writable");
+        let extra = evaluate_cached();
+        assert_eq!(
+            extra.image_ref, "evaluated-2",
+            "input: extra dependency fixture state; expected image_ref: 'evaluated-2'; actual image_ref: {:?}",
+            extra.image_ref
+        );
+
+        fs::write(
+            project_path.join(DEPENDENCY_WARMING_FAILURE_FLAG.file_name),
             "enabled\n",
         )
         .expect("dependency warming failure flag should be writable");
         let failure = evaluate_cached();
         assert_eq!(
             failure.image_ref, "evaluated-3",
-            "extra dependency plus warming failure fixture state should evaluate once"
+            "input: extra dependency plus warming failure fixture state; expected image_ref: 'evaluated-3'; actual image_ref: {:?}",
+            failure.image_ref
         );
 
-        fs::remove_file(project.join(DEPENDENCY_WARMING_FAILURE_FLAG.file_name))
+        fs::remove_file(project_path.join(DEPENDENCY_WARMING_FAILURE_FLAG.file_name))
             .expect("dependency warming failure flag should be removable");
         let extra_again = evaluate_cached();
         assert_eq!(
             extra_again.image_ref, "evaluated-2",
-            "returning to the extra dependency fixture state should reuse the earlier evaluation"
+            "input: returning to extra dependency fixture state; expected image_ref: 'evaluated-2'; actual image_ref: {:?}",
+            extra_again.image_ref
         );
 
-        fs::remove_file(project.join(EXTRA_DEPENDENCY_FLAG.file_name))
+        fs::remove_file(project_path.join(EXTRA_DEPENDENCY_FLAG.file_name))
             .expect("extra dependency flag should be removable");
         let restored_base = evaluate_cached();
         assert_eq!(
             restored_base.image_ref, "evaluated-1",
-            "returning to the base fixture state should reuse the earlier evaluation"
+            "input: returning to base fixture state; expected image_ref: 'evaluated-1'; actual image_ref: {:?}",
+            restored_base.image_ref
         );
+        let distinct_evaluations = evaluations.load(Ordering::SeqCst);
         assert_eq!(
-            evaluations.load(Ordering::SeqCst),
-            3,
-            "each distinct fixture flag state should be evaluated exactly once"
+            distinct_evaluations, 3,
+            "input: base, extra dependency, and extra dependency plus warming failure states; expected evaluation count: 3; actual evaluation count: {distinct_evaluations}"
         );
-
-        fs::remove_dir_all(&project).expect("fixture cache test project should be removable");
     }
 }
