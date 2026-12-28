@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use crate::fixture::{
     EvaluatedFixture, materialize_fixture, set_dependency_warming_failure, set_extra_dependency,
 };
 use crate::harness::{
-    LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, Phase, REUSE_ONLY_ENV, StoreLayersLock,
-    TestWorkspace, VolumeInfo, check_prerequisites, inspect_volume, unique_name,
+    FIXTURE_CONTEXT_ENV, LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, Phase, REUSE_ONLY_ENV,
+    StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, inspect_volume, unique_name,
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, BootstrapOutcome, CopyMechanism, DEPENDENCIES_LAYER_INDEX,
@@ -24,9 +24,10 @@ use crate::layers::{
     create_matching_labeled_volume, create_stale_labeled_volume, ensure_pinned_image,
     expected_outcomes, host_store_substitution_was_available, mark_stale_sentinels,
     probe_image_read_only_host_store, remove_volume, required_layer_store_paths,
-    reuse_layers_without_work, set_binaries_warming_failure_injection, store_entry_manifest,
-    store_path_in_volume, try_bootstrap_binaries, try_bootstrap_dependency,
-    validate_host_store_layout, validate_host_store_layout_at, verification_container_runs,
+    reuse_layers_without_work, reuse_layers_without_work_without_snapshots_or_verification,
+    set_binaries_warming_failure_injection, store_entry_manifest, store_path_in_volume,
+    try_bootstrap_binaries, try_bootstrap_dependency, validate_host_store_layout,
+    validate_host_store_layout_at, verification_container_runs,
 };
 
 pub(crate) const WARM_ONLY_TEST_NAME: &str =
@@ -42,11 +43,10 @@ pub(crate) fn run() {
     let reuse_only = env::var_os(REUSE_ONLY_ENV).is_some();
     let mut lock = Some(StoreLayersLock::acquire());
     let workspace = TestWorkspace::new();
-    materialize_fixture(&workspace.project, &[]);
-    let fixture = EvaluatedFixture::evaluate(&workspace.project);
 
     if reuse_only {
-        let _ = reuse_layers_without_work(
+        let fixture = load_fixture_context();
+        let _ = reuse_layers_without_work_without_snapshots_or_verification(
             &workspace,
             &fixture,
             "concurrent warm-only bootstrap with complete base volumes should wait for the lock, then reuse both without layer work",
@@ -54,6 +54,8 @@ pub(crate) fn run() {
         return;
     }
 
+    materialize_fixture(&workspace.project, &[]);
+    let fixture = EvaluatedFixture::evaluate(&workspace.project);
     let _ = bootstrap_layers_with_validation(
         &workspace,
         &fixture,
@@ -72,7 +74,7 @@ pub(crate) fn run() {
         verification_container_runs()
     );
 
-    verify_lock_serializes_second_bootstrap(&workspace, &mut lock);
+    verify_lock_serializes_second_bootstrap(&workspace, &mut lock, &fixture);
 
     exercise_additive_update_and_stale_binaries(&workspace);
     exercise_missing_dependency_volume(&workspace, &fixture);
@@ -1043,17 +1045,38 @@ impl Drop for DisableHostStoreEnv {
         }
     }
 }
+
+fn load_fixture_context() -> EvaluatedFixture {
+    let context_path = env::var_os(FIXTURE_CONTEXT_ENV).unwrap_or_else(|| {
+        panic!(
+            "reuse-only warm-only process requires an evaluated fixture context path in '{FIXTURE_CONTEXT_ENV}'"
+        )
+    });
+    let context_path = PathBuf::from(context_path);
+    let encoded = fs::read_to_string(&context_path).unwrap_or_else(|error| {
+        panic!(
+            "reuse-only warm-only process cannot read evaluated fixture context '{}': {error}",
+            context_path.display()
+        )
+    });
+    EvaluatedFixture::decode_context(&encoded)
+}
+
 fn verify_lock_serializes_second_bootstrap(
     workspace: &TestWorkspace,
     lock: &mut Option<StoreLayersLock>,
+    fixture: &EvaluatedFixture,
 ) {
     let _phase = Phase::new("verify_lock_serializes_second_bootstrap");
     let probe_dir = workspace.root.join("lock-probe");
     fs::create_dir_all(&probe_dir).expect("lock probe directory should be creatable");
     let waiting_path = probe_dir.join("waiting");
     let acquired_path = probe_dir.join("acquired");
+    let fixture_context_path = probe_dir.join("fixture-context.json");
     let child_stdout_path = probe_dir.join("child.stdout");
     let child_stderr_path = probe_dir.join("child.stderr");
+    fs::write(&fixture_context_path, fixture.encode_context())
+        .expect("concurrent warm-only evaluated fixture context should be writable");
     let executable = env::current_exe().expect("current test executable should be resolvable");
     let child_stdout = File::create(&child_stdout_path)
         .expect("concurrent warm-only stdout capture file should be creatable");
@@ -1062,6 +1085,7 @@ fn verify_lock_serializes_second_bootstrap(
     let mut child = Command::new(executable)
         .args(["--ignored", "--exact", WARM_ONLY_TEST_NAME, "--nocapture"])
         .env(REUSE_ONLY_ENV, "1")
+        .env(FIXTURE_CONTEXT_ENV, &fixture_context_path)
         .env(LOCK_WAITING_MARKER_ENV, &waiting_path)
         .env(LOCK_ACQUIRED_MARKER_ENV, &acquired_path)
         .stdin(Stdio::null())

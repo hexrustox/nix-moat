@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::{Phase, assert_success, output_text, run_ok, unique_name};
@@ -29,14 +30,14 @@ const DEPENDENCY_WARMING_FAILURE_FLAG: FixtureFlag = FixtureFlag {
     description: "dependency warming failure",
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvaluatedLayer {
     pub(crate) key: Option<String>,
     pub(crate) paths: Vec<String>,
     pub(crate) target: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvaluatedFixture {
     pub(crate) layers: Vec<EvaluatedLayer>,
     pub(crate) image_ref: String,
@@ -117,6 +118,18 @@ impl EvaluatedFixture {
     pub(crate) fn evaluate_with_image_ref(project: &Path, image_ref: &str) -> Self {
         let _phase = Phase::new("evaluate_fixture");
         evaluate_fixture_cached(project, Some(image_ref))
+    }
+
+    pub(crate) fn encode_context(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|error| {
+            panic!("evaluated fixture context should encode as JSON: {error}")
+        })
+    }
+
+    pub(crate) fn decode_context(json: &str) -> Self {
+        serde_json::from_str(json).unwrap_or_else(|error| {
+            panic!("evaluated fixture context should decode from JSON: {error}")
+        })
     }
 
     pub(crate) fn layer(&self, index: usize) -> &EvaluatedLayer {
@@ -670,10 +683,43 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        DEPENDENCY_WARMING_FAILURE_FLAG, EXTRA_DEPENDENCY_FLAG, EvaluatedFixture,
+        DEPENDENCY_WARMING_FAILURE_FLAG, EXTRA_DEPENDENCY_FLAG, EvaluatedFixture, EvaluatedLayer,
         FixtureEvaluationKey, memoized_fixture_evaluation,
     };
     use crate::harness::unique_name;
+
+    #[test]
+    fn evaluated_fixture_context_round_trips_for_lock_child() {
+        let fixture = EvaluatedFixture {
+            layers: vec![
+                EvaluatedLayer {
+                    key: None,
+                    paths: vec!["/nix/store/00000000000000000000000000000000-deps".to_owned()],
+                    target: "/nix/store/11111111111111111111111111111111-layer-dependencies"
+                        .to_owned(),
+                },
+                EvaluatedLayer {
+                    key: Some("binaries-key".to_owned()),
+                    paths: vec!["/nix/store/22222222222222222222222222222222-bin".to_owned()],
+                    target: "/nix/store/33333333333333333333333333333333-layer-binaries".to_owned(),
+                },
+            ],
+            image_ref: "localhost/fixture:image".to_owned(),
+            fixture_moat_package_paths: vec![
+                "/nix/store/44444444444444444444444444444444-moat-package".to_owned(),
+            ],
+            controlled_dependency_paths: vec![
+                "/nix/store/55555555555555555555555555555555-controlled-dependency".to_owned(),
+            ],
+        };
+
+        let encoded = fixture.encode_context();
+        let decoded = EvaluatedFixture::decode_context(&encoded);
+        assert_eq!(
+            decoded, fixture,
+            "evaluated fixture context passed to the lock child should round-trip without losing layers, keys, paths, image, or controlled dependency data"
+        );
+    }
 
     #[test]
     fn fixture_evaluation_reuses_each_flag_state_within_process() {
