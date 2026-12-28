@@ -104,6 +104,10 @@ _Avoid_: Docker image, container image
 The packages passed to `mkMoat` as `packages` and made available only in the **host devshell**.
 _Avoid_: System packages, local tools
 
+**Command wrapper** (`commandWrappers`):
+An executable in the **host devshell** generated on each entry from `commandWrappers` that invokes the built **moat client** by absolute path with any configured **moat client** options, then a fixed command, forwarding the caller's arguments verbatim. Each `commandWrappers` entry is either a package derivation, contributing one **command wrapper** for every usable executable in that package's `bin` output as discovered inside the **moat container**, or an explicit spec with `command`, optional `name`, and optional `options`; package entries expand at their list position and the first occurrence of a name wins while later duplicates are skipped. `moat-ctl shell-hook` resolves entries after the **moat container** and **moat server** are ready, validates explicit and discovered names against `[A-Za-z0-9_][A-Za-z0-9._+-]*`, fails **host devshell** entry without publishing partial wrappers when inspection or publication fails, and atomically publishes scripts under the content-addressed project-local `.nix-moat/command-wrappers/<hash>/bin` directory. The **host devshell** hook places built-in nix-moat packages ahead of **command wrappers** and **command wrappers** ahead of **host packages** on `PATH`; an empty list skips generation and leaves `PATH` unchanged. Wrapper configuration is host-devshell-only and does not affect the **moat image**, **moat container** labels or recreation fingerprints, or launcher configuration; wrapper declarations are re-resolved on the next **host devshell** entry so changes take effect without **manual teardown**.
+_Avoid_: Alias, shim, wrapper shell, outer shell
+
 **Moat devshell name** (`moatDevShellName`):
 The flake output name of the **moat devshell**, defaulting to `moat`. It must match `[A-Za-z_][A-Za-z0-9_'-]*` and is part of the **moat devshell fingerprint**, so changing it replaces the **moat container** and invalidates the **moat devshell cache**.
 _Avoid_: Devshell output, shell name
