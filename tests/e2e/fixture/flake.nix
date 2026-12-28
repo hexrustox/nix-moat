@@ -145,6 +145,9 @@
           fixtureInventoryPackage
         ];
       };
+      moatWithSplitPackageCommandWrappers = mkFixtureMoat {
+        commandWrappers = [ fixtureSplitPackage ];
+      };
       moatWithMissingPackageCommandWrapper = mkFixtureMoat {
         commandWrappers = [
           (pkgs.writeShellScriptBin "nix-moat-e2e-missing-package-wrapper" ''
@@ -583,6 +586,13 @@
         splitBin = builtins.unsafeDiscardStringContext "${fixtureSplitPackage.bin}";
         splitDrv = builtins.unsafeDiscardStringContext fixtureSplitPackage.drvPath;
         packageWrapperHostDrv = builtins.unsafeDiscardStringContext moatWithPackageCommandWrappers.hostDevShell.drvPath;
+        splitPackageWrapperHostDrv = builtins.unsafeDiscardStringContext moatWithSplitPackageCommandWrappers.hostDevShell.drvPath;
+        packageWrapperPackageDrvs = [
+          (builtins.unsafeDiscardStringContext fixtureMoatPackage.drvPath)
+          (builtins.unsafeDiscardStringContext fixtureArgumentPackage.drvPath)
+          (builtins.unsafeDiscardStringContext fixtureExitPackage.drvPath)
+          (builtins.unsafeDiscardStringContext fixtureInventoryPackage.drvPath)
+        ];
       };
       invalidCommandWrappers.${system} = {
         nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).hostDevShell.shellHook;
@@ -593,6 +603,15 @@
               {
                 command = "cargo";
                 extra = true;
+              }
+            ];
+          }).hostDevShell.shellHook;
+        unknownFieldWithSingleQuote =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                "it's" = true;
               }
             ];
           }).hostDevShell.shellHook;
@@ -693,6 +712,15 @@
               {
                 command = "cargo";
                 name = "bad/name";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        invalidExplicitNameWithSingleQuote =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "bad'name";
               }
             ];
           }).hostDevShell.shellHook;

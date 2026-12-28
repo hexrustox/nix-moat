@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::command_wrappers::{WRAPPER_NAME_PATTERN, is_valid_wrapper_name};
+use crate::command_wrappers::validate_wrapper_name;
 use crate::config_json;
 use crate::devshell_name::validate_devshell_name;
 use crate::failure::{Detail, Failure, quote};
@@ -214,13 +214,8 @@ fn validate_command_wrappers(wrappers: &[CommandWrapper]) -> Result<(), Detail> 
                 command,
                 options,
             } => {
-                if !is_valid_wrapper_name(name) {
-                    return Err(Detail::new(format!(
-                        "commandWrappers name {} must match {}",
-                        quote(name),
-                        quote(WRAPPER_NAME_PATTERN)
-                    )));
-                }
+                validate_wrapper_name(name)
+                    .map_err(|detail| Detail::new(format!("commandWrappers {detail}")))?;
                 if command.is_empty() || command.iter().any(String::is_empty) {
                     return Err(Detail::new(
                         "commandWrappers command must be a non-empty list of non-empty strings",

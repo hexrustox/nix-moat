@@ -296,10 +296,14 @@ pub(super) fn verify_command_wrapper_configs(
         "a derivation commandWrappers entry should normalize to a tagged package entry carrying its plain bin output store path; expected package path: {expected_package_path:?}"
     );
 
-    verify_command_wrapper_package_paths(project, &configs);
+    verify_command_wrapper_package_paths(project, &configs, expected_package_path);
 }
 
-fn verify_command_wrapper_package_paths(project: &Path, configs: &serde_json::Map<String, Value>) {
+fn verify_command_wrapper_package_paths(
+    project: &Path,
+    configs: &serde_json::Map<String, Value>,
+    expected_package_path: &str,
+) {
     let paths_output = run_nix(
         project,
         &[
@@ -324,7 +328,8 @@ fn verify_command_wrapper_package_paths(project: &Path, configs: &serde_json::Ma
     let split_out = string_field(&paths, "splitOut");
     let split_bin = string_field(&paths, "splitBin");
     let split_drv = string_field(&paths, "splitDrv");
-    let host_drv = string_field(&paths, "packageWrapperHostDrv");
+    let package_host_drv = string_field(&paths, "packageWrapperHostDrv");
+    let split_host_drv = string_field(&paths, "splitPackageWrapperHostDrv");
     assert_ne!(
         split_out, split_bin,
         "fixture split package should have distinct out and bin outputs; input: fixture split package; expected: different output paths; actual out: {split_out:?}, bin: {split_bin:?}"
@@ -339,11 +344,31 @@ fn verify_command_wrapper_package_paths(project: &Path, configs: &serde_json::Ma
         "a derivation with split outputs should resolve its bin output through nixpkgs bin-output lookup; expected bin output: {split_bin:?}; actual config: {split_package:?}"
     );
 
-    let requisites = nix_store_requisites(project, &host_drv);
+    let package_requisites = nix_store_requisites(project, &package_host_drv);
     assert!(
-        !requisites.lines().any(|line| line == split_drv),
-        "a commandWrappers package output must not be added to the host devshell closure; unexpected split package derivation: {split_drv:?}; host devshell drv: {host_drv:?}; requisites: {requisites:?}"
+        !package_requisites
+            .lines()
+            .any(|line| line == expected_package_path),
+        "a commandWrappers package output must not be added to the host devshell closure; unexpected package output: {expected_package_path:?}; host devshell drv: {package_host_drv:?}; requisites: {package_requisites:?}"
     );
+    for package_drv in string_list_field(&paths, "packageWrapperPackageDrvs") {
+        assert!(
+            !package_requisites.lines().any(|line| line == package_drv),
+            "a commandWrappers package derivation must not be added to the host devshell closure; unexpected package derivation: {package_drv:?}; host devshell drv: {package_host_drv:?}; requisites: {package_requisites:?}"
+        );
+    }
+
+    let split_requisites = nix_store_requisites(project, &split_host_drv);
+    for (label, path) in [
+        ("out output", split_out.as_str()),
+        ("bin output", split_bin.as_str()),
+        ("derivation", split_drv.as_str()),
+    ] {
+        assert!(
+            !split_requisites.lines().any(|line| line == path),
+            "a split-package commandWrappers {label} must not be added to the host devshell closure; unexpected split package path: {path:?}; host devshell drv: {split_host_drv:?}; requisites: {split_requisites:?}"
+        );
+    }
 }
 
 fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> String {
@@ -356,6 +381,26 @@ fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> String {
             )
         })
         .to_owned()
+}
+
+fn string_list_field(object: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture command wrapper package paths should include array '{key}'; actual: {object:?}"
+            )
+        })
+        .iter()
+        .map(|value| {
+            value.as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture command wrapper package paths array '{key}' should contain strings; actual: {value:?}"
+                )
+            }).to_owned()
+        })
+        .collect()
 }
 
 fn nix_store_requisites(project: &Path, path: &str) -> String {
@@ -508,7 +553,7 @@ fn wrapper_config<'a>(
     clippy::too_many_lines,
     reason = "table-driven invalid command wrapper evaluation cases keep related assertions together"
 )]
-fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 21] {
+fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 23] {
     [
         (
             "non-list",
@@ -524,6 +569,11 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
             "unknown field",
             ".#invalidCommandWrappers.x86_64-linux.unknownField",
             "unknown field 'extra'",
+        ),
+        (
+            "unknown field with single quote",
+            ".#invalidCommandWrappers.x86_64-linux.unknownFieldWithSingleQuote",
+            "unknown field \"it's\"",
         ),
         (
             "missing command",
@@ -608,7 +658,12 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "invalid explicit name",
             ".#invalidCommandWrappers.x86_64-linux.invalidExplicitName",
-            "name 'bad/name' must match",
+            "name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "invalid explicit name with single quote",
+            ".#invalidCommandWrappers.x86_64-linux.invalidExplicitNameWithSingleQuote",
+            "name \"bad'name\" must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "context name",

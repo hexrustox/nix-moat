@@ -71,8 +71,8 @@ use ctl_support::{
     ctl_config_json_with_wrappers, expected_container_name, expected_create_call,
     expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
     expected_options_fingerprint, expected_stdout, expected_stdout_with_wrapper_dir,
-    invalid_ctl_config_cases, launcher_config_json, project_id, seed_devshell_cache, string_args,
-    wait_for_process_exit, wait_for_startup_socket,
+    invalid_ctl_config_cases, launcher_config_json, project_id, seed_devshell_cache, shell_quote,
+    string_args, wait_for_process_exit, wait_for_startup_socket,
 };
 use support::polling::wait_until_default;
 use support::process::{ChildIo, OutputTarget, RunningChild, StdinInput};
