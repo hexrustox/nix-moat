@@ -33,6 +33,9 @@ pub(crate) const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
 pub(crate) const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
 pub(crate) const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
+pub(crate) const MOAT_CLIENT_PATH: &str =
+    "/nix/store/33333333333333333333333333333333-nix-moat/bin/moat";
+pub(crate) const COMMAND_WRAPPER_DIR_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_DIR";
 pub(crate) const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 pub(crate) const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 pub(crate) const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
@@ -149,6 +152,38 @@ impl Workspace {
         self.base_command(cwd)
             .arg(subcommand)
             .env("NIX_MOAT_CTL_CONFIG", config)
+    }
+
+    pub(crate) fn command_with_wrappers(
+        &self,
+        cwd: &Path,
+        moat_client_path: &str,
+        command_wrappers: &serde_json::Value,
+    ) -> PreparedCommand<'_> {
+        self.command_with_watch_files_and_wrappers(cwd, &[], moat_client_path, command_wrappers)
+    }
+
+    pub(crate) fn command_with_watch_files_and_wrappers(
+        &self,
+        cwd: &Path,
+        watch_files: &[&str],
+        moat_client_path: &str,
+        command_wrappers: &serde_json::Value,
+    ) -> PreparedCommand<'_> {
+        self.command_with_config_json(
+            "shell-hook",
+            cwd,
+            ctl_config_json_with_wrappers(
+                "moat",
+                IMAGE_REF,
+                IMAGE_PATH,
+                IMAGE_DRV,
+                watch_files,
+                &[],
+                moat_client_path,
+                command_wrappers,
+            ),
+        )
     }
 
     pub(crate) fn command_with_moat_devshell_name(
@@ -306,6 +341,33 @@ impl Workspace {
         fs::create_dir_all(&container).expect("fake container directory should be creatable");
         let value = if running { "true\n" } else { "false\n" };
         fs::write(container.join("running"), value).expect("fake running state should be writable");
+    }
+
+    /// Returns the host path backing a fake container store path used by fake
+    /// `podman exec` package `bin` inspection.
+    pub(crate) fn fake_package_store_dir(&self, store_path: &str) -> PathBuf {
+        self.state_dir
+            .join("fake-store")
+            .join(store_path.trim_start_matches('/'))
+    }
+
+    /// Creates a fake package store directory without a `bin` directory.
+    pub(crate) fn create_fake_package_store(&self, store_path: &str) -> PathBuf {
+        let directory = self.fake_package_store_dir(store_path);
+        fs::create_dir_all(&directory).unwrap_or_else(|error| {
+            panic!("fake package store directory {directory:?} should be creatable: {error}")
+        });
+        directory
+    }
+
+    /// Creates a fake package store directory with a `bin` directory and
+    /// returns the `bin` path.
+    pub(crate) fn create_fake_package_bin(&self, store_path: &str) -> PathBuf {
+        let bin = self.fake_package_store_dir(store_path).join("bin");
+        fs::create_dir_all(&bin).unwrap_or_else(|error| {
+            panic!("fake package bin directory {bin:?} should be creatable: {error}")
+        });
+        bin
     }
 
     pub(crate) fn set_container_label_for(&self, name: &str, label: &str, value: &str) {
@@ -820,6 +882,27 @@ case "$subcommand" in
     fi
     exit "${FAKE_PODMAN_LOGS_STATUS:-0}"
     ;;
+  exec)
+    container=$1
+    shift
+    if [ ! -d "$FAKE_PODMAN_STATE/$container" ]; then
+      fail "no such container: $container"
+    fi
+    read -r running < "$FAKE_PODMAN_STATE/$container/running"
+    if [ "$running" != "true" ]; then
+      fail "container $container is not running"
+    fi
+    if [ "$#" -ne 5 ] || [ "$1" != "sh" ] || [ "$2" != "-c" ] || [ "$4" != "moat-inspect" ]; then
+      fail "unexpected podman exec args: $*"
+    fi
+    if [ "${FAKE_PODMAN_FAIL_EXEC:-0}" = "1" ]; then
+      fail "fake podman exec failure"
+    fi
+    script=$3
+    store_path=$5
+    mapped="$FAKE_PODMAN_STATE/fake-store$store_path"
+    exec sh -c "$script" moat-inspect "$mapped"
+    ;;
   rm)
     if [ "${FAKE_PODMAN_FAIL_RM:-0}" = "1" ]; then
       fail "fake podman rm failure"
@@ -1008,6 +1091,23 @@ pub(crate) fn expected_stdout(project: &Path, container: &str) -> String {
     )
 }
 
+pub(crate) fn shell_quote(value: &str) -> String {
+    String::from_utf8(nix_moat::shell_quote(value.as_bytes()))
+        .expect("shell quoting a UTF-8 string should remain UTF-8")
+}
+
+pub(crate) fn expected_stdout_with_wrapper_dir(
+    project: &Path,
+    container: &str,
+    wrapper_dir: &Path,
+) -> String {
+    format!(
+        "{}export {COMMAND_WRAPPER_DIR_ENV}={}\n",
+        expected_stdout(project, container),
+        shell_quote(&wrapper_dir.to_string_lossy()),
+    )
+}
+
 pub(crate) fn expected_create_call(
     project: &Path,
     container: &str,
@@ -1179,6 +1279,33 @@ pub(crate) fn ctl_config_json_with_name(
     watch_files: &[&str],
     podman_create_options: &[&str],
 ) -> String {
+    let command_wrappers = serde_json::json!([]);
+    ctl_config_json_with_wrappers(
+        moat_dev_shell_name,
+        image_ref,
+        image_path,
+        image_drv,
+        watch_files,
+        podman_create_options,
+        MOAT_CLIENT_PATH,
+        &command_wrappers,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test config builder mirrors the flat lifecycle configuration fields"
+)]
+pub(crate) fn ctl_config_json_with_wrappers(
+    moat_dev_shell_name: &str,
+    image_ref: &str,
+    image_path: &str,
+    image_drv: &str,
+    watch_files: &[&str],
+    podman_create_options: &[&str],
+    moat_client_path: &str,
+    command_wrappers: &serde_json::Value,
+) -> String {
     serde_json::json!({
         "imageRef": image_ref,
         "imagePath": image_path,
@@ -1186,6 +1313,8 @@ pub(crate) fn ctl_config_json_with_name(
         "watchFiles": watch_files,
         "moatDevShellName": moat_dev_shell_name,
         "podmanCreateOptions": podman_create_options,
+        "moatClientPath": moat_client_path,
+        "commandWrappers": command_wrappers,
     })
     .to_string()
 }
@@ -1200,11 +1329,13 @@ pub(crate) fn base_ctl_config_value() -> serde_json::Value {
         "watchFiles": [],
         "moatDevShellName": "moat",
         "podmanCreateOptions": [],
+        "moatClientPath": MOAT_CLIENT_PATH,
+        "commandWrappers": [],
     })
 }
 
 pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
-    vec![
+    let mut cases = vec![
         ("malformed JSON", OsString::from("{"), "NIX_MOAT_CTL_CONFIG"),
         (
             "non-JSON",
@@ -1219,28 +1350,42 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
         (
             "duplicate imageRef field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[]}}"#
             )),
             "imageRef",
         ),
         (
             "duplicate watchFiles field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[]}}"#
             )),
             "watchFiles",
         ),
         (
             "duplicate moatDevShellName field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[]}}"#
             )),
             "moatDevShellName",
         ),
         (
+            "duplicate moatClientPath field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[]}}"#
+            )),
+            "moatClientPath",
+        ),
+        (
+            "duplicate commandWrappers field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[],"commandWrappers":[]}}"#
+            )),
+            "commandWrappers",
+        ),
+        (
             "unknown field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"extra":true}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[],"extra":true}}"#
             )),
             "extra",
         ),
@@ -1262,17 +1407,66 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
             OsString::from_vec(format!(
                 r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":""#
             ).into_bytes().into_iter().chain([0xff]).chain(
-                r#"","podmanCreateOptions":[]}"#.bytes()
+                format!(r#"","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":[]}}"#).bytes()
             ).collect()),
             "UTF-8",
         ),
+    ];
+    cases.extend(invalid_ctl_config_command_wrapper_syntax_cases());
+    cases
+}
+
+fn invalid_ctl_config_command_wrapper_syntax_cases() -> Vec<InvalidCtlConfigCase> {
+    vec![
+        (
+            "duplicate command wrapper kind field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","kind":"spec","name":"cargo","command":["cargo"],"options":[]}]"#,
+            ),
+            "kind",
+        ),
+        (
+            "duplicate spec wrapper name field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","name":"cargo","name":"other","command":["cargo"],"options":[]}]"#,
+            ),
+            "name",
+        ),
+        (
+            "duplicate spec wrapper command field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","name":"cargo","command":["cargo"],"command":["other"],"options":[]}]"#,
+            ),
+            "command",
+        ),
+        (
+            "duplicate spec wrapper options field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","name":"cargo","command":["cargo"],"options":[],"options":["--cwd"]}]"#,
+            ),
+            "options",
+        ),
+        (
+            "duplicate package wrapper storePath field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"package","storePath":"/nix/store/package","storePath":"/nix/store/other"}]"#,
+            ),
+            "storePath",
+        ),
     ]
+}
+
+fn raw_ctl_config_with_wrappers(command_wrappers_json: &str) -> OsString {
+    OsString::from(format!(
+        r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":{command_wrappers_json}}}"#
+    ))
 }
 
 pub(crate) fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = invalid_ctl_config_missing_field_cases();
     cases.extend(invalid_ctl_config_field_cases());
     cases.extend(invalid_ctl_config_moat_devshell_name_cases());
+    cases.extend(invalid_ctl_config_command_wrapper_cases());
     cases
 }
 
@@ -1285,6 +1479,8 @@ pub(crate) fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCa
         "watchFiles",
         "moatDevShellName",
         "podmanCreateOptions",
+        "moatClientPath",
+        "commandWrappers",
     ] {
         let mut value = base_ctl_config_value();
         value
@@ -1296,6 +1492,10 @@ pub(crate) fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCa
     cases
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven invalid configuration cases keep related assertions together"
+)]
 pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = Vec::new();
     for (label, field, invalid_value, expected_detail) in [
@@ -1377,12 +1577,282 @@ pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
             serde_json::json!([""]),
             "podmanCreateOptions",
         ),
+        (
+            "wrong moatClientPath type",
+            "moatClientPath",
+            serde_json::json!(1),
+            "expected a string",
+        ),
+        (
+            "empty moatClientPath",
+            "moatClientPath",
+            serde_json::json!(""),
+            "moatClientPath",
+        ),
+        (
+            "relative moatClientPath",
+            "moatClientPath",
+            serde_json::json!("bin/moat"),
+            "moatClientPath",
+        ),
+        (
+            "non-array commandWrappers",
+            "commandWrappers",
+            serde_json::json!("cargo"),
+            "expected a sequence",
+        ),
+        (
+            "wrong commandWrappers entry type",
+            "commandWrappers",
+            serde_json::json!([1]),
+            "invalid type",
+        ),
     ] {
         let mut value = base_ctl_config_value();
         value[field] = invalid_value;
         cases.push((label, OsString::from(value.to_string()), expected_detail));
     }
     cases
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven command wrapper validation cases keep related assertions together"
+)]
+pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfigCase> {
+    let cases: Vec<(&'static str, serde_json::Value, &'static str)> = vec![
+        (
+            "missing command wrapper kind",
+            serde_json::json!({}),
+            "kind",
+        ),
+        (
+            "wrong command wrapper kind type",
+            serde_json::json!({"kind": 1}),
+            "expected a string",
+        ),
+        (
+            "null command wrapper entry",
+            serde_json::Value::Null,
+            "null",
+        ),
+        (
+            "unknown command wrapper kind",
+            serde_json::json!({"kind": "alias", "name": "cargo"}),
+            "kind",
+        ),
+        (
+            "unknown package wrapper field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "extra": true}),
+            "extra",
+        ),
+        (
+            "missing package wrapper storePath",
+            serde_json::json!({"kind": "package"}),
+            "storePath",
+        ),
+        (
+            "empty package wrapper storePath",
+            serde_json::json!({"kind": "package", "storePath": ""}),
+            "storePath",
+        ),
+        (
+            "relative package wrapper storePath",
+            serde_json::json!({"kind": "package", "storePath": "pkg"}),
+            "storePath",
+        ),
+        (
+            "wrong package wrapper storePath type",
+            serde_json::json!({"kind": "package", "storePath": 1}),
+            "expected a string",
+        ),
+        (
+            "package wrapper name field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "name": "pkg"}),
+            "package entry",
+        ),
+        (
+            "package wrapper null name field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "name": null}),
+            "null",
+        ),
+        (
+            "package wrapper command field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "command": ["pkg"]}),
+            "package entry",
+        ),
+        (
+            "package wrapper null options field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "options": null}),
+            "null",
+        ),
+        (
+            "unknown spec wrapper field",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [],
+                "extra": true
+            }),
+            "extra",
+        ),
+        (
+            "missing spec wrapper name",
+            serde_json::json!({"kind": "spec", "command": ["cargo"], "options": []}),
+            "name",
+        ),
+        (
+            "missing spec wrapper command",
+            serde_json::json!({"kind": "spec", "name": "cargo", "options": []}),
+            "command",
+        ),
+        (
+            "missing spec wrapper options",
+            serde_json::json!({"kind": "spec", "name": "cargo", "command": ["cargo"]}),
+            "options",
+        ),
+        (
+            "wrong spec wrapper name type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": 1,
+                "command": ["cargo"],
+                "options": []
+            }),
+            "expected a string",
+        ),
+        (
+            "spec wrapper store path field",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [],
+                "storePath": "/nix/store/pkg"
+            }),
+            "storePath",
+        ),
+        (
+            "spec wrapper null store path field",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [],
+                "storePath": null
+            }),
+            "null",
+        ),
+        (
+            "wrong spec wrapper command type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": "cargo",
+                "options": []
+            }),
+            "expected a sequence",
+        ),
+        (
+            "wrong spec wrapper command token type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": [1],
+                "options": []
+            }),
+            "expected a string",
+        ),
+        (
+            "wrong spec wrapper options type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": "--cwd"
+            }),
+            "expected a sequence",
+        ),
+        (
+            "wrong spec wrapper options token type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [1]
+            }),
+            "expected a string",
+        ),
+        (
+            "empty spec wrapper command",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": [],
+                "options": []
+            }),
+            "command",
+        ),
+        (
+            "empty spec wrapper command token",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": [""],
+                "options": []
+            }),
+            "command",
+        ),
+        (
+            "empty spec wrapper options token",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [""]
+            }),
+            "options",
+        ),
+        (
+            "invalid spec wrapper name",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "bad/name",
+                "command": ["cargo"],
+                "options": []
+            }),
+            "commandWrappers name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "invalid spec wrapper name with single quote",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "bad'name",
+                "command": ["cargo"],
+                "options": []
+            }),
+            "commandWrappers name \"bad'name\" must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "empty spec wrapper name",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "",
+                "command": ["cargo"],
+                "options": []
+            }),
+            "commandWrappers name '' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(label, wrapper, expected_detail)| {
+            let mut value = base_ctl_config_value();
+            value["commandWrappers"] = serde_json::json!([wrapper]);
+            (label, OsString::from(value.to_string()), expected_detail)
+        })
+        .collect()
 }
 
 pub(crate) fn invalid_ctl_config_moat_devshell_name_cases() -> Vec<InvalidCtlConfigCase> {

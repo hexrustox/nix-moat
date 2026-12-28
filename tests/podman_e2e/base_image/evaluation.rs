@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -237,6 +237,496 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
         "default fixture moat image should keep the nix-moat image reference; input: omitted image; expected: 'nix-moat:' prefix; actual: {:?}",
         evaluation.fixture.image_ref
     );
+}
+
+pub(super) fn verify_command_wrapper_configs(
+    project: &Path,
+    fixture_moat_package_paths: &[String],
+) {
+    let _phase = Phase::new("verify_command_wrapper_configs");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#commandWrapperConfigs.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "fixture command wrapper lifecycle configurations should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture command wrapper lifecycle configurations should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(configs) = value else {
+        panic!(
+            "fixture command wrapper lifecycle configurations should be a JSON object; actual: {value:?}"
+        );
+    };
+
+    let default = wrapper_config(&configs, "default");
+    let client_path = default
+        .get("moatClientPath")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "default command wrapper lifecycle configuration should include a string moatClientPath; actual config: {default:?}"
+            )
+        });
+    assert!(
+        client_path.starts_with("/nix/store/") && client_path.ends_with("/bin/moat"),
+        "default command wrapper lifecycle configuration should carry the absolute built moat client path; expected prefix '/nix/store/' and suffix '/bin/moat'; actual moatClientPath: {client_path:?}"
+    );
+    assert_eq!(
+        default.get("commandWrappers"),
+        Some(&Value::Array(Vec::new())),
+        "default commandWrappers should normalize to an empty JSON array; actual config: {default:?}"
+    );
+
+    let explicit = wrapper_config(&configs, "explicit");
+    assert_eq!(
+        explicit.get("moatClientPath"),
+        default.get("moatClientPath"),
+        "explicit command wrapper configuration should carry the same moat client path"
+    );
+    assert_eq!(
+        explicit.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "cargo",
+            "command": ["cargo"],
+            "options": []
+        }])),
+        "a single-string explicit command should normalize to a tagged spec with basename name, single-token command array, and default empty options"
+    );
+
+    let absolute = wrapper_config(&configs, "absoluteCommand");
+    assert_eq!(
+        absolute.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "cargo",
+            "command": ["/usr/bin/cargo"],
+            "options": []
+        }])),
+        "an explicit absolute command path should keep its command token verbatim and default its name from the basename"
+    );
+    let expected_package_path = fixture_moat_package_paths
+        .first()
+        .unwrap_or_else(|| panic!("fixture moat package paths should contain the fixture package"));
+    verify_extended_spec_configs(&configs, expected_package_path);
+
+    let package = wrapper_config(&configs, "package");
+    assert_eq!(
+        package.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "package",
+            "storePath": expected_package_path
+        }])),
+        "a derivation commandWrappers entry should normalize to a tagged package entry carrying its plain bin output store path; expected package path: {expected_package_path:?}"
+    );
+
+    verify_command_wrapper_package_paths(project, &configs, expected_package_path);
+}
+
+fn verify_command_wrapper_package_paths(
+    project: &Path,
+    configs: &serde_json::Map<String, Value>,
+    expected_package_path: &str,
+) {
+    let paths_output = run_nix(
+        project,
+        &[
+            "eval",
+            "--json",
+            ".#commandWrapperPackagePaths.x86_64-linux",
+        ],
+    );
+    assert_success(
+        &paths_output,
+        "fixture command wrapper package paths should be evaluable",
+    );
+    let paths_text = output_text(&paths_output.stdout);
+    let paths: Value = serde_json::from_str(&paths_text).unwrap_or_else(|error| {
+        panic!(
+            "fixture command wrapper package paths should be valid JSON; expected: JSON object; actual stdout: {paths_text:?}; error: {error}"
+        )
+    });
+    let Value::Object(paths) = paths else {
+        panic!("fixture command wrapper package paths should be a JSON object; actual: {paths:?}");
+    };
+    let split_out = string_field(&paths, "splitOut");
+    let split_bin = string_field(&paths, "splitBin");
+    let split_drv = string_field(&paths, "splitDrv");
+    let package_host_drv = string_field(&paths, "packageWrapperHostDrv");
+    let split_host_drv = string_field(&paths, "splitPackageWrapperHostDrv");
+    assert_ne!(
+        split_out, split_bin,
+        "fixture split package should have distinct out and bin outputs; input: fixture split package; expected: different output paths; actual out: {split_out:?}, bin: {split_bin:?}"
+    );
+    let split_package = wrapper_config(configs, "splitPackage");
+    assert_eq!(
+        split_package.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "package",
+            "storePath": split_bin
+        }])),
+        "a derivation with split outputs should resolve its bin output through nixpkgs bin-output lookup; expected bin output: {split_bin:?}; actual config: {split_package:?}"
+    );
+
+    let package_requisites = nix_store_requisites(project, &package_host_drv);
+    assert!(
+        !package_requisites
+            .lines()
+            .any(|line| line == expected_package_path),
+        "a commandWrappers package output must not be added to the host devshell closure; unexpected package output: {expected_package_path:?}; host devshell drv: {package_host_drv:?}; requisites: {package_requisites:?}"
+    );
+    for package_drv in string_list_field(&paths, "packageWrapperPackageDrvs") {
+        assert!(
+            !package_requisites.lines().any(|line| line == package_drv),
+            "a commandWrappers package derivation must not be added to the host devshell closure; unexpected package derivation: {package_drv:?}; host devshell drv: {package_host_drv:?}; requisites: {package_requisites:?}"
+        );
+    }
+
+    let split_requisites = nix_store_requisites(project, &split_host_drv);
+    for (label, path) in [
+        ("out output", split_out.as_str()),
+        ("bin output", split_bin.as_str()),
+        ("derivation", split_drv.as_str()),
+    ] {
+        assert!(
+            !split_requisites.lines().any(|line| line == path),
+            "a split-package commandWrappers {label} must not be added to the host devshell closure; unexpected split package path: {path:?}; host devshell drv: {split_host_drv:?}; requisites: {split_requisites:?}"
+        );
+    }
+}
+
+fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> String {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture command wrapper package paths should include string '{key}'; actual: {object:?}"
+            )
+        })
+        .to_owned()
+}
+
+fn string_list_field(object: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    object
+        .get(key)
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture command wrapper package paths should include array '{key}'; actual: {object:?}"
+            )
+        })
+        .iter()
+        .map(|value| {
+            value.as_str().unwrap_or_else(|| {
+                panic!(
+                    "fixture command wrapper package paths array '{key}' should contain strings; actual: {value:?}"
+                )
+            }).to_owned()
+        })
+        .collect()
+}
+
+fn nix_store_requisites(project: &Path, path: &str) -> String {
+    let output = Command::new("nix-store")
+        .current_dir(project)
+        .args(["--query", "--requisites", path])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("failed to run `nix-store --query --requisites {path}`: {error}")
+        });
+    assert_success(
+        &output,
+        &format!(
+            "querying nix-store requisites for host devshell derivation {path:?} should succeed"
+        ),
+    );
+    output_text(&output.stdout)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-like assertions for each fixture wrapper configuration shape keep expected JSON together"
+)]
+fn verify_extended_spec_configs(
+    configs: &serde_json::Map<String, Value>,
+    expected_package_path: &str,
+) {
+    let list_command = wrapper_config(configs, "listCommand");
+    assert_eq!(
+        list_command.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "python3",
+            "command": ["/usr/bin/python3", "-m", "pytest"],
+            "options": []
+        }])),
+        "a command token list should normalize to a token array, preserve token order, and derive its name from the first token basename"
+    );
+
+    let explicit_name_and_options = wrapper_config(configs, "explicitNameAndOptions");
+    assert_eq!(
+        explicit_name_and_options.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "spec",
+            "name": "pytest",
+            "command": ["python -m pytest"],
+            "options": ["--cwd", "/work dir", "-e", "X=it's"]
+        }])),
+        "an explicit name should override the invalid command-derived name and options should preserve their exact token order"
+    );
+
+    let multiple_specs = wrapper_config(configs, "multipleSpecs");
+    assert_eq!(
+        multiple_specs.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "first",
+                "command": ["first"],
+                "options": ["--cwd", "."]
+            },
+            {
+                "kind": "spec",
+                "name": "second",
+                "command": ["second", "--flag"],
+                "options": []
+            }
+        ])),
+        "multiple explicit specs should normalize in declaration order with default empty options"
+    );
+
+    let mixed = wrapper_config(configs, "mixed");
+    assert_eq!(
+        mixed.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "before",
+                "command": ["before"],
+                "options": ["--cwd", "."]
+            },
+            {
+                "kind": "package",
+                "storePath": expected_package_path
+            },
+            {
+                "kind": "spec",
+                "name": "after",
+                "command": ["python", "-m", "pytest"],
+                "options": []
+            }
+        ])),
+        "mixed explicit and package entries should preserve declaration order; expected package path: {expected_package_path:?}"
+    );
+
+    let duplicates = wrapper_config(configs, "duplicates");
+    assert_eq!(
+        duplicates.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "shared",
+                "command": ["first"],
+                "options": []
+            },
+            {
+                "kind": "spec",
+                "name": "shared",
+                "command": ["second", "--flag"],
+                "options": ["--cwd", "/"]
+            }
+        ])),
+        "duplicate explicit wrapper names should remain in declaration order for runtime first-wins resolution"
+    );
+
+    let reserved = wrapper_config(configs, "reserved");
+    assert_eq!(
+        reserved.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "moat",
+                "command": ["moat"],
+                "options": []
+            },
+            {
+                "kind": "spec",
+                "name": "moat-ctl",
+                "command": ["moat-ctl"],
+                "options": []
+            }
+        ])),
+        "reserved wrapper names should be accepted and normalized without filtering"
+    );
+}
+
+fn wrapper_config<'a>(
+    configs: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a serde_json::Map<String, Value> {
+    match configs.get(key) {
+        Some(Value::Object(config)) => config,
+        other => panic!(
+            "fixture command wrapper configuration '{key}' should be a JSON object; actual: {other:?}"
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven invalid command wrapper evaluation cases keep related assertions together"
+)]
+fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 23] {
+    [
+        (
+            "non-list",
+            ".#invalidCommandWrappers.x86_64-linux.nonList",
+            "expected a list",
+        ),
+        (
+            "non-spec entry",
+            ".#invalidCommandWrappers.x86_64-linux.nonSpecEntry",
+            "expected an explicit wrapper spec",
+        ),
+        (
+            "unknown field",
+            ".#invalidCommandWrappers.x86_64-linux.unknownField",
+            "unknown field 'extra'",
+        ),
+        (
+            "unknown field with single quote",
+            ".#invalidCommandWrappers.x86_64-linux.unknownFieldWithSingleQuote",
+            "unknown field \"it's\"",
+        ),
+        (
+            "missing command",
+            ".#invalidCommandWrappers.x86_64-linux.missingCommand",
+            "missing required field 'command'",
+        ),
+        (
+            "empty command",
+            ".#invalidCommandWrappers.x86_64-linux.emptyCommand",
+            "non-empty plain string",
+        ),
+        (
+            "empty list command",
+            ".#invalidCommandWrappers.x86_64-linux.emptyListCommand",
+            "non-empty list",
+        ),
+        (
+            "empty list command token",
+            ".#invalidCommandWrappers.x86_64-linux.emptyListCommandToken",
+            "non-empty list",
+        ),
+        (
+            "wrong command type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongCommandType",
+            "command must be",
+        ),
+        (
+            "wrong command list token type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongCommandListTokenType",
+            "command must be",
+        ),
+        (
+            "invalid derived name",
+            ".#invalidCommandWrappers.x86_64-linux.invalidDerivedName",
+            "derived wrapper name 'not a command'",
+        ),
+        (
+            "invalid derived list name",
+            ".#invalidCommandWrappers.x86_64-linux.invalidDerivedListName",
+            "derived wrapper name 'not a command'",
+        ),
+        (
+            "context command",
+            ".#invalidCommandWrappers.x86_64-linux.contextCommand",
+            "Nix string context",
+        ),
+        (
+            "context list command token",
+            ".#invalidCommandWrappers.x86_64-linux.contextListCommand",
+            "Nix string context",
+        ),
+        (
+            "empty option",
+            ".#invalidCommandWrappers.x86_64-linux.emptyOption",
+            "options must be",
+        ),
+        (
+            "wrong options type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongOptionsType",
+            "options must be",
+        ),
+        (
+            "wrong option token type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongOptionTokenType",
+            "options must be",
+        ),
+        (
+            "context option",
+            ".#invalidCommandWrappers.x86_64-linux.contextOption",
+            "Nix string context",
+        ),
+        (
+            "wrong name type",
+            ".#invalidCommandWrappers.x86_64-linux.wrongNameType",
+            "name must be",
+        ),
+        (
+            "empty name",
+            ".#invalidCommandWrappers.x86_64-linux.emptyName",
+            "name must be",
+        ),
+        (
+            "invalid explicit name",
+            ".#invalidCommandWrappers.x86_64-linux.invalidExplicitName",
+            "name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "invalid explicit name with single quote",
+            ".#invalidCommandWrappers.x86_64-linux.invalidExplicitNameWithSingleQuote",
+            "name \"bad'name\" must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "context name",
+            ".#invalidCommandWrappers.x86_64-linux.contextName",
+            "Nix string context",
+        ),
+    ]
+}
+
+pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
+    let _phase = Phase::new("verify_invalid_command_wrappers_fail_evaluation");
+    let cases = invalid_command_wrapper_cases();
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute, _expected) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_command_wrapper/{label}"));
+            run_nix(project, &["eval", "--raw", attribute])
+        });
+    }
+    for (&(label, _attribute, expected), output) in cases.iter().zip(tasks.run()) {
+        assert!(
+            !output.status.success(),
+            "invalid commandWrappers ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        let stderr = output_text(&output.stderr);
+        assert!(
+            stderr.contains("nix-moat:") && stderr.contains(expected),
+            "invalid commandWrappers ({label}) should fail with a nix-moat error containing {expected:?}; actual stderr: {stderr:?}"
+        );
+    }
 }
 
 pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {

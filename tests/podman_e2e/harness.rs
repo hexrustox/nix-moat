@@ -5,10 +5,13 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::ErrorKind;
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -691,6 +694,14 @@ impl TestWorkspace {
         parse_container_mounts(&mounts, container)
     }
 
+    pub(crate) fn container_env(&self, container: &str, key: &str) -> Option<String> {
+        let environment = self.inspect_container(container, "{{range .Config.Env}}{{.}}\n{{end}}");
+        let prefix = format!("{key}=");
+        environment
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+    }
+
     pub(crate) fn container_logs(&self, container: &str) -> String {
         let output = Command::new(&self.real_podman)
             .args(["logs", container])
@@ -811,6 +822,267 @@ fn write_tool_wrapper(wrapper_dir: &Path, tool: &str, real_tool: &Path, log: &Pa
         .unwrap_or_else(|error| panic!("failed to chmod `{tool}` wrapper {wrapper:?}: {error}"));
 }
 
+pub(crate) fn run_interactive_pty(
+    workspace: &TestWorkspace,
+    command: &mut Command,
+    input: &str,
+    context: &str,
+) -> Output {
+    let master = open_pty_master(context);
+    let slave = open_pty_slave(master.as_raw_fd(), context);
+    workspace.with_tool_wrappers(command);
+    command
+        .stdin(pty_stdio(slave.as_raw_fd(), context))
+        .stdout(pty_stdio(slave.as_raw_fd(), context))
+        .stderr(pty_stdio(slave.as_raw_fd(), context));
+    let setup = || {
+        // SAFETY: `setsid` takes no arguments and is async-signal-safe.
+        if unsafe { libc::setsid() } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: descriptor 0 is the PTY slave and `TIOCSCTTY` only reads the
+        // integer argument 0.
+        if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure runs in the child after setting up standard streams
+    // and before exec; it only calls async-signal-safe session and TTY setup
+    // functions.
+    unsafe {
+        command.pre_exec(setup);
+    }
+    let mut child = command.spawn().unwrap_or_else(|error| {
+        panic!("{context}; failed to spawn interactive command in PTY: {error}")
+    });
+    set_pty_nonblocking(master.as_raw_fd(), context);
+    let deadline = Instant::now() + std::time::Duration::from_secs(120);
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    // Wait for the interactive shell prompt before sending input; writing
+    // before the shell configures the terminal can race with input flushes.
+    loop {
+        read_master_available(master.as_raw_fd(), &mut buffer, &mut output, context);
+        if prompt_ready(&output) {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap_or_else(|error| {
+            panic!("{context}; failed to poll interactive PTY child: {error}")
+        }) {
+            panic!(
+                "{context}; interactive command exited before showing a prompt; status: {status:?}; output: {:?}",
+                output_text(&output)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{context}; timed out waiting for interactive PTY shell prompt; partial output: {:?}",
+            output_text(&output)
+        );
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut status = None;
+    for line in input.lines().filter(|line| !line.is_empty()) {
+        let prompt_start = output.len();
+        (&master)
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap_or_else(|error| {
+                panic!("{context}; failed to write interactive PTY input {line:?}: {error}")
+            });
+        loop {
+            read_master_available(master.as_raw_fd(), &mut buffer, &mut output, context);
+            if let Some(child_status) = child.try_wait().unwrap_or_else(|error| {
+                panic!("{context}; failed to poll interactive PTY child: {error}")
+            }) {
+                status = Some(child_status);
+                break;
+            }
+            if prompt_ready(&output[prompt_start..]) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{context}; timed out waiting for interactive prompt after input {line:?}; partial output: {:?}",
+                output_text(&output)
+            );
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if status.is_some() {
+            break;
+        }
+    }
+    let status = match status {
+        Some(status) => status,
+        None => loop {
+            read_master_available(master.as_raw_fd(), &mut buffer, &mut output, context);
+            if let Some(status) = child.try_wait().unwrap_or_else(|error| {
+                panic!("{context}; failed to poll interactive PTY child: {error}")
+            }) {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{context}; timed out waiting for interactive PTY command to exit; partial output: {:?}",
+                output_text(&output)
+            );
+            thread::sleep(std::time::Duration::from_millis(20));
+        },
+    };
+    read_master_available(master.as_raw_fd(), &mut buffer, &mut output, context);
+    Output {
+        status,
+        stdout: output,
+        stderr: Vec::new(),
+    }
+}
+
+fn prompt_ready(output: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(output);
+    let Some(line) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let stripped = strip_ansi_escapes(line);
+    stripped.ends_with("$ ") || stripped.ends_with("# ")
+}
+
+fn strip_ansi_escapes(line: &str) -> String {
+    let mut stripped = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            stripped.push(character);
+        }
+    }
+    stripped
+}
+
+fn read_master_available(master_fd: RawFd, buffer: &mut [u8], output: &mut Vec<u8>, context: &str) {
+    loop {
+        // SAFETY: `master_fd` is an open PTY master and `buffer` is a valid
+        // writable slice for `read`.
+        let result = unsafe { libc::read(master_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if result > 0 {
+            let length = usize::try_from(result).expect("PTY read length should fit in usize");
+            output.extend_from_slice(&buffer[..length]);
+            continue;
+        }
+        if result == 0 {
+            return;
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => return,
+            _ if error.raw_os_error() == Some(libc::EIO) => return,
+            _ => panic!("{context}; failed to read interactive PTY output: {error}"),
+        }
+    }
+}
+
+fn open_pty_master(context: &str) -> File {
+    // SAFETY: `posix_openpt` takes only flags and returns a new descriptor or
+    // `-1`; `O_CLOEXEC` keeps the master out of the child process.
+    let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    assert!(
+        master_raw >= 0,
+        "{context}; expected PTY master allocation success; actual error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `posix_openpt` succeeded and returned a fresh descriptor.
+    let master = unsafe { File::from_raw_fd(master_raw) };
+    // SAFETY: `master` is an open PTY master; `grantpt` updates slave
+    // permissions and ownership.
+    let grant_result = unsafe { libc::grantpt(master.as_raw_fd()) };
+    assert_eq!(
+        grant_result,
+        0,
+        "{context}; expected PTY grantpt success; actual result: {grant_result}, error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `master` is an open PTY master; `unlockpt` unlocks the slave.
+    let unlock_result = unsafe { libc::unlockpt(master.as_raw_fd()) };
+    assert_eq!(
+        unlock_result,
+        0,
+        "{context}; expected PTY unlockpt success; actual result: {unlock_result}, error: {}",
+        io::Error::last_os_error()
+    );
+    master
+}
+
+fn open_pty_slave(master_fd: RawFd, context: &str) -> File {
+    let mut buffer = [0_i8; 128];
+    // SAFETY: `master_fd` is an open PTY master and `buffer` is a valid
+    // writable buffer for `ptsname_r`.
+    let result = unsafe { libc::ptsname_r(master_fd, buffer.as_mut_ptr(), buffer.len()) };
+    assert_eq!(
+        result,
+        0,
+        "{context}; expected ptsname_r success; actual result: {result}, error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: on success `ptsname_r` wrote a NUL-terminated path into `buffer`.
+    let slave_path: CString = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_owned();
+    // SAFETY: `slave_path` is a valid NUL-terminated path and `open` only reads
+    // it; `O_CLOEXEC` keeps the harness slave out of the spawned child.
+    let slave_raw = unsafe {
+        libc::open(
+            slave_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(
+        slave_raw >= 0,
+        "{context}; expected PTY slave open success at {slave_path:?}; actual error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `open` succeeded and returned a fresh descriptor.
+    unsafe { File::from_raw_fd(slave_raw) }
+}
+
+fn pty_stdio(slave_fd: RawFd, context: &str) -> Stdio {
+    // SAFETY: `slave_fd` is an open descriptor and `F_DUPFD_CLOEXEC` returns a
+    // fresh close-on-exec duplicate.
+    let duplicate = unsafe { libc::fcntl(slave_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    assert!(
+        duplicate >= 0,
+        "{context}; expected PTY slave duplicate success; actual error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `fcntl` succeeded and returned a fresh descriptor whose ownership
+    // transfers to `Stdio`.
+    unsafe { Stdio::from_raw_fd(duplicate) }
+}
+
+fn set_pty_nonblocking(fd: RawFd, context: &str) {
+    // SAFETY: `fd` is an open descriptor and `F_GETFL` reads status flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(
+        flags >= 0,
+        "{context}; expected F_GETFL success; actual error: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: `fd` is open and `flags` came from `F_GETFL`; `F_SETFL` updates
+    // the status flags with `O_NONBLOCK`.
+    let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(
+        result,
+        0,
+        "{context}; expected nonblocking PTY master setup success; actual error: {}",
+        io::Error::last_os_error()
+    );
+}
+
 pub(crate) fn find_executable_on_path(name: &str) -> Option<PathBuf> {
     let paths = env::var_os("PATH")?;
     env::split_paths(&paths).find_map(|directory| {
@@ -842,8 +1114,26 @@ pub(crate) fn output_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+pub(crate) fn output_value(output: &Output, key: &str, context: &str) -> String {
+    let prefix = format!("{key}=");
+    let stdout = output_text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| {
+            panic!(
+                "{context} output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
+                output_text(&output.stderr)
+            )
+        });
+    line.strip_prefix(&prefix)
+        .expect("matched output key prefix should strip")
+        .to_owned()
+}
+
 pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    String::from_utf8(nix_moat::shell_quote(value.as_bytes()))
+        .expect("shell quoting a UTF-8 string should remain UTF-8")
 }
 
 pub(crate) fn path_text(path: &Path) -> &str {
