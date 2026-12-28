@@ -281,12 +281,12 @@ pub(super) fn verify_command_wrapper_configs(
         }])),
         "an explicit absolute command path should keep its command token verbatim and default its name from the basename"
     );
-    verify_extended_spec_configs(&configs);
-
-    let package = wrapper_config(&configs, "package");
     let expected_package_path = fixture_moat_package_paths
         .first()
         .unwrap_or_else(|| panic!("fixture moat package paths should contain the fixture package"));
+    verify_extended_spec_configs(&configs, expected_package_path);
+
+    let package = wrapper_config(&configs, "package");
     assert_eq!(
         package.get("commandWrappers"),
         Some(&serde_json::json!([{
@@ -375,7 +375,14 @@ fn nix_store_requisites(project: &Path, path: &str) -> String {
     output_text(&output.stdout)
 }
 
-fn verify_extended_spec_configs(configs: &serde_json::Map<String, Value>) {
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-like assertions for each fixture wrapper configuration shape keep expected JSON together"
+)]
+fn verify_extended_spec_configs(
+    configs: &serde_json::Map<String, Value>,
+    expected_package_path: &str,
+) {
     let list_command = wrapper_config(configs, "listCommand");
     assert_eq!(
         list_command.get("commandWrappers"),
@@ -418,6 +425,70 @@ fn verify_extended_spec_configs(configs: &serde_json::Map<String, Value>) {
             }
         ])),
         "multiple explicit specs should normalize in declaration order with default empty options"
+    );
+
+    let mixed = wrapper_config(configs, "mixed");
+    assert_eq!(
+        mixed.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "before",
+                "command": ["before"],
+                "options": ["--cwd", "."]
+            },
+            {
+                "kind": "package",
+                "storePath": expected_package_path
+            },
+            {
+                "kind": "spec",
+                "name": "after",
+                "command": ["python", "-m", "pytest"],
+                "options": []
+            }
+        ])),
+        "mixed explicit and package entries should preserve declaration order; expected package path: {expected_package_path:?}"
+    );
+
+    let duplicates = wrapper_config(configs, "duplicates");
+    assert_eq!(
+        duplicates.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "shared",
+                "command": ["first"],
+                "options": []
+            },
+            {
+                "kind": "spec",
+                "name": "shared",
+                "command": ["second", "--flag"],
+                "options": ["--cwd", "/"]
+            }
+        ])),
+        "duplicate explicit wrapper names should remain in declaration order for runtime first-wins resolution"
+    );
+
+    let reserved = wrapper_config(configs, "reserved");
+    assert_eq!(
+        reserved.get("commandWrappers"),
+        Some(&serde_json::json!([
+            {
+                "kind": "spec",
+                "name": "moat",
+                "command": ["moat"],
+                "options": []
+            },
+            {
+                "kind": "spec",
+                "name": "moat-ctl",
+                "command": ["moat-ctl"],
+                "options": []
+            }
+        ])),
+        "reserved wrapper names should be accepted and normalized without filtering"
     );
 }
 
