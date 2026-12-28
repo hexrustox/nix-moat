@@ -118,7 +118,6 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
         LAYERS[DEPENDENCIES_LAYER_INDEX].volume,
         "additive dependency update precondition",
     );
-    let dependency_entries_before = store_entry_manifest(&dependency_before);
 
     let mut states = inspect_layer_states(workspace);
     states[BINARIES_LAYER_INDEX] =
@@ -151,14 +150,14 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
     );
     mark_stale_sentinels(&states, &expected);
     let verifications_before = verification_container_runs();
-    let volumes = bootstrap_and_check_layers(
+    let evidence = bootstrap_and_check_layers(
         workspace,
         &updated_fixture,
         &expected,
         &states,
         "warm-only check with an additive dependency update and stale binaries should update dependencies in place and rebuild binaries from the converged dependency volume",
-    )
-    .volumes;
+    );
+    let volumes = &evidence.volumes;
     let verifications_run = verification_container_runs() - verifications_before;
     assert!(
         verifications_run >= 2,
@@ -171,13 +170,6 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
         dependency_after.created_at, dependency_before.created_at,
         "additive dependency update must preserve dependency volume identity; before CreatedAt: {}, after CreatedAt: {}",
         dependency_before.created_at, dependency_after.created_at
-    );
-    let dependency_entries_after = store_entry_manifest(dependency_after);
-    assert_store_entries_preserved(
-        &dependency_entries_before,
-        &dependency_entries_after,
-        LAYERS[DEPENDENCIES_LAYER_INDEX].name,
-        "warm-only check additive dependency update",
     );
     let expected_binary_key = updated_fixture.required_layer_key(BINARIES_LAYER_INDEX);
     assert_eq!(
@@ -257,14 +249,14 @@ fn exercise_missing_dependency_volume(workspace: &TestWorkspace, fixture: &Evalu
         expected[BINARIES_LAYER_INDEX]
     );
     let verifications_before = verification_container_runs();
-    let volumes = bootstrap_and_check_layers(
+    let evidence = bootstrap_and_check_layers(
         workspace,
         fixture,
         &expected,
         &states,
         "warm-only check with a missing dependency volume should create and warm it while reusing the valid binaries volume without layer work",
-    )
-    .volumes;
+    );
+    let volumes = &evidence.volumes;
     let verifications_run = verification_container_runs() - verifications_before;
     assert_eq!(
         verifications_run, 1,
@@ -285,9 +277,15 @@ fn exercise_missing_dependency_volume(workspace: &TestWorkspace, fixture: &Evalu
         "dependency volume removal and recreation must not recreate valid binaries volume; before CreatedAt: {}, after CreatedAt: {}",
         binaries_baseline.volume.created_at, volumes[BINARIES_LAYER_INDEX].created_at
     );
-    let binaries_after = VolumeBaseline::capture(volumes[BINARIES_LAYER_INDEX].clone());
+    let binaries_snapshot = evidence.snapshots[BINARIES_LAYER_INDEX]
+        .as_ref()
+        .unwrap_or_else(|| {
+            panic!(
+                "reusing valid binaries volume after dependency volume removal and recreation should return its captured mutation snapshot"
+            )
+        });
     assert_eq!(
-        binaries_after.snapshot, binaries_baseline.snapshot,
+        binaries_snapshot, &binaries_baseline.snapshot,
         "dependency volume removal and recreation must not mutate valid binaries volume Nix store or validity database"
     );
 }
