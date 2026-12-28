@@ -14,13 +14,15 @@ use crate::harness::{BoundedTasks, Phase, assert_success, output_text, sha256_he
 
 use super::eval_raw;
 
-pub(super) struct DefaultImagePaths {
+pub(super) struct MoatImagePaths {
     moat_image: String,
     moat_image_drv: String,
+}
+
+pub(super) struct DefaultImagePaths {
+    moat_image: MoatImagePaths,
     mk_packages_image: String,
     mk_packages_image_drv: String,
-    forward_env_image: String,
-    forward_env_image_drv: String,
 }
 
 pub(super) struct BaseImageTags {
@@ -35,6 +37,7 @@ pub(super) struct BaseImageTags {
 
 pub(super) struct BaseImageEvaluation {
     default_image_paths: DefaultImagePaths,
+    forward_env_image_paths: MoatImagePaths,
     pub(super) fixture: EvaluatedFixture,
     pub(super) managed_store_collision: String,
     pub(super) base_image_tags: BaseImageTags,
@@ -117,15 +120,13 @@ pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation 
         parse_fixture_batch_fields(&mut object).unwrap_or_else(|reason| panic!("{reason}"));
     let default_image_paths =
         parse_default_image_paths(&mut take_object(&mut object, "defaultImagePaths"));
-    let (forward_env_image, forward_env_image_drv) =
-        parse_image_paths(&mut take_object(&mut object, "forwardEnvImagePaths"));
-    let mut default_image_paths = default_image_paths;
-    default_image_paths.forward_env_image = forward_env_image;
-    default_image_paths.forward_env_image_drv = forward_env_image_drv;
+    let forward_env_image_paths =
+        parse_moat_image_paths(&mut take_object(&mut object, "forwardEnvImagePaths"));
     let base_image_tags = parse_base_image_tags(&mut take_object(&mut object, "baseImageTags"));
     let managed_store_collision = take_string(&mut object, "managedStoreCollision");
     BaseImageEvaluation {
         default_image_paths,
+        forward_env_image_paths,
         fixture,
         managed_store_collision,
         base_image_tags,
@@ -153,21 +154,18 @@ fn base_image_evaluation_expression() -> String {
     ))
 }
 
-fn parse_image_paths(object: &mut serde_json::Map<String, Value>) -> (String, String) {
-    (
-        take_string(object, "moatImage"),
-        take_string(object, "moatImageDrv"),
-    )
+fn parse_moat_image_paths(object: &mut serde_json::Map<String, Value>) -> MoatImagePaths {
+    MoatImagePaths {
+        moat_image: take_string(object, "moatImage"),
+        moat_image_drv: take_string(object, "moatImageDrv"),
+    }
 }
 
 fn parse_default_image_paths(object: &mut serde_json::Map<String, Value>) -> DefaultImagePaths {
     DefaultImagePaths {
-        moat_image: take_string(object, "moatImage"),
-        moat_image_drv: take_string(object, "moatImageDrv"),
+        moat_image: parse_moat_image_paths(object),
         mk_packages_image: take_string(object, "mkPackagesImage"),
         mk_packages_image_drv: take_string(object, "mkPackagesImageDrv"),
-        forward_env_image: String::new(),
-        forward_env_image_drv: String::new(),
     }
 }
 
@@ -207,13 +205,17 @@ fn take_object(
 pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
     let _phase = Phase::new("verify_default_image_unchanged");
     let DefaultImagePaths {
-        moat_image,
-        moat_image_drv,
+        moat_image: MoatImagePaths {
+            moat_image,
+            moat_image_drv,
+        },
         mk_packages_image,
         mk_packages_image_drv,
-        forward_env_image,
-        forward_env_image_drv,
     } = &evaluation.default_image_paths;
+    let MoatImagePaths {
+        moat_image: forward_env_image,
+        moat_image_drv: forward_env_image_drv,
+    } = &evaluation.forward_env_image_paths;
     assert_eq!(
         moat_image, mk_packages_image,
         "omitting image should keep mkMoat's image identical to mkPackages' default image; expected: {mk_packages_image:?}; actual mkMoat image: {moat_image:?}"

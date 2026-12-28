@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use clap::{CommandFactory, Parser};
 use nix_moat::client_config::{CLIENT_CONFIG_ENV, ClientConfig};
+use nix_moat::env_spec::EnvSpec;
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
 use nix_moat::protocol::{
     self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ExitStatusFrame, FrameKind,
@@ -69,13 +70,6 @@ struct Cli {
     command: Vec<OsString>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EnvSpec {
-    Assignment { key: Vec<u8>, value: Vec<u8> },
-    Copy { key: Vec<u8> },
-    Prefix { prefix: Vec<u8> },
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cli_env_specs = parse_env_specs(&cli.env);
@@ -95,11 +89,8 @@ fn main() -> ExitCode {
         },
         None => ClientConfig::default(),
     };
-    let configured_env_specs = match parse_configured_env_specs(&client_config) {
-        Ok(specs) => specs,
-        Err(failure) => return finish_with_failure(&failure),
-    };
-    let env_specs: Vec<EnvSpec> = configured_env_specs
+    let env_specs: Vec<EnvSpec> = client_config
+        .into_forward_env_specs()
         .into_iter()
         .chain(cli_env_specs)
         .collect();
@@ -144,59 +135,6 @@ fn parse_env_spec(value: &OsString) -> Result<EnvSpec, String> {
             quote(String::from_utf8_lossy(value.as_bytes()))
         )
     })
-}
-
-fn parse_configured_env_specs(config: &ClientConfig) -> Result<Vec<EnvSpec>, Failure> {
-    config
-        .forward_env()
-        .iter()
-        .map(|value| {
-            EnvSpec::parse(value.as_bytes()).map_err(|reason| {
-                Failure::invalid(format!("environment variable {CLIENT_CONFIG_ENV}")).cause(
-                    Detail::new(format!(
-                        "invalid forwardEnv entry {}: {reason}",
-                        quote(value)
-                    )),
-                )
-            })
-        })
-        .collect()
-}
-
-impl EnvSpec {
-    fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
-        if bytes.is_empty() {
-            return Err("environment key is empty");
-        }
-        if let Some(equal) = bytes.iter().position(|byte| *byte == b'=') {
-            let key = &bytes[..equal];
-            if key.is_empty() {
-                return Err("environment key is empty");
-            }
-            let env_value = &bytes[equal + 1..];
-            if key.contains(&0) || env_value.contains(&0) {
-                return Err("environment entry contains NUL byte");
-            }
-            return Ok(Self::Assignment {
-                key: key.to_vec(),
-                value: env_value.to_vec(),
-            });
-        }
-        if bytes.contains(&0) {
-            return Err("environment entry contains NUL byte");
-        }
-        if bytes == b"*" {
-            return Ok(Self::Prefix { prefix: Vec::new() });
-        }
-        if let Some(prefix) = bytes.strip_suffix(b"*") {
-            return Ok(Self::Prefix {
-                prefix: prefix.to_vec(),
-            });
-        }
-        Ok(Self::Copy {
-            key: bytes.to_vec(),
-        })
-    }
 }
 
 fn resolve_env(specs: &[EnvSpec]) -> Vec<EnvOverride> {
