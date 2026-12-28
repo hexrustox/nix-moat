@@ -5,6 +5,7 @@ These ignored checks drive real Nix and rootless Podman and are slow, especially
 ## Prerequisites
 
 - Nix with flakes enabled, Git, and a working rootless Podman installation (`podman info --format '{{.Host.Security.Rootless}}'` prints `true`).
+- `warm_only` and `end_to_end` require `fuse-overlayfs` on `PATH` and a usable `/dev/fuse` device as explicit host prerequisites. `fuse-overlayfs` is not bundled in the devshell, and missing or unusable host FUSE support fails the prerequisite check explicitly with no copy fallback. `end_to_end` also runs the multi-lower FUSE prerequisite canary before lifecycle work.
 - Network access or configured substituters when a volume is cold. Warming can also use the host Nix store read-only as a local substituter when the host and pinned image support it; otherwise it falls back to the configured substituters. Set `NIX_MOAT_E2E_DISABLE_HOST_STORE=1` to force that fallback.
 - `end_to_end` additionally requires rootless overlay volume support with explicit `upperdir` and `workdir` paths. Its canary probe fails the run before the lifecycle checks when that support is unavailable; there is no fallback. `warm_only` uses default Podman volume options and does not require overlay support.
 

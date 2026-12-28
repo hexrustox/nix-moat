@@ -13,7 +13,8 @@ use crate::fixture::{
 };
 use crate::harness::{
     FIXTURE_CONTEXT_ENV, LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, Phase, REUSE_ONLY_ENV,
-    StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, inspect_volume, unique_name,
+    StoreLayersLock, TestWorkspace, VolumeInfo, check_fuse_prerequisites, check_prerequisites,
+    inspect_volume, unique_name,
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, BootstrapOutcome, CopyMechanism, DEPENDENCIES_LAYER_INDEX,
@@ -40,6 +41,7 @@ const CHILD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) fn run() {
     let _root_phase = Phase::new("warm_only");
     check_prerequisites("rootless Podman warm-only check");
+    check_fuse_prerequisites("rootless Podman warm-only check");
     let reuse_only = env::var_os(REUSE_ONLY_ENV).is_some();
     let mut lock = Some(StoreLayersLock::acquire());
     let workspace = TestWorkspace::new();
