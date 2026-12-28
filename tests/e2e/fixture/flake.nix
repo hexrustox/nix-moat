@@ -381,6 +381,48 @@
         absoluteCommand = lifecycleConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ { command = "/usr/bin/cargo"; } ];
         });
+        listCommand = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = [
+                "/usr/bin/python3"
+                "-m"
+                "pytest"
+              ];
+            }
+          ];
+        });
+        explicitNameAndOptions = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = "python -m pytest";
+              name = "pytest";
+              options = [
+                "--cwd"
+                "/work dir"
+                "-e"
+                "X=it's"
+              ];
+            }
+          ];
+        });
+        multipleSpecs = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = "first";
+              options = [
+                "--cwd"
+                "."
+              ];
+            }
+            {
+              command = [
+                "second"
+                "--flag"
+              ];
+            }
+          ];
+        });
         package = lifecycleConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ fixtureMoatPackage ];
         });
@@ -408,10 +450,113 @@
           }).hostDevShell.shellHook;
         missingCommand = (mkFixtureMoat { commandWrappers = [ { } ]; }).hostDevShell.shellHook;
         emptyCommand = (mkFixtureMoat { commandWrappers = [ { command = ""; } ]; }).hostDevShell.shellHook;
+        emptyListCommand =
+          (mkFixtureMoat { commandWrappers = [ { command = [ ]; } ]; }).hostDevShell.shellHook;
+        emptyListCommandToken =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = [
+                  "python"
+                  ""
+                ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongCommandType =
+          (mkFixtureMoat { commandWrappers = [ { command = 42; } ]; }).hostDevShell.shellHook;
+        wrongCommandListTokenType =
+          (mkFixtureMoat { commandWrappers = [ { command = [ 42 ]; } ]; }).hostDevShell.shellHook;
         invalidDerivedName =
           (mkFixtureMoat { commandWrappers = [ { command = "not a command"; } ]; }).hostDevShell.shellHook;
+        invalidDerivedListName =
+          (mkFixtureMoat { commandWrappers = [ { command = [ "not a command" ]; } ]; })
+          .hostDevShell.shellHook;
         contextCommand =
           (mkFixtureMoat { commandWrappers = [ { command = "${pkgs.hello}"; } ]; }).hostDevShell.shellHook;
+        contextListCommand =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = [
+                  "python"
+                  "${pkgs.hello}"
+                ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        emptyOption =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ "" ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongOptionsType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = "--cwd";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongOptionTokenType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ 42 ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        contextOption =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ "${pkgs.hello}" ];
+              }
+            ];
+          }).hostDevShell.shellHook;
+        wrongNameType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = 42;
+              }
+            ];
+          }).hostDevShell.shellHook;
+        emptyName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        invalidExplicitName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "bad/name";
+              }
+            ];
+          }).hostDevShell.shellHook;
+        contextName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = "${pkgs.hello}/bin/cargo";
+              }
+            ];
+          }).hostDevShell.shellHook;
       };
     };
 }

@@ -4,8 +4,12 @@ let
 
   isDerivation = value: builtins.isAttrs value && (value.type or null) == "derivation";
 
-  isPlainNonEmptyString =
-    value: builtins.isString value && value != "" && !(builtins.hasContext value);
+  isPlainString = value: builtins.isString value && !(builtins.hasContext value);
+
+  isPlainNonEmptyString = value: isPlainString value && value != "";
+
+  isPlainNonEmptyStringList =
+    value: builtins.isList value && builtins.all isPlainNonEmptyString value;
 
   isValidWrapperName = name: builtins.match namePattern name != null;
 
@@ -23,29 +27,60 @@ let
       }
     else if builtins.isAttrs entry then
       let
-        allowedFields = [ "command" ];
+        allowedFields = [
+          "name"
+          "command"
+          "options"
+        ];
         unknownFields = builtins.filter (field: !(builtins.elem field allowedFields)) (
           builtins.attrNames entry
         );
         command = entry.command or (invalid "${prefix}: missing required field 'command'");
+        commandValid =
+          isPlainNonEmptyString command
+          || (builtins.isList command && command != [ ] && isPlainNonEmptyStringList command);
+        commandTokens = if builtins.isString command then [ command ] else command;
+        name =
+          if entry ? name then
+            let
+              explicitName = entry.name;
+            in
+            if !isPlainNonEmptyString explicitName then
+              invalid "${prefix}.name must be a non-empty plain string without Nix string context"
+            else if !isValidWrapperName explicitName then
+              invalid "${prefix}.name '${explicitName}' must match ${namePattern}"
+            else
+              explicitName
+          else
+            let
+              derivedName = builtins.baseNameOf (builtins.head commandTokens);
+            in
+            if !isValidWrapperName derivedName then
+              invalid "${prefix}: derived wrapper name '${derivedName}' must match ${namePattern}; set an explicit valid 'name'"
+            else
+              derivedName;
+        options =
+          if entry ? options then
+            if !isPlainNonEmptyStringList entry.options then
+              invalid "${prefix}.options must be a list of non-empty plain strings without Nix string context"
+            else
+              entry.options
+          else
+            [ ];
       in
       if unknownFields != [ ] then
         invalid "${prefix}: unknown field '${builtins.head unknownFields}'"
-      else if !isPlainNonEmptyString command then
-        invalid "${prefix}.command must be a non-empty plain string without Nix string context"
+      else if !(entry ? command) then
+        invalid "${prefix}: missing required field 'command'"
+      else if !commandValid then
+        invalid "${prefix}.command must be a non-empty plain string or a non-empty list of non-empty plain strings without Nix string context"
       else
-        let
-          name = builtins.baseNameOf command;
-        in
-        if !isValidWrapperName name then
-          invalid "${prefix}: derived wrapper name '${name}' must match ${namePattern}"
-        else
-          {
-            kind = "spec";
-            inherit name;
-            command = [ command ];
-            options = [ ];
-          }
+        {
+          kind = "spec";
+          inherit name;
+          command = commandTokens;
+          inherit options;
+        }
     else
       invalid "${prefix}: expected an explicit wrapper spec attrset or package derivation";
 in
