@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::ctl_config::CommandWrapper;
 use crate::failure::{Detail, Failure, quote};
 use crate::fingerprint::Fingerprint;
+use crate::podman;
 use crate::{MOAT_DIR, ensure_gitignore, ensure_moat_dir, shell_quote};
 
 /// Environment variable exporting the generated command wrapper `bin` directory.
@@ -53,17 +54,20 @@ pub fn validate_wrapper_name(name: &str) -> Result<(), Detail> {
 
 /// Generates and publishes command wrappers for a host devshell entry.
 ///
-/// Returns `Ok(None)` without touching the filesystem when `wrappers` is empty.
-/// Otherwise resolves the wrappers in declaration order, skips duplicate names
-/// after the first occurrence, and publishes the scripts under
+/// Returns `Ok(None)` without touching the filesystem or running `podman` when
+/// `wrappers` is empty. Otherwise resolves package entries by inspecting their
+/// `bin` output in `container`, resolves wrappers in declaration order, skips
+/// duplicate names after the first occurrence, and publishes the scripts under
 /// `<project root>/.nix-moat/command-wrappers/<hash>/bin`.
 ///
 /// # Errors
 ///
-/// Returns a structured failure when a wrapper cannot be generated or when
-/// preparing, writing, or atomically publishing the wrapper directory fails.
+/// Returns a structured failure when a package cannot be inspected, a
+/// discovered name is invalid, or preparing, writing, or atomically publishing
+/// the wrapper directory fails.
 pub fn generate(
     project_root: &Path,
+    container: &str,
     moat_client_path: &str,
     wrappers: &[CommandWrapper],
 ) -> Result<Option<PathBuf>, Failure> {
@@ -71,7 +75,7 @@ pub fn generate(
         return Ok(None);
     }
 
-    let resolved = resolve_wrappers(wrappers)?;
+    let resolved = resolve_wrappers(container, wrappers)?;
     let hash = wrappers_fingerprint(moat_client_path, wrappers)?;
 
     let moat_dir = project_root.join(MOAT_DIR);
@@ -154,7 +158,10 @@ struct ResolvedWrapper {
     command: Vec<String>,
 }
 
-fn resolve_wrappers(wrappers: &[CommandWrapper]) -> Result<Vec<ResolvedWrapper>, Failure> {
+fn resolve_wrappers(
+    container: &str,
+    wrappers: &[CommandWrapper],
+) -> Result<Vec<ResolvedWrapper>, Failure> {
     let mut resolved = Vec::new();
     let mut names = HashSet::new();
     for wrapper in wrappers {
@@ -173,15 +180,125 @@ fn resolve_wrappers(wrappers: &[CommandWrapper]) -> Result<Vec<ResolvedWrapper>,
                 }
             }
             CommandWrapper::Package { store_path } => {
-                return Err(Failure::cannot(
-                    "generate",
-                    format!("command wrapper for package {}", quote(store_path)),
-                )
-                .cause(Detail::new("package command wrappers are not supported")));
+                for name in inspect_package_bin(container, store_path)? {
+                    if names.insert(name.clone()) {
+                        resolved.push(ResolvedWrapper {
+                            command: vec![name.clone()],
+                            name,
+                            options: Vec::new(),
+                        });
+                    }
+                }
             }
         }
     }
     Ok(resolved)
+}
+
+enum PackageBinInspection {
+    MissingStorePath,
+    MissingBinDirectory,
+    Empty,
+    Entries(Vec<Vec<u8>>),
+}
+
+fn inspect_package_bin(container: &str, store_path: &str) -> Result<Vec<String>, Failure> {
+    let output = podman::inspect_package_bin(container, store_path).map_err(|error| {
+        error.into_failure(
+            "inspect",
+            format!(
+                "package {} in moat container {}",
+                quote(store_path),
+                quote(container)
+            ),
+        )
+    })?;
+    let inspection = parse_package_bin_inspection(&output.stdout).map_err(|detail| {
+        Failure::cannot("inspect", format!("package {}", quote(store_path))).cause(detail)
+    })?;
+    match inspection {
+        PackageBinInspection::MissingStorePath => {
+            Err(
+                Failure::cannot("inspect", format!("package {}", quote(store_path))).cause(
+                    Detail::new("store path does not exist in the moat container"),
+                ),
+            )
+        }
+        PackageBinInspection::MissingBinDirectory => {
+            Err(
+                Failure::cannot("inspect", format!("package {}", quote(store_path))).cause(
+                    Detail::new("bin directory is missing from the package output"),
+                ),
+            )
+        }
+        PackageBinInspection::Empty => Err(Failure::cannot(
+            "inspect",
+            format!("package {}", quote(store_path)),
+        )
+        .cause(Detail::new("bin directory contains no usable executables"))),
+        PackageBinInspection::Entries(entries) => {
+            let mut names = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let name = String::from_utf8_lossy(&entry).into_owned();
+                if !is_valid_wrapper_name(&name) {
+                    return Err(Failure::invalid(format!(
+                        "command wrapper name {} for package {}",
+                        quote(&name),
+                        quote(store_path)
+                    ))
+                    .cause(Detail::new(format!(
+                        "must match {}",
+                        quote(WRAPPER_NAME_PATTERN)
+                    ))));
+                }
+                names.push(name);
+            }
+            names.sort();
+            Ok(names)
+        }
+    }
+}
+
+fn parse_package_bin_inspection(stdout: &[u8]) -> Result<PackageBinInspection, Detail> {
+    let body = stdout
+        .strip_suffix(&[0])
+        .ok_or_else(|| Detail::new("package bin inspection output is not NUL-terminated"))?;
+    let mut fields = body.split(|byte| *byte == 0);
+    let status = fields
+        .next()
+        .ok_or_else(|| Detail::new("package bin inspection output is empty"))?;
+    match status {
+        b"missing-store" => {
+            ensure_no_more_fields(fields)?;
+            Ok(PackageBinInspection::MissingStorePath)
+        }
+        b"missing-bin" => {
+            ensure_no_more_fields(fields)?;
+            Ok(PackageBinInspection::MissingBinDirectory)
+        }
+        b"empty" => {
+            ensure_no_more_fields(fields)?;
+            Ok(PackageBinInspection::Empty)
+        }
+        b"ok" => {
+            let entries: Vec<Vec<u8>> = fields.map(<[u8]>::to_vec).collect();
+            if entries.is_empty() || entries.iter().any(Vec::is_empty) {
+                return Err(Detail::new(
+                    "package bin inspection output listed no valid entries",
+                ));
+            }
+            Ok(PackageBinInspection::Entries(entries))
+        }
+        _ => Err(Detail::new("unexpected package bin inspection output")),
+    }
+}
+
+fn ensure_no_more_fields<'a>(mut fields: impl Iterator<Item = &'a [u8]>) -> Result<(), Detail> {
+    if fields.next().is_some() {
+        Err(Detail::new("unexpected package bin inspection output"))
+    } else {
+        Ok(())
+    }
 }
 
 fn render_script(moat_client_path: &str, wrapper: &ResolvedWrapper) -> Vec<u8> {

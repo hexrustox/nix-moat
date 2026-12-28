@@ -21,7 +21,9 @@ use crate::layers::{
 use crate::lifecycle::{
     verify_command_wrapper_host_devshell, verify_fixture_moat_package_and_server,
     verify_fresh_host_entry, verify_manual_teardown_recreates_container,
-    verify_running_container_reuse, verify_stopped_container_restart,
+    verify_missing_package_command_wrapper_fails_host_entry,
+    verify_package_command_wrapper_host_devshell, verify_running_container_reuse,
+    verify_stopped_container_restart,
 };
 
 pub(crate) fn run() {
@@ -45,6 +47,8 @@ pub(crate) fn run() {
     );
     exercise_lifecycle_scenarios(&workspace, &fixture, &run_volume, &container);
     verify_command_wrapper_host_devshell(&workspace, &container);
+    verify_package_command_wrapper_host_devshell(&workspace, &fixture, &container);
+    verify_missing_package_command_wrapper_fails_host_entry(&workspace, &container);
 
     let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
     let binaries_paths = required_layer_store_paths(&fixture, BINARIES_LAYER_INDEX);
