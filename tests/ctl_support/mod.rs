@@ -1285,7 +1285,7 @@ pub(crate) fn base_ctl_config_value() -> serde_json::Value {
 }
 
 pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
-    vec![
+    let mut cases = vec![
         ("malformed JSON", OsString::from("{"), "NIX_MOAT_CTL_CONFIG"),
         (
             "non-JSON",
@@ -1361,7 +1361,55 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
             ).collect()),
             "UTF-8",
         ),
+    ];
+    cases.extend(invalid_ctl_config_command_wrapper_syntax_cases());
+    cases
+}
+
+fn invalid_ctl_config_command_wrapper_syntax_cases() -> Vec<InvalidCtlConfigCase> {
+    vec![
+        (
+            "duplicate command wrapper kind field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","kind":"spec","name":"cargo","command":["cargo"],"options":[]}]"#,
+            ),
+            "kind",
+        ),
+        (
+            "duplicate spec wrapper name field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","name":"cargo","name":"other","command":["cargo"],"options":[]}]"#,
+            ),
+            "name",
+        ),
+        (
+            "duplicate spec wrapper command field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","name":"cargo","command":["cargo"],"command":["other"],"options":[]}]"#,
+            ),
+            "command",
+        ),
+        (
+            "duplicate spec wrapper options field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"spec","name":"cargo","command":["cargo"],"options":[],"options":["--cwd"]}]"#,
+            ),
+            "options",
+        ),
+        (
+            "duplicate package wrapper storePath field",
+            raw_ctl_config_with_wrappers(
+                r#"[{"kind":"package","storePath":"/nix/store/package","storePath":"/nix/store/other"}]"#,
+            ),
+            "storePath",
+        ),
     ]
+}
+
+fn raw_ctl_config_with_wrappers(command_wrappers_json: &str) -> OsString {
+    OsString::from(format!(
+        r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"moatClientPath":"{MOAT_CLIENT_PATH}","commandWrappers":{command_wrappers_json}}}"#
+    ))
 }
 
 pub(crate) fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
@@ -1529,6 +1577,16 @@ pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfig
             "kind",
         ),
         (
+            "wrong command wrapper kind type",
+            serde_json::json!({"kind": 1}),
+            "expected a string",
+        ),
+        (
+            "null command wrapper entry",
+            serde_json::Value::Null,
+            "null",
+        ),
+        (
             "unknown command wrapper kind",
             serde_json::json!({"kind": "alias", "name": "cargo"}),
             "kind",
@@ -1549,9 +1607,34 @@ pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfig
             "storePath",
         ),
         (
+            "relative package wrapper storePath",
+            serde_json::json!({"kind": "package", "storePath": "pkg"}),
+            "storePath",
+        ),
+        (
             "wrong package wrapper storePath type",
             serde_json::json!({"kind": "package", "storePath": 1}),
             "expected a string",
+        ),
+        (
+            "package wrapper name field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "name": "pkg"}),
+            "package entry",
+        ),
+        (
+            "package wrapper null name field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "name": null}),
+            "null",
+        ),
+        (
+            "package wrapper command field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "command": ["pkg"]}),
+            "package entry",
+        ),
+        (
+            "package wrapper null options field",
+            serde_json::json!({"kind": "package", "storePath": "/nix/store/pkg", "options": null}),
+            "null",
         ),
         (
             "unknown spec wrapper field",
@@ -1580,6 +1663,38 @@ pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfig
             "options",
         ),
         (
+            "wrong spec wrapper name type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": 1,
+                "command": ["cargo"],
+                "options": []
+            }),
+            "expected a string",
+        ),
+        (
+            "spec wrapper store path field",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [],
+                "storePath": "/nix/store/pkg"
+            }),
+            "storePath",
+        ),
+        (
+            "spec wrapper null store path field",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [],
+                "storePath": null
+            }),
+            "null",
+        ),
+        (
             "wrong spec wrapper command type",
             serde_json::json!({
                 "kind": "spec",
@@ -1596,6 +1711,26 @@ pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfig
                 "name": "cargo",
                 "command": [1],
                 "options": []
+            }),
+            "expected a string",
+        ),
+        (
+            "wrong spec wrapper options type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": "--cwd"
+            }),
+            "expected a sequence",
+        ),
+        (
+            "wrong spec wrapper options token type",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "cargo",
+                "command": ["cargo"],
+                "options": [1]
             }),
             "expected a string",
         ),
