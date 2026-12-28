@@ -1,0 +1,9 @@
+commit-msg:
+  commands:
+    convco:
+      run: convco check --from-stdin < {1}
+
+pre-merge-commit:
+  commands:
+    check-fast:
+      run: task check:fast

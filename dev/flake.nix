@@ -53,7 +53,9 @@
                 })
 
                 clang
+                convco
                 go-task
+                lefthook
                 mold
                 nixfmt
                 typos

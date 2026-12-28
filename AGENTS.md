@@ -10,6 +10,10 @@ Run `task check` before finishing.
 
 See `docs/agents/podman-e2e.md`.
 
+## Commits
+
+When creating a commit, follow `docs/agents/commits.md`.
+
 ## Spec and ticket workflow
 
 - Spec orchestrator: follow `docs/agents/spec-orchestrator.md`.
