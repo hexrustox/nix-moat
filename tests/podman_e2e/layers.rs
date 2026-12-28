@@ -3,9 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, Metadata};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -15,6 +18,7 @@ use nix_moat::hex_encode;
 use sha2::{Digest, Sha256};
 
 use crate::fixture::EvaluatedFixture;
+use crate::fuse::FuseComposition;
 use crate::harness::{
     LAYER_KEY_LABEL, Phase, TestWorkspace, VolumeInfo, assert_reuse_without_layer_work,
     assert_success, find_executable_on_path, force_remove_temp_container, inspect_volume,
@@ -32,6 +36,8 @@ const HOST_STORE_READ_ONLY_STORE_URL: &str = "local?root=/host-nix&read-only=tru
 const HOST_STORE_NIX_CONFIG: &str = "extra-experimental-features = read-only-local-store\nextra-substituters = local?root=/host-nix&read-only=true&trusted=true";
 pub(crate) const HOST_STORE_DISABLED_ENV: &str = "NIX_MOAT_E2E_DISABLE_HOST_STORE";
 const BINARIES_WARMING_FAILURE_MARKER: &str = ".nix-moat-e2e-fail-binaries-warming";
+const BINARIES_DEPENDENCY_COPYUP_MARKER: &str = ".nix-moat-e2e-copyup-dependency-entry";
+const BINARIES_WARM_MOUNT_PREFIX: &str = "nix-moat-e2e-binaries-warm-mount";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostStoreSubstitution {
@@ -202,12 +208,9 @@ pub(crate) fn required_layer_store_paths(
     fixture: &EvaluatedFixture,
     layer_index: usize,
 ) -> Vec<&str> {
-    let mut paths = Vec::new();
-    for index in 0..=layer_index {
-        let layer = fixture.layer(index);
-        paths.extend(layer.paths.iter().map(String::as_str));
-        paths.push(layer.target.as_str());
-    }
+    let layer = fixture.layer(layer_index);
+    let mut paths: Vec<&str> = layer.paths.iter().map(String::as_str).collect();
+    paths.push(layer.target.as_str());
     paths
 }
 
@@ -227,18 +230,21 @@ pub(crate) fn expected_outcomes(
                 }
                 Some(_) => BootstrapOutcome::Updated,
             },
-            LayerKind::Binaries => {
-                let key = fixture.required_layer_key(index);
-                match state {
-                    Some(volume)
-                        if volume.label.as_deref() == Some(key)
-                            && missing_store_paths(volume, &required).is_empty() =>
-                    {
-                        BootstrapOutcome::Reused
-                    }
-                    _ => BootstrapOutcome::Rebuilt,
+            LayerKind::Binaries => match state {
+                Some(volume)
+                    if validate_layer_volume_structure(
+                        volume,
+                        fixture,
+                        index,
+                        "binaries layer reuse check",
+                        "candidate",
+                    )
+                    .is_ok() =>
+                {
+                    BootstrapOutcome::Reused
                 }
-            }
+                _ => BootstrapOutcome::Rebuilt,
+            },
         };
         outcomes.push(outcome);
     }
@@ -420,33 +426,165 @@ pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, Stor
     read_store_entry_manifest(volume)
 }
 
+fn dump_validity_db_from_state_dir(state_dir: &Path, context: &str) -> Result<Vec<u8>, String> {
+    let output = Command::new("nix-store")
+        .arg("--dump-db")
+        .env("NIX_STATE_DIR", state_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("{context}; failed to run 'nix-store --dump-db': {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{context}; 'nix-store --dump-db' failed; status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn dump_validity_db_from_db_dir(db_dir: &Path, context: &str) -> Result<Vec<u8>, String> {
+    let db_path = db_dir.join("db.sqlite");
+    if !db_path.is_file() {
+        return Err(format!(
+            "{context}; Nix validity database '{}' does not exist",
+            db_path.display()
+        ));
+    }
+    let temp_root = std::env::temp_dir().join(unique_name("nix-moat-validity-db-dump"));
+    let temp_state = temp_root.join("var/nix");
+    let temp_db_dir = temp_state.join("db");
+    let snapshot = (|| -> Result<Vec<u8>, String> {
+        fs::create_dir_all(&temp_db_dir).map_err(|error| {
+            format!(
+                "{context}; cannot create temporary validity database directory '{}': {error}",
+                temp_db_dir.display()
+            )
+        })?;
+        for file in ["db.sqlite", "schema", "db.sqlite-wal", "db.sqlite-shm"] {
+            let source = db_dir.join(file);
+            if source.exists() {
+                fs::copy(&source, temp_db_dir.join(file)).map_err(|error| {
+                    format!(
+                        "{context}; cannot copy validity database file '{}' for read-only dump: {error}",
+                        source.display()
+                    )
+                })?;
+            }
+        }
+        dump_validity_db_from_state_dir(&temp_state, context)
+    })();
+    let _ = fs::remove_dir_all(&temp_root);
+    snapshot
+}
+
 fn dump_validity_db(volume: &VolumeInfo) -> Vec<u8> {
-    let state_dir = volume.mountpoint.join("var/nix");
     let db_path = validity_db_path(volume);
     assert!(
         db_path.is_file(),
         "Nix validity database '{}' should exist before inspecting mutation state",
         db_path.display()
     );
-    let output = Command::new("nix-store")
-        .arg("--dump-db")
-        .env("NIX_STATE_DIR", &state_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| {
+    dump_validity_db_from_db_dir(
+        db_path.parent().unwrap_or_else(|| {
             panic!(
-                "failed to dump Nix validity database '{}': {error}",
+                "Nix validity database path '{}' should have a parent directory",
                 db_path.display()
             )
-        });
-    assert_success(
-        &output,
+        }),
         &format!(
             "failed to dump Nix validity database '{}'",
             db_path.display()
         ),
-    );
-    output.stdout
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn parse_validity_db_dump_paths(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("Nix validity database dump is not valid UTF-8: {error}"))?;
+    let mut lines = text.lines();
+    let mut registered = BTreeSet::new();
+    while let Some(path) = lines.next() {
+        if path.is_empty() {
+            continue;
+        }
+        if !path.starts_with("/nix/store/") {
+            return Err(format!(
+                "Nix validity database dump path record is not a Nix store path: {path:?}"
+            ));
+        }
+        let hash = lines
+            .next()
+            .ok_or_else(|| format!("Nix validity database dump record for '{path}' lacks hash"))?;
+        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Nix validity database dump record for '{path}' has invalid hash {hash:?}"
+            ));
+        }
+        let nar_size = lines.next().ok_or_else(|| {
+            format!("Nix validity database dump record for '{path}' lacks nar size")
+        })?;
+        if nar_size.is_empty() || !nar_size.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(format!(
+                "Nix validity database dump record for '{path}' has invalid nar size {nar_size:?}"
+            ));
+        }
+        let deriver = lines.next().ok_or_else(|| {
+            format!("Nix validity database dump record for '{path}' lacks deriver")
+        })?;
+        if !deriver.is_empty() && !deriver.starts_with("/nix/store/") {
+            return Err(format!(
+                "Nix validity database dump record for '{path}' has invalid deriver {deriver:?}"
+            ));
+        }
+        let reference_count = lines
+            .next()
+            .ok_or_else(|| {
+                format!("Nix validity database dump record for '{path}' lacks reference count")
+            })?
+            .parse::<usize>()
+            .map_err(|error| {
+                format!(
+                    "Nix validity database dump record for '{path}' has invalid reference count: {error}"
+                )
+            })?;
+        for _ in 0..reference_count {
+            let reference = lines.next().ok_or_else(|| {
+                format!(
+                    "Nix validity database dump record for '{path}' is missing a listed reference"
+                )
+            })?;
+            if !reference.starts_with("/nix/store/") {
+                return Err(format!(
+                    "Nix validity database dump record for '{path}' has invalid reference {reference:?}"
+                ));
+            }
+        }
+        registered.insert(path.to_owned());
+    }
+    Ok(registered)
+}
+
+pub(crate) fn validity_db_registered_paths(volume: &VolumeInfo) -> BTreeSet<String> {
+    let dump = dump_validity_db(volume);
+    parse_validity_db_dump_paths(&dump).unwrap_or_else(|error| {
+        panic!(
+            "failed to parse Nix validity database dump for volume '{}': {error}",
+            volume.name
+        )
+    })
+}
+
+pub(crate) fn validity_db_registered_paths_at_mount(
+    mountpoint: &Path,
+    context: &str,
+) -> BTreeSet<String> {
+    let dump = dump_validity_db_from_db_dir(&mountpoint.join("var/nix/db"), context)
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    parse_validity_db_dump_paths(&dump)
+        .unwrap_or_else(|error| panic!("{context}; cannot parse validity database dump: {error}"))
 }
 
 pub(crate) fn assert_store_entries_preserved(
@@ -582,7 +720,9 @@ pub(crate) enum VerificationPolicy {
 }
 
 pub(crate) fn all_layer_store_paths(fixture: &EvaluatedFixture) -> Vec<&str> {
-    required_layer_store_paths(fixture, BINARIES_LAYER_INDEX)
+    let mut paths = required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX);
+    paths.extend(required_layer_store_paths(fixture, BINARIES_LAYER_INDEX));
+    paths
 }
 
 pub(crate) fn store_path_basename(path: &str) -> &str {
@@ -617,7 +757,6 @@ fn assert_store_paths_in_volume(
 
 fn verify_volume_store_paths(
     workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
     volume: &VolumeInfo,
     paths: &[&str],
     context: &str,
@@ -631,36 +770,70 @@ fn verify_volume_store_paths(
     if paths_to_verify.is_empty() {
         return;
     }
-    let image_ref = ensure_pinned_image(workspace, fixture);
     let _phase = Phase::new(format!("store_verify/{}", volume.name));
-    let volume_mount = format!("{}:/nix", volume.name);
+    let root = workspace.root.join(unique_name(&format!(
+        "nix-moat-store-verify-{}",
+        volume.name
+    )));
+    let root_db = root.join("nix/var/nix/db");
+    fs::create_dir_all(&root_db).unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot create temporary verification store root '{}': {error}",
+            root_db.display()
+        )
+    });
+    let link = root.join("nix/store");
+    symlink(volume.mountpoint.join("store"), &link).unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot link verification store root '{}' to volume store '{}': {error}",
+            link.display(),
+            volume.mountpoint.join("store").display()
+        )
+    });
+    let volume_db = volume.mountpoint.join("var/nix/db");
+    for file in ["db.sqlite", "schema", "db.sqlite-wal", "db.sqlite-shm"] {
+        let source = volume_db.join(file);
+        if source.exists() {
+            fs::copy(&source, root_db.join(file)).unwrap_or_else(|error| {
+                panic!(
+                    "{context}; cannot copy validity database file '{}' for verification: {error}",
+                    source.display()
+                )
+            });
+        }
+    }
+    let store_uri = format!("local?root={}", path_text(&root));
     let mut args: Vec<OsString> = vec![
-        "run".into(),
-        "--rm".into(),
-        "--volume".into(),
-        volume_mount.into(),
-        image_ref.as_str().into(),
-        "nix".into(),
         "store".into(),
         "verify".into(),
+        "--store".into(),
+        store_uri.into(),
         "--no-trust".into(),
     ];
-    args.extend(paths_to_verify.iter().map(OsString::from));
-    let arg_refs: Vec<&str> = args
+    args.extend(paths_to_verify.iter().map(|path| OsString::from(*path)));
+    let output = Command::new("nix")
+        .args(&args)
+        .env("NIX_IGNORE_SYMLINK_STORE", "1")
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_dir_all(&root);
+    let output = output.unwrap_or_else(|error| {
+        panic!(
+            "{context}; failed to run host 'nix store verify' for volume '{}': {error}",
+            volume.name
+        )
+    });
+    let arg_texts: Vec<String> = args
         .iter()
-        .map(|argument| {
-            argument
-                .to_str()
-                .unwrap_or_else(|| panic!("expected UTF-8 podman argument; actual: {argument:?}"))
-        })
+        .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    let output = match policy {
-        VerificationPolicy::Memoized => workspace.podman(&arg_refs),
-        VerificationPolicy::Fresh => workspace.raw_podman(&arg_refs),
-    };
     assert_success(
         &output,
-        &format!("{context}; `podman {}`", arg_refs.join(" ")),
+        &format!(
+            "{context}; `nix {}` verifying volume '{}'",
+            arg_texts.join(" "),
+            volume.name
+        ),
     );
     verification_memo().container_verification_runs += 1;
     remember_volume_verification(key, paths);
@@ -700,6 +873,10 @@ fn assert_volume_store_contents_with_policy(
     volume
 }
 
+fn layer_index_for_volume(volume_name: &str) -> Option<usize> {
+    LAYERS.iter().position(|spec| spec.volume == volume_name)
+}
+
 fn assert_inspected_volume_contents(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
@@ -717,7 +894,423 @@ fn assert_inspected_volume_contents(
         "{context}; volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
         validity_db.display()
     );
-    verify_volume_store_paths(workspace, fixture, volume, paths, context, policy);
+    if let Some(layer_index) = layer_index_for_volume(volume_name)
+        && LAYERS[layer_index].kind == LayerKind::Binaries
+    {
+        validate_clean_binaries_layout(volume, fixture, context)
+            .unwrap_or_else(|reason| panic!("{reason}"));
+        validate_binaries_validity_db(volume, fixture, context)
+            .unwrap_or_else(|reason| panic!("{reason}"));
+    }
+    verify_volume_store_paths(workspace, volume, paths, context, policy);
+}
+
+fn is_valid_store_entry_name(name: &str) -> bool {
+    const NIX_BASE32: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    let Some((hash, entry_name)) = name.split_once('-') else {
+        return false;
+    };
+    hash.len() == 32
+        && hash
+            .bytes()
+            .all(|byte| NIX_BASE32.contains(char::from(byte)))
+        && !entry_name.is_empty()
+}
+
+fn list_directory_names(directory: &Path, context: &str) -> Result<BTreeSet<String>, String> {
+    let entries = fs::read_dir(directory).map_err(|error| {
+        format!(
+            "{context}; cannot read directory '{}': {error}",
+            directory.display()
+        )
+    })?;
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "{context}; cannot read entry in directory '{}': {error}",
+                directory.display()
+            )
+        })?;
+        let name = entry.file_name().into_string().map_err(|name| {
+            format!(
+                "{context}; directory '{}' contains non-UTF-8 entry name {name:?}",
+                directory.display()
+            )
+        })?;
+        names.insert(name);
+    }
+    Ok(names)
+}
+
+fn list_xattr_names(path: &Path, context: &str) -> Result<Vec<String>, String> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        format!(
+            "{context}; path '{}' contains an interior NUL byte",
+            path.display()
+        )
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated path. A null buffer with size
+    // 0 asks `llistxattr` only for the required attribute-name buffer size.
+    let size = unsafe { libc::llistxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOTSUP) {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "{context}; cannot list extended attributes of '{}': {error}",
+            path.display()
+        ));
+    }
+    let size = usize::try_from(size).map_err(|error| {
+        format!(
+            "{context}; extended attribute list size for '{}' is invalid: {error}",
+            path.display()
+        )
+    })?;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buffer = vec![0_u8; size];
+    // SAFETY: `buffer` is writable for `buffer.len()` bytes and `c_path` is a
+    // valid NUL-terminated path.
+    let read = unsafe {
+        libc::llistxattr(
+            c_path.as_ptr(),
+            buffer.as_mut_ptr().cast::<libc::c_char>(),
+            buffer.len(),
+        )
+    };
+    if read < 0 {
+        return Err(format!(
+            "{context}; cannot list extended attributes of '{}': {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let read = usize::try_from(read).map_err(|error| {
+        format!(
+            "{context}; extended attribute list length for '{}' is invalid: {error}",
+            path.display()
+        )
+    })?;
+    Ok(buffer[..read]
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
+fn validate_no_whiteouts_or_overlay_xattrs(
+    root: &Path,
+    role: &str,
+    context: &str,
+) -> Result<(), String> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| {
+            format!(
+                "{context}; cannot inspect {role} directory '{}': {error}",
+                directory.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "{context}; cannot inspect entry in {role} directory '{}': {error}",
+                    directory.display()
+                )
+            })?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".wh.") {
+                return Err(format!(
+                    "{context}; {role} at '{}' contains whiteout entry '{name}'",
+                    root.display()
+                ));
+            }
+            for xattr in list_xattr_names(&path, context)? {
+                if xattr.contains("overlay") || xattr.contains("fuseoverlayfs") {
+                    return Err(format!(
+                        "{context}; {role} at '{}' contains overlay extended attribute '{xattr}' on '{}'",
+                        root.display(),
+                        path.display()
+                    ));
+                }
+            }
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                format!(
+                    "{context}; cannot inspect {role} entry '{}': {error}",
+                    path.display()
+                )
+            })?;
+            if metadata.file_type().is_char_device() {
+                return Err(format!(
+                    "{context}; {role} at '{}' contains whiteout device entry '{}'",
+                    root.display(),
+                    path.display()
+                ));
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "clean delta layout checks stay together so diagnostics share one validation flow"
+)]
+fn validate_clean_binaries_layout(
+    volume: &VolumeInfo,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Result<(), String> {
+    let root = &volume.mountpoint;
+    let root_names = list_directory_names(root, context)?;
+    let unexpected_root: Vec<&str> = root_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !matches!(*name, "store" | "var"))
+        .collect();
+    if !unexpected_root.is_empty() {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' contains unexpected root entries {unexpected_root:?}; expected only 'store' and 'var'",
+            volume.name
+        ));
+    }
+    let store = root.join("store");
+    if !store.is_dir() {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' is missing its store directory '{}'",
+            volume.name,
+            store.display()
+        ));
+    }
+    let store_names = list_directory_names(&store, context)?;
+    let links = store.join(".links");
+    if !links.is_dir() {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' is missing its empty '.links' directory '{}'",
+            volume.name,
+            links.display()
+        ));
+    }
+    if fs::read_dir(&links)
+        .map_err(|error| {
+            format!(
+                "{context}; cannot read '.links' directory '{}': {error}",
+                links.display()
+            )
+        })?
+        .next()
+        .is_some()
+    {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' should have an empty '.links' directory; actual '{}' is not empty",
+            volume.name,
+            links.display()
+        ));
+    }
+    let dependency_required: BTreeSet<String> =
+        required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX)
+            .into_iter()
+            .map(|path| store_path_basename(path).to_owned())
+            .collect();
+    for name in &store_names {
+        if name == ".links" {
+            continue;
+        }
+        if name.starts_with(".wh.") {
+            return Err(format!(
+                "{context}; clean binaries volume '{}' store contains whiteout entry '{name}'",
+                volume.name
+            ));
+        }
+        if !is_valid_store_entry_name(name) {
+            return Err(format!(
+                "{context}; clean binaries volume '{}' store contains unrelated entry '{name}'",
+                volume.name
+            ));
+        }
+        if dependency_required.contains(name) {
+            return Err(format!(
+                "{context}; clean binaries volume '{}' store contains dependency store entry '{name}'; binaries layer must contain only its own delta",
+                volume.name
+            ));
+        }
+    }
+
+    let var = root.join("var");
+    if !var.is_dir() {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' is missing its state directory '{}'",
+            volume.name,
+            var.display()
+        ));
+    }
+    let var_expected: BTreeSet<String> = ["nix".to_owned()].into_iter().collect();
+    let var_names = list_directory_names(&var, context)?;
+    if var_names != var_expected {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' has unexpected entries under '{}'; expected {var_expected:?}; actual {var_names:?}",
+            volume.name,
+            var.display()
+        ));
+    }
+    let nix = var.join("nix");
+    let nix_expected: BTreeSet<String> = ["db", "gcroots", "profiles", "temproots"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let nix_names = list_directory_names(&nix, context)?;
+    if nix_names != nix_expected {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' has unexpected entries under '{}'; expected {nix_expected:?}; actual {nix_names:?}",
+            volume.name,
+            nix.display()
+        ));
+    }
+    let db = nix.join("db");
+    let db_expected: BTreeSet<String> = ["db.sqlite", "schema"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let db_names = list_directory_names(&db, context)?;
+    if db_names != db_expected {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' has unexpected entries under '{}'; expected {db_expected:?}; actual {db_names:?} (locks, SQLite sidecars, and unrelated files must be excluded)",
+            volume.name,
+            db.display()
+        ));
+    }
+    for file in ["db.sqlite", "schema"] {
+        let path = db.join(file);
+        if !path.is_file() {
+            return Err(format!(
+                "{context}; clean binaries volume '{}' is missing validity database file '{}'",
+                volume.name,
+                path.display()
+            ));
+        }
+    }
+    for (parent, child) in [("profiles", "per-user"), ("gcroots", "per-user")] {
+        let parent_path = nix.join(parent);
+        let parent_names = list_directory_names(&parent_path, context)?;
+        let expected: BTreeSet<String> = [child.to_owned()].into_iter().collect();
+        if parent_names != expected {
+            return Err(format!(
+                "{context}; clean binaries volume '{}' has unexpected entries under '{}'; expected {expected:?}; actual {parent_names:?}",
+                volume.name,
+                parent_path.display()
+            ));
+        }
+        let child_path = parent_path.join(child);
+        if !child_path.is_dir() || !list_directory_names(&child_path, context)?.is_empty() {
+            return Err(format!(
+                "{context}; clean binaries volume '{}' should contain an empty directory '{}'",
+                volume.name,
+                child_path.display()
+            ));
+        }
+    }
+    let temproots = nix.join("temproots");
+    if !temproots.is_dir() || !list_directory_names(&temproots, context)?.is_empty() {
+        return Err(format!(
+            "{context}; clean binaries volume '{}' should contain an empty 'temproots' directory '{}'",
+            volume.name,
+            temproots.display()
+        ));
+    }
+    validate_no_whiteouts_or_overlay_xattrs(root, "clean binaries volume", context)?;
+    Ok(())
+}
+
+fn validate_binaries_validity_db(
+    volume: &VolumeInfo,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) -> Result<(), String> {
+    let db_path = validity_db_path(volume);
+    if !db_path.is_file() {
+        return Err(format!(
+            "{context}; binaries volume '{}' is missing its Nix validity database at '{}'",
+            volume.name,
+            db_path.display()
+        ));
+    }
+    let dump = dump_validity_db_from_db_dir(
+        &volume.mountpoint.join("var/nix/db"),
+        &format!(
+            "{context}; binaries volume '{}' validity database dump failed",
+            volume.name
+        ),
+    )?;
+    let registered = parse_validity_db_dump_paths(&dump)
+        .map_err(|error| format!("{context}; binaries volume '{}': {error}", volume.name))?;
+    let mut missing = Vec::new();
+    for path in required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX) {
+        if !registered.contains(path) {
+            missing.push(format!("dependency path '{path}'"));
+        }
+    }
+    for path in required_layer_store_paths(fixture, BINARIES_LAYER_INDEX) {
+        if !registered.contains(path) {
+            missing.push(format!("binaries path '{path}'"));
+        }
+    }
+    let store = volume.mountpoint.join("store");
+    let store_names = list_directory_names(&store, context)?;
+    for name in &store_names {
+        if name == ".links" {
+            continue;
+        }
+        let store_path = format!("/nix/store/{name}");
+        if !registered.contains(&store_path) {
+            missing.push(format!("physical delta entry '{store_path}'"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "{context}; binaries volume '{}' validity database is missing required registrations; missing: {missing:?}",
+            volume.name
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn assert_clean_binaries_delta_layer(
+    binaries: &VolumeInfo,
+    dependency: &VolumeInfo,
+    fixture: &EvaluatedFixture,
+    context: &str,
+) {
+    validate_layer_volume_structure(binaries, fixture, BINARIES_LAYER_INDEX, context, "layer")
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    let own_binaries: BTreeSet<&str> = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX)
+        .into_iter()
+        .map(store_path_basename)
+        .collect();
+    let dependency_store = dependency.mountpoint.join("store");
+    let binaries_store = binaries.mountpoint.join("store");
+    let dependency_names = list_directory_names(&dependency_store, context)
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    let binaries_names =
+        list_directory_names(&binaries_store, context).unwrap_or_else(|reason| panic!("{reason}"));
+    let overlap: Vec<&String> = dependency_names
+        .iter()
+        .filter(|name| *name != ".links" && binaries_names.contains(*name))
+        .filter(|name| !own_binaries.contains(name.as_str()))
+        .collect();
+    assert!(
+        overlap.is_empty(),
+        "{context}; binaries volume '{}' must contain only its owned delta store entries and no dependency-layer entries; unexpected overlap with dependency volume '{}': {overlap:?}",
+        binaries.name,
+        dependency.name
+    );
 }
 
 fn validate_layer_volume_structure(
@@ -741,7 +1334,7 @@ fn validate_layer_volume_structure(
     let missing = missing_store_paths(volume, &required);
     if !missing.is_empty() {
         return Err(format!(
-            "{context}; {} {role} volume '{}' is missing required store paths; expected all required paths present; actual missing paths: {missing:?}",
+            "{context}; {} {role} volume '{}' is missing required own-layer store paths; expected all required paths present; actual missing paths: {missing:?}",
             spec.name, spec.volume
         ));
     }
@@ -753,6 +1346,10 @@ fn validate_layer_volume_structure(
             spec.volume,
             validity_db.display()
         ));
+    }
+    if spec.kind == LayerKind::Binaries {
+        validate_clean_binaries_layout(volume, fixture, context)?;
+        validate_binaries_validity_db(volume, fixture, context)?;
     }
     Ok(())
 }
@@ -873,7 +1470,7 @@ fn reuse_layer_expectations(
         let missing = missing_store_paths(volume, &required);
         assert!(
             missing.is_empty(),
-            "{context}; {} layer volume '{}' should contain every required store path before reuse check; missing: {missing:?}",
+            "{context}; {} layer volume '{}' should contain every required own-layer store path before reuse check; missing: {missing:?}",
             spec.name,
             spec.volume
         );
@@ -888,6 +1485,8 @@ fn reuse_layer_expectations(
                 volume.label
             );
         }
+        validate_layer_volume_structure(volume, fixture, index, context, "reused")
+            .unwrap_or_else(|reason| panic!("{reason}"));
         expected.push(BootstrapOutcome::Reused);
     }
     (states, expected)
@@ -917,7 +1516,7 @@ pub(crate) fn reuse_layers_without_work_without_snapshots_or_verification(
         let volume = inspect_validated_layer_volume(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, &states, &expected, context);
         if let Some(marker) = marker {
-            marker.assert_copied_to(&volume, LAYERS[index].name, context);
+            marker.assert_not_copied_to(&volume, LAYERS[index].name, context);
         }
         assert_reused_volume_identity(index, &volume, &states, &expected, context);
         layers.push(LayerEvidence {
@@ -1009,7 +1608,7 @@ pub(crate) fn bootstrap_and_check_layers(
         let volume = assert_layer_volume_contents(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, initial_volumes, expected, context);
         if let Some(marker) = marker {
-            marker.assert_copied_to(&volume, spec.name, context);
+            marker.assert_not_copied_to(&volume, spec.name, context);
         }
         let after_snapshot = assert_layer_outcome_preserved(
             index,
@@ -1257,7 +1856,20 @@ pub(crate) fn try_bootstrap_dependency(
             return Ok(BootstrapOutcome::Reused);
         }
         let image_ref = ensure_pinned_image(workspace, fixture);
-        warm_layer(workspace, &image_ref, spec.volume, spec)?;
+        warm_layer(
+            workspace,
+            &image_ref,
+            spec.volume,
+            &format!("Podman volume '{}'", spec.volume),
+            spec,
+        )?;
+        let volume = inspect_volume(workspace, spec.volume).ok_or_else(|| {
+            format!(
+                "updated {} dependency volume '{}' should exist after warming",
+                spec.name, spec.volume
+            )
+        })?;
+        normalize_volume_validity_db(&volume, "normalizing updated dependency validity database")?;
         return Ok(BootstrapOutcome::Updated);
     }
 
@@ -1269,7 +1881,20 @@ pub(crate) fn try_bootstrap_dependency(
             spec.name, spec.volume
         ),
     );
-    warm_layer(workspace, &image_ref, spec.volume, spec)?;
+    warm_layer(
+        workspace,
+        &image_ref,
+        spec.volume,
+        &format!("Podman volume '{}'", spec.volume),
+        spec,
+    )?;
+    let volume = inspect_volume(workspace, spec.volume).ok_or_else(|| {
+        format!(
+            "created {} dependency volume '{}' should exist after warming",
+            spec.name, spec.volume
+        )
+    })?;
+    normalize_volume_validity_db(&volume, "normalizing created dependency validity database")?;
     Ok(BootstrapOutcome::Created)
 }
 
@@ -1277,6 +1902,537 @@ fn bootstrap_binaries(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> 
     try_bootstrap_binaries(workspace, fixture).unwrap_or_else(|failure| panic!("{failure}"))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "delta entry validation keeps dependency, whiteout, and ownership diagnostics in one pass"
+)]
+fn inspect_binaries_warm_delta(
+    upper_root: &Path,
+    dependency_root: &Path,
+    own_paths: &[&str],
+    context: &str,
+) -> Result<BTreeSet<String>, String> {
+    let root_names = list_directory_names(upper_root, context)?;
+    let unexpected_root: Vec<&str> = root_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !matches!(*name, "store" | "var"))
+        .collect();
+    if !unexpected_root.is_empty() {
+        return Err(format!(
+            "{context}; binary warming upper volume contains unexpected root entries {unexpected_root:?}; expected only 'store' and 'var'"
+        ));
+    }
+    let upper_store = upper_root.join("store");
+    if !upper_store.is_dir() {
+        return Err(format!(
+            "{context}; binaries warming upper volume is missing its store directory '{}'",
+            upper_store.display()
+        ));
+    }
+    let dependency_store = dependency_root.join("store");
+    let dependency_names = list_directory_names(&dependency_store, context)?;
+    let dependency_entries: BTreeSet<String> = dependency_names
+        .into_iter()
+        .filter(|name| name != ".links")
+        .collect();
+    let store_names = list_directory_names(&upper_store, context)?;
+    let mut accepted = BTreeSet::new();
+    for name in &store_names {
+        if name == ".links" {
+            if !upper_store.join(".links").is_dir() {
+                return Err(format!(
+                    "{context}; binaries warming delta '.links' entry '{}' is not a directory",
+                    upper_store.join(".links").display()
+                ));
+            }
+            continue;
+        }
+        if name.starts_with(".wh.") {
+            return Err(format!(
+                "{context}; binaries warming delta contains unexpected whiteout entry '{name}' in its store directory; refusing to publish layer"
+            ));
+        }
+        let entry_path = upper_store.join(name);
+        let metadata = fs::symlink_metadata(&entry_path).map_err(|error| {
+            format!(
+                "{context}; cannot inspect binaries warming delta store entry '{}': {error}",
+                entry_path.display()
+            )
+        })?;
+        let file_type = metadata.file_type();
+        if file_type.is_char_device() && metadata.rdev() == 0 {
+            if dependency_entries.contains(name) {
+                return Err(format!(
+                    "{context}; binaries warming delta unexpectedly copied up, duplicated, or modified existing dependency store entry '{name}' with a whiteout; refusing to publish layer"
+                ));
+            }
+            continue;
+        }
+        if !is_valid_store_entry_name(name) {
+            return Err(format!(
+                "{context}; binaries warming delta store contains unrelated entry '{name}'; refusing to publish layer"
+            ));
+        }
+        if dependency_entries.contains(name) {
+            return Err(format!(
+                "{context}; binaries warming delta unexpectedly copied up, duplicated, or modified existing dependency store entry '{name}'; refusing to publish layer"
+            ));
+        }
+        if !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink() {
+            return Err(format!(
+                "{context}; binaries warming delta store entry '{}' has unsupported file type; refusing to publish layer",
+                entry_path.display()
+            ));
+        }
+        accepted.insert(name.clone());
+    }
+    let missing_own: Vec<&str> = own_paths
+        .iter()
+        .copied()
+        .filter(|path| !accepted.contains(store_path_basename(path)))
+        .collect();
+    let mut unavailable_own = Vec::new();
+    for path in missing_own {
+        let basename = store_path_basename(path);
+        if dependency_entries.contains(basename) {
+            let dependency_entry = dependency_store.join(basename);
+            let metadata = fs::symlink_metadata(&dependency_entry).map_err(|error| {
+                format!(
+                    "{context}; cannot inspect owned binaries-layer path '{path}' already present in the dependency lower at '{}': {error}",
+                    dependency_entry.display()
+                )
+            })?;
+            let file_type = metadata.file_type();
+            if !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink() {
+                return Err(format!(
+                    "{context}; owned binaries-layer path '{path}' in the dependency lower at '{}' has unsupported file type",
+                    dependency_entry.display()
+                ));
+            }
+            accepted.insert(basename.to_owned());
+        } else {
+            unavailable_own.push(path);
+        }
+    }
+    if !unavailable_own.is_empty() {
+        return Err(format!(
+            "{context}; binaries warming delta is missing required owned-layer store paths {unavailable_own:?}; accepted delta entries: {accepted:?}"
+        ));
+    }
+    Ok(accepted)
+}
+
+fn remove_empty_mountpoint(mountpoint: &Path, context: &str) -> Result<(), String> {
+    match fs::remove_dir(mountpoint) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "{context}; cannot remove FUSE mountpoint '{}': {error}",
+            mountpoint.display()
+        )),
+    }
+}
+
+fn cleanup_binaries_warm_temporary_artifacts(
+    workspace: &TestWorkspace,
+    spec: &LayerSpec,
+    upper: &str,
+    work: &str,
+    mountpoint: &Path,
+    composition: &mut Option<FuseComposition>,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    if let Some(mut mounted) = composition.take()
+        && let Err(error) = mounted.cleanup()
+    {
+        failures.push(error);
+    }
+    if let Err(error) = remove_empty_mountpoint(
+        mountpoint,
+        &format!("cannot clean up {} warming artifacts", spec.name),
+    ) {
+        failures.push(error);
+    }
+    for (role, volume) in [("upper", upper), ("work", work)] {
+        if workspace.volume_exists(volume) {
+            let output = workspace.podman(&["volume", "rm", "--force", volume]);
+            if workspace.volume_exists(volume) {
+                failures.push(format!(
+                    "cannot remove temporary {role} volume '{volume}' after {} warming; podman rm status: {:?}, stderr: {:?}",
+                    spec.name,
+                    output.status,
+                    output_text(&output.stderr)
+                ));
+            } else {
+                workspace.untrack_temp_volume(volume);
+            }
+        } else {
+            workspace.untrack_temp_volume(volume);
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn cleanup_failed_binaries_warm(
+    workspace: &TestWorkspace,
+    spec: &LayerSpec,
+    staging: &str,
+    upper: &str,
+    work: &str,
+    mountpoint: &Path,
+    composition: &mut Option<FuseComposition>,
+) -> String {
+    let mut failures = Vec::new();
+    if let Some(mut mounted) = composition.take()
+        && let Err(error) = mounted.cleanup()
+    {
+        failures.push(error);
+    }
+    if let Err(error) = remove_empty_mountpoint(
+        mountpoint,
+        &format!("cannot clean up failed {} warming artifacts", spec.name),
+    ) {
+        failures.push(error);
+    }
+    let staging_output = if workspace.volume_exists(staging) {
+        Some(workspace.podman(&["volume", "rm", "--force", staging]))
+    } else {
+        None
+    };
+    let staging_removed = !workspace.volume_exists(staging);
+    if staging_removed {
+        workspace.untrack_temp_volume(staging);
+    } else {
+        failures.push(format!(
+            "failed {} staging volume '{staging}' remains after cleanup",
+            spec.name
+        ));
+    }
+    let mut message = format!(
+        "removing failed {} staging volume '{staging}' status: {:?}, stderr: {:?}",
+        spec.name,
+        staging_output.as_ref().map(|output| &output.status),
+        staging_output
+            .as_ref()
+            .map(|output| output_text(&output.stderr))
+    );
+    for (role, volume) in [("upper", upper), ("work", work)] {
+        let output = if workspace.volume_exists(volume) {
+            Some(workspace.podman(&["volume", "rm", "--force", volume]))
+        } else {
+            None
+        };
+        if workspace.volume_exists(volume) {
+            failures.push(format!(
+                "failed {} {role} volume '{volume}' remains after cleanup",
+                spec.name
+            ));
+        } else {
+            workspace.untrack_temp_volume(volume);
+        }
+        let _ = write!(
+            message,
+            "; removing failed {} {role} volume '{volume}' status: {:?}, stderr: {:?}",
+            spec.name,
+            output.as_ref().map(|output| &output.status),
+            output.as_ref().map(|output| output_text(&output.stderr))
+        );
+    }
+    if failures.is_empty() {
+        message
+    } else {
+        format!("{message}; cleanup failures: {}", failures.join("; "))
+    }
+}
+
+fn copy_store_entry_sanitized(
+    source: &Path,
+    destination: &Path,
+    context: &str,
+) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source).map_err(|error| {
+        format!(
+            "{context}; cannot inspect delta store entry '{}': {error}",
+            source.display()
+        )
+    })?;
+    let file_type = metadata.file_type();
+    if file_type.is_dir() {
+        fs::create_dir(destination).map_err(|error| {
+            format!(
+                "{context}; cannot create staged store directory '{}': {error}",
+                destination.display()
+            )
+        })?;
+        let entries = fs::read_dir(source).map_err(|error| {
+            format!(
+                "{context}; cannot read delta store directory '{}': {error}",
+                source.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "{context}; cannot read entry in delta store directory '{}': {error}",
+                    source.display()
+                )
+            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".wh.") {
+                continue;
+            }
+            let child_path = entry.path();
+            let child_metadata = fs::symlink_metadata(&child_path).map_err(|error| {
+                format!(
+                    "{context}; cannot inspect delta store entry '{}': {error}",
+                    child_path.display()
+                )
+            })?;
+            if child_metadata.file_type().is_char_device() && child_metadata.rdev() == 0 {
+                continue;
+            }
+            copy_store_entry_sanitized(&child_path, &destination.join(entry.file_name()), context)?;
+        }
+        let mode = metadata.permissions().mode() & 0o7777;
+        fs::set_permissions(destination, fs::Permissions::from_mode(mode)).map_err(|error| {
+            format!(
+                "{context}; cannot set permissions on staged store directory '{}': {error}",
+                destination.display()
+            )
+        })?;
+    } else if file_type.is_file() {
+        fs::copy(source, destination).map_err(|error| {
+            format!(
+                "{context}; cannot copy delta store file '{}' to '{}': {error}",
+                source.display(),
+                destination.display()
+            )
+        })?;
+        let mode = metadata.permissions().mode() & 0o7777;
+        fs::set_permissions(destination, fs::Permissions::from_mode(mode)).map_err(|error| {
+            format!(
+                "{context}; cannot set permissions on staged store file '{}': {error}",
+                destination.display()
+            )
+        })?;
+    } else if file_type.is_symlink() {
+        let target = fs::read_link(source).map_err(|error| {
+            format!(
+                "{context}; cannot read delta store symlink '{}': {error}",
+                source.display()
+            )
+        })?;
+        symlink(&target, destination).map_err(|error| {
+            format!(
+                "{context}; cannot create staged store symlink '{}': {error}",
+                destination.display()
+            )
+        })?;
+    } else {
+        return Err(format!(
+            "{context}; unsupported delta store entry type at '{}'",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+fn run_nix_store_init(root: &Path, description: &str, context: &str) -> Result<(), String> {
+    let state_dir = root.join("var/nix");
+    let store_dir = root.join("store");
+    let output = Command::new("nix-store")
+        .arg("--init")
+        .env("NIX_STATE_DIR", &state_dir)
+        .env("NIX_STORE_DIR", &store_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            format!("{context}; failed to initialize Nix store layout in {description}: {error}")
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "{context}; 'nix-store --init' failed in {description}; status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn run_nix_store_load_db(
+    root: &Path,
+    db_dump: &[u8],
+    description: &str,
+    context: &str,
+) -> Result<(), String> {
+    let state_dir = root.join("var/nix");
+    let mut child = Command::new("nix-store")
+        .arg("--load-db")
+        .env("NIX_STATE_DIR", &state_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            format!("{context}; failed to start 'nix-store --load-db' for {description}: {error}")
+        })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        format!("{context}; 'nix-store --load-db' stdin is unavailable for {description}")
+    })?;
+    stdin.write_all(db_dump).map_err(|error| {
+        format!(
+            "{context}; cannot write validity database dump to 'nix-store --load-db' for {description}: {error}"
+        )
+    })?;
+    drop(stdin);
+    let output = child.wait_with_output().map_err(|error| {
+        format!("{context}; failed waiting for 'nix-store --load-db' for {description}: {error}")
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "{context}; 'nix-store --load-db' failed for {description}; status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn remove_volatile_validity_db_files(root: &Path, context: &str) -> Result<(), String> {
+    for relative in [
+        "var/nix/db/big-lock",
+        "var/nix/db/reserved",
+        "var/nix/db/db.sqlite-wal",
+        "var/nix/db/db.sqlite-shm",
+    ] {
+        let path = root.join(relative);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "{context}; cannot remove volatile Nix state file '{}': {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_volume_validity_db(volume: &VolumeInfo, context: &str) -> Result<(), String> {
+    let db_dump = dump_validity_db_from_db_dir(&volume.mountpoint.join("var/nix/db"), context)?;
+    let temp_root = std::env::temp_dir().join(unique_name("nix-moat-normalize-db"));
+    let result = (|| -> Result<(), String> {
+        fs::create_dir_all(temp_root.join("store"))
+            .and_then(|()| fs::create_dir_all(temp_root.join("var/nix")))
+            .map_err(|error| {
+                format!(
+                    "{context}; cannot create temporary validity database root '{}': {error}",
+                    temp_root.display()
+                )
+            })?;
+        run_nix_store_init(&temp_root, "temporary validity database", context)?;
+        run_nix_store_load_db(&temp_root, &db_dump, "temporary validity database", context)?;
+        remove_volatile_validity_db_files(&temp_root, context)?;
+        let volume_db_dir = volume.mountpoint.join("var/nix/db");
+        for file in ["db.sqlite", "schema"] {
+            let source = temp_root.join("var/nix/db").join(file);
+            let destination = volume_db_dir.join(file);
+            let temp_destination =
+                volume_db_dir.join(format!(".{file}.nix-moat-normalize-{}", unique_name("tmp")));
+            fs::copy(&source, &temp_destination).map_err(|error| {
+                format!(
+                    "{context}; cannot stage normalized validity database file '{}': {error}",
+                    destination.display()
+                )
+            })?;
+            fs::rename(&temp_destination, &destination).map_err(|error| {
+                format!(
+                    "{context}; cannot replace validity database file '{}' with normalized copy: {error}",
+                    destination.display()
+                )
+            })?;
+        }
+        for file in ["big-lock", "reserved", "db.sqlite-wal", "db.sqlite-shm"] {
+            let path = volume_db_dir.join(file);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "{context}; cannot remove volatile dependency validity database file '{}': {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&temp_root);
+    result
+}
+
+fn materialize_clean_binaries_staging(
+    staging: &VolumeInfo,
+    upper: &VolumeInfo,
+    dependency: &VolumeInfo,
+    accepted: &BTreeSet<String>,
+    db_dump: &[u8],
+    context: &str,
+) -> Result<(), String> {
+    let root = &staging.mountpoint;
+    let existing = list_directory_names(root, context)?;
+    if !existing.is_empty() {
+        return Err(format!(
+            "{context}; staging volume '{}' should be empty before materialization; actual entries: {existing:?}",
+            staging.name
+        ));
+    }
+    fs::create_dir_all(root.join("store")).map_err(|error| {
+        format!(
+            "{context}; cannot create staging store directory '{}': {error}",
+            root.join("store").display()
+        )
+    })?;
+    fs::create_dir_all(root.join("var/nix")).map_err(|error| {
+        format!(
+            "{context}; cannot create staging state directory '{}': {error}",
+            root.join("var/nix").display()
+        )
+    })?;
+    run_nix_store_init(root, &format!("staging volume '{}'", staging.name), context)?;
+    for name in accepted {
+        let upper_source = upper.mountpoint.join("store").join(name);
+        let source = if fs::symlink_metadata(&upper_source).is_ok() {
+            upper_source
+        } else {
+            dependency.mountpoint.join("store").join(name)
+        };
+        let destination = root.join("store").join(name);
+        copy_store_entry_sanitized(&source, &destination, context)?;
+    }
+    run_nix_store_load_db(
+        root,
+        db_dump,
+        &format!("staging volume '{}'", staging.name),
+        context,
+    )?;
+    remove_volatile_validity_db_files(root, context)?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "warming lifecycle keeps staging, FUSE delta, cleanup, and promotion ordering explicit"
+)]
 pub(crate) fn try_bootstrap_binaries(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
@@ -1285,14 +2441,26 @@ pub(crate) fn try_bootstrap_binaries(
     let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
     let state = inspect_volume(workspace, spec.volume);
     let key = fixture.required_layer_key(BINARIES_LAYER_INDEX);
-    let required = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX);
     if let Some(volume) = &state
-        && volume.label.as_deref() == Some(key)
-        && missing_store_paths(volume, &required).is_empty()
+        && validate_layer_volume_structure(
+            volume,
+            fixture,
+            BINARIES_LAYER_INDEX,
+            "binaries layer reuse check",
+            "candidate",
+        )
+        .is_ok()
     {
         return Ok(BootstrapOutcome::Reused);
     }
 
+    let dependency_spec = &LAYERS[DEPENDENCIES_LAYER_INDEX];
+    let dependency = inspect_volume(workspace, dependency_spec.volume).ok_or_else(|| {
+        format!(
+            "cannot warm {} layer: dependency layer volume '{}' is missing",
+            spec.name, dependency_spec.volume
+        )
+    })?;
     let image_ref = ensure_pinned_image(workspace, fixture);
     let staging = unique_name(&format!("{}-staging", spec.volume));
     workspace.track_temp_volume(&staging);
@@ -1301,19 +2469,171 @@ pub(crate) fn try_bootstrap_binaries(
         &["volume", "create", "--label", &label, &staging],
         &format!("staging {} layer volume should be creatable", spec.name),
     );
-    let _ = copy_volume(workspace, LAYERS[DEPENDENCIES_LAYER_INDEX].volume, &staging);
-    if let Err(failure) = warm_layer(workspace, &image_ref, &staging, spec) {
-        let remove_output = workspace.podman(&["volume", "rm", "--force", &staging]);
-        if !workspace.volume_exists(&staging) {
-            workspace.untrack_temp_volume(&staging);
+    let upper = unique_name(&format!("{}-upper", spec.volume));
+    workspace.track_temp_volume(&upper);
+    workspace.podman_ok(
+        &["volume", "create", &upper],
+        &format!(
+            "temporary upper volume for {} layer warming should be creatable",
+            spec.name
+        ),
+    );
+    let work = unique_name(&format!("{}-work", spec.volume));
+    workspace.track_temp_volume(&work);
+    workspace.podman_ok(
+        &["volume", "create", &work],
+        &format!(
+            "temporary work volume for {} layer warming should be creatable",
+            spec.name
+        ),
+    );
+    let upper_info = inspect_volume(workspace, &upper).ok_or_else(|| {
+        format!(
+            "temporary upper volume '{upper}' for {} layer warming should exist after creation",
+            spec.name
+        )
+    })?;
+    let work_info = inspect_volume(workspace, &work).ok_or_else(|| {
+        format!(
+            "temporary work volume '{work}' for {} layer warming should exist after creation",
+            spec.name
+        )
+    })?;
+    let mountpoint = workspace.root.join(unique_name(BINARIES_WARM_MOUNT_PREFIX));
+    let mut composition: Option<FuseComposition> = None;
+    let warm_result = (|| -> Result<(), String> {
+        let context = format!(
+            "cannot compose short-lived FUSE delta for {} layer over dependency volume '{}'",
+            spec.name, dependency_spec.volume
+        );
+        let mounted = FuseComposition::mount(
+            &[&dependency.mountpoint],
+            &upper_info.mountpoint,
+            &work_info.mountpoint,
+            &mountpoint,
+            &context,
+        )?;
+        composition = Some(mounted);
+        warm_layer(
+            workspace,
+            &image_ref,
+            path_text(&mountpoint),
+            &format!("FUSE composition '{}'", mountpoint.display()),
+            spec,
+        )?;
+        if workspace
+            .project
+            .join(BINARIES_DEPENDENCY_COPYUP_MARKER)
+            .exists()
+        {
+            let dependency_target = fixture.layer(DEPENDENCIES_LAYER_INDEX).target.as_str();
+            let dependency_entry = store_path_basename(dependency_target);
+            let source = dependency.mountpoint.join("store").join(dependency_entry);
+            let destination = upper_info.mountpoint.join("store").join(dependency_entry);
+            copy_store_entry_sanitized(
+                &source,
+                &destination,
+                &format!(
+                    "unexpected dependency copy-up injection for {} layer",
+                    spec.name
+                ),
+            )?;
         }
-        return Err(format!(
-            "{failure}; removing failed {} staging volume '{staging}' status: {:?}, stderr: {:?}",
-            spec.name,
-            remove_output.status,
-            output_text(&remove_output.stderr)
-        ));
+        let own_paths = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX);
+        let accepted = inspect_binaries_warm_delta(
+            &upper_info.mountpoint,
+            &dependency.mountpoint,
+            &own_paths,
+            &format!(
+                "binaries warming delta in temporary upper volume '{upper}' for layer '{}'",
+                spec.name
+            ),
+        )?;
+        let db_dump = dump_validity_db_from_db_dir(
+            &mountpoint.join("var/nix/db"),
+            &format!(
+                "cannot dump composed validity database for {} layer warming over FUSE mount '{}'",
+                spec.name,
+                mountpoint.display()
+            ),
+        )?;
+        if let Some(mut mounted) = composition.take() {
+            mounted.cleanup()?;
+        }
+        remove_empty_mountpoint(&mountpoint, &context)?;
+        let staging_info = inspect_volume(workspace, &staging).ok_or_else(|| {
+            format!(
+                "staging volume '{staging}' for {} layer warming should exist before materialization",
+                spec.name
+            )
+        })?;
+        materialize_clean_binaries_staging(
+            &staging_info,
+            &upper_info,
+            &dependency,
+            &accepted,
+            &db_dump,
+            &format!(
+                "cannot materialize clean staging volume '{staging}' for {} layer",
+                spec.name
+            ),
+        )?;
+        let materialized = inspect_volume(workspace, &staging).ok_or_else(|| {
+            format!(
+                "staging volume '{staging}' should exist after materializing {} layer",
+                spec.name
+            )
+        })?;
+        validate_layer_volume_structure(
+            &materialized,
+            fixture,
+            BINARIES_LAYER_INDEX,
+            &format!(
+                "materialized clean staging volume '{staging}' for {} layer",
+                spec.name
+            ),
+            "staging",
+        )?;
+        Ok(())
+    })();
+
+    if let Err(failure) = warm_result {
+        let cleanup = cleanup_failed_binaries_warm(
+            workspace,
+            spec,
+            &staging,
+            &upper,
+            &work,
+            &mountpoint,
+            &mut composition,
+        );
+        return Err(format!("{failure}; {cleanup}"));
     }
+
+    if let Err(cleanup) = cleanup_binaries_warm_temporary_artifacts(
+        workspace,
+        spec,
+        &upper,
+        &work,
+        &mountpoint,
+        &mut composition,
+    ) {
+        let failure = format!(
+            "cannot clean up temporary warming artifacts after warming {} layer: {cleanup}",
+            spec.name
+        );
+        let staging_cleanup = cleanup_failed_binaries_warm(
+            workspace,
+            spec,
+            &staging,
+            &upper,
+            &work,
+            &mountpoint,
+            &mut composition,
+        );
+        return Err(format!("{failure}; {staging_cleanup}"));
+    }
+
     if state.is_some() {
         workspace.podman_ok(
             &["volume", "rm", spec.volume],
@@ -1330,6 +2650,7 @@ pub(crate) fn try_bootstrap_binaries(
             spec.name
         ),
     );
+    workspace.untrack_temp_volume(&staging);
     Ok(BootstrapOutcome::Rebuilt)
 }
 
@@ -1723,15 +3044,33 @@ fn assert_host_store_mount_read_only(mounts: &[crate::harness::ContainerMount], 
 }
 
 pub(crate) fn set_binaries_warming_failure_injection(project: &Path, enabled: bool) {
-    let _phase = Phase::new(format!("set_binaries_warming_failure_injection/{enabled}"));
-    let path = project.join(BINARIES_WARMING_FAILURE_MARKER);
+    set_marker_file(
+        project,
+        BINARIES_WARMING_FAILURE_MARKER,
+        "binaries warming failure",
+        enabled,
+    );
+}
+
+pub(crate) fn set_binaries_dependency_copyup_injection(project: &Path, enabled: bool) {
+    set_marker_file(
+        project,
+        BINARIES_DEPENDENCY_COPYUP_MARKER,
+        "binaries dependency copy-up",
+        enabled,
+    );
+}
+
+fn set_marker_file(project: &Path, file_name: &str, description: &str, enabled: bool) {
+    let _phase = Phase::new(format!("set_marker/{file_name}/{enabled}"));
+    let path = project.join(file_name);
     if enabled {
         fs::write(&path, b"enabled\n").unwrap_or_else(|error| {
-            panic!("failed to write binaries warming failure marker {path:?}: {error}")
+            panic!("failed to write {description} marker {path:?}: {error}")
         });
     } else if path.exists() {
         fs::remove_file(&path).unwrap_or_else(|error| {
-            panic!("failed to remove binaries warming failure marker {path:?}: {error}")
+            panic!("failed to remove {description} marker {path:?}: {error}")
         });
     }
 }
@@ -1739,7 +3078,8 @@ pub(crate) fn set_binaries_warming_failure_injection(project: &Path, enabled: bo
 fn warm_layer(
     workspace: &TestWorkspace,
     image_ref: &str,
-    volume: &str,
+    store_mount: &str,
+    mount_description: &str,
     spec: &LayerSpec,
 ) -> Result<(), String> {
     let _phase = Phase::new(format!("warm_layer/{}", spec.name));
@@ -1750,7 +3090,7 @@ fn warm_layer(
     let host_store = host_store_substitution(workspace, image_ref);
 
     let project_text = path_text(&workspace.project);
-    let volume_mount = format!("{volume}:/nix");
+    let volume_mount = format!("{store_mount}:/nix");
     let project_mount = format!("{project_text}:{project_text}:rw");
     let failure_injection = if spec.kind == LayerKind::Binaries {
         let marker = workspace.project.join(BINARIES_WARMING_FAILURE_MARKER);
@@ -1761,8 +3101,13 @@ fn warm_layer(
     } else {
         String::new()
     };
+    let build_dir_option = if spec.kind == LayerKind::Binaries {
+        "--option build-dir /tmp "
+    } else {
+        ""
+    };
     let script = format!(
-        "set -eu\n{failure_injection}nix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {}",
+        "set -eu\n{failure_injection}nix flake archive --json . >/dev/null\nnix build {build_dir_option}--no-link --no-write-lock-file {}",
         spec.target_attr
     );
     let mut args: Vec<&str> = vec![
@@ -1789,7 +3134,12 @@ fn warm_layer(
         Err(error) => {
             let _ = force_remove_temp_container(workspace, &container);
             let host_store_after = HostStoreStateSnapshot::capture();
-            assert_host_store_state_unchanged(&host_store_before, &host_store_after, spec, volume);
+            assert_host_store_state_unchanged(
+                &host_store_before,
+                &host_store_after,
+                spec,
+                mount_description,
+            );
             return Err(format!(
                 "failed to start warming container '{container}' from pinned moat image '{image_ref}': {error}"
             ));
@@ -1804,11 +3154,16 @@ fn warm_layer(
     let host_store_after = HostStoreStateSnapshot::capture();
     let remove_output = force_remove_temp_container(workspace, &container);
     let remove_succeeded = remove_output.status.success();
-    assert_host_store_state_unchanged(&host_store_before, &host_store_after, spec, volume);
+    assert_host_store_state_unchanged(
+        &host_store_before,
+        &host_store_after,
+        spec,
+        mount_description,
+    );
 
     if !output.status.success() {
         return Err(format!(
-            "cannot warm {} layer in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
+            "cannot warm {} layer through store mount '{store_mount}' ({mount_description}) from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
             spec.name,
             spec.target_attr,
             output.status,
@@ -1835,11 +3190,11 @@ fn assert_host_store_state_unchanged(
     host_store_before: &HostStoreStateSnapshot,
     host_store_after: &HostStoreStateSnapshot,
     spec: &LayerSpec,
-    volume: &str,
+    mount_description: &str,
 ) {
     assert_eq!(
         host_store_after, host_store_before,
-        "warming {} layer in Podman volume '{volume}' with optional read-only host-store substitution must not write the host Nix store or stable Nix state paths (daemon-owned volatile state such as 'db.sqlite-wal', 'db.sqlite-shm', and '/nix/var/nix/temproots' is excluded); host state before: {:?}; after: {:?}",
+        "warming {} layer through {mount_description} with optional read-only host-store substitution must not write the host Nix store or stable Nix state paths (daemon-owned volatile state such as 'db.sqlite-wal', 'db.sqlite-shm', and '/nix/var/nix/temproots' is excluded); host state before: {:?}; after: {:?}",
         spec.name, host_store_before.entries, host_store_after.entries
     );
 }
@@ -2271,31 +3626,24 @@ impl CopyMarker {
         }
     }
 
-    fn assert_copied_to(&self, target_volume: &VolumeInfo, target_layer: &str, context: &str) {
+    fn assert_not_copied_to(&self, target_volume: &VolumeInfo, target_layer: &str, context: &str) {
         let target_path = target_volume.mountpoint.join(&self.file_name);
-        let _target_guard = RemoveFileOnDrop::new(target_path.clone());
         let source_contents = fs::read_to_string(&self.source_path).unwrap_or_else(|error| {
             panic!(
-                "{context}; failed to read copy marker '{}': {error}",
+                "{context}; failed to read dependency layer marker '{}': {error}",
                 self.source_path.display()
             )
         });
         assert_eq!(
             source_contents,
             self.content,
-            "{context}; rebuilding {target_layer} must not remove or change files in the copied source volume; marker '{}'",
+            "{context}; rebuilding {target_layer} must not remove or change files in the dependency source volume; marker '{}'",
             self.source_path.display()
         );
-        let target_contents = fs::read_to_string(&target_path).unwrap_or_else(|error| {
-            panic!(
-                "{context}; {target_layer} volume should be copied from the dependency volume and contain marker '{}': {error}",
-                target_path.display()
-            )
-        });
-        assert_eq!(
-            target_contents,
-            self.content,
-            "{context}; {target_layer} volume should copy the dependency volume contents; marker '{}'",
+        assert!(
+            !target_path.exists(),
+            "{context}; {target_layer} delta volume must not copy unrelated dependency volume file '{}' into clean staging; unexpected path: {}",
+            self.source_path.display(),
             target_path.display()
         );
     }
