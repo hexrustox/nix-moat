@@ -13,10 +13,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
-    FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase, SERVER_READY_TIMEOUT, TestWorkspace,
-    VolumeInfo, assert_has_line, assert_nix_store_invocation_count, assert_podman_subcommand_count,
-    inspect_volume, log_line_count, output_text, overlay_volume_spec, path_text, run_ok,
-    sha256_hex, shell_quote,
+    FIXTURE_FORWARDED_ENV, FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase,
+    SERVER_READY_TIMEOUT, TestWorkspace, VolumeInfo, assert_has_line,
+    assert_nix_store_invocation_count, assert_podman_subcommand_count, inspect_volume,
+    log_line_count, output_text, overlay_volume_spec, path_text, run_ok, sha256_hex, shell_quote,
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, all_layer_store_paths, podman_image_exists, store_entry_package_name,
@@ -489,6 +489,60 @@ fn assert_container_reused_while_running(
         container,
         context,
         &format!("moat container '{container}' must remain running"),
+    );
+}
+
+pub(crate) fn verify_forward_env_delivery(
+    workspace: &TestWorkspace,
+    container: &str,
+    container_id: &str,
+    capture_name: &str,
+    expected_invocations: usize,
+) {
+    let _phase = Phase::new("verify_forward_env_delivery");
+    let context = "entering host devshell with configured forwardEnv";
+    let preserved_cache = snapshot_moat_devshell_cache(&workspace.project, context);
+    let invocation = run_host_entry_with_moat_command(
+        workspace,
+        "host-forward-env",
+        "reentered-forward-env",
+        capture_name,
+        &[FIXTURE_MOAT_TOOL],
+        &format!("{context}; host devshell entry should succeed"),
+    );
+    assert_container_reused_while_running(workspace, container, container_id, context);
+    assert_moat_devshell_cache_restored(
+        &workspace.project,
+        &preserved_cache,
+        &format!(
+            "{context}; changing forwardEnv must not recreate the moat container or regenerate the moat devshell cache"
+        ),
+    );
+    assert_eq!(
+        invocation.status,
+        0,
+        "{context}; expected forwarded command status 0; actual status: {}; stdout: {:?}; stderr: {:?}",
+        invocation.status,
+        output_text(&invocation.stdout),
+        output_text(&invocation.stderr)
+    );
+    let expected_stdout = format!("forwarded={FIXTURE_FORWARDED_ENV}\n");
+    let actual_stdout = output_text(&invocation.stdout);
+    assert_eq!(
+        actual_stdout, expected_stdout,
+        "{context}; expected forwarded command to observe configured forwardEnv value including shell-sensitive characters; actual stdout: {actual_stdout:?}"
+    );
+    let actual_stderr = output_text(&invocation.stderr);
+    assert!(
+        actual_stderr.is_empty(),
+        "{context}; expected empty moat client stderr; actual stderr: {actual_stderr:?}"
+    );
+    assert_fixture_moat_invocations_logged(
+        workspace,
+        container,
+        expected_invocations,
+        Duration::from_secs(30),
+        "moat server must log the configured-environment forwarded command",
     );
 }
 

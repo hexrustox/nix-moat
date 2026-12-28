@@ -68,6 +68,10 @@ _Avoid_: Progress bar, status line, log message
 A command sent by a **moat client** to the **moat server** and run directly without a shell in the **moat container** in an absolute working directory with the **moat devshell** environment overlaid by raw-byte overrides. Its standard streams are forwarded bidirectionally with flow control, as separate stdout and stderr streams in non-TTY stream mode or, in **TTY mode**, on a **PTY** with a single merged terminal stream and the **PTY** as its controlling terminal. Its signals and exit outcome are mirrored to the client, and its process group is cleaned up and reaped before the outcome returns while child output stays out of container logs.
 _Avoid_: Request, job, task
 
+**Forwarded environment**:
+The ordered list of raw `--env` specifications configured by `forwardEnv` and prepended to the **moat client**'s command-line `--env` list for every **forwarded command**, resolved on the **host** at invocation time. It accepts the same `KEY`, `KEY=VALUE`, `PREFIX*`, and `*` forms as command-line `--env`, with later duplicate keys winning and explicit command-line entries overriding configured entries for the same key; in **TTY mode**, an explicit `TERM` from either source prevents implicit host `TERM` forwarding. It applies only to the current **forwarded command** and does not alter the **moat container**, **moat devshell cache**, or fingerprints; malformed configured specifications are structured runtime failures, while malformed command-line `--env` entries remain usage errors.
+_Avoid_: Default env, client env
+
 **PTY**:
 A pseudo-terminal allocated by the **moat server** for a **forwarded command** in **TTY mode**, giving the command a controlling terminal with a line discipline, terminal job control, and a single terminal stream that merges stdout and stderr. The command's standard input, output, and error are attached to the terminal side while the **moat client** forwards bytes and terminal events to and from the **moat server**.
 _Avoid_: Virtual terminal emulator, terminal multiplexer, remote shell
