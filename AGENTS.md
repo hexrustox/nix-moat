@@ -10,9 +10,11 @@ Run `task check` before finishing.
 
 See `docs/agents/podman-e2e.md`.
 
-## Ticket workflow
+## Spec and ticket workflow
 
-When implementing, merging, or cleaning up ticket worktrees, follow `docs/agents/ticket-workflow.md`.
+- Spec orchestrator: follow `docs/agents/spec-orchestrator.md`.
+- Ticket implementer: follow `docs/agents/ticket-implementer.md`.
+- Ticket merger: follow `docs/agents/ticket-merger.md`.
 
 ## Rust
 
