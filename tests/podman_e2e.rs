@@ -11,7 +11,7 @@
 //! both checks explicitly with:
 //!
 //! ```sh
-//! cargo test --test podman_e2e -- --ignored --nocapture
+//! cargo nextest run --test podman_e2e --run-ignored only --no-capture
 //! ```
 //!
 //! Run only the warm-only check with the filter `warm_only`, the end-to-end
@@ -34,19 +34,19 @@ mod lifecycle;
 mod warm_only;
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
 fn warm_only_bootstraps_and_invalidates_layered_store_volumes() {
     warm_only::run();
 }
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
 fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     end_to_end::run();
 }
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo test --test podman_e2e -- --ignored --nocapture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
 fn base_image_satisfies_moat_image_contract() {
     base_image::run();
 }
