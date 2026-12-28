@@ -19,8 +19,11 @@ use crate::layers::{
     snapshot_volume_for_mutation, verification_container_runs, warm_base_volume_baselines,
 };
 use crate::lifecycle::{
-    verify_command_wrapper_host_devshell, verify_fixture_moat_package_and_server,
-    verify_fresh_host_entry, verify_manual_teardown_recreates_container,
+    verify_command_wrapper_host_devshell,
+    verify_command_wrapper_regenerates_after_moat_devshell_change,
+    verify_fixture_moat_package_and_server, verify_fresh_host_entry,
+    verify_invalid_name_command_wrapper_fails_host_entry,
+    verify_manual_teardown_recreates_container,
     verify_missing_package_command_wrapper_fails_host_entry,
     verify_mixed_command_wrapper_host_devshell, verify_package_command_wrapper_host_devshell,
     verify_running_container_reuse, verify_stopped_container_restart,
@@ -50,6 +53,8 @@ pub(crate) fn run() {
     verify_mixed_command_wrapper_host_devshell(&workspace, &container);
     verify_package_command_wrapper_host_devshell(&workspace, &fixture, &container);
     verify_missing_package_command_wrapper_fails_host_entry(&workspace, &container);
+    verify_invalid_name_command_wrapper_fails_host_entry(&workspace, &container);
+    verify_command_wrapper_regenerates_after_moat_devshell_change(&workspace, &container);
 
     let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
     let binaries_paths = required_layer_store_paths(&fixture, BINARIES_LAYER_INDEX);
