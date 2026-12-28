@@ -1091,7 +1091,8 @@ pub(crate) fn expected_stdout(project: &Path, container: &str) -> String {
 }
 
 pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    String::from_utf8(nix_moat::shell_quote(value.as_bytes()))
+        .expect("shell quoting a UTF-8 string should remain UTF-8")
 }
 
 pub(crate) fn expected_stdout_with_wrapper_dir(
@@ -1820,7 +1821,17 @@ pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfig
                 "command": ["cargo"],
                 "options": []
             }),
-            "commandWrappers",
+            "commandWrappers name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "invalid spec wrapper name with single quote",
+            serde_json::json!({
+                "kind": "spec",
+                "name": "bad'name",
+                "command": ["cargo"],
+                "options": []
+            }),
+            "commandWrappers name \"bad'name\" must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "empty spec wrapper name",
@@ -1830,7 +1841,7 @@ pub(crate) fn invalid_ctl_config_command_wrapper_cases() -> Vec<InvalidCtlConfig
                 "command": ["cargo"],
                 "options": []
             }),
-            "commandWrappers",
+            "commandWrappers name '' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
     ];
     cases

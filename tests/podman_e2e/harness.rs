@@ -1112,8 +1112,26 @@ pub(crate) fn output_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+pub(crate) fn output_value(output: &Output, key: &str, context: &str) -> String {
+    let prefix = format!("{key}=");
+    let stdout = output_text(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| {
+            panic!(
+                "{context} output should contain '{key}=...'; actual stdout: {stdout:?}; stderr: {:?}",
+                output_text(&output.stderr)
+            )
+        });
+    line.strip_prefix(&prefix)
+        .expect("matched output key prefix should strip")
+        .to_owned()
+}
+
 pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    String::from_utf8(nix_moat::shell_quote(value.as_bytes()))
+        .expect("shell quoting a UTF-8 string should remain UTF-8")
 }
 
 pub(crate) fn path_text(path: &Path) -> &str {
