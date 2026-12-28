@@ -232,6 +232,39 @@ pub(crate) fn check_prerequisites(requirement: &str) {
     );
 }
 
+pub(crate) fn check_fuse_prerequisites(requirement: &str) {
+    let _phase = Phase::new("check_fuse_prerequisites");
+    let fuse_overlayfs = find_executable_on_path("fuse-overlayfs").unwrap_or_else(|| {
+        panic!(
+            "{requirement} requires 'fuse-overlayfs' on PATH as a host prerequisite; install fuse-overlayfs on the host; unsupported host-side FUSE composition is an explicit prerequisite failure with no copy fallback"
+        )
+    });
+    let output = Command::new(&fuse_overlayfs)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "{requirement} requires a working 'fuse-overlayfs' host prerequisite; failed to run '{}' --version: {error}",
+                fuse_overlayfs.display()
+            )
+        });
+    assert_success(
+        &output,
+        &format!(
+            "{requirement} requires a working 'fuse-overlayfs' host prerequisite; '{}' --version",
+            fuse_overlayfs.display()
+        ),
+    );
+    let fuse_device = Path::new("/dev/fuse");
+    match OpenOptions::new().read(true).write(true).open(fuse_device) {
+        Ok(_) => {}
+        Err(error) => panic!(
+            "{requirement} requires a usable '/dev/fuse' host device for host-side FUSE composition; failed to open '/dev/fuse' read-write: {error}; unsupported host-side FUSE composition is an explicit prerequisite failure with no copy fallback"
+        ),
+    }
+}
+
 pub(crate) fn overlay_volume_spec(lower_volume: &str, upper_dir: &Path, work_dir: &Path) -> String {
     overlay_volume_spec_for_destination(lower_volume, "/nix", upper_dir, work_dir)
 }
