@@ -692,6 +692,14 @@ impl TestWorkspace {
         parse_container_mounts(&mounts, container)
     }
 
+    pub(crate) fn container_env(&self, container: &str, key: &str) -> Option<String> {
+        let environment = self.inspect_container(container, "{{range .Config.Env}}{{.}}\n{{end}}");
+        let prefix = format!("{key}=");
+        environment
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+    }
+
     pub(crate) fn container_logs(&self, container: &str) -> String {
         let output = Command::new(&self.real_podman)
             .args(["logs", container])
