@@ -19,6 +19,8 @@ pub(super) struct DefaultImagePaths {
     moat_image_drv: String,
     mk_packages_image: String,
     mk_packages_image_drv: String,
+    forward_env_image: String,
+    forward_env_image_drv: String,
 }
 
 pub(super) struct BaseImageTags {
@@ -115,6 +117,11 @@ pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation 
         parse_fixture_batch_fields(&mut object).unwrap_or_else(|reason| panic!("{reason}"));
     let default_image_paths =
         parse_default_image_paths(&mut take_object(&mut object, "defaultImagePaths"));
+    let (forward_env_image, forward_env_image_drv) =
+        parse_image_paths(&mut take_object(&mut object, "forwardEnvImagePaths"));
+    let mut default_image_paths = default_image_paths;
+    default_image_paths.forward_env_image = forward_env_image;
+    default_image_paths.forward_env_image_drv = forward_env_image_drv;
     let base_image_tags = parse_base_image_tags(&mut take_object(&mut object, "baseImageTags"));
     let managed_store_collision = take_string(&mut object, "managedStoreCollision");
     BaseImageEvaluation {
@@ -127,12 +134,14 @@ pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation 
 
 fn base_image_evaluation_expression() -> String {
     flake_evaluation_expression(&format!(
-        "{} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; mkPackagesImage = {}; mkPackagesImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {};",
+        "{} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; mkPackagesImage = {}; mkPackagesImageDrv = {}; }}; forwardEnvImagePaths = {{ moatImage = {}; moatImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {};",
         fixture_batch_expression_fields(true),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImage"),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImageDrv"),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.mkPackagesImage"),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.mkPackagesImageDrv"),
+        nix_attribute_expression(".#forwardEnvImagePaths.x86_64-linux.moatImage"),
+        nix_attribute_expression(".#forwardEnvImagePaths.x86_64-linux.moatImageDrv"),
         nix_attribute_expression(".#baseImageTags.x86_64-linux.withDerivation"),
         nix_attribute_expression(".#baseImageTags.x86_64-linux.withAlternateDerivation"),
         nix_attribute_expression(".#baseImageTags.x86_64-linux.withMissingEnvKey"),
@@ -144,12 +153,21 @@ fn base_image_evaluation_expression() -> String {
     ))
 }
 
+fn parse_image_paths(object: &mut serde_json::Map<String, Value>) -> (String, String) {
+    (
+        take_string(object, "moatImage"),
+        take_string(object, "moatImageDrv"),
+    )
+}
+
 fn parse_default_image_paths(object: &mut serde_json::Map<String, Value>) -> DefaultImagePaths {
     DefaultImagePaths {
         moat_image: take_string(object, "moatImage"),
         moat_image_drv: take_string(object, "moatImageDrv"),
         mk_packages_image: take_string(object, "mkPackagesImage"),
         mk_packages_image_drv: take_string(object, "mkPackagesImageDrv"),
+        forward_env_image: String::new(),
+        forward_env_image_drv: String::new(),
     }
 }
 
@@ -193,6 +211,8 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
         moat_image_drv,
         mk_packages_image,
         mk_packages_image_drv,
+        forward_env_image,
+        forward_env_image_drv,
     } = &evaluation.default_image_paths;
     assert_eq!(
         moat_image, mk_packages_image,
@@ -201,6 +221,14 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
     assert_eq!(
         moat_image_drv, mk_packages_image_drv,
         "omitting image should keep mkMoat's image derivation identical to mkPackages' default image; expected: {mk_packages_image_drv:?}; actual mkMoat derivation: {moat_image_drv:?}"
+    );
+    assert_eq!(
+        forward_env_image, moat_image,
+        "changing forwardEnv must not alter the moat image; expected: {moat_image:?}; actual forwardEnv image: {forward_env_image:?}"
+    );
+    assert_eq!(
+        forward_env_image_drv, moat_image_drv,
+        "changing forwardEnv must not alter the moat image derivation; expected: {moat_image_drv:?}; actual forwardEnv image derivation: {forward_env_image_drv:?}"
     );
     assert!(
         evaluation.fixture.image_ref.starts_with("nix-moat:"),

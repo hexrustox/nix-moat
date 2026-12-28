@@ -22,10 +22,19 @@
       };
       libraryMoat = nixMoatLibrary.mkMoat mkMoatArgs;
       fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
-        printf 'moat-tool\n'
+        if [ -n "''${MOAT_E2E_FORWARDED+x}" ]; then
+          printf 'forwarded=%s\n' "$MOAT_E2E_FORWARDED"
+        else
+          printf 'moat-tool\n'
+        fi
       '';
       mkFixtureMoat = extra: nix-moat.lib.nixMoat.mkMoat (mkMoatArgs // extra);
       moat = mkFixtureMoat { };
+      moatWithForwardEnv = mkFixtureMoat {
+        forwardEnv = [
+          "MOAT_E2E_FORWARDED=forwarded 'single' \"double\" $dollar \\backslash space"
+        ];
+      };
       moatWithBase = mkFixtureMoat { image = baseImage; };
       moatWithAlternateBase = mkFixtureMoat { image = alternateBaseImage; };
       moatWithBaseMissingEnvKey = mkFixtureMoat { image = missingEnvKeyArchive; };
@@ -247,6 +256,7 @@
       };
       devShells.${system} = {
         host = moat.hostDevShell;
+        host-forward-env = moatWithForwardEnv.hostDevShell;
         host-base = moatWithBase.hostDevShell;
         host-base-alternate = moatWithAlternateBase.hostDevShell;
         moat = pkgs.mkShellNoCC {
@@ -273,6 +283,10 @@
           .image.outPath;
         mkPackagesImageDrv = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
           .image.drvPath;
+      };
+      forwardEnvImagePaths.${system} = {
+        moatImage = builtins.unsafeDiscardStringContext moatWithForwardEnv.image.outPath;
+        moatImageDrv = builtins.unsafeDiscardStringContext moatWithForwardEnv.image.drvPath;
       };
       baseImageTags.${system} = {
         withDerivation = moatWithBase.image.imageTag;
