@@ -169,6 +169,11 @@ pub(crate) enum BootstrapOutcome {
     Rebuilt,
 }
 
+pub(crate) struct LayerBootstrapEvidence {
+    pub(crate) volumes: Vec<VolumeInfo>,
+    pub(crate) snapshots: Vec<Option<VolumeMutationSnapshot>>,
+}
+
 pub(crate) fn store_path_in_volume(volume: &VolumeInfo, store_path: &str) -> bool {
     let relative = store_path
         .strip_prefix("/nix/")
@@ -540,7 +545,7 @@ fn assert_store_paths_in_volume(
 
 fn verify_volume_store_paths(
     workspace: &TestWorkspace,
-    image_ref: &str,
+    fixture: &EvaluatedFixture,
     volume: &VolumeInfo,
     paths: &[&str],
     context: &str,
@@ -554,6 +559,7 @@ fn verify_volume_store_paths(
     if paths_to_verify.is_empty() {
         return;
     }
+    let image_ref = ensure_pinned_image(workspace, fixture);
     let _phase = Phase::new(format!("store_verify/{}", volume.name));
     let volume_mount = format!("{}:/nix", volume.name);
     let mut args: Vec<OsString> = vec![
@@ -561,7 +567,7 @@ fn verify_volume_store_paths(
         "--rm".into(),
         "--volume".into(),
         volume_mount.into(),
-        image_ref.into(),
+        image_ref.as_str().into(),
         "nix".into(),
         "store".into(),
         "verify".into(),
@@ -586,23 +592,6 @@ fn verify_volume_store_paths(
     );
     verification_memo().container_verification_runs += 1;
     remember_volume_verification(key, paths);
-}
-
-pub(crate) fn assert_volume_store_contents(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    volume_name: &str,
-    paths: &[&str],
-    context: &str,
-) -> VolumeInfo {
-    assert_volume_store_contents_with_policy(
-        workspace,
-        fixture,
-        volume_name,
-        paths,
-        context,
-        VerificationPolicy::Memoized,
-    )
 }
 
 pub(crate) fn assert_volume_store_contents_fresh(
@@ -630,22 +619,41 @@ fn assert_volume_store_contents_with_policy(
     context: &str,
     policy: VerificationPolicy,
 ) -> VolumeInfo {
-    let _phase = Phase::new(format!("check_volume/{volume_name}"));
     let volume = match policy {
         VerificationPolicy::Memoized => inspect_volume(workspace, volume_name),
         VerificationPolicy::Fresh => inspect_volume_untraced(workspace, volume_name),
     }
     .unwrap_or_else(|| panic!("{context}; volume '{volume_name}' should exist"));
-    assert_store_paths_in_volume(&volume, volume_name, paths, context);
-    let validity_db = validity_db_path(&volume);
+    assert_inspected_volume_contents(
+        workspace,
+        fixture,
+        &volume,
+        volume_name,
+        paths,
+        context,
+        policy,
+    );
+    volume
+}
+
+fn assert_inspected_volume_contents(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+    volume: &VolumeInfo,
+    volume_name: &str,
+    paths: &[&str],
+    context: &str,
+    policy: VerificationPolicy,
+) {
+    let _phase = Phase::new(format!("check_volume/{volume_name}"));
+    assert_store_paths_in_volume(volume, volume_name, paths, context);
+    let validity_db = validity_db_path(volume);
     assert!(
         validity_db.is_file(),
         "{context}; volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
         validity_db.display()
     );
-    let image_ref = ensure_pinned_image(workspace, fixture);
-    verify_volume_store_paths(workspace, &image_ref, &volume, paths, context, policy);
-    volume
+    verify_volume_store_paths(workspace, fixture, volume, paths, context, policy);
 }
 
 fn validate_layer_volume_structure(
@@ -702,7 +710,16 @@ pub(crate) fn assert_layer_volume_contents(
     validate_layer_volume_structure(&existing, fixture, layer_index, context, "layer")
         .unwrap_or_else(|reason| panic!("{reason}"));
     let paths = required_layer_store_paths(fixture, layer_index);
-    assert_volume_store_contents(workspace, fixture, spec.volume, &paths, context)
+    assert_inspected_volume_contents(
+        workspace,
+        fixture,
+        &existing,
+        spec.volume,
+        &paths,
+        context,
+        VerificationPolicy::Memoized,
+    );
+    existing
 }
 
 pub(crate) fn warm_base_volume_baselines(
@@ -759,7 +776,7 @@ pub(crate) fn bootstrap_layers_with_validation(
         .collect();
     let expected = expected_outcomes(fixture, &states);
     mark_stale_sentinels(&states, &expected);
-    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
+    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).volumes
 }
 
 pub(crate) fn reuse_layers_without_work(
@@ -801,7 +818,7 @@ pub(crate) fn reuse_layers_without_work(
         }
         expected.push(BootstrapOutcome::Reused);
     }
-    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context)
+    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).volumes
 }
 
 pub(crate) fn bootstrap_and_check_layers(
@@ -810,7 +827,7 @@ pub(crate) fn bootstrap_and_check_layers(
     expected: &[BootstrapOutcome],
     initial_volumes: &[Option<VolumeInfo>],
     context: &str,
-) -> Vec<VolumeInfo> {
+) -> LayerBootstrapEvidence {
     let layer_count = LAYERS.len();
     assert_eq!(
         expected.len(),
@@ -823,8 +840,8 @@ pub(crate) fn bootstrap_and_check_layers(
         "{context}; initial volume count should match layer count"
     );
     let pre_baselines = pre_bootstrap_baselines(expected, initial_volumes);
-    let mut baselines: Vec<Option<VolumeBaseline>> = (0..layer_count).map(|_| None).collect();
-    let mut volumes = Vec::with_capacity(layer_count);
+    let mut snapshots: Vec<Option<VolumeMutationSnapshot>> = Vec::with_capacity(layer_count);
+    let mut volumes: Vec<VolumeInfo> = Vec::with_capacity(layer_count);
 
     for index in 0..layer_count {
         let spec = &LAYERS[index];
@@ -886,19 +903,21 @@ pub(crate) fn bootstrap_and_check_layers(
 
         if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
             assert_earlier_layers_unmutated(
-                workspace, fixture, index, &baselines, spec.name, context,
+                workspace, fixture, index, &volumes, &snapshots, spec.name, context,
             );
         }
 
-        if needs_baseline {
-            baselines[index] = Some(VolumeBaseline {
-                snapshot: after_snapshot.unwrap_or_else(|| snapshot_volume_for_mutation(&volume)),
-                volume: volume.clone(),
-            });
-        }
+        let post_snapshot = after_snapshot.or_else(|| {
+            if needs_baseline {
+                Some(snapshot_volume_for_mutation(&volume))
+            } else {
+                None
+            }
+        });
+        snapshots.push(post_snapshot);
         volumes.push(volume);
     }
-    volumes
+    LayerBootstrapEvidence { volumes, snapshots }
 }
 
 fn pre_bootstrap_baselines(
@@ -1025,30 +1044,35 @@ fn assert_earlier_layers_unmutated(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
     rebuilt_index: usize,
-    baselines: &[Option<VolumeBaseline>],
+    volumes: &[VolumeInfo],
+    snapshots: &[Option<VolumeMutationSnapshot>],
     rebuilt_name: &str,
     context: &str,
 ) {
     for earlier_index in 0..rebuilt_index {
         let earlier_name = LAYERS[earlier_index].name;
-        let earlier = baselines[earlier_index].as_ref().unwrap_or_else(|| {
-            panic!(
-                "{context}; earlier {earlier_name} layer should have a baseline before verifying {rebuilt_name}"
-            )
-        });
+        let earlier_volume = &volumes[earlier_index];
+        let earlier_snapshot = snapshots
+            .get(earlier_index)
+            .and_then(Option::as_ref)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context}; earlier {earlier_name} layer should have a baseline before verifying {rebuilt_name}"
+                )
+            });
         let earlier_context = format!(
             "{context}; rebuilding {rebuilt_name} layer must not mutate {earlier_name} layer"
         );
-        let earlier_volume =
+        let revalidated =
             assert_layer_volume_contents(workspace, fixture, earlier_index, &earlier_context);
         assert_eq!(
-            earlier_volume.created_at, earlier.volume.created_at,
+            revalidated.created_at, earlier_volume.created_at,
             "{earlier_context}; earlier volume should not be recreated; old CreatedAt: {}, new CreatedAt: {}",
-            earlier.volume.created_at, earlier_volume.created_at
+            earlier_volume.created_at, revalidated.created_at
         );
         assert_eq!(
-            snapshot_volume_for_mutation(&earlier_volume),
-            earlier.snapshot,
+            &snapshot_volume_for_mutation(&revalidated),
+            earlier_snapshot,
             "{earlier_context}; earlier volume Nix store or validity database changed"
         );
     }
