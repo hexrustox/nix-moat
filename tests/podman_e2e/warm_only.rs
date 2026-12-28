@@ -154,7 +154,8 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
         &expected,
         &states,
         "warm-only check with an additive dependency update and stale binaries should update dependencies in place and rebuild binaries from the converged dependency volume",
-    );
+    )
+    .volumes;
     let verifications_run = verification_container_runs() - verifications_before;
     assert!(
         verifications_run >= 2,
@@ -259,7 +260,8 @@ fn exercise_missing_dependency_volume(workspace: &TestWorkspace, fixture: &Evalu
         &expected,
         &states,
         "warm-only check with a missing dependency volume should create and warm it while reusing the valid binaries volume without layer work",
-    );
+    )
+    .volumes;
     let verifications_run = verification_container_runs() - verifications_before;
     assert_eq!(
         verifications_run, 1,
@@ -610,7 +612,7 @@ fn assert_converged_retry_reuse(
     let states_after_retry = inspect_layer_states(workspace);
     let converged_expected = [BootstrapOutcome::Reused, BootstrapOutcome::Reused];
     let verifications_before_reuse = verification_container_runs();
-    let volumes = bootstrap_and_check_layers(
+    let evidence = bootstrap_and_check_layers(
         workspace,
         retry_fixture,
         &converged_expected,
@@ -624,18 +626,24 @@ fn assert_converged_retry_reuse(
         verification_container_runs()
     );
     assert_eq!(
-        volumes[DEPENDENCIES_LAYER_INDEX].created_at, dependency_before.created_at,
+        evidence.volumes[DEPENDENCIES_LAYER_INDEX].created_at, dependency_before.created_at,
         "retrying failed dependency update must keep the converged dependency volume identity; before CreatedAt: {}, after CreatedAt: {}",
-        dependency_before.created_at, volumes[DEPENDENCIES_LAYER_INDEX].created_at
+        dependency_before.created_at, evidence.volumes[DEPENDENCIES_LAYER_INDEX].created_at
     );
     assert_eq!(
-        volumes[BINARIES_LAYER_INDEX].created_at, binaries_baseline.volume.created_at,
+        evidence.volumes[BINARIES_LAYER_INDEX].created_at, binaries_baseline.volume.created_at,
         "retrying failed dependency update must not recreate valid binaries volume; before CreatedAt: {}, after CreatedAt: {}",
-        binaries_baseline.volume.created_at, volumes[BINARIES_LAYER_INDEX].created_at
+        binaries_baseline.volume.created_at, evidence.volumes[BINARIES_LAYER_INDEX].created_at
     );
-    let binaries_after = VolumeBaseline::capture(volumes[BINARIES_LAYER_INDEX].clone());
+    let binaries_snapshot = evidence.snapshots[BINARIES_LAYER_INDEX]
+        .as_ref()
+        .unwrap_or_else(|| {
+            panic!(
+                "reusing valid binaries volume after failed dependency update retry should return its captured mutation snapshot"
+            )
+        });
     assert_eq!(
-        binaries_after.snapshot, binaries_baseline.snapshot,
+        binaries_snapshot, &binaries_baseline.snapshot,
         "retrying failed dependency update must not mutate valid binaries volume Nix store or validity database"
     );
 }
@@ -867,7 +875,8 @@ fn assert_successful_binaries_rebuild(
         &scenario.expected,
         &scenario.states,
         "warm-only check with a matching binaries label but missing required paths should rebuild binaries from the converged dependency volume after a failed attempt preserves the base",
-    );
+    )
+    .volumes;
     let verifications_run = verification_container_runs() - verifications_before_success;
     assert_eq!(
         verifications_run, 1,
