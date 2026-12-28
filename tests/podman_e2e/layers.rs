@@ -903,7 +903,7 @@ pub(crate) fn bootstrap_and_check_layers(
 
         if spec.kind == LayerKind::Binaries && expected[index] == BootstrapOutcome::Rebuilt {
             assert_earlier_layers_unmutated(
-                workspace, fixture, index, &volumes, &snapshots, spec.name, context,
+                workspace, index, &volumes, &snapshots, spec.name, context,
             );
         }
 
@@ -1042,7 +1042,6 @@ fn assert_reused_layer_unmutated(
 
 fn assert_earlier_layers_unmutated(
     workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
     rebuilt_index: usize,
     volumes: &[VolumeInfo],
     snapshots: &[Option<VolumeMutationSnapshot>],
@@ -1050,7 +1049,8 @@ fn assert_earlier_layers_unmutated(
     context: &str,
 ) {
     for earlier_index in 0..rebuilt_index {
-        let earlier_name = LAYERS[earlier_index].name;
+        let spec = &LAYERS[earlier_index];
+        let earlier_name = spec.name;
         let earlier_volume = &volumes[earlier_index];
         let earlier_snapshot = snapshots
             .get(earlier_index)
@@ -1063,19 +1063,39 @@ fn assert_earlier_layers_unmutated(
         let earlier_context = format!(
             "{context}; rebuilding {rebuilt_name} layer must not mutate {earlier_name} layer"
         );
-        let revalidated =
-            assert_layer_volume_contents(workspace, fixture, earlier_index, &earlier_context);
-        assert_eq!(
-            revalidated.created_at, earlier_volume.created_at,
-            "{earlier_context}; earlier volume should not be recreated; old CreatedAt: {}, new CreatedAt: {}",
-            earlier_volume.created_at, revalidated.created_at
-        );
-        assert_eq!(
-            &snapshot_volume_for_mutation(&revalidated),
+        let observed = inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
+            panic!(
+                "{earlier_context}; {earlier_name} layer volume '{}' should exist after bootstrap",
+                spec.volume
+            )
+        });
+        let observed_snapshot = snapshot_volume_for_mutation(&observed);
+        assert_earlier_layer_matches_baseline(
+            earlier_volume,
             earlier_snapshot,
-            "{earlier_context}; earlier volume Nix store or validity database changed"
+            &observed,
+            &observed_snapshot,
+            &earlier_context,
         );
     }
+}
+
+fn assert_earlier_layer_matches_baseline(
+    baseline_volume: &VolumeInfo,
+    baseline_snapshot: &VolumeMutationSnapshot,
+    observed_volume: &VolumeInfo,
+    observed_snapshot: &VolumeMutationSnapshot,
+    context: &str,
+) {
+    assert_eq!(
+        observed_volume.created_at, baseline_volume.created_at,
+        "{context}; earlier volume should not be recreated; old CreatedAt: {}, new CreatedAt: {}",
+        baseline_volume.created_at, observed_volume.created_at
+    );
+    assert_eq!(
+        observed_snapshot, baseline_snapshot,
+        "{context}; earlier volume Nix store or validity database changed"
+    );
 }
 
 fn bootstrap_dependency(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
@@ -2158,5 +2178,107 @@ impl RemoveFileOnDrop {
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::UNIX_EPOCH;
+
+    use super::{
+        StoreEntryState, VolumeInfo, VolumeMutationSnapshot, assert_earlier_layer_matches_baseline,
+    };
+
+    fn baseline_volume(created_at: &str) -> VolumeInfo {
+        VolumeInfo {
+            name: "nix-moat-e2e-test-store-deps".to_owned(),
+            label: None,
+            created_at: created_at.to_owned(),
+            mountpoint: PathBuf::from("/volumes/deps"),
+        }
+    }
+
+    fn snapshot_with(store_len: u64, validity_db_sha256: &str) -> VolumeMutationSnapshot {
+        let mut store_entries = BTreeMap::new();
+        store_entries.insert(
+            "abc123-dependency".to_owned(),
+            StoreEntryState {
+                file_type: "directory",
+                len: store_len,
+                mode: 0o755,
+                modified: UNIX_EPOCH,
+            },
+        );
+        VolumeMutationSnapshot {
+            store_entries,
+            validity_db_dump_sha256: validity_db_sha256.to_owned(),
+        }
+    }
+
+    #[test]
+    fn earlier_layer_matches_captured_baseline() {
+        let before = baseline_volume("2026-01-01T00:00:00Z");
+        let after = baseline_volume("2026-01-01T00:00:00Z");
+        let snapshot = snapshot_with(10, "db-sha-1");
+
+        assert_earlier_layer_matches_baseline(
+            &before,
+            &snapshot,
+            &after,
+            &snapshot,
+            "rebuilding binaries layer must not mutate deps layer",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "earlier volume should not be recreated")]
+    fn earlier_layer_rejects_changed_identity() {
+        let before = baseline_volume("2026-01-01T00:00:00Z");
+        let after = baseline_volume("2026-01-02T00:00:00Z");
+        let snapshot = snapshot_with(10, "db-sha-1");
+
+        assert_earlier_layer_matches_baseline(
+            &before,
+            &snapshot,
+            &after,
+            &snapshot,
+            "rebuilding binaries layer must not mutate deps layer",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "earlier volume Nix store or validity database changed")]
+    fn earlier_layer_rejects_changed_store_entries() {
+        let before = baseline_volume("2026-01-01T00:00:00Z");
+        let after = baseline_volume("2026-01-01T00:00:00Z");
+        let baseline = snapshot_with(10, "db-sha-1");
+        let observed = snapshot_with(11, "db-sha-1");
+
+        assert_earlier_layer_matches_baseline(
+            &before,
+            &baseline,
+            &after,
+            &observed,
+            "rebuilding binaries layer must not mutate deps layer",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "earlier volume Nix store or validity database changed")]
+    fn earlier_layer_rejects_changed_validity_database() {
+        let before = baseline_volume("2026-01-01T00:00:00Z");
+        let after = baseline_volume("2026-01-01T00:00:00Z");
+        let baseline = snapshot_with(10, "db-sha-1");
+        let observed = snapshot_with(10, "db-sha-2");
+
+        assert_earlier_layer_matches_baseline(
+            &before,
+            &baseline,
+            &after,
+            &observed,
+            "rebuilding binaries layer must not mutate deps layer",
+        );
     }
 }
