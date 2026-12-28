@@ -40,6 +40,22 @@ fn spec_wrapper(name: &str, command: &[&str], options: &[&str]) -> serde_json::V
     })
 }
 
+fn package_wrapper(store_path: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "package",
+        "storePath": store_path,
+    })
+}
+
+const FIXTURE_PACKAGE_PATH: &str = "/nix/store/55555555555555555555555555555555-fixture-package";
+
+fn write_executable(path: &Path, contents: &str) {
+    fs::write(path, contents)
+        .unwrap_or_else(|error| panic!("executable {path:?} should be writable: {error}"));
+    fs::set_permissions(path, Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("executable {path:?} should be chmod-able: {error}"));
+}
+
 fn write_client_script(path: &Path) {
     let script = r#"#!/bin/sh
 { printf '%s\0' "$0" "$@"; } > "$FAKE_CLIENT_LOG"
@@ -212,6 +228,396 @@ fn explicit_wrapper_is_generated_after_lifecycle_exported_and_executes_client_ve
     assert!(
         !project.join("pwned").exists(),
         "wrapper must not evaluate shell metacharacters embedded in tokens or caller arguments"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end package discovery workflow checks inspection, selection, scripts, and forwarding"
+)]
+fn package_wrappers_are_discovered_from_container_bin_and_forward_arguments() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let bin = workspace.create_fake_package_bin(FIXTURE_PACKAGE_PATH);
+    write_executable(&bin.join("tool-one"), "#!/bin/sh\nexit 0\n");
+    std::os::unix::fs::symlink("tool-one", bin.join("linked-tool"))
+        .expect("executable symlink should be creatable in fake package bin");
+    fs::write(bin.join("notes"), "not executable\n")
+        .expect("non-executable file should be writable in fake package bin");
+    fs::set_permissions(bin.join("notes"), Permissions::from_mode(0o644))
+        .expect("non-executable file permissions should be settable");
+    fs::create_dir(bin.join("subcommand"))
+        .expect("directory entry should be creatable in fake package bin");
+    std::os::unix::fs::symlink("missing-target", bin.join("broken-link"))
+        .expect("broken symlink should be creatable in fake package bin");
+
+    let client_path = workspace.root().join("moat-client");
+    write_client_script(&client_path);
+    let client_path_text = client_path
+        .to_str()
+        .expect("fake client path should be UTF-8")
+        .to_owned();
+    let wrappers = serde_json::json!([package_wrapper(FIXTURE_PACKAGE_PATH)]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            &client_path_text,
+            &wrappers,
+        )
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "package wrapper generation with a running current container should succeed silently",
+    );
+    let wrapper_dir = wrapper_dir_from_stdout(&output.stdout, "package wrapper export");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout_with_wrapper_dir(&project, &container, &wrapper_dir),
+        "shell-hook must export project identity followed by the package wrapper directory"
+    );
+    let mut wrapper_names: Vec<String> = fs::read_dir(&wrapper_dir)
+        .unwrap_or_else(|error| {
+            panic!("wrapper directory {wrapper_dir:?} should be readable: {error}")
+        })
+        .map(|entry| {
+            entry
+                .expect("wrapper entry should be readable")
+                .file_name()
+                .into_string()
+                .expect("wrapper name should be UTF-8")
+        })
+        .collect();
+    wrapper_names.sort();
+    assert_eq!(
+        wrapper_names,
+        vec!["linked-tool".to_owned(), "tool-one".to_owned()],
+        "only direct executable regular files and executable symlinks should become package wrappers"
+    );
+
+    let exec_calls: Vec<Vec<String>> = workspace
+        .podman_calls()
+        .into_iter()
+        .filter(|call| call.first().map(String::as_str) == Some("exec"))
+        .collect();
+    assert_eq!(
+        exec_calls.len(),
+        1,
+        "one package entry should inspect its bin directory with one podman exec; calls: {:?}",
+        workspace.podman_calls()
+    );
+    let exec = &exec_calls[0];
+    assert_eq!(
+        exec.get(1).map(String::as_str),
+        Some(container.as_str()),
+        "podman exec must target the moat container; actual exec call: {exec:?}"
+    );
+    assert_eq!(
+        (
+            exec.get(2).map(String::as_str),
+            exec.get(3).map(String::as_str),
+            exec.get(5).map(String::as_str),
+            exec.get(6).map(String::as_str),
+        ),
+        (
+            Some("sh"),
+            Some("-c"),
+            Some("moat-inspect"),
+            Some(FIXTURE_PACKAGE_PATH),
+        ),
+        "podman exec must run the shell inspection script against the package bin output path; actual exec call: {exec:?}"
+    );
+
+    let quoted_client = format!("'{}'", client_path_text.replace('\'', "'\\''"));
+    for name in ["linked-tool", "tool-one"] {
+        let wrapper_path = wrapper_dir.join(name);
+        let metadata = fs::metadata(&wrapper_path)
+            .unwrap_or_else(|error| panic!("wrapper {wrapper_path:?} should exist: {error}"));
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o755,
+            "package wrapper {wrapper_path:?} must be executable with mode 0755"
+        );
+        let script = fs::read_to_string(&wrapper_path)
+            .unwrap_or_else(|error| panic!("wrapper {wrapper_path:?} should be readable: {error}"));
+        assert_eq!(
+            script,
+            format!("#!/bin/sh\nexec {quoted_client} '{name}' \"$@\"\n"),
+            "package wrapper {name:?} must use the explicit wrapper script contract"
+        );
+    }
+
+    let log_path = workspace.root().join("package-client.log");
+    let caller_args = ["arg one", "two'three", "$VAR", "; echo pwned", ""];
+    let status = Command::new(wrapper_dir.join("tool-one"))
+        .args(caller_args)
+        .env("FAKE_CLIENT_LOG", &log_path)
+        .env("FAKE_CLIENT_EXIT", "19")
+        .status()
+        .unwrap_or_else(|error| panic!("package wrapper should execute: {error}"));
+    assert_eq!(
+        status.code(),
+        Some(19),
+        "package wrapper must preserve the invoked client exit status"
+    );
+    let received = fs::read(&log_path).expect("fake client log should be written");
+    let mut fields: Vec<&[u8]> = received.split(|byte| *byte == 0).collect();
+    assert_eq!(
+        fields.pop(),
+        Some(b"".as_slice()),
+        "fake client NUL-separated log should end with a trailing NUL sentinel"
+    );
+    let expected_fields: Vec<&[u8]> = std::iter::once(client_path_text.as_bytes())
+        .chain([b"tool-one".as_slice()])
+        .chain(caller_args.iter().map(|argument| argument.as_bytes()))
+        .collect();
+    assert_eq!(
+        fields, expected_fields,
+        "package wrapper must invoke the moat client with the discovered command and forward caller arguments verbatim in order"
+    );
+}
+
+#[test]
+fn package_wrappers_are_inspected_only_after_container_and_server_ready() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let bin = workspace.create_fake_package_bin(FIXTURE_PACKAGE_PATH);
+    write_executable(&bin.join("tool-one"), "#!/bin/sh\nexit 0\n");
+    let client_path = workspace.root().join("moat-client");
+    write_client_script(&client_path);
+    let client_path_text = client_path
+        .to_str()
+        .expect("fake client path should be UTF-8")
+        .to_owned();
+    let wrappers = serde_json::json!([package_wrapper(FIXTURE_PACKAGE_PATH)]);
+
+    let mut command = workspace
+        .command_with_wrappers(&project, &client_path_text, &wrappers)
+        .build();
+    let child = RunningChild::spawn(&mut command, "package wrapper fresh entry");
+    wait_for_startup_socket(&project, "package wrapper fresh entry");
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("exec")),
+        "package bin inspection must wait until the moat server is ready; calls before readiness: {:?}",
+        workspace.podman_calls()
+    );
+
+    workspace.step_handshake(
+        &project,
+        HandshakeReaction::Ready,
+        "package wrapper fresh entry readiness",
+    );
+    let output = child.wait("package wrapper fresh entry completion");
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "package wrapper generation should succeed after lifecycle readiness",
+    );
+    let lifecycle_calls = workspace.podman_lifecycle_calls();
+    let start_index = lifecycle_calls
+        .iter()
+        .position(|call| call.first().map(String::as_str) == Some("start"))
+        .unwrap_or_else(|| {
+            panic!(
+                "fresh package wrapper entry should start the container; actual podman calls: {lifecycle_calls:?}"
+            )
+        });
+    let exec_index = lifecycle_calls
+        .iter()
+        .position(|call| call.first().map(String::as_str) == Some("exec"))
+        .unwrap_or_else(|| {
+            panic!(
+                "fresh package wrapper entry should inspect its package with podman exec; actual podman calls: {lifecycle_calls:?}"
+            )
+        });
+    assert!(
+        exec_index > start_index,
+        "package bin inspection must run after the moat container starts; actual podman calls: {lifecycle_calls:?}"
+    );
+    let wrapper_dir = wrapper_dir_from_stdout(&output.stdout, "fresh package wrapper export");
+    assert!(
+        wrapper_dir.join("tool-one").is_file(),
+        "fresh package wrapper entry should publish discovered wrappers; wrapper directory: {wrapper_dir:?}"
+    );
+}
+
+#[test]
+fn package_inspection_failures_fail_without_publishing_or_exporting() {
+    enum Setup {
+        MissingStorePath,
+        MissingBinDirectory,
+        EmptyBin,
+        InvalidName,
+    }
+
+    let cases = [
+        (
+            "missing store path",
+            Setup::MissingStorePath,
+            "store path does not exist in the moat container",
+        ),
+        (
+            "missing bin directory",
+            Setup::MissingBinDirectory,
+            "bin directory is missing from the package output",
+        ),
+        (
+            "empty bin directory",
+            Setup::EmptyBin,
+            "bin directory contains no usable executables",
+        ),
+        (
+            "invalid discovered name",
+            Setup::InvalidName,
+            "invalid command wrapper name 'bad name' for package",
+        ),
+    ];
+
+    for (label, setup, expected_detail) in cases {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let container = expected_container_name("project", &project);
+        let fingerprint =
+            set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+        let cache = seed_devshell_cache(&project, &fingerprint);
+        match setup {
+            Setup::MissingStorePath => {}
+            Setup::MissingBinDirectory => {
+                workspace.create_fake_package_store(FIXTURE_PACKAGE_PATH);
+            }
+            Setup::EmptyBin => {
+                let bin = workspace.create_fake_package_bin(FIXTURE_PACKAGE_PATH);
+                fs::write(bin.join("notes"), "not executable\n")
+                    .expect("non-executable file should be writable");
+                fs::set_permissions(bin.join("notes"), Permissions::from_mode(0o644))
+                    .expect("non-executable permissions should be settable");
+                fs::create_dir(bin.join("subcommand"))
+                    .expect("directory entry should be creatable");
+                std::os::unix::fs::symlink("missing-target", bin.join("broken-link"))
+                    .expect("broken symlink should be creatable");
+            }
+            Setup::InvalidName => {
+                let bin = workspace.create_fake_package_bin(FIXTURE_PACKAGE_PATH);
+                write_executable(&bin.join("good-tool"), "#!/bin/sh\nexit 0\n");
+                write_executable(&bin.join("bad name"), "#!/bin/sh\nexit 0\n");
+            }
+        }
+        let wrappers = serde_json::json!([package_wrapper(FIXTURE_PACKAGE_PATH)]);
+
+        let output = workspace
+            .command_with_watch_files_and_wrappers(
+                &project,
+                &["flake.lock"],
+                MOAT_CLIENT_PATH,
+                &wrappers,
+            )
+            .run("moat-ctl should run");
+
+        assert_failure(
+            &output,
+            &format!("{label} package inspection failure must fail shell-hook"),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("moat-ctl: ") && stderr.contains(expected_detail),
+            "{label} error must include {expected_detail:?}; actual: {stderr:?}"
+        );
+        assert!(
+            stderr.contains(FIXTURE_PACKAGE_PATH),
+            "{label} error must identify the package path {FIXTURE_PACKAGE_PATH:?}; actual: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains(COMMAND_WRAPPER_DIR_ENV),
+            "{label} failure must not export or mention a wrapper directory path; actual: {stderr:?}"
+        );
+        assert!(
+            !project.join(".nix-moat/command-wrappers").exists(),
+            "{label} failure must not publish or stage partial wrapper directories"
+        );
+        cache.assert_intact(&format!("{label} package inspection failure"));
+    }
+}
+
+#[test]
+fn podman_exec_failure_reports_structured_error_without_publishing() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let fingerprint =
+        set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let cache = seed_devshell_cache(&project, &fingerprint);
+    let wrappers = serde_json::json!([package_wrapper(FIXTURE_PACKAGE_PATH)]);
+
+    let output = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers,
+        )
+        .env("FAKE_PODMAN_FAIL_EXEC", "1")
+        .env("FAKE_PODMAN_FAIL_STATUS", "42")
+        .env("FAKE_PODMAN_FAIL_STDERR", "container exec failed\n")
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "podman exec failure must fail shell-hook with empty stdout",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "moat-ctl: cannot inspect package '{FIXTURE_PACKAGE_PATH}' in moat container '{container}': 'podman' exited with status 42\ncontainer exec failed\n"
+        ),
+        "podman exec failure must name the package and container, preserve Podman status and raw stderr"
+    );
+    assert!(
+        !project.join(".nix-moat/command-wrappers").exists(),
+        "podman exec failure must not publish or stage wrapper directories"
+    );
+    cache.assert_intact("podman exec failure");
+}
+
+#[test]
+fn lifecycle_failure_prevents_package_inspection_and_publication() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let bin = workspace.create_fake_package_bin(FIXTURE_PACKAGE_PATH);
+    write_executable(&bin.join("tool-one"), "#!/bin/sh\nexit 0\n");
+    let wrappers = serde_json::json!([package_wrapper(FIXTURE_PACKAGE_PATH)]);
+
+    let output = workspace
+        .command_with_wrappers(&project, MOAT_CLIENT_PATH, &wrappers)
+        .env("FAKE_PODMAN_FAIL_CREATE", "1")
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "container creation failure must fail shell-hook before inspecting package bins",
+    );
+    assert!(
+        workspace
+            .podman_calls()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("exec")),
+        "lifecycle failure must not inspect package bins with podman exec; calls: {:?}",
+        workspace.podman_calls()
+    );
+    assert!(
+        !project.join(".nix-moat/command-wrappers").exists(),
+        "lifecycle failure must not publish or stage command wrappers"
     );
 }
 
@@ -397,6 +803,87 @@ fn wrapper_hash_is_stable_changes_with_relevant_config_and_reuses_completed_dire
         wrapper_dir_from_stdout(&unrelated_change.stdout, "unrelated change wrapper export"),
         first_dir,
         "unrelated lifecycle fields must not change the wrapper directory hash"
+    );
+}
+
+#[test]
+fn package_wrapper_hash_changes_with_package_store_path_and_reuses_completed_directory() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    set_current_container_for_watch_file(&workspace, &project, &container, "flake.lock");
+    let package_a = "/nix/store/55555555555555555555555555555555-fixture-package-a";
+    let package_b = "/nix/store/66666666666666666666666666666666-fixture-package-b";
+    for package in [package_a, package_b] {
+        let bin = workspace.create_fake_package_bin(package);
+        write_executable(&bin.join("tool"), "#!/bin/sh\nexit 0\n");
+    }
+    let wrappers_a = serde_json::json!([package_wrapper(package_a)]);
+    let first = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers_a,
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &first,
+        "initial package wrapper publication with a running current container should succeed silently",
+    );
+    let first_dir = wrapper_dir_from_stdout(&first.stdout, "first package wrapper export");
+    let first_hash_dir = first_dir
+        .parent()
+        .expect("wrapper bin directory should have a hash parent")
+        .to_path_buf();
+    let marker = first_hash_dir.join("reuse-marker");
+    fs::write(&marker, "preserved\n")
+        .expect("marker in package wrapper hash directory should be writable");
+
+    let repeated = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers_a,
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &repeated,
+        "repeating the same package wrapper configuration should succeed silently",
+    );
+    assert_eq!(
+        wrapper_dir_from_stdout(&repeated.stdout, "repeated package wrapper export"),
+        first_dir,
+        "identical package wrapper configuration must reuse the same content-addressed directory"
+    );
+    assert_eq!(
+        fs::read(&marker).expect("reuse marker should remain readable"),
+        b"preserved\n",
+        "reusing a completed package wrapper directory must leave it untouched"
+    );
+
+    let wrappers_b = serde_json::json!([package_wrapper(package_b)]);
+    let changed = workspace
+        .command_with_watch_files_and_wrappers(
+            &project,
+            &["flake.lock"],
+            MOAT_CLIENT_PATH,
+            &wrappers_b,
+        )
+        .run("moat-ctl should run");
+    assert_success(
+        &changed,
+        "changing package wrapper store path should succeed silently",
+    );
+    let changed_dir = wrapper_dir_from_stdout(&changed.stdout, "changed package wrapper export");
+    assert_ne!(
+        changed_dir, first_dir,
+        "changing the package store path in commandWrappers must change the content-addressed directory hash"
+    );
+    assert!(
+        first_hash_dir.is_dir() && marker.is_file(),
+        "publishing a changed package wrapper configuration must leave old wrapper directories untouched"
     );
 }
 

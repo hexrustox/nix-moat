@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 
@@ -295,6 +295,84 @@ pub(super) fn verify_command_wrapper_configs(
         }])),
         "a derivation commandWrappers entry should normalize to a tagged package entry carrying its plain bin output store path; expected package path: {expected_package_path:?}"
     );
+
+    verify_command_wrapper_package_paths(project, &configs);
+}
+
+fn verify_command_wrapper_package_paths(project: &Path, configs: &serde_json::Map<String, Value>) {
+    let paths_output = run_nix(
+        project,
+        &[
+            "eval",
+            "--json",
+            ".#commandWrapperPackagePaths.x86_64-linux",
+        ],
+    );
+    assert_success(
+        &paths_output,
+        "fixture command wrapper package paths should be evaluable",
+    );
+    let paths_text = output_text(&paths_output.stdout);
+    let paths: Value = serde_json::from_str(&paths_text).unwrap_or_else(|error| {
+        panic!(
+            "fixture command wrapper package paths should be valid JSON; expected: JSON object; actual stdout: {paths_text:?}; error: {error}"
+        )
+    });
+    let Value::Object(paths) = paths else {
+        panic!("fixture command wrapper package paths should be a JSON object; actual: {paths:?}");
+    };
+    let split_out = string_field(&paths, "splitOut");
+    let split_bin = string_field(&paths, "splitBin");
+    let split_drv = string_field(&paths, "splitDrv");
+    let host_drv = string_field(&paths, "packageWrapperHostDrv");
+    assert_ne!(
+        split_out, split_bin,
+        "fixture split package should have distinct out and bin outputs; input: fixture split package; expected: different output paths; actual out: {split_out:?}, bin: {split_bin:?}"
+    );
+    let split_package = wrapper_config(configs, "splitPackage");
+    assert_eq!(
+        split_package.get("commandWrappers"),
+        Some(&serde_json::json!([{
+            "kind": "package",
+            "storePath": split_bin
+        }])),
+        "a derivation with split outputs should resolve its bin output through nixpkgs bin-output lookup; expected bin output: {split_bin:?}; actual config: {split_package:?}"
+    );
+
+    let requisites = nix_store_requisites(project, &host_drv);
+    assert!(
+        !requisites.lines().any(|line| line == split_drv),
+        "a commandWrappers package output must not be added to the host devshell closure; unexpected split package derivation: {split_drv:?}; host devshell drv: {host_drv:?}; requisites: {requisites:?}"
+    );
+}
+
+fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> String {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "fixture command wrapper package paths should include string '{key}'; actual: {object:?}"
+            )
+        })
+        .to_owned()
+}
+
+fn nix_store_requisites(project: &Path, path: &str) -> String {
+    let output = Command::new("nix-store")
+        .current_dir(project)
+        .args(["--query", "--requisites", path])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("failed to run `nix-store --query --requisites {path}`: {error}")
+        });
+    assert_success(
+        &output,
+        &format!(
+            "querying nix-store requisites for host devshell derivation {path:?} should succeed"
+        ),
+    );
+    output_text(&output.stdout)
 }
 
 fn verify_extended_spec_configs(configs: &serde_json::Map<String, Value>) {

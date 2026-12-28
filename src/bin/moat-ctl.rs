@@ -297,6 +297,7 @@ fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
     ensure_prepared_container(&config, identity.project_root(), identity.container())?;
     let wrapper_dir = generate_command_wrappers(
         identity.project_root(),
+        identity.container().as_str(),
         &config.moat_client_path,
         &config.command_wrappers,
     )?;
