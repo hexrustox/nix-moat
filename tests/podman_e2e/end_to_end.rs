@@ -7,10 +7,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::fixture::{EvaluatedFixture, evaluate_image_ref, materialize_fixture};
+use crate::fuse::verify_fuse_composition_prerequisite;
 use crate::harness::{
-    Phase, StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, container_name,
-    create_overlay_upper_work_volume, inspect_volume, lock_ignoring_poison, overlay_volume_spec,
-    run_quiet_podman, unique_name, verify_rootless_overlay_prerequisite,
+    Phase, StoreLayersLock, TestWorkspace, VolumeInfo, check_fuse_prerequisites,
+    check_prerequisites, container_name, create_overlay_upper_work_volume, inspect_volume,
+    lock_ignoring_poison, overlay_volume_spec, run_quiet_podman, unique_name,
+    verify_rootless_overlay_prerequisite,
 };
 use crate::layers::{
     BINARIES_LAYER_INDEX, BaseVolumeBaselines, DEPENDENCIES_LAYER_INDEX, IMAGE_PACKAGE_ATTR,
@@ -32,6 +34,7 @@ use crate::lifecycle::{
 pub(crate) fn run() {
     let _root_phase = Phase::new("end_to_end");
     check_prerequisites("rootless Podman end-to-end check");
+    check_fuse_prerequisites("rootless Podman end-to-end check");
     // Hold the shared lock while bootstrapping base layers and preparing the
     // disposable overlay upper for this run so concurrent ignored runs
     // serialize.
@@ -385,10 +388,20 @@ fn prepare_overlay_prerequisite_and_base_volumes(
     let _phase = Phase::new("overlay_prerequisite_and_base_volumes");
     let verifications_before = verification_container_runs();
     let overlay_context = Phase::context();
+    let fuse_context = Phase::context();
     let warm_baselines = thread::scope(|scope| {
         let overlay_handle = scope.spawn(move || {
             overlay_context.run(|| {
                 verify_rootless_overlay_prerequisite(
+                    workspace,
+                    image_ref,
+                    "rootless Podman end-to-end check",
+                );
+            });
+        });
+        let fuse_handle = scope.spawn(move || {
+            fuse_context.run(|| {
+                verify_fuse_composition_prerequisite(
                     workspace,
                     image_ref,
                     "rootless Podman end-to-end check",
@@ -401,6 +414,7 @@ fn prepare_overlay_prerequisite_and_base_volumes(
             "end-to-end warm preflight should confirm complete base volumes before lifecycle work",
         );
         join_scoped(overlay_handle);
+        join_scoped(fuse_handle);
         baselines
     });
     if let Some(baselines) = warm_baselines {
