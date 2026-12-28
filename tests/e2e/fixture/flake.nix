@@ -31,9 +31,32 @@
         printf 'failing\n'
         exit 7
       '';
-      fixtureHostPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
+      fixtureHostMoatTool = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
         printf 'host-tool\n'
       '';
+      fixtureHostArgsTool = pkgs.writeShellScriptBin "moat-e2e-args-tool" ''
+        printf 'host-args-tool\n'
+      '';
+      fixtureHostPackage = pkgs.symlinkJoin {
+        name = "nix-moat-e2e-host-package";
+        paths = [
+          fixtureHostMoatTool
+          fixtureHostArgsTool
+        ];
+      };
+      fixtureHostReservedMoat = pkgs.writeShellScriptBin "moat" ''
+        printf 'host-moat\n'
+      '';
+      fixtureHostReservedMoatCtl = pkgs.writeShellScriptBin "moat-ctl" ''
+        printf 'host-moat-ctl\n'
+      '';
+      fixtureHostReservedPackage = pkgs.symlinkJoin {
+        name = "nix-moat-e2e-host-reserved-package";
+        paths = [
+          fixtureHostReservedMoat
+          fixtureHostReservedMoatCtl
+        ];
+      };
       fixtureInventoryTool = pkgs.writeShellScriptBin "moat-e2e-inventory-tool" ''
         printf 'inventory-tool\n'
       '';
@@ -62,12 +85,31 @@
       mkFixtureMoat = extra: nix-moat.lib.nixMoat.mkMoat (mkMoatArgs // extra);
       moat = mkFixtureMoat { };
       moatWithCommandWrappers = mkFixtureMoat {
-        packages = [ fixtureHostPackage ];
+        packages = [
+          fixtureHostPackage
+          fixtureHostReservedPackage
+        ];
         commandWrappers = [
           { command = "moat-e2e-moat-tool"; }
           { command = "moat-e2e-args-tool"; }
           { command = "moat-e2e-exit-tool"; }
           { command = "moat"; }
+          { command = "moat-ctl"; }
+        ];
+      };
+      moatWithMixedCommandWrappers = mkFixtureMoat {
+        packages = [ fixtureHostPackage ];
+        commandWrappers = [
+          {
+            name = "moat-e2e-moat-tool";
+            command = "moat-e2e-args-tool";
+          }
+          fixtureMoatPackage
+          fixtureArgumentPackage
+          {
+            name = "moat-e2e-args-tool";
+            command = "moat-e2e-moat-tool";
+          }
         ];
       };
       moatWithPackageCommandWrappers = mkFixtureMoat {
@@ -324,6 +366,7 @@
         host-base = moatWithBase.hostDevShell;
         host-base-alternate = moatWithAlternateBase.hostDevShell;
         host-wrappers = moatWithCommandWrappers.hostDevShell;
+        host-mixed-wrappers = moatWithMixedCommandWrappers.hostDevShell;
         host-package-wrappers = moatWithPackageCommandWrappers.hostDevShell;
         host-missing-package-wrapper = moatWithMissingPackageCommandWrapper.hostDevShell;
         moat = pkgs.mkShellNoCC {
@@ -428,6 +471,51 @@
         });
         splitPackage = lifecycleConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ fixtureSplitPackage ];
+        });
+        mixed = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              command = "before";
+              options = [
+                "--cwd"
+                "."
+              ];
+            }
+            fixtureMoatPackage
+            {
+              name = "after";
+              command = [
+                "python"
+                "-m"
+                "pytest"
+              ];
+            }
+          ];
+        });
+        duplicates = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              name = "shared";
+              command = "first";
+            }
+            {
+              name = "shared";
+              command = [
+                "second"
+                "--flag"
+              ];
+              options = [
+                "--cwd"
+                "/"
+              ];
+            }
+          ];
+        });
+        reserved = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            { command = "moat"; }
+            { command = "moat-ctl"; }
+          ];
         });
       };
       commandWrapperPackagePaths.${system} = {
