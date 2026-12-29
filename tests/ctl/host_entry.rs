@@ -100,7 +100,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         "fresh entry must label the container with the startup handshake version v2"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json(None, &[])),
         "fresh entry with empty watchFiles must pass an explicit empty moat devshell fingerprint state"
     );
@@ -144,7 +144,7 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
     );
     let config = launcher_config_json(Some(&fingerprint), &["flake.lock"]);
     assert!(
-        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={config}")),
+        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={config}")),
         "create must pass the current computed moat devshell fingerprint and watch files in launcher configuration; actual create args: {create:?}"
     );
     assert_eq!(
@@ -153,7 +153,7 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
         "created container label must match the fingerprint passed to the launcher"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(config),
         "created container environment must record the launcher configuration"
     );
@@ -441,14 +441,14 @@ fn nested_host_devshell_entry_ignores_inherited_project_identity_overrides() {
         &workspace,
         &project,
         &[
-            ("NIX_MOAT_PROJECT_ROOT", other_project.as_os_str()),
-            ("NIX_MOAT_CONTAINER", OsStr::new("inherited-container")),
+            ("__NIX_MOAT_PROJECT_ROOT", other_project.as_os_str()),
+            ("__NIX_MOAT_CONTAINER", OsStr::new("inherited-container")),
         ],
         context,
     );
     assert!(
         !workspace.container_exists("inherited-container"),
-        "{context} must not create the inherited NIX_MOAT_CONTAINER override"
+        "{context} must not create the inherited __NIX_MOAT_CONTAINER override"
     );
 }
 
@@ -461,8 +461,8 @@ fn host_devshell_entry_ignores_empty_inherited_project_identity_overrides() {
         &workspace,
         &project,
         &[
-            ("NIX_MOAT_PROJECT_ROOT", OsStr::new("")),
-            ("NIX_MOAT_CONTAINER", OsStr::new("")),
+            ("__NIX_MOAT_PROJECT_ROOT", OsStr::new("")),
+            ("__NIX_MOAT_CONTAINER", OsStr::new("")),
         ],
         "host devshell entry with empty inherited identity",
     );
@@ -476,8 +476,8 @@ fn configuration_error_takes_precedence_over_inherited_project_identity() {
     let output = workspace
         .base_command(&project)
         .arg("shell-hook")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
+        .env("__NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+        .env("__NIX_MOAT_CONTAINER", "-invalid-container")
         .run("moat-ctl should run");
 
     assert_failure(
@@ -487,10 +487,10 @@ fn configuration_error_takes_precedence_over_inherited_project_identity() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         concat!(
-            "moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: value is not set\n",
+            "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: value is not set\n",
             "moat-ctl: hint: enter the host devshell\n",
         ),
-        "missing NIX_MOAT_CTL_CONFIG must keep its error wording when invalid identity overrides are inherited"
+        "missing __NIX_MOAT_CTL_CONFIG must keep its error wording when invalid identity overrides are inherited"
     );
     assert!(
         workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
@@ -515,15 +515,15 @@ set -eu
 moat_ctl=$1
 first=$2
 second=$3
-export NIX_MOAT_CTL_CONFIG="$first"
+export __NIX_MOAT_CTL_CONFIG="$first"
 "$moat_ctl" shell-hook >/dev/null
-if [ "$NIX_MOAT_CTL_CONFIG" != "$first" ]; then
+if [ "$__NIX_MOAT_CTL_CONFIG" != "$first" ]; then
   printf 'parent config changed after first invocation\n' >&2
   exit 1
 fi
-export NIX_MOAT_CTL_CONFIG="$second"
+export __NIX_MOAT_CTL_CONFIG="$second"
 "$moat_ctl" shell-hook >/dev/null
-if [ "$NIX_MOAT_CTL_CONFIG" != "$second" ]; then
+if [ "$__NIX_MOAT_CTL_CONFIG" != "$second" ]; then
   printf 'parent config changed after second invocation\n' >&2
   exit 1
 fi
@@ -553,7 +553,7 @@ fi
             &format!("recreating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "exported NIX_MOAT_CTL_CONFIG must survive moat-ctl invocations and be refreshed by re-exporting",
+        "exported __NIX_MOAT_CTL_CONFIG must survive moat-ctl invocations and be refreshed by re-exporting",
     );
     let create_count = workspace
         .podman_lifecycle_calls()
@@ -572,7 +572,7 @@ fi
         "second manual invocation must use the refreshed watch-files configuration"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
         "second manual invocation must create the container with the refreshed launcher configuration"
     );

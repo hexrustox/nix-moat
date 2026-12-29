@@ -316,14 +316,14 @@ fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     let missing = workspace
         .base_command(&project)
         .arg("start")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
+        .env("__NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+        .env("__NIX_MOAT_CONTAINER", "-invalid-container")
         .run("moat-ctl should run");
-    assert_failure(&missing, "start without NIX_MOAT_CTL_CONFIG must fail");
+    assert_failure(&missing, "start without __NIX_MOAT_CTL_CONFIG must fail");
     assert_eq!(
         String::from_utf8_lossy(&missing.stderr),
         concat!(
-            "moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: value is not set\n",
+            "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: value is not set\n",
             "moat-ctl: hint: enter the host devshell\n",
         ),
         "start must give host-devshell guidance when configuration is missing"
@@ -332,13 +332,13 @@ fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
     let invalid_config = workspace
         .base_command(&project)
         .arg("start")
-        .env("NIX_MOAT_CTL_CONFIG", "{")
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
+        .env("__NIX_MOAT_CTL_CONFIG", "{")
+        .env("__NIX_MOAT_CONTAINER", "-invalid-container")
         .run("moat-ctl should run");
     assert_failure(&invalid_config, "start with malformed config must fail");
     let stderr = String::from_utf8_lossy(&invalid_config.stderr);
     assert!(
-        stderr.starts_with("moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: ")
+        stderr.starts_with("moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
             && stderr.contains("moat-ctl: hint: enter the host devshell"),
         "malformed configuration error must include the host-devshell hint; actual: {stderr:?}"
     );
@@ -347,10 +347,10 @@ fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
         .base_command(&project)
         .arg("start")
         .env(
-            "NIX_MOAT_CTL_CONFIG",
+            "__NIX_MOAT_CTL_CONFIG",
             ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &["--rm"]),
         )
-        .env("NIX_MOAT_CONTAINER", "-invalid-container")
+        .env("__NIX_MOAT_CONTAINER", "-invalid-container")
         .run("moat-ctl should run");
     assert_failure(
         &forbidden_option,
@@ -391,8 +391,8 @@ fn start_honors_container_override_and_canonicalized_project_root() {
 
     let output = workspace
         .command_for("start", &other_project, &["flake.lock"])
-        .env("NIX_MOAT_PROJECT_ROOT", &link)
-        .env("NIX_MOAT_CONTAINER", override_container)
+        .env("__NIX_MOAT_PROJECT_ROOT", &link)
+        .env("__NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
@@ -406,7 +406,7 @@ fn start_honors_container_override_and_canonicalized_project_root() {
             .podman_lifecycle_calls()
             .iter()
             .all(|call| call.iter().any(|arg| arg == override_container)),
-        "start must target only the NIX_MOAT_CONTAINER override; actual calls: {:?}",
+        "start must target only the __NIX_MOAT_CONTAINER override; actual calls: {:?}",
         workspace.podman_lifecycle_calls()
     );
     assert!(
@@ -459,31 +459,31 @@ fn start_rejects_empty_and_malformed_identity_overrides_before_tools() {
     let cases: [(&str, &str, OsString, &str); 5] = [
         (
             "empty container",
-            "NIX_MOAT_CONTAINER",
+            "__NIX_MOAT_CONTAINER",
             OsString::from(""),
             "value is empty",
         ),
         (
             "leading dash container",
-            "NIX_MOAT_CONTAINER",
+            "__NIX_MOAT_CONTAINER",
             OsString::from("-leading-dash"),
             "value must not start with '-'",
         ),
         (
             "invalid character container",
-            "NIX_MOAT_CONTAINER",
+            "__NIX_MOAT_CONTAINER",
             OsString::from("bad/name"),
             "value must contain only ASCII letters, digits, '_', '.', and '-'",
         ),
         (
             "empty project root",
-            "NIX_MOAT_PROJECT_ROOT",
+            "__NIX_MOAT_PROJECT_ROOT",
             OsString::from(""),
             "value is empty",
         ),
         (
             "relative project root",
-            "NIX_MOAT_PROJECT_ROOT",
+            "__NIX_MOAT_PROJECT_ROOT",
             OsString::from("relative-project-root"),
             "value is not an absolute path",
         ),
@@ -528,8 +528,8 @@ fn start_hides_consumed_environment_from_child_tools() {
     workspace.arm_ready_once(&project);
     let output = workspace
         .command_for("start", &project, &[])
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", container)
+        .env("__NIX_MOAT_PROJECT_ROOT", &project)
+        .env("__NIX_MOAT_CONTAINER", container)
         .run("moat-ctl should run");
 
     assert_success_with_states(

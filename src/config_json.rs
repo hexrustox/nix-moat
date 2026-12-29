@@ -161,7 +161,7 @@ mod tests {
 
     use super::parse;
 
-    const TEST_ENVIRONMENT_VARIABLE: &str = "NIX_MOAT_TEST_CONFIG";
+    const TEST_ENVIRONMENT_VARIABLE: &str = "__NIX_MOAT_TEST_CONFIG";
 
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]

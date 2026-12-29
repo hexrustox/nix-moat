@@ -22,7 +22,7 @@ cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture end
 cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture base_image
 ```
 
-`--no-capture` shows checks' diagnostics on stderr. Set `NIX_MOAT_E2E_PHASE_TIMINGS=1` to also print phase timings on stderr.
+`--no-capture` shows checks' diagnostics on stderr. Set `__NIX_MOAT_E2E_PHASE_TIMINGS=1` to also print phase timings on stderr.
 
 ## Shared store volume
 

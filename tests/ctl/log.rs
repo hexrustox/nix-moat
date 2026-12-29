@@ -294,16 +294,19 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
     let output = workspace
         .base_command(workspace.root())
         .arg("log")
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", override_container)
+        .env(
+            "__NIX_MOAT_CTL_CONFIG",
+            "{not valid lifecycle configuration",
+        )
+        .env("__NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+        .env("__NIX_MOAT_CONTAINER", override_container)
         .env("FAKE_PODMAN_LOGS_STDOUT", "override logs\n")
         .run("moat-ctl should run");
 
     assert_eq!(
         output.status.code(),
         Some(0),
-        "log with NIX_MOAT_CONTAINER must succeed outside any project without lifecycle configuration; stdout: {:?}, stderr: {:?}",
+        "log with __NIX_MOAT_CONTAINER must succeed outside any project without lifecycle configuration; stdout: {:?}, stderr: {:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -320,7 +323,7 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![string_args(&["logs", override_container])],
-        "log must target only the NIX_MOAT_CONTAINER override without checking container existence"
+        "log must target only the __NIX_MOAT_CONTAINER override without checking container existence"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -365,21 +368,21 @@ fn log_discovers_project_root_from_nested_directory_and_respects_identity_valida
     let invalid_cases: [(&str, &str, OsString, &str); 3] = [
         (
             "empty container override",
-            "NIX_MOAT_CONTAINER",
+            "__NIX_MOAT_CONTAINER",
             OsString::from(""),
-            "invalid environment variable NIX_MOAT_CONTAINER: value is empty",
+            "invalid environment variable __NIX_MOAT_CONTAINER: value is empty",
         ),
         (
             "leading dash container override",
-            "NIX_MOAT_CONTAINER",
+            "__NIX_MOAT_CONTAINER",
             OsString::from("-leading-dash"),
-            "invalid environment variable NIX_MOAT_CONTAINER: value must not start with '-'",
+            "invalid environment variable __NIX_MOAT_CONTAINER: value must not start with '-'",
         ),
         (
             "empty project root override",
-            "NIX_MOAT_PROJECT_ROOT",
+            "__NIX_MOAT_PROJECT_ROOT",
             OsString::from(""),
-            "invalid environment variable NIX_MOAT_PROJECT_ROOT: value is empty",
+            "invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is empty",
         ),
     ];
     for (case, name, value, expected) in invalid_cases {

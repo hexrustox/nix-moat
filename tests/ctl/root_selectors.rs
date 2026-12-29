@@ -36,7 +36,7 @@ fn root_selector_spellings_canonicalize_in_fingerprint_and_launcher_config() {
         let expected_config =
             launcher_config_json_with_devshell_name(canonical, Some(&fingerprint), &["flake.lock"]);
         assert_eq!(
-            workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+            workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
             Some(expected_config),
             "root selector {configured:?} must pass canonical {canonical:?} to the launcher"
         );
@@ -114,7 +114,7 @@ fn equivalent_root_selector_spellings_reuse_container_and_changed_target_recreat
         "default root selector must record the canonical default fingerprint"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json_with_devshell_name(
             "default",
             Some(&default_fingerprint),

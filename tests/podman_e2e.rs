@@ -25,7 +25,7 @@
 //!
 //! Run only the end-to-end check with the filter `end_to_end`, or the base
 //! image check with the filter `base_image`. Set
-//! `NIX_MOAT_E2E_PHASE_TIMINGS=1` to print phase timings on stderr.
+//! `__NIX_MOAT_E2E_PHASE_TIMINGS=1` to print phase timings on stderr.
 
 #[path = "podman_e2e/base_image.rs"]
 mod base_image;

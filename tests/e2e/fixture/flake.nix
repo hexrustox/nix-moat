@@ -492,7 +492,7 @@
         fixtureMoat:
         let
           hook = fixtureMoat.hostDevShell.shellHook;
-          prefix = "export NIX_MOAT_CTL_CONFIG=";
+          prefix = "export __NIX_MOAT_CTL_CONFIG=";
           line = builtins.head (
             builtins.filter (candidate: lib.hasPrefix prefix candidate) (lib.splitString "\n" hook)
           );
