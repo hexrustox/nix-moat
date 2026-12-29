@@ -89,7 +89,73 @@ fn assert_runtime_wrappers(runtime: &Path, expected: &[&str], context: &str) {
 }
 
 #[test]
-fn unset_command_wrapper_packages_recreates_empty_runtime_directory() {
+fn unset_command_wrapper_packages_fails_before_touching_runtime_directory() {
+    let workspace = Workspace::new();
+    let dir = runtime_dir(&workspace);
+    fs::create_dir_all(&dir).expect("stale runtime directory should be creatable");
+    fs::write(dir.join("stale"), "old\n").expect("stale wrapper should be writable");
+
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_ENV_EXTRA", format!("unset {PACKAGES_ENV}"))
+        .run("moat-launcher should reject an unset package list");
+
+    assert_failure(
+        &output,
+        "unset package env must fail internal runtime wrapper publication",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("moat-launcher: invalid environment variable {PACKAGES_ENV}: value is not set\n"),
+        "input: unset {PACKAGES_ENV}; expected: uniform not-set cause naming the variable"
+    );
+    assert_eq!(
+        sorted_entry_names(&dir),
+        vec!["stale".to_owned()],
+        "input: unset {PACKAGES_ENV}; expected: stale runtime directory left untouched"
+    );
+    assert!(
+        workspace.server_log().is_empty(),
+        "input: unset {PACKAGES_ENV}; expected: moat-server not started; actual log: {:?}",
+        workspace.server_log()
+    );
+}
+
+#[test]
+fn empty_command_wrapper_packages_fails_before_touching_runtime_directory() {
+    let workspace = Workspace::new();
+    let dir = runtime_dir(&workspace);
+    fs::create_dir_all(&dir).expect("stale runtime directory should be creatable");
+    fs::write(dir.join("stale"), "old\n").expect("stale wrapper should be writable");
+
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_ENV_EXTRA", format!("export {PACKAGES_ENV}=''"))
+        .run("moat-launcher should reject an empty package list");
+
+    assert_failure(
+        &output,
+        "empty package env must fail internal runtime wrapper publication",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("moat-launcher: invalid environment variable {PACKAGES_ENV}: value is empty\n"),
+        "input: empty {PACKAGES_ENV}; expected: uniform empty cause naming the variable"
+    );
+    assert_eq!(
+        sorted_entry_names(&dir),
+        vec!["stale".to_owned()],
+        "input: empty {PACKAGES_ENV}; expected: stale runtime directory left untouched"
+    );
+    assert!(
+        workspace.server_log().is_empty(),
+        "input: empty {PACKAGES_ENV}; expected: moat-server not started; actual log: {:?}",
+        workspace.server_log()
+    );
+}
+
+#[test]
+fn empty_json_array_command_wrapper_packages_recreates_empty_runtime_directory() {
     let workspace = Workspace::new();
     let dir = runtime_dir(&workspace);
     fs::create_dir_all(dir.join("stale/nested"))
@@ -97,57 +163,37 @@ fn unset_command_wrapper_packages_recreates_empty_runtime_directory() {
     fs::write(dir.join("stale/nested/old"), "old\n").expect("stale wrapper should be writable");
     fs::write(dir.join("old-wrapper"), "old\n").expect("stale wrapper should be writable");
 
-    let output = workspace.launcher().run("moat-launcher should run");
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_ENV_EXTRA", format!("export {PACKAGES_ENV}='[]'"))
+        .run("moat-launcher should accept an empty package array");
 
     assert_success(
         &output,
-        "unset package env must still recreate runtime directory",
+        "empty JSON package array must still recreate runtime directory",
     );
     assert!(
         output.stderr.is_empty(),
-        "unset package env must not log errors; actual: {:?}",
+        "empty JSON package array must not log errors; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
         dir.is_dir(),
-        "unset package env must create the fixed runtime wrapper directory {dir:?}"
+        "empty JSON package array must create the fixed runtime wrapper directory {dir:?}"
     );
     let entries = sorted_entry_names(&dir);
     assert_eq!(
         entries,
         Vec::<String>::new(),
-        "unset package env must remove stale runtime wrapper contents; actual entries: {entries:?}"
+        "empty JSON package array must remove stale runtime wrapper contents; actual entries: {entries:?}"
     );
     assert_eq!(
         workspace.server_log(),
         "started\n",
-        "unset package env must still start moat-server"
+        "empty JSON package array must still start moat-server"
     );
-}
-
-#[test]
-fn empty_command_wrapper_packages_recreates_empty_runtime_directory() {
-    let workspace = Workspace::new();
-    let dir = runtime_dir(&workspace);
-
-    let output = workspace
-        .launcher()
-        .env("FAKE_NIX_ENV_EXTRA", format!("export {PACKAGES_ENV}=''"))
-        .run("moat-launcher should run");
-
-    assert_success(
-        &output,
-        "empty package env must still recreate runtime directory",
-    );
-    assert!(
-        dir.is_dir(),
-        "empty package env must create the fixed runtime wrapper directory {dir:?}"
-    );
-    let entries = sorted_entry_names(&dir);
-    assert_eq!(
-        entries,
-        Vec::<String>::new(),
-        "empty package env must create an empty runtime wrapper directory; actual entries: {entries:?}"
+    workspace.assert_children_did_not_inherit_launcher_environment(
+        "empty JSON array package list injected into internal runtime wrapper publication",
     );
 }
 
@@ -324,14 +370,38 @@ fn cache_hit_replaces_runtime_wrappers_from_current_package_contents() {
 
 #[test]
 fn malformed_command_wrapper_packages_env_fails_before_starting_server() {
-    for (label, value) in [
-        ("malformed JSON", "{"),
-        ("non-array object", r#"{"packages":[]}"#),
-        ("non-array string", r#""/abs/package""#),
-        ("non-string entry", r#"["/abs/package", 1]"#),
-        ("null entry", r#"["/abs/package", null]"#),
-        ("relative path", r#"["relative/package"]"#),
-        ("empty path", r#"[""]"#),
+    for (label, value, expected_detail) in [
+        (
+            "malformed JSON",
+            "{",
+            "value must be a JSON array of absolute package paths: ",
+        ),
+        (
+            "non-array object",
+            r#"{"packages":[]}"#,
+            "value must be a JSON array of absolute package paths: invalid type: map",
+        ),
+        (
+            "non-array string",
+            r#""/abs/package""#,
+            "value must be a JSON array of absolute package paths: invalid type: string",
+        ),
+        (
+            "non-string entry",
+            r#"["/abs/package", 1]"#,
+            "value must be a JSON array of absolute package paths: invalid type: integer",
+        ),
+        (
+            "null entry",
+            r#"["/abs/package", null]"#,
+            "value must be a JSON array of absolute package paths: invalid type: null",
+        ),
+        (
+            "relative path",
+            r#"["relative/package"]"#,
+            "package path 'relative/package' is not absolute",
+        ),
+        ("empty path", r#"[""]"#, "package path '' is not absolute"),
     ] {
         let workspace = Workspace::new();
         let output = workspace
@@ -352,6 +422,10 @@ fn malformed_command_wrapper_packages_env_fails_before_starting_server() {
                 "moat-launcher: invalid environment variable {PACKAGES_ENV}: "
             )),
             "{label}: failure must identify the invalid environment variable; actual: {stderr:?}"
+        );
+        assert!(
+            stderr.contains(expected_detail),
+            "{label}: failure must preserve the specific cause ({expected_detail:?}); actual: {stderr:?}"
         );
         assert!(
             workspace.server_log().is_empty(),

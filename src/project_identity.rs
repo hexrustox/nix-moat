@@ -1,16 +1,17 @@
 //! Shared project identity resolution for host-side invocations.
 //!
 //! Project identity pairs a canonical **project root** with a validated **moat
-//! container** name. Resolution is pure over explicit inputs: raw environment
-//! values and a lazy current-directory source, with no ambient process
-//! environment access.
+//! container** name. Resolution uses explicit environment inputs and a lazy
+//! current-directory source; project-root discovery invokes `git` from `PATH`
+//! before falling back to the nearest-ancestor flake search.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
@@ -167,8 +168,9 @@ impl ManagementTarget {
 ///
 /// # Errors
 ///
-/// Returns a structured failure when the current directory cannot be read,
-/// canonicalized, or searched for `flake.nix`.
+/// Returns a structured failure when the current directory cannot be read or
+/// canonicalized, or when no git repository root and no enclosing `flake.nix`
+/// can be found.
 pub fn resolve_shell_hook(
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ProjectIdentity, Failure> {
@@ -188,7 +190,8 @@ pub fn resolve_shell_hook(
 /// Returns a structured failure when a consumed identity value is empty or
 /// malformed, when a consumed project root is relative, missing, or not a
 /// directory, when the project root cannot be resolved, or when the current
-/// directory cannot be read, canonicalized, or searched for `flake.nix`.
+/// directory cannot be read or canonicalized, or no git repository root and
+/// no enclosing `flake.nix` can be found.
 pub fn resolve_management(
     environment: &OwnedEnvironment,
     root_requirement: RootRequirement,
@@ -307,6 +310,10 @@ fn discover_project_root(
         .cause(error)
     })?;
 
+    if let Some(root) = git_project_root(&canonical) {
+        return Ok(root);
+    }
+
     for ancestor in canonical.ancestors() {
         if ancestor.join("flake.nix").is_file() {
             return Ok(ancestor.to_path_buf());
@@ -315,12 +322,37 @@ fn discover_project_root(
 
     Err(Failure::cannot(
         "find",
-        format!(
-            "{} in {} or any parent directory",
-            quote("flake.nix"),
-            quote(canonical.display())
-        ),
-    ))
+        format!("project root for {}", quote(canonical.display())),
+    )
+    .cause(Detail::new(format!(
+        "no git repository root from {} and no {} in the searched directory or any parent directory",
+        quote("git rev-parse --show-toplevel"),
+        quote("flake.nix"),
+    ))))
+}
+
+fn git_project_root(current_dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(current_dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut reported = output.stdout;
+    if reported.last() == Some(&b'\n') {
+        reported.pop();
+    }
+    if reported.is_empty() {
+        return None;
+    }
+    let reported = PathBuf::from(OsString::from_vec(reported));
+    if !reported.is_absolute() {
+        return None;
+    }
+    let canonical = fs::canonicalize(reported).ok()?;
+    canonical.is_dir().then_some(canonical)
 }
 
 fn container_name(root: &Path) -> Result<ContainerName, Failure> {
