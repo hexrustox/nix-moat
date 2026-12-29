@@ -1,5 +1,6 @@
 //! Warm-only check: bootstraps, reuses, and converges the two base store
-//! volumes; verifies lock serialization and failure cleanup.
+//! volumes with host-side FUSE delta warming; verifies clean delta materialization,
+//! lock serialization, and failure cleanup.
 
 use std::env;
 use std::fs::{self, File};
@@ -17,15 +18,15 @@ use crate::harness::{
     inspect_volume, unique_name,
 };
 use crate::layers::{
-    BINARIES_LAYER_INDEX, BootstrapOutcome, CopyMechanism, DEPENDENCIES_LAYER_INDEX,
-    HOST_STORE_DISABLED_ENV, LAYERS, LayerBootstrapEvidence, STALE_SENTINEL, StoreEntryState,
-    VolumeBaseline, assert_clean_binaries_delta_layer, assert_layer_volume_contents,
+    BINARIES_LAYER_INDEX, BootstrapOutcome, DEPENDENCIES_LAYER_INDEX, HOST_STORE_DISABLED_ENV,
+    LAYERS, LayerBootstrapEvidence, STALE_SENTINEL, StoreEntryState, VolumeBaseline,
+    assert_clean_binaries_delta_layer, assert_layer_volume_contents,
     assert_store_entries_preserved, assert_volume_store_contents_fresh, bootstrap_and_check_layers,
-    bootstrap_layers_with_validation, copy_volume, copy_volume_with_injected_reflink_failure,
-    create_matching_labeled_volume, create_stale_labeled_volume, ensure_pinned_image,
-    expected_outcomes, host_store_substitution_was_available, mark_stale_sentinels,
-    probe_image_read_only_host_store, remove_volume, required_layer_store_paths,
-    reuse_layers_without_work, reuse_layers_without_work_without_snapshots_or_verification,
+    bootstrap_layers_with_validation, create_matching_labeled_volume, create_stale_labeled_volume,
+    ensure_pinned_image, expected_outcomes, host_store_substitution_was_available,
+    mark_stale_sentinels, probe_image_read_only_host_store, remove_volume,
+    required_layer_store_paths, reuse_layers_without_work,
+    reuse_layers_without_work_without_snapshots_or_verification,
     set_binaries_dependency_copyup_injection, set_binaries_warming_failure_injection,
     store_entry_manifest, store_path_in_volume, try_bootstrap_binaries, try_bootstrap_dependency,
     validate_host_store_layout, validate_host_store_layout_at, validity_db_registered_paths,
@@ -92,7 +93,6 @@ pub(crate) fn run() {
     verify_composed_binaries_validity_db_shadowing(&workspace, &fixture);
 
     verify_failure_cleanup(&workspace, &fixture);
-    verify_copy_mechanisms(&workspace);
     verify_host_store_probe_fallback_paths(&workspace, &fixture);
 
     let verification_before_final_reuse = verification_container_runs();
@@ -961,7 +961,7 @@ fn assert_failed_binaries_rebuild_preserved_base(
     assert_eq!(
         base_entries,
         vec![STALE_SENTINEL.to_owned()],
-        "failed binaries rebuild must not copy partial staged contents or replace the base volume before warming succeeds; actual base entry names: {base_entries:?}"
+        "failed binaries rebuild must not publish partial staged contents or replace the base volume before warming succeeds; actual base entry names: {base_entries:?}"
     );
     let dependency_after_failure = existing_volume(
         workspace,
@@ -1011,80 +1011,6 @@ fn assert_successful_binaries_rebuild(
         &volumes[DEPENDENCIES_LAYER_INDEX],
         fixture,
         "successful binaries rebuild after failed attempt should publish a clean delta layer",
-    );
-}
-
-fn verify_copy_mechanisms(workspace: &TestWorkspace) {
-    let _phase = Phase::new("verify_copy_mechanisms");
-    let source_name = unique_name("nix-moat-e2e-copy-source");
-    let destination_name = unique_name("nix-moat-e2e-copy-destination");
-    let fallback_name = unique_name("nix-moat-e2e-copy-fallback-destination");
-    for name in [&source_name, &destination_name, &fallback_name] {
-        workspace.track_temp_volume(name);
-        workspace.podman_ok(
-            &["volume", "create", name],
-            "copy mechanism scenario temporary volume should be creatable",
-        );
-    }
-    let source = existing_volume(workspace, &source_name, "copy mechanism scenario");
-    let destination = existing_volume(workspace, &destination_name, "copy mechanism scenario");
-    let fallback = existing_volume(workspace, &fallback_name, "copy mechanism scenario");
-    fs::write(source.mountpoint.join("payload.txt"), b"copy payload\n")
-        .unwrap_or_else(|error| panic!("failed to write copy marker payload: {error}"));
-    fs::create_dir(source.mountpoint.join("nested"))
-        .unwrap_or_else(|error| panic!("failed to create nested copy marker directory: {error}"));
-    fs::write(
-        source.mountpoint.join("nested").join("child.txt"),
-        b"nested copy payload\n",
-    )
-    .unwrap_or_else(|error| panic!("failed to write nested copy marker payload: {error}"));
-
-    let outcome = copy_volume(workspace, &source_name, &destination_name);
-    let expected_mechanism = if outcome.probe_supported {
-        CopyMechanism::Reflink
-    } else {
-        CopyMechanism::Normal
-    };
-    assert_eq!(
-        outcome.mechanism, expected_mechanism,
-        "copy mechanism should use reflink when the destination probe supports it and fall back to normal copy otherwise; probe supported: {}; expected mechanism: {:?}; actual: {:?}",
-        outcome.probe_supported, expected_mechanism, outcome.mechanism
-    );
-    assert_eq!(
-        fs::read(destination.mountpoint.join("payload.txt")).ok(),
-        Some(b"copy payload\n".to_vec()),
-        "copy mechanism scenario should copy payload contents to the destination volume"
-    );
-    assert_eq!(
-        fs::read(destination.mountpoint.join("nested").join("child.txt")).ok(),
-        Some(b"nested copy payload\n".to_vec()),
-        "copy mechanism scenario should copy nested contents to the destination volume"
-    );
-
-    let fallback_outcome =
-        copy_volume_with_injected_reflink_failure(workspace, &source_name, &fallback_name);
-    assert_eq!(
-        fallback_outcome.mechanism,
-        CopyMechanism::Normal,
-        "copy-time failure after successful reflink probe should retry with normal copy; actual mechanism: {:?}",
-        fallback_outcome.mechanism
-    );
-    assert_eq!(
-        fs::read(fallback.mountpoint.join("payload.txt")).ok(),
-        Some(b"copy payload\n".to_vec()),
-        "normal copy fallback should copy payload contents after cleaning partial reflink output"
-    );
-    assert!(
-        !fallback
-            .mountpoint
-            .join(".nix-moat-e2e-injected-partial-copy")
-            .exists(),
-        "normal copy fallback should clean partial destination contents from the failed reflink attempt"
-    );
-    assert_eq!(
-        fs::read(source.mountpoint.join("payload.txt")).ok(),
-        Some(b"copy payload\n".to_vec()),
-        "copy fallback should leave source volume payload unchanged"
     );
 }
 

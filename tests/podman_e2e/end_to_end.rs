@@ -1,5 +1,5 @@
-//! End-to-end check: compose the immutable dependency and binaries base
-//! volumes over a disposable per-run FUSE upper, fresh host devshell entry,
+//! End-to-end check: compose the immutable dependency volume and binaries delta
+//! base volumes over a disposable per-run FUSE upper, fresh host devshell entry,
 //! container reuse, restart, manual teardown, cache restoration, and fixture
 //! moat package forwarding.
 
