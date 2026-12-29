@@ -21,7 +21,9 @@ use nix_moat::{
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure},
+    owned_environment::{
+        HOST_DEVSHELL_HINT, OwnedEnvironment, OwnedVariable, Owner, PresenceFailure,
+    },
     quote, spawn_failure,
     startup_handshake::notify_launcher_state,
     watch_files::WatchFiles,
@@ -147,9 +149,9 @@ fn configured_server_path(environment: &OwnedEnvironment) -> Result<OsString, Fa
 fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
     let value = environment
         .required(OwnedVariable::LauncherConfig)
-        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))?;
+        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))?;
     let config = LauncherConfig::parse(value.as_bytes())
-        .map_err(|failure| failure.hint("enter the host devshell"))?;
+        .map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
 
     Ok(Config {
         moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().clone(),

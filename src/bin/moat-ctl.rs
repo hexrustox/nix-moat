@@ -23,7 +23,9 @@ use nix_moat::{
     fingerprint::Fingerprint,
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    owned_environment::{LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner},
+    owned_environment::{
+        HOST_DEVSHELL_HINT, LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner,
+    },
     podman,
     project_identity::{
         ContainerName, ProjectIdentity, resolve_management_container, resolve_management_identity,
@@ -143,10 +145,6 @@ fn print_message(tool: &str, phrase: &str) {
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
-fn resolve_container(environment: &OwnedEnvironment) -> Result<ContainerName, Failure> {
-    resolve_management_container(environment)
-}
-
 #[derive(Clone, Copy)]
 enum ManagementContainerState {
     Absent,
@@ -165,7 +163,7 @@ impl ManagementContainerState {
 }
 
 fn run_log(environment: &OwnedEnvironment, args: &LogArgs) -> Result<ExitStatus, Failure> {
-    let container = resolve_container(environment)?;
+    let container = resolve_management_container(environment)?;
     podman::logs(
         container.as_str(),
         &podman::LogsOptions {
@@ -197,7 +195,7 @@ fn inspect_management_container(
 }
 
 fn run_stop(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let container = resolve_container(environment)?;
+    let container = resolve_management_container(environment)?;
     match inspect_management_container(&container)? {
         ManagementContainerState::Absent | ManagementContainerState::Stopped => Ok(()),
         ManagementContainerState::Running => stop_management_container(&container),
@@ -205,7 +203,7 @@ fn run_stop(environment: &OwnedEnvironment) -> Result<(), Failure> {
 }
 
 fn run_teardown(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let container = resolve_container(environment)?;
+    let container = resolve_management_container(environment)?;
     match inspect_management_container(&container)? {
         ManagementContainerState::Absent => Ok(()),
         ManagementContainerState::Stopped => remove_management_container(&container),
@@ -383,9 +381,9 @@ fn build_launcher_config(
 fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
     let value = environment
         .required(OwnedVariable::CtlConfig)
-        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))?;
-    let config = CtlConfig::parse(value.as_bytes())
-        .map_err(|failure| failure.hint("enter the host devshell"))?;
+        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))?;
+    let config =
+        CtlConfig::parse(value.as_bytes()).map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
 
     Ok(Config {
         reference: OsString::from(config.image_ref()),
