@@ -1,4 +1,4 @@
-//! Watch files and moat devshell name fingerprinting during container refresh.
+//! Watch-file fingerprinting and moat devshell name launcher configuration during container refresh.
 
 use super::*;
 
@@ -39,19 +39,13 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
 }
 
 #[test]
-fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
+fn fresh_entry_passes_watch_files_fingerprint_and_configured_name_to_launcher() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let default_name_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
     let expected_fingerprint =
-        expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
-    assert_ne!(
-        default_name_fingerprint, expected_fingerprint,
-        "different moat devshell names must produce different fingerprints"
-    );
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -69,7 +63,7 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
     assert_eq!(
         workspace.container_label(&container),
         Some(expected_fingerprint.clone()),
-        "container label must record the fingerprint combined from the configured name and watch files"
+        "container label must record the fingerprint computed from the watch files only"
     );
     let expected_config = launcher_config_json_with_devshell_name(
         "my-moat",
@@ -79,7 +73,7 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(expected_config.clone()),
-        "created container environment must pass the configured name, combined fingerprint, and watch files"
+        "created container environment must pass the configured name, watch-file fingerprint, and watch files"
     );
     let create = workspace
         .podman_lifecycle_calls()
@@ -88,20 +82,18 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
         .expect("fresh entry must create a container");
     assert!(
         create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
-        "create must pass the configured name and combined fingerprint to the launcher; actual create args: {create:?}"
+        "create must pass the configured name and watch-file fingerprint to the launcher; actual create args: {create:?}"
     );
 }
 
 #[test]
-fn changing_only_moat_devshell_name_recreates_running_container() {
+fn changing_only_moat_devshell_name_reuses_running_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let original_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
-    let renamed_fingerprint =
-        expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
+    let expected_fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
     let first = workspace
@@ -117,28 +109,24 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(original_fingerprint.clone()),
-        "initial container must record the default-name combined fingerprint"
+        Some(expected_fingerprint.clone()),
+        "initial container must record the watch-file fingerprint"
     );
     workspace.clear_logs();
 
-    workspace.arm_ready_once(&project);
     let second = workspace
         .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
         .run("moat-ctl should run");
 
     assert_success_with_states(
         &second,
-        &[
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "changing only the moat devshell name should recreate the running container",
+        &[],
+        "changing only the moat devshell name should reuse the running container",
     );
-    assert_eq!(
-        workspace.nix_store_calls(),
-        vec![string_args(&["--realise", IMAGE_DRV])],
-        "name-triggered recreation must realize the pinned image once"
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "name-only change must not realize the image; actual: {:?}",
+        workspace.nix_store_calls()
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -157,30 +145,13 @@ fn changing_only_moat_devshell_name_recreates_running_container() {
                 "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
                 &container,
             ]),
-            string_args(&["stop", &container]),
-            string_args(&["rm", &container]),
-            string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_name_and_watch_files(
-                "my-moat",
-                &project,
-                &container,
-                Some(&renamed_fingerprint),
-                &[],
-                EMPTY_OPTIONS_FINGERPRINT,
-                &["flake.lock"],
-            ),
-            string_args(&["start", &container]),
         ],
-        "changing only the moat devshell name must stop, remove, recreate with the renamed fingerprint, and start the container"
+        "changing only the moat devshell name must not stop, remove, or recreate the container"
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(renamed_fingerprint.clone()),
-        "recreated container must carry the fingerprint combined with the configured name"
-    );
-    assert_ne!(
-        original_fingerprint, renamed_fingerprint,
-        "the default-name and renamed-name fingerprints must differ"
+        Some(expected_fingerprint),
+        "reused container must keep its watch-file fingerprint label"
     );
 }
 
@@ -190,8 +161,7 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.arm_ready_once(&project);
     let first = workspace
         .command_with_moat_devshell_name_and_watch_files(&project, "my-moat", &["flake.lock"])
@@ -316,10 +286,10 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("a.lock"), "alpha").expect("a.lock should be writable");
     fs::write(project.join("b.lock"), "bravo").expect("b.lock should be writable");
-    let expected = expected_moat_dev_shell_fingerprint(
-        "moat",
-        &[("a.lock", Some("alpha")), ("b.lock", Some("bravo"))],
-    );
+    let expected = expected_moat_dev_shell_fingerprint(&[
+        ("a.lock", Some("alpha")),
+        ("b.lock", Some("bravo")),
+    ]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -380,15 +350,12 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
             panic!("watch file {watch_file:?} should be writable: {error}")
         });
     }
-    let expected_fingerprint = expected_moat_dev_shell_fingerprint(
-        "moat",
-        &[
-            ("back\\slash.lock", Some("content-2")),
-            ("naïve-日本語.lock", Some("content-3")),
-            ("quoted \"name\".lock", Some("content-1")),
-            ("spaced name.lock", Some("content-0")),
-        ],
-    );
+    let expected_fingerprint = expected_moat_dev_shell_fingerprint(&[
+        ("back\\slash.lock", Some("content-2")),
+        ("naïve-日本語.lock", Some("content-3")),
+        ("quoted \"name\".lock", Some("content-1")),
+        ("spaced name.lock", Some("content-0")),
+    ]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -467,7 +434,7 @@ fn missing_watch_file_fingerprints_with_existence_zero() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", None)]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", None)]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -496,7 +463,7 @@ fn broken_watch_symlink_fingerprints_with_existence_zero() {
     let container = expected_container_name("project", &project);
     std::os::unix::fs::symlink("missing-target", project.join("broken.lock"))
         .expect("broken symlink should be creatable");
-    let expected = expected_moat_dev_shell_fingerprint("moat", &[("broken.lock", None)]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("broken.lock", None)]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -526,8 +493,7 @@ fn symlink_to_watch_file_is_read_through() {
     fs::write(project.join("real.lock"), "lock-content").expect("watch target should be writable");
     std::os::unix::fs::symlink("real.lock", project.join("link.lock"))
         .expect("watch symlink should be creatable");
-    let expected =
-        expected_moat_dev_shell_fingerprint("moat", &[("link.lock", Some("lock-content"))]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("link.lock", Some("lock-content"))]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -556,10 +522,10 @@ fn reordered_and_duplicate_watch_files_fingerprint_identically() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("b.lock"), "bravo").expect("b.lock should be writable");
     fs::write(project.join("a.lock"), "alpha").expect("a.lock should be writable");
-    let expected = expected_moat_dev_shell_fingerprint(
-        "moat",
-        &[("a.lock", Some("alpha")), ("b.lock", Some("bravo"))],
-    );
+    let expected = expected_moat_dev_shell_fingerprint(&[
+        ("a.lock", Some("alpha")),
+        ("b.lock", Some("bravo")),
+    ]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -590,8 +556,8 @@ fn dot_prefixed_and_plain_watch_paths_remain_distinct() {
     fs::write(dot_project.join("a.lock"), "same").expect("dot watch file should be writable");
     let plain_container = expected_container_name("plain", &plain_project);
     let dot_container = expected_container_name("dot", &dot_project);
-    let plain_expected = expected_moat_dev_shell_fingerprint("moat", &[("a.lock", Some("same"))]);
-    let dot_expected = expected_moat_dev_shell_fingerprint("moat", &[("./a.lock", Some("same"))]);
+    let plain_expected = expected_moat_dev_shell_fingerprint(&[("a.lock", Some("same"))]);
+    let dot_expected = expected_moat_dev_shell_fingerprint(&[("./a.lock", Some("same"))]);
 
     workspace.arm_ready_once(&plain_project);
     let plain_output = workspace
@@ -838,7 +804,7 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
     workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
 
@@ -910,12 +876,69 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
 }
 
 #[test]
+fn existing_container_with_name_inclusive_fingerprint_is_recreated_once_and_refreshed() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let old_name_inclusive_fingerprint =
+        "e172c48e72df5e0c6a63eda971d50450d0300200b06add1972b16aa0fcac8af1";
+    let expected_fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    assert_ne!(
+        old_name_inclusive_fingerprint, expected_fingerprint,
+        "the watch-file fingerprint must differ from the old name-inclusive fingerprint"
+    );
+    workspace.set_current_container(&container, true, old_name_inclusive_fingerprint);
+
+    workspace.arm_ready_once(&project);
+    let first = workspace
+        .command_with_moat_devshell_name_and_watch_files(&project, "moat", &["flake.lock"])
+        .run("moat-ctl should run");
+
+    assert_success_with_states(
+        &first,
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "a container with a name-inclusive fingerprint must be recreated once",
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(expected_fingerprint.clone()),
+        "recreated container must record the watch-file fingerprint"
+    );
+    workspace.clear_logs();
+
+    let second = workspace
+        .command_with_moat_devshell_name_and_watch_files(&project, "moat", &["flake.lock"])
+        .run("moat-ctl should run");
+
+    assert_success_with_states(
+        &second,
+        &[],
+        "the refreshed container must be reused without further recreation",
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "reusing the refreshed container must not realize the image; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(expected_fingerprint),
+        "refreshed container must keep the watch-file fingerprint label"
+    );
+}
+
+#[test]
 fn existing_running_container_with_old_moat_dev_shell_fingerprint_label_is_recreated() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
     workspace.set_container_label_for(&container, "nix-moat.watch-files-fingerprint", &expected);
     workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
@@ -962,7 +985,7 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "new-lock").expect("flake.lock should be writable");
     workspace.set_current_container(&container, false, &"0".repeat(64));
-    let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("new-lock"))]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("new-lock"))]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -1042,8 +1065,7 @@ fn changed_watch_file_content_recreates_running_container() {
     workspace.clear_logs();
 
     fs::write(project.join("flake.lock"), "version-2").expect("flake.lock should be writable");
-    let expected =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-2"))]);
     workspace.arm_ready_once(&project);
     let second_output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
