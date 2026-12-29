@@ -34,6 +34,7 @@ pub(crate) const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration
 pub(crate) const PHASE_TIMINGS_ENV: &str = "NIX_MOAT_E2E_PHASE_TIMINGS";
 pub(crate) const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
 pub(crate) const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
+pub(crate) const SHARED_STORE_VOLUME: &str = "nix-moat-e2e-test-store";
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -204,6 +205,29 @@ pub(crate) fn unique_name(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos}-{counter}", std::process::id())
 }
 
+pub(crate) fn ensure_shared_store_volume(workspace: &TestWorkspace) {
+    let _phase = Phase::new("ensure_shared_store_volume");
+    if workspace.volume_exists(SHARED_STORE_VOLUME) {
+        return;
+    }
+    let output = workspace.raw_podman(&["volume", "create", SHARED_STORE_VOLUME]);
+    if !output.status.success() && !workspace.volume_exists(SHARED_STORE_VOLUME) {
+        assert_success(
+            &output,
+            &format!(
+                "shared persistent Nix store volume '{SHARED_STORE_VOLUME}' should be creatable when absent"
+            ),
+        );
+    }
+}
+
+pub(crate) fn shared_store_podman_options() -> Vec<String> {
+    vec![
+        "--volume".to_owned(),
+        format!("{SHARED_STORE_VOLUME}:/nix:rw"),
+    ]
+}
+
 pub(crate) fn check_prerequisites(requirement: &str) {
     let _phase = Phase::new("check_prerequisites");
     require_command("nix", &["--version"], requirement);
@@ -229,170 +253,10 @@ pub(crate) fn check_prerequisites(requirement: &str) {
     );
 }
 
-pub(crate) fn overlay_volume_spec(lower_volume: &str, upper_dir: &Path, work_dir: &Path) -> String {
-    overlay_volume_spec_for_destination(lower_volume, "/nix", upper_dir, work_dir)
-}
-
-fn overlay_volume_spec_for_destination(
-    lower_volume: &str,
-    destination: &str,
-    upper_dir: &Path,
-    work_dir: &Path,
-) -> String {
-    format!(
-        "{lower_volume}:{destination}:O,upperdir={},workdir={}",
-        path_text(upper_dir),
-        path_text(work_dir)
-    )
-}
-
-pub(crate) fn create_overlay_upper_work_volume(
-    workspace: &TestWorkspace,
-    volume: &str,
-    context: &str,
-) -> (VolumeInfo, PathBuf, PathBuf) {
-    workspace.podman_ok(
-        &["volume", "create", volume],
-        &format!("{context}; overlay upper/work volume '{volume}' should be creatable"),
-    );
-    let info = inspect_volume_untraced(workspace, volume).unwrap_or_else(|| {
-        panic!("{context}; overlay upper/work volume '{volume}' should exist after creation")
-    });
-    let upper_dir = info.mountpoint.join("upper");
-    let work_dir = info.mountpoint.join("work");
-    for (label, directory) in [("upper", &upper_dir), ("work", &work_dir)] {
-        fs::create_dir(directory).unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to create overlay {label} directory '{}' for volume '{volume}': {error}",
-                directory.display()
-            )
-        });
-    }
-    (info, upper_dir, work_dir)
-}
-
-pub(crate) fn verify_rootless_overlay_prerequisite(
-    workspace: &TestWorkspace,
-    image_ref: &str,
-    requirement: &str,
-) {
-    let _phase = Phase::new("overlay_prerequisite");
-    let canary_lower = unique_name("nix-moat-e2e-overlay-canary-lower");
-    let canary_upper = unique_name("nix-moat-e2e-overlay-canary-upper");
-    let canary_container = unique_name("nix-moat-e2e-overlay-canary");
-    workspace.track_temp_volume(&canary_lower);
-    workspace.track_temp_volume(&canary_upper);
-    workspace.track_temp_container(&canary_container);
-
-    workspace.podman_ok(
-        &["volume", "create", &canary_lower],
-        &format!("{requirement}; overlay prerequisite canary lower volume should be creatable"),
-    );
-    workspace.track_temp_volume(&canary_upper);
-    let (_upper_volume, upper_dir, work_dir) = create_overlay_upper_work_volume(
-        workspace,
-        &canary_upper,
-        &format!("{requirement}; overlay prerequisite canary"),
-    );
-    let lower = inspect_volume_untraced(workspace, &canary_lower).unwrap_or_else(|| {
-        panic!(
-            "{requirement}; overlay prerequisite canary lower volume '{canary_lower}' should exist after creation"
-        )
-    });
-    let sentinel = lower.mountpoint.join("sentinel");
-    fs::write(&sentinel, "overlay-canary-sentinel\n").unwrap_or_else(|error| {
-        panic!(
-            "{requirement}; failed to write overlay prerequisite canary sentinel '{}': {error}",
-            sentinel.display()
-        )
-    });
-
-    let volume_spec =
-        overlay_volume_spec_for_destination(&canary_lower, "/probe", &upper_dir, &work_dir);
-    let output = workspace.podman(&[
-        "run",
-        "--name",
-        &canary_container,
-        "--volume",
-        &volume_spec,
-        image_ref,
-        "sh",
-        "-c",
-        "set -eu\ntest \"$(cat /probe/sentinel)\" = overlay-canary-sentinel\nprintf 'overlay-canary-new\\n' > /probe/new\n",
-    ]);
-    let upper_new = fs::read_to_string(upper_dir.join("new")).ok();
-    let lower_sentinel = fs::read_to_string(&sentinel).ok();
-    let lower_has_new = lower.mountpoint.join("new").exists();
-
-    cleanup_overlay_canary(
-        workspace,
-        &canary_lower,
-        &canary_upper,
-        &canary_container,
-        requirement,
-    );
-
-    assert!(
-        output.status.success(),
-        "{requirement} requires rootless Podman overlay volume support with explicit upperdir and workdir; overlay prerequisite canary failed; unsupported rootless overlay mode is an explicit prerequisite failure; expected: exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr)
-    );
-    assert_eq!(
-        upper_new.as_deref(),
-        Some("overlay-canary-new\n"),
-        "{requirement}; overlay prerequisite canary should write new files into the per-run upper directory; actual upper content: {upper_new:?}"
-    );
-    assert_eq!(
-        lower_sentinel.as_deref(),
-        Some("overlay-canary-sentinel\n"),
-        "{requirement}; overlay prerequisite canary must leave the lower directory unchanged; actual sentinel content: {lower_sentinel:?}"
-    );
-    assert!(
-        !lower_has_new,
-        "{requirement}; overlay prerequisite canary must not write new files into the lower directory"
-    );
-}
-
-fn cleanup_overlay_canary(
-    workspace: &TestWorkspace,
-    canary_lower: &str,
-    canary_upper: &str,
-    canary_container: &str,
-    requirement: &str,
-) {
-    let remove_container = force_remove_temp_container(workspace, canary_container);
-    assert!(
-        !workspace.container_exists(canary_container),
-        "{requirement}; overlay prerequisite canary container '{canary_container}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
-        remove_container.status,
-        output_text(&remove_container.stderr)
-    );
-
-    for (kind, volume) in [("lower", canary_lower), ("upper/work", canary_upper)] {
-        let remove = force_remove_temp_volume(workspace, volume);
-        assert!(
-            !workspace.volume_exists(volume),
-            "{requirement}; overlay prerequisite canary {kind} volume '{volume}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
-            remove.status,
-            output_text(&remove.stderr)
-        );
-    }
-}
-
 pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: &str) -> Output {
     let output = workspace.podman(&["rm", "--force", container]);
     if !workspace.container_exists(container) {
         workspace.untrack_temp_container(container);
-    }
-    output
-}
-
-pub(crate) fn force_remove_temp_volume(workspace: &TestWorkspace, volume: &str) -> Output {
-    let output = workspace.podman(&["volume", "rm", "--force", volume]);
-    if !workspace.volume_exists(volume) {
-        workspace.untrack_temp_volume(volume);
     }
     output
 }
