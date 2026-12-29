@@ -113,53 +113,6 @@ impl ProjectIdentity {
     }
 }
 
-/// Whether a management command requires the project root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RootRequirement {
-    /// The command needs the project root and always resolves it.
-    Required,
-    /// The command may target the moat container without a project root.
-    NotRequired,
-}
-
-/// Resolved project identity for a management command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ManagementTarget {
-    /// Both the project root and moat container were resolved.
-    Project(ProjectIdentity),
-    /// Only the moat container was resolved from its override.
-    ContainerOnly(ContainerName),
-}
-
-impl ManagementTarget {
-    /// Returns the resolved moat container name.
-    #[must_use]
-    pub fn container(&self) -> &ContainerName {
-        match self {
-            Self::Project(identity) => identity.container(),
-            Self::ContainerOnly(container) => container,
-        }
-    }
-
-    /// Consumes the target and returns the resolved moat container name.
-    #[must_use]
-    pub fn into_container(self) -> ContainerName {
-        match self {
-            Self::Project(identity) => identity.container,
-            Self::ContainerOnly(container) => container,
-        }
-    }
-
-    /// Returns the resolved project identity when a project root was resolved.
-    #[must_use]
-    pub fn project(&self) -> Option<&ProjectIdentity> {
-        match self {
-            Self::Project(identity) => Some(identity),
-            Self::ContainerOnly(_) => None,
-        }
-    }
-}
-
 /// Resolves project identity for a host-devshell shell hook.
 ///
 /// Ignores inherited identity environment values and always derives both the
@@ -174,89 +127,57 @@ impl ManagementTarget {
 pub fn resolve_shell_hook(
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ProjectIdentity, Failure> {
-    resolve_identity(None, None, current_dir)
-}
-
-/// Resolves project identity for a management command from its captured owned
-/// environment.
-///
-/// When `root_requirement` is [`RootRequirement::NotRequired`] and the
-/// container variable is supplied, project-root resolution, project-root
-/// validation, and `current_dir` are skipped entirely. Present-but-empty
-/// consumed identity values are rejected with the uniform presence failures.
-///
-/// # Errors
-///
-/// Returns a structured failure when a consumed identity value is empty or
-/// malformed, when a consumed project root is relative, missing, or not a
-/// directory, when the project root cannot be resolved, or when the current
-/// directory cannot be read or canonicalized, or no git repository root and
-/// no enclosing `flake.nix` can be found.
-pub fn resolve_management(
-    environment: &OwnedEnvironment,
-    root_requirement: RootRequirement,
-    current_dir: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<ManagementTarget, Failure> {
-    if root_requirement == RootRequirement::NotRequired
-        && let Some(raw_container) = supplied(environment, OwnedVariable::Container)?
-    {
-        return Ok(ManagementTarget::ContainerOnly(parse_container_env(
-            raw_container,
-        )?));
-    }
-
-    let project_root = supplied(environment, OwnedVariable::ProjectRoot)?;
-    let container = supplied(environment, OwnedVariable::Container)?;
-    let container_override = container.map(parse_container_env).transpose()?;
-    resolve_identity(project_root, container_override, current_dir).map(ManagementTarget::Project)
-}
-
-/// Resolves the full project identity for a management command that requires a
-/// project root from its captured owned environment.
-///
-/// Behaves like [`resolve_management`] with [`RootRequirement::Required`] but
-/// returns the resolved project identity directly.
-///
-/// # Errors
-///
-/// Returns a structured failure under the same conditions as
-/// [`resolve_management`] when a project root is required.
-pub fn resolve_management_identity(
-    environment: &OwnedEnvironment,
-    current_dir: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<ProjectIdentity, Failure> {
-    let project_root = supplied(environment, OwnedVariable::ProjectRoot)?;
-    let container = supplied(environment, OwnedVariable::Container)?;
-    let container_override = container.map(parse_container_env).transpose()?;
-    resolve_identity(project_root, container_override, current_dir)
-}
-
-fn supplied(
-    environment: &OwnedEnvironment,
-    variable: OwnedVariable,
-) -> Result<Option<&OsStr>, Failure> {
-    environment
-        .supplied(variable)
-        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))
-}
-
-fn resolve_identity(
-    project_root: Option<&OsStr>,
-    container_override: Option<ContainerName>,
-    current_dir: impl FnOnce() -> io::Result<PathBuf>,
-) -> Result<ProjectIdentity, Failure> {
-    let project_root = match project_root {
-        Some(raw_root) => resolve_provided_root(raw_root)?,
-        None => discover_project_root(current_dir)?,
-    };
-    let container = match container_override {
-        Some(container) => container,
-        None => container_name(&project_root)?,
-    };
+    let project_root = discover_project_root(current_dir)?;
+    let container = container_name(&project_root)?;
     Ok(ProjectIdentity {
         project_root,
         container,
     })
+}
+
+/// Resolves project identity for a management command that requires both
+/// exported identity values.
+///
+/// Both the **project root** and **moat container** name must be supplied in
+/// the captured owned environment; no current-directory discovery or container
+/// derivation is attempted.
+///
+/// # Errors
+///
+/// Returns a structured failure when either value is absent, empty, or
+/// malformed.
+pub fn resolve_management_identity(
+    environment: &OwnedEnvironment,
+) -> Result<ProjectIdentity, Failure> {
+    let project_root = resolve_provided_root(required(environment, OwnedVariable::ProjectRoot)?)?;
+    let container = parse_container_env(required(environment, OwnedVariable::Container)?)?;
+    Ok(ProjectIdentity {
+        project_root,
+        container,
+    })
+}
+
+/// Resolves only the exported **moat container** name for a container-targeted
+/// management command.
+///
+/// Lifecycle configuration and project root values are ignored; no
+/// current-directory discovery or container derivation is attempted.
+///
+/// # Errors
+///
+/// Returns a structured failure when the container name is absent, empty, or
+/// malformed.
+pub fn resolve_management_container(
+    environment: &OwnedEnvironment,
+) -> Result<ContainerName, Failure> {
+    let container = required(environment, OwnedVariable::Container)?;
+    parse_container_env(container)
+}
+
+fn required(environment: &OwnedEnvironment, variable: OwnedVariable) -> Result<&OsStr, Failure> {
+    environment
+        .required(variable)
+        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))
 }
 
 fn parse_container_env(raw: &OsStr) -> Result<ContainerName, Failure> {

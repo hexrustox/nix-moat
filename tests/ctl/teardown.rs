@@ -16,6 +16,7 @@ fn teardown_stops_then_removes_running_container_announces_phases_and_preserves_
     let output = workspace
         .base_command(&project)
         .arg("teardown")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
@@ -70,6 +71,7 @@ fn teardown_removes_stopped_container_with_only_removing_state_message() {
     let output = workspace
         .base_command(&project)
         .arg("teardown")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
@@ -112,6 +114,7 @@ fn teardown_succeeds_silently_for_absent_container_without_creating_runtime_stat
     let output = workspace
         .base_command(&project)
         .arg("teardown")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success(
@@ -255,6 +258,7 @@ fn teardown_reports_stop_failure_and_leaves_container_running_without_removing()
     let output = workspace
         .base_command(&project)
         .arg("teardown")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_FAIL_STOP", "1")
         .run("moat-ctl should run");
 
@@ -298,6 +302,7 @@ fn teardown_reports_remove_failure_after_removing_state_message_and_leaves_stopp
     let output = workspace
         .base_command(&project)
         .arg("teardown")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_FAIL_RM", "1")
         .run("moat-ctl should run");
 
