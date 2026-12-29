@@ -117,7 +117,7 @@ mod tests {
         String::from_utf8_lossy(value).into_owned()
     }
 
-    fn host_bin_paths(values: &[&str]) -> Vec<HostBinPath> {
+    fn parse_host_bin_paths(values: &[&str]) -> Vec<HostBinPath> {
         values
             .iter()
             .map(|value| {
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn compute_host_path_deduplicates_host_bin_paths_then_prepends_runtime_dir() {
-        let host_bin_paths = host_bin_paths(&[
+        let host_bin_paths = parse_host_bin_paths(&[
             "/nix/store/second/bin",
             "/nix/store/first/bin",
             "/nix/store/second/bin",
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn compute_host_path_includes_runtime_dir_once_after_deduplicated_host_bin_paths() {
-        let host_bin_paths = host_bin_paths(&[
+        let host_bin_paths = parse_host_bin_paths(&[
             "/nix/store/second/bin",
             "/project/.nix-moat/command-wrapper-binaries",
             "/nix/store/first/bin",
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn compute_host_path_preserves_empty_entries_and_raw_non_utf8_bytes() {
-        let host_bin_paths = host_bin_paths(&["/host/bin"]);
+        let host_bin_paths = parse_host_bin_paths(&["/host/bin"]);
         let path = compute_host_path(
             &host_bin_paths,
             Path::new("/project"),
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn compute_host_path_treats_unset_and_empty_process_path_as_no_entries() {
-        let host_bin_paths = host_bin_paths(&["/host/bin"]);
+        let host_bin_paths = parse_host_bin_paths(&["/host/bin"]);
         for process_path in [None, Some(OsStr::new(""))] {
             let path = compute_host_path(&host_bin_paths, Path::new("/project"), process_path);
             assert_eq!(
