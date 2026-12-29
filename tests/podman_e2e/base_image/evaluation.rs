@@ -330,9 +330,10 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
         );
     }
     let moat_hook = string_field(&fragments, "moatDevShellShellHook");
-    assert!(
-        moat_hook.is_empty(),
-        "moatDevShell.shellHook should be empty for this slice; expected: \"\"; actual: {moat_hook:?}"
+    assert_eq!(
+        shell_json_array_export(&moat_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        Vec::<String>::new(),
+        "moatDevShell.shellHook should export an empty NIX_MOAT_COMMAND_WRAPPER_PACKAGES JSON array even when no packages are contributed; actual hook: {moat_hook:?}"
     );
 
     let extra_host_packages = string_list_field(&fragments, "extraHostPackagePaths");
@@ -448,6 +449,26 @@ pub(super) fn verify_command_wrapper_configs(
             "fixture command wrapper lifecycle configurations should be a JSON object; actual: {value:?}"
         );
     };
+
+    let mut default_fingerprint_inputs = configs
+        .get("default")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| {
+            panic!("default wrapper config should be an object; actual configs: {configs:?}")
+        })
+        .clone();
+    default_fingerprint_inputs.remove("commandWrappers");
+    for (name, config) in &configs {
+        let Value::Object(config) = config else {
+            panic!("wrapper config '{name}' should be a JSON object; actual: {config:?}");
+        };
+        let mut fingerprint_inputs = config.clone();
+        fingerprint_inputs.remove("commandWrappers");
+        assert_eq!(
+            fingerprint_inputs, default_fingerprint_inputs,
+            "commandWrappers configuration '{name}' must not alter lifecycle fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs:?}; actual: {fingerprint_inputs:?}"
+        );
+    }
 
     let default = wrapper_config(&configs, "default");
     let client_path = default
@@ -584,6 +605,227 @@ fn verify_command_wrapper_package_paths(
             "a split-package commandWrappers {label} must not be added to the host devshell closure; unexpected split package path: {path:?}; host devshell drv: {split_host_drv:?}; requisites: {split_requisites:?}"
         );
     }
+}
+
+fn shell_json_array_export(hook: &str, variable: &str) -> Vec<String> {
+    let prefix = format!("export {variable}=");
+    let line = hook
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("shell hook should export {variable}; actual hook: {hook:?}"));
+    let quoted = line
+        .strip_prefix(&prefix)
+        .expect("matched prefix should strip");
+    let inner = if let Some(stripped) = quoted.strip_prefix('\'') {
+        stripped.strip_suffix('\'').unwrap_or_else(|| {
+            panic!("shell export for {variable} should be single-quoted; actual line: {line:?}")
+        })
+    } else {
+        quoted
+    };
+    let unescaped = inner.replace("'\\''", "'");
+    serde_json::from_str(&unescaped).unwrap_or_else(|error| {
+        panic!(
+            "shell export for {variable} should be a JSON string array; actual value: {unescaped:?}; error: {error}"
+        )
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "package compilation, hook exports, and fragment ordering assertions stay together in one evaluation check"
+)]
+pub(super) fn verify_command_wrapper_compilation(project: &Path) {
+    let _phase = Phase::new("verify_command_wrapper_compilation");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#commandWrapperCompilation.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "fixture command wrapper compilation values should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture command wrapper compilation values should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(compilation) = value else {
+        panic!(
+            "fixture command wrapper compilation values should be a JSON object; actual: {value:?}"
+        );
+    };
+    let built_ins = borrowed_object(&compilation, "builtInPackagePaths");
+    let moat_package = string_field(built_ins, "moat");
+    let moat_ctl_package = string_field(built_ins, "moat-ctl");
+    let built_in_packages = vec![moat_package, moat_ctl_package];
+
+    let expected_packages = borrowed_object(&compilation, "expectedPackagePaths");
+    let fixture_moat = string_field(expected_packages, "fixtureMoat");
+    let fixture_argument = string_field(expected_packages, "fixtureArgument");
+    let fixture_exit = string_field(expected_packages, "fixtureExit");
+    let fixture_inventory = string_field(expected_packages, "fixtureInventory");
+    let fixture_split_out = string_field(expected_packages, "fixtureSplitOut");
+    let fixture_split_bin = string_field(expected_packages, "fixtureSplitBin");
+    let fixture_options = string_field(expected_packages, "fixtureOptions");
+    let hello = string_field(expected_packages, "hello");
+
+    assert!(
+        string_list_field(&compilation, "defaultMoatPackages").is_empty(),
+        "moatDevShell.packages should be empty when no wrapper packages are contributed; actual: {:?}",
+        string_list_field(&compilation, "defaultMoatPackages")
+    );
+    let default_hook = string_field(&compilation, "defaultMoatShellHook");
+    assert_eq!(
+        shell_json_array_export(&default_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        Vec::<String>::new(),
+        "default moatDevShell.shellHook should export [] for its package contract; actual hook: {default_hook:?}"
+    );
+
+    assert_eq!(
+        string_list_field(&compilation, "packageOnlyHostPackages"),
+        built_in_packages,
+        "bare commandWrappers package derivations should not add explicit host wrapper packages"
+    );
+    let package_only_expected = vec![
+        fixture_moat.clone(),
+        fixture_argument.clone(),
+        fixture_exit,
+        fixture_inventory,
+    ];
+    assert_eq!(
+        string_list_field(&compilation, "packageOnlyMoatPackages"),
+        package_only_expected,
+        "bare commandWrappers package derivations should contribute their deduplicated bin outputs to moatDevShell.packages in declaration order"
+    );
+    let package_only_hook = string_field(&compilation, "packageOnlyMoatShellHook");
+    assert_eq!(
+        shell_json_array_export(&package_only_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        package_only_expected,
+        "moatDevShell.shellHook should export contributed package bin outputs as a JSON array; actual hook: {package_only_hook:?}"
+    );
+
+    assert_ne!(
+        fixture_split_out, fixture_split_bin,
+        "fixture split package should have distinct out and bin outputs"
+    );
+    assert_eq!(
+        string_list_field(&compilation, "splitHostPackages"),
+        built_in_packages,
+        "split-output bare commandWrappers package derivation should not add an explicit host wrapper package"
+    );
+    assert_eq!(
+        string_list_field(&compilation, "splitMoatPackages"),
+        vec![fixture_split_bin.clone()],
+        "split-output commandWrappers package derivation should contribute its bin output rather than its default output"
+    );
+    let split_hook = string_field(&compilation, "splitMoatShellHook");
+    assert_eq!(
+        shell_json_array_export(&split_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        vec![fixture_split_bin.clone()],
+        "split-output package contribution should be exported through NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual hook: {split_hook:?}"
+    );
+
+    let compiled_expected = vec![
+        fixture_moat.clone(),
+        hello,
+        fixture_argument.clone(),
+        fixture_split_bin,
+    ];
+    assert_eq!(
+        string_list_field(&compilation, "compiledMoatPackages"),
+        compiled_expected,
+        "compiled commandWrappers should contribute explicit, default, deduplicated, and split bin packages to moatDevShell.packages in first-declaration order"
+    );
+    let compiled_hook = string_field(&compilation, "compiledMoatShellHook");
+    assert_eq!(
+        shell_json_array_export(&compiled_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        compiled_expected,
+        "moatDevShell.shellHook should export the deduplicated contributed package bin paths in declaration order; actual hook: {compiled_hook:?}"
+    );
+
+    let compiled_host_packages = string_list_field(&compilation, "compiledHostPackages");
+    assert_eq!(
+        compiled_host_packages.len(),
+        5,
+        "compiled hostDevShell.packages should contain built-in moat and moat-ctl followed by three explicit wrapper packages; actual: {compiled_host_packages:?}"
+    );
+    assert_eq!(
+        &compiled_host_packages[..2],
+        built_in_packages.as_slice(),
+        "hostDevShell.packages should place built-in moat and moat-ctl before explicit wrapper packages; actual: {compiled_host_packages:?}"
+    );
+    let wrapper_paths = &compiled_host_packages[2..];
+    for path in wrapper_paths {
+        assert!(
+            path.starts_with("/nix/store/")
+                && !built_in_packages.iter().any(|builtin| builtin == path),
+            "explicit wrapper package should be a separate Nix store package after built-ins; actual path: {path:?}; built-ins: {built_in_packages:?}"
+        );
+    }
+    assert_ne!(
+        wrapper_paths[1], wrapper_paths[2],
+        "duplicate explicit wrapper names should emit both packages in declaration order"
+    );
+    assert_eq!(
+        string_list_field(&compilation, "compiledHostWrapperNames"),
+        vec!["hello", "pytest", "pytest"],
+        "explicit wrappers should be named from the command basename default or explicit name in declaration order"
+    );
+    let scripts = string_list_field(&compilation, "compiledHostWrapperScripts");
+    assert_eq!(
+        scripts.len(),
+        3,
+        "compiled fixture should expose three explicit wrapper scripts; actual: {scripts:?}"
+    );
+    for script in &scripts {
+        assert!(
+            script.starts_with("#!"),
+            "explicit wrapper should be a writeShellScriptBin-shaped package with a shebang; actual script: {script:?}"
+        );
+    }
+    let hello_suffix = "exec moat 'hello' \"$@\"\n";
+    assert!(
+        scripts[0].ends_with(hello_suffix),
+        "default-package explicit wrapper should execute moat from PATH with the single-token command and forwarded arguments; expected suffix: {hello_suffix:?}; actual script: {:?}",
+        scripts[0]
+    );
+    let pytest_suffix =
+        "exec moat '--cwd' '/work dir' '-e' 'X=it'\\''s' 'python3' '-m' 'pytest' \"$@\"\n";
+    assert!(
+        scripts[1].ends_with(pytest_suffix),
+        "explicit wrapper should shell-quote options and fixed command tokens before forwarding arguments; expected suffix: {pytest_suffix:?}; actual script: {:?}",
+        scripts[1]
+    );
+    assert!(
+        scripts[2].ends_with(hello_suffix),
+        "duplicate explicit wrapper package should retain its own declaration-order script; expected suffix: {hello_suffix:?}; actual script: {:?}",
+        scripts[2]
+    );
+
+    let changed_expected = vec![fixture_moat, fixture_argument, fixture_options];
+    assert_eq!(
+        string_list_field(&compilation, "changedMoatPackages"),
+        changed_expected,
+        "changing commandWrappers should contribute packages in first-declaration order with duplicate package contributions removed"
+    );
+    let changed_hook = string_field(&compilation, "changedMoatShellHook");
+    assert_eq!(
+        shell_json_array_export(&changed_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        changed_expected,
+        "changed declaration order should be reflected in NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual hook: {changed_hook:?}"
+    );
+    assert_eq!(
+        string_list_field(&compilation, "changedHostWrapperNames"),
+        vec![
+            "moat-e2e-moat-tool",
+            "moat-e2e-alt-tool",
+            "moat-e2e-args-tool",
+            "moat-e2e-options-tool"
+        ],
+        "explicit wrapper packages should be emitted in commandWrappers declaration order"
+    );
 }
 
 fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> String {
@@ -768,7 +1010,7 @@ fn wrapper_config<'a>(
     clippy::too_many_lines,
     reason = "table-driven invalid command wrapper evaluation cases keep related assertions together"
 )]
-fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 23] {
+fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 28] {
     [
         (
             "non-list",
@@ -884,6 +1126,31 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
             "context name",
             ".#invalidCommandWrappers.x86_64-linux.contextName",
             "Nix string context",
+        ),
+        (
+            "null explicit package",
+            ".#invalidCommandWrappers.x86_64-linux.explicitPackageNull",
+            "package must be a derivation",
+        ),
+        (
+            "string explicit package",
+            ".#invalidCommandWrappers.x86_64-linux.explicitPackageString",
+            "package must be a derivation",
+        ),
+        (
+            "attrset explicit package",
+            ".#invalidCommandWrappers.x86_64-linux.explicitPackageAttrset",
+            "package must be a derivation",
+        ),
+        (
+            "missing default package",
+            ".#invalidCommandWrappers.x86_64-linux.missingDefaultPackage",
+            "default package 'nix-moat-e2e-missing-package'",
+        ),
+        (
+            "non-derivation default package",
+            ".#invalidCommandWrappers.x86_64-linux.nonDerivationDefaultPackage",
+            "default package 'lib' is not a derivation",
         ),
     ]
 }
