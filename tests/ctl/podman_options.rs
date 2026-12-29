@@ -60,7 +60,7 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
     let expected_fingerprint = expected_options_fingerprint(&options);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -114,7 +114,7 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
     );
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
     let first_output = workspace
@@ -189,7 +189,7 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
     workspace.set_container_label(&container, &moat_dev_shell_fingerprint);
 
@@ -254,7 +254,7 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
     let expected_fingerprint = expected_options_fingerprint(&options);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_running_with_labels(
         &container,
         true,
@@ -321,7 +321,7 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let combined_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let cache = seed_devshell_cache(&project, &combined_fingerprint);
 
     workspace.arm_ready_once(&project);

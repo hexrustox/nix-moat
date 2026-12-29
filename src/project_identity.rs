@@ -149,7 +149,7 @@ pub fn resolve_shell_hook(
 pub fn resolve_management_identity(
     environment: &OwnedEnvironment,
 ) -> Result<ProjectIdentity, Failure> {
-    let project_root = resolve_provided_root(required(environment, OwnedVariable::ProjectRoot)?)?;
+    let project_root = resolve_project_root(required(environment, OwnedVariable::ProjectRoot)?)?;
     let container = parse_container_env(required(environment, OwnedVariable::Container)?)?;
     Ok(ProjectIdentity {
         project_root,
@@ -188,7 +188,14 @@ fn parse_container_env(raw: &OsStr) -> Result<ContainerName, Failure> {
         .map_err(|detail| invalid_environment_variable(CONTAINER_ENV, detail))
 }
 
-fn resolve_provided_root(raw: &OsStr) -> Result<PathBuf, Failure> {
+/// Validates and canonicalizes a supplied **project root** environment value.
+///
+/// # Errors
+///
+/// Returns a structured failure naming `__NIX_MOAT_PROJECT_ROOT` when the value
+/// is not an absolute path, does not exist, is not a directory, or cannot be
+/// canonicalized.
+pub fn resolve_project_root(raw: &OsStr) -> Result<PathBuf, Failure> {
     let path = Path::new(raw);
     if !path.is_absolute() {
         return Err(invalid_environment_variable(
