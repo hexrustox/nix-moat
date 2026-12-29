@@ -306,7 +306,7 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
 }
 
 #[test]
-fn start_requires_lifecycle_config_and_validates_before_identity_or_tools() {
+fn start_requires_control_config_and_validates_before_identity_or_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 

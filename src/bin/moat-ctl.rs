@@ -251,7 +251,7 @@ fn remove_container(container: &ContainerName, kind: ContainerKind) -> Result<()
 }
 
 fn run_host_devshell(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let config = load_lifecycle_config(environment)?;
+    let config = load_control_config(environment)?;
     let identity = resolve_shell_hook(env::current_dir)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())?;
     print_assignments(&identity, &config)
@@ -262,13 +262,13 @@ fn resolve_required_identity(environment: &OwnedEnvironment) -> Result<ProjectId
 }
 
 fn run_start(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let config = load_lifecycle_config(environment)?;
+    let config = load_control_config(environment)?;
     let identity = resolve_required_identity(environment)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())
 }
 
 fn run_restart(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let config = load_lifecycle_config(environment)?;
+    let config = load_control_config(environment)?;
     let identity = resolve_required_identity(environment)?;
     let prepared = prepare_container(&config, identity.project_root())?;
     restart_container(
@@ -280,7 +280,7 @@ fn run_restart(environment: &OwnedEnvironment) -> Result<(), Failure> {
 }
 
 fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let config = load_lifecycle_config(environment)?;
+    let config = load_control_config(environment)?;
     let identity = resolve_required_identity(environment)?;
     let fingerprints = compute_fingerprints(&config, identity.project_root())?;
     let container = identity.container();
@@ -313,7 +313,7 @@ fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
         .map_err(|error| Failure::cannot("write", "status output").cause(error))
 }
 
-fn load_lifecycle_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
+fn load_control_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
     let config = parse_config(environment)?;
     validate_podman_create_options(&config.podman_create_options)?;
     Ok(config)
