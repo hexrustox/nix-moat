@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 
 use crate::failure::{Detail, Failure, quote};
 use crate::hex_encode;
-use crate::owned_environment::{OwnedEnvironment, OwnedVariable, PresenceFailure};
+use crate::owned_environment::{
+    CONTAINER_ENV, OwnedEnvironment, OwnedVariable, PROJECT_ROOT_ENV, environment_variable_failure,
+};
 use crate::shell_quote;
-
-pub use crate::owned_environment::{CONTAINER_ENV, PROJECT_ROOT_ENV};
 
 const HOST_DEVSHELL_HINT: &str = "enter the host devshell";
 
@@ -234,11 +234,7 @@ fn supplied(
 ) -> Result<Option<&OsStr>, Failure> {
     environment
         .supplied(variable)
-        .map_err(presence_environment_failure)
-}
-
-fn presence_environment_failure(failure: PresenceFailure) -> Failure {
-    invalid_environment_variable(failure.variable_name(), failure)
+        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))
 }
 
 fn resolve_identity(
@@ -364,9 +360,7 @@ fn sanitized_basename(root: &Path) -> String {
 }
 
 fn invalid_environment_variable(name: &str, cause: impl std::error::Error + 'static) -> Failure {
-    Failure::invalid(format!("environment variable {name}"))
-        .cause(cause)
-        .hint(HOST_DEVSHELL_HINT)
+    environment_variable_failure(name, cause).hint(HOST_DEVSHELL_HINT)
 }
 
 fn cannot_resolve_environment_variable(name: &str, error: io::Error) -> Failure {

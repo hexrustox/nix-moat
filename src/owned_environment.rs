@@ -2,44 +2,22 @@
 //! **owned environment**.
 //!
 //! An owned environment is the set of nix-moat-owned environment variables
-//! belonging to a binary or to the generated host shell. Every owned variable
-//! is declared once in [`OWNERSHIP_MANIFEST`]. A binary captures and removes
-//! its complete owned set at process entry, keeps captured values as raw
-//! operating-system strings, and asks for them through named policies only
-//! when the active path consumes them.
+//! belonging to a binary or to the generated host shell. Every owned
+//! variable's literal name is declared once in [`OwnedVariable::name`], its
+//! public constant is derived from that name, and its owners are recorded in
+//! [`OWNERSHIP_MANIFEST`]. A binary captures and removes its complete owned set
+//! at process entry, keeps captured values as raw operating-system strings, and
+//! asks for them through named policies only when the active path consumes
+//! them.
 
 use std::collections::BTreeMap;
 use std::env;
-use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Display, Formatter};
 
-/// Environment variable carrying the host client configuration.
-pub const CLIENT_CONFIG_ENV: &str = "NIX_MOAT_CLIENT_CONFIG";
+use thiserror::Error;
 
-/// Environment variable carrying the host lifecycle-manager configuration.
-pub const CTL_CONFIG_ENV: &str = "NIX_MOAT_CTL_CONFIG";
-
-/// Environment variable carrying the moat launcher configuration.
-pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
-
-/// Environment variable carrying the project root exported by the host devshell.
-pub const PROJECT_ROOT_ENV: &str = "NIX_MOAT_PROJECT_ROOT";
-
-/// Environment variable carrying the moat container name exported by the host devshell.
-pub const CONTAINER_ENV: &str = "NIX_MOAT_CONTAINER";
-
-/// Environment variable carrying the configured moat server path.
-pub const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
-
-/// Environment variable carrying the moat devshell command-wrapper package list.
-pub const COMMAND_WRAPPER_PACKAGES_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
-
-/// Environment variable exporting the fixed runtime command wrapper directory.
-pub const COMMAND_WRAPPER_DIR_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_DIR";
-
-/// Environment variable carrying the moat server liveness probe timeout.
-pub const PROBE_TIMEOUT_ENV: &str = "NIX_MOAT_PROBE_TIMEOUT";
+use crate::failure::Failure;
 
 /// A nix-moat-owned environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -69,15 +47,15 @@ impl OwnedVariable {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ClientConfig => CLIENT_CONFIG_ENV,
-            Self::CtlConfig => CTL_CONFIG_ENV,
-            Self::LauncherConfig => LAUNCHER_CONFIG_ENV,
-            Self::ProjectRoot => PROJECT_ROOT_ENV,
-            Self::Container => CONTAINER_ENV,
-            Self::ServerPath => SERVER_PATH_ENV,
-            Self::CommandWrapperPackages => COMMAND_WRAPPER_PACKAGES_ENV,
-            Self::CommandWrapperDir => COMMAND_WRAPPER_DIR_ENV,
-            Self::ProbeTimeout => PROBE_TIMEOUT_ENV,
+            Self::ClientConfig => "NIX_MOAT_CLIENT_CONFIG",
+            Self::CtlConfig => "NIX_MOAT_CTL_CONFIG",
+            Self::LauncherConfig => "NIX_MOAT_LAUNCHER_CONFIG",
+            Self::ProjectRoot => "NIX_MOAT_PROJECT_ROOT",
+            Self::Container => "NIX_MOAT_CONTAINER",
+            Self::ServerPath => "NIX_MOAT_SERVER_PATH",
+            Self::CommandWrapperPackages => "NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
+            Self::CommandWrapperDir => "NIX_MOAT_COMMAND_WRAPPER_DIR",
+            Self::ProbeTimeout => "NIX_MOAT_PROBE_TIMEOUT",
         }
     }
 
@@ -97,6 +75,33 @@ impl Display for OwnedVariable {
     }
 }
 
+/// Environment variable carrying the host client configuration.
+pub const CLIENT_CONFIG_ENV: &str = OwnedVariable::ClientConfig.name();
+
+/// Environment variable carrying the host lifecycle-manager configuration.
+pub const CTL_CONFIG_ENV: &str = OwnedVariable::CtlConfig.name();
+
+/// Environment variable carrying the moat launcher configuration.
+pub const LAUNCHER_CONFIG_ENV: &str = OwnedVariable::LauncherConfig.name();
+
+/// Environment variable carrying the project root exported by the host devshell.
+pub const PROJECT_ROOT_ENV: &str = OwnedVariable::ProjectRoot.name();
+
+/// Environment variable carrying the moat container name exported by the host devshell.
+pub const CONTAINER_ENV: &str = OwnedVariable::Container.name();
+
+/// Environment variable carrying the configured moat server path.
+pub const SERVER_PATH_ENV: &str = OwnedVariable::ServerPath.name();
+
+/// Environment variable carrying the moat devshell command-wrapper package list.
+pub const COMMAND_WRAPPER_PACKAGES_ENV: &str = OwnedVariable::CommandWrapperPackages.name();
+
+/// Environment variable exporting the fixed runtime command wrapper directory.
+pub const COMMAND_WRAPPER_DIR_ENV: &str = OwnedVariable::CommandWrapperDir.name();
+
+/// Environment variable carrying the moat server liveness probe timeout.
+pub const PROBE_TIMEOUT_ENV: &str = OwnedVariable::ProbeTimeout.name();
+
 /// An owner of nix-moat-owned environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owner {
@@ -110,6 +115,16 @@ pub enum Owner {
     MoatServer,
     /// The generated **host devshell** shell.
     HostShell,
+}
+
+impl Owner {
+    /// Returns every variable owned by this owner in manifest order.
+    pub fn owned_variables(self) -> impl Iterator<Item = OwnedVariable> {
+        OWNERSHIP_MANIFEST
+            .iter()
+            .filter(move |entry| entry.owners.contains(&self))
+            .map(|entry| entry.variable)
+    }
 }
 
 /// One variable's entry in the ownership manifest.
@@ -187,9 +202,7 @@ pub enum PresenceReason {
 }
 
 impl PresenceReason {
-    /// Returns the uniform presence failure cause.
-    #[must_use]
-    pub const fn message(self) -> &'static str {
+    const fn message(self) -> &'static str {
         match self {
             Self::NotSet => "value is not set",
             Self::Empty => "value is empty",
@@ -198,7 +211,8 @@ impl PresenceReason {
 }
 
 /// Structured failure for a missing or empty required value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("{}", .reason.message())]
 pub struct PresenceFailure {
     variable: OwnedVariable,
     reason: PresenceReason,
@@ -209,38 +223,29 @@ impl PresenceFailure {
         Self { variable, reason }
     }
 
-    /// Returns the variable that failed the access policy.
-    #[must_use]
-    pub const fn variable(self) -> OwnedVariable {
-        self.variable
-    }
-
     /// Returns the literal name of the variable that failed the access policy.
     #[must_use]
     pub const fn variable_name(self) -> &'static str {
         self.variable.name()
     }
 
-    /// Returns whether the variable was not set or empty.
+    /// Builds the standard `invalid environment variable <name>` failure with
+    /// this presence failure as its cause.
     #[must_use]
-    pub const fn reason(self) -> PresenceReason {
-        self.reason
-    }
-
-    /// Returns the uniform presence failure cause.
-    #[must_use]
-    pub const fn message(self) -> &'static str {
-        self.reason.message()
+    pub fn into_failure(self) -> Failure {
+        environment_variable_failure(self.variable_name(), self)
     }
 }
 
-impl Display for PresenceFailure {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.reason.message())
-    }
+/// Builds the standard `invalid environment variable <name>` failure with the
+/// supplied cause.
+#[must_use]
+pub fn environment_variable_failure(
+    variable: &str,
+    cause: impl std::error::Error + 'static,
+) -> Failure {
+    Failure::invalid(format!("environment variable {variable}")).cause(cause)
 }
-
-impl Error for PresenceFailure {}
 
 /// Captured raw values for one owner's complete owned environment.
 #[derive(Debug)]
@@ -602,10 +607,10 @@ mod tests {
             .required(OwnedVariable::ProjectRoot)
             .expect_err("zero-byte project root must fail required");
         assert_eq!(
-            empty.reason(),
+            empty.reason,
             PresenceReason::Empty,
             "input: zero-byte NIX_MOAT_PROJECT_ROOT; expected Empty presence failure; actual: {:?}",
-            empty.reason()
+            empty.reason
         );
     }
 
@@ -616,10 +621,10 @@ mod tests {
             .required(OwnedVariable::ProbeTimeout)
             .expect_err("missing probe timeout must fail required");
         assert_eq!(
-            error.variable(),
+            error.variable,
             OwnedVariable::ProbeTimeout,
             "input: missing probe timeout; expected variable identity ProbeTimeout; actual: {:?}",
-            error.variable()
+            error.variable
         );
         assert_eq!(
             error.variable_name(),
@@ -628,16 +633,16 @@ mod tests {
             error.variable_name()
         );
         assert_eq!(
-            error.reason(),
+            error.reason,
             PresenceReason::NotSet,
             "input: missing probe timeout; expected NotSet; actual: {:?}",
-            error.reason()
+            error.reason
         );
         assert_eq!(
-            error.message(),
+            error.to_string(),
             "value is not set",
             "input: missing probe timeout; expected uniform not-set cause; actual: {:?}",
-            error.message()
+            error.to_string()
         );
 
         let (empty, _source) = capture(Owner::MoatServer, &[("NIX_MOAT_PROBE_TIMEOUT", b"")]);
@@ -645,16 +650,16 @@ mod tests {
             .required(OwnedVariable::ProbeTimeout)
             .expect_err("empty probe timeout must fail required");
         assert_eq!(
-            error.reason(),
+            error.reason,
             PresenceReason::Empty,
             "input: zero-byte probe timeout; expected Empty; actual: {:?}",
-            error.reason()
+            error.reason
         );
         assert_eq!(
-            error.message(),
+            error.to_string(),
             "value is empty",
             "input: zero-byte probe timeout; expected uniform empty cause; actual: {:?}",
-            error.message()
+            error.to_string()
         );
 
         let (present, _source) = capture(Owner::MoatServer, &[("NIX_MOAT_PROBE_TIMEOUT", b"17")]);
@@ -683,10 +688,10 @@ mod tests {
             .default_when_unset(OwnedVariable::ProbeTimeout, default)
             .expect_err("empty probe timeout must be rejected by default-when-unset");
         assert_eq!(
-            error.reason(),
+            error.reason,
             PresenceReason::Empty,
             "input: zero-byte probe timeout; expected Empty; actual: {:?}",
-            error.reason()
+            error.reason
         );
 
         let raw = vec![0xff, b'1'];

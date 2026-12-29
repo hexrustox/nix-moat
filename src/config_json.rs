@@ -3,13 +3,14 @@
 use serde::de::{DeserializeOwned, Deserializer, Visitor};
 
 use crate::failure::{Detail, Failure};
+use crate::owned_environment::environment_variable_failure;
 
 pub(crate) fn parse<T>(environment_variable: &str, value: &[u8]) -> Result<T, Failure>
 where
     T: DeserializeOwned,
 {
     let text = std::str::from_utf8(value).map_err(|_| {
-        invalid_environment_variable(
+        environment_variable_failure(
             environment_variable,
             Detail::new("value is not valid UTF-8"),
         )
@@ -23,7 +24,7 @@ where
         Ok(value)
     });
     parsed.map_err(|error| {
-        invalid_environment_variable(environment_variable, Detail::new(error.to_string()))
+        environment_variable_failure(environment_variable, Detail::new(error.to_string()))
     })
 }
 
@@ -150,10 +151,6 @@ where
     {
         self.inner.deserialize_enum(name, variants, visitor)
     }
-}
-
-fn invalid_environment_variable(environment_variable: &str, cause: Detail) -> Failure {
-    Failure::invalid(format!("environment variable {environment_variable}")).cause(cause)
 }
 
 #[cfg(test)]

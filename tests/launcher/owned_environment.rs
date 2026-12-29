@@ -135,6 +135,37 @@ fn normal_startup_ignores_and_removes_ambient_package_list() {
 }
 
 #[test]
+fn unset_server_path_defaults_to_bin_moat_server() {
+    let workspace = Workspace::new();
+    let output = workspace
+        .launcher()
+        .env_remove(SERVER_PATH_ENV)
+        .run("moat-launcher should default an unset server path");
+
+    let context =
+        "input: unset NIX_MOAT_SERVER_PATH; expected: attempt to execute default /bin/moat-server";
+    assert_eq!(
+        output.status.code(),
+        Some(127),
+        "{context}; expected: exec failure status 127; actual status {:?}, stdout: {:?}, stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("/bin/moat-server"),
+        "{context}; expected: stderr names the default server path; actual stderr: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        workspace.server_log().is_empty() && workspace.hook_log() == "hook\n",
+        "{context}; expected: devshell hook ran and configured fake server did not start; actual server log: {:?}, hook log: {:?}",
+        workspace.server_log(),
+        workspace.hook_log()
+    );
+}
+
+#[test]
 fn empty_launcher_config_fails_with_uniform_empty_cause_and_host_devshell_hint() {
     let workspace = Workspace::new();
     let output = workspace

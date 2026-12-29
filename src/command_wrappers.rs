@@ -3,9 +3,8 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::owned_environment::COMMAND_WRAPPER_DIR_ENV;
 use crate::{MOAT_DIR, shell_quote};
-
-pub use crate::owned_environment::COMMAND_WRAPPER_DIR_ENV;
 
 const RUNTIME_WRAPPER_DIR_NAME: &str = "command-wrapper-binaries";
 

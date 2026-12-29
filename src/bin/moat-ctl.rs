@@ -21,9 +21,9 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     fingerprint::Fingerprint,
-    launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure},
+    owned_environment::{LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner},
     podman,
     project_identity::{
         ContainerName, ManagementTarget, ProjectIdentity, RootRequirement, resolve_management,
@@ -383,7 +383,7 @@ fn build_launcher_config(
 fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
     let value = environment
         .required(OwnedVariable::CtlConfig)
-        .map_err(presence_failure)?;
+        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))?;
     let config = CtlConfig::parse(value.as_bytes())
         .map_err(|failure| failure.hint("enter the host devshell"))?;
 
@@ -399,12 +399,6 @@ fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
             .map(OsString::from)
             .collect(),
     })
-}
-
-fn presence_failure(failure: PresenceFailure) -> Failure {
-    Failure::invalid(format!("environment variable {}", failure.variable_name()))
-        .cause(failure)
-        .hint("enter the host devshell")
 }
 
 fn validate_podman_create_options(options: &[OsString]) -> Result<(), Failure> {
