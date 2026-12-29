@@ -216,7 +216,7 @@ fn verify_merged_composed_store(
     let binaries_registered = validity_db_registered_paths(&binaries_volume);
     let dependency_paths = required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX);
     let binaries_paths = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX);
-    let binaries_target = fixture.layer(BINARIES_LAYER_INDEX).target.as_str();
+    let binaries_target = fixture.layer_target(BINARIES_LAYER_INDEX);
     assert!(
         !dependency_registered.contains(binaries_target),
         "{context}; dependency validity database in '{}' must not register binaries layer target '{binaries_target}', so a visible registration identifies the binaries database shadowing it",
