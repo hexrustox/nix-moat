@@ -27,7 +27,7 @@ fn assert_host_devshell_entry_ignores_inherited_identity(
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(project, &container),
+        expected_stdout(project, &container, &workspace.default_path()),
         "{context} must export identity derived from the current directory, not inherited overrides"
     );
     assert!(
@@ -62,7 +62,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.default_path()),
         "moat-ctl must print safely quoted export assignments for the project root and container"
     );
     assert_eq!(
@@ -175,7 +175,7 @@ fn existing_running_container_is_left_untouched() {
     assert_success_with_states(&output, &[], "running container reuse should succeed");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.default_path()),
         "reuse must still print assignments"
     );
     assert!(
@@ -233,7 +233,7 @@ fn existing_stopped_container_is_started_without_image_work() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.default_path()),
         "starting a stopped container must print assignments"
     );
     assert!(

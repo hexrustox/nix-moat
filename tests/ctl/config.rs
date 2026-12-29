@@ -91,6 +91,7 @@ fn malformed_managed_host_bin_paths_fails_config_consuming_commands_before_work(
             .base_command(&project)
             .arg(command_name)
             .env("__NIX_MOAT_CTL_CONFIG", config.to_string())
+            .env(REMOVED_WRAPPER_DIR_ENV, "/stale/wrapper/dir")
             .run(&format!("{context}: moat-ctl should run"));
 
         assert_failure(&output, &format!("{context}: expected startup failure"));
@@ -100,6 +101,10 @@ fn malformed_managed_host_bin_paths_fails_config_consuming_commands_before_work(
                 && stderr.contains("managedHostBinPaths")
                 && stderr.contains("moat-ctl: hint: enter the host devshell"),
             "{context}; expected structured configuration failure naming managedHostBinPaths and the host-devshell hint; actual: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains(REMOVED_WRAPPER_DIR_ENV),
+            "{context}; inherited removed wrapper-directory variable must not affect failure output; actual: {stderr:?}"
         );
         assert!(
             workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),

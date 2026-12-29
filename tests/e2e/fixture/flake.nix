@@ -670,6 +670,20 @@
             }
           ];
         });
+        identicalWrappers = lifecycleConfigFromMoat (mkFixtureMoat {
+          commandWrappers = [
+            {
+              name = "repeated";
+              command = "hello";
+              package = fixtureMoatPackage;
+            }
+            {
+              name = "repeated";
+              command = "hello";
+              package = fixtureMoatPackage;
+            }
+          ];
+        });
         reserved = lifecycleConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {

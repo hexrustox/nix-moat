@@ -1,7 +1,7 @@
 //! Test support harness for the compiled `moat-ctl` black-box lifecycle tests.
 
 use std::cell::RefCell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -33,7 +33,7 @@ pub(crate) const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
 pub(crate) const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
 pub(crate) const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
-pub(crate) const COMMAND_WRAPPER_DIR_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_DIR";
+pub(crate) const REMOVED_WRAPPER_DIR_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_DIR";
 pub(crate) const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 pub(crate) const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 pub(crate) const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
@@ -95,6 +95,22 @@ impl Workspace {
         self.shared.root()
     }
 
+    pub(crate) fn default_path(&self) -> OsString {
+        let mut entries = vec![self.shared.bin_dir().to_path_buf()];
+        entries.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::join_paths(entries).expect("prepared command PATH should be joinable")
+    }
+
+    pub(crate) fn isolated_path(&self) -> OsString {
+        let entries = [
+            self.shared.bin_dir().to_path_buf(),
+            self.shared.root().join("isolated-utilities"),
+        ];
+        std::env::join_paths(entries).expect("isolated command PATH should be joinable")
+    }
+
     pub(crate) fn create_project(&self, name: &str) -> PathBuf {
         let project = self.shared.create_project(name);
         fs::write(project.join("flake.nix"), "{}\n")
@@ -147,7 +163,7 @@ impl Workspace {
         .env("__NIX_MOAT_CONTAINER", container)
     }
 
-    fn command_with_config_json(
+    pub(crate) fn command_with_config_json(
         &self,
         subcommand: &str,
         cwd: &Path,
@@ -235,6 +251,10 @@ impl Workspace {
         let shell = find_program_on_path("sh")
             .unwrap_or_else(|| panic!("test environment should provide sh on PATH"));
         self.shared.install_tool(name, &shell, body)
+    }
+
+    pub(crate) fn tool_path(&self, name: &str) -> PathBuf {
+        self.shared.bin_dir().join(name)
     }
 
     pub(crate) fn remove_tool(&self, name: &str) {
@@ -661,6 +681,9 @@ if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
     "${__NIX_MOAT_PROJECT_ROOT-<unset>}" \
     "${__NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
 fi
+if [ -n "${FAKE_PODMAN_WRAPPER_DIR_LOG:-}" ]; then
+  printf '%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_DIR-<unset>}" >> "$FAKE_PODMAN_WRAPPER_DIR_LOG"
+fi
 
 fail() {
   if [ -n "${FAKE_PODMAN_FAIL_STDERR+x}" ]; then
@@ -1063,12 +1086,68 @@ pub(crate) fn expected_command_wrapper_dir(project: &Path) -> PathBuf {
     project.join(".nix-moat/command-wrapper-binaries")
 }
 
-pub(crate) fn expected_stdout(project: &Path, container: &str) -> String {
-    format!(
-        "export __NIX_MOAT_PROJECT_ROOT='{}'\nexport __NIX_MOAT_CONTAINER='{container}'\nexport {COMMAND_WRAPPER_DIR_ENV}={}\n",
-        project.display(),
-        shell_quote(&expected_command_wrapper_dir(project).to_string_lossy()),
-    )
+pub(crate) fn expected_host_path(
+    managed_bin_paths: &[&str],
+    project: &Path,
+    process_path: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
+    for path in managed_bin_paths {
+        let bytes = path.as_bytes().to_vec();
+        if !entries.contains(&bytes) {
+            entries.push(bytes);
+        }
+    }
+    let runtime_dir = expected_command_wrapper_dir(project);
+    let runtime_bytes = runtime_dir.as_os_str().as_bytes().to_vec();
+    entries.push(runtime_bytes.clone());
+    let prepended_len = entries.len();
+
+    if let Some(process_path) = process_path.filter(|path| !path.is_empty()) {
+        for entry in process_path.split(|byte| *byte == b':') {
+            let entry = entry.to_vec();
+            if entry != runtime_bytes && !entries[..prepended_len].contains(&entry) {
+                entries.push(entry);
+            }
+        }
+    }
+
+    let mut joined = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            joined.push(b':');
+        }
+        joined.extend_from_slice(entry);
+    }
+    joined
+}
+
+pub(crate) fn expected_host_output_bytes(
+    project: &Path,
+    container: &str,
+    process_path: Option<&[u8]>,
+    managed_bin_paths: &[&str],
+) -> Vec<u8> {
+    let mut output = Vec::new();
+    output.extend_from_slice(b"export __NIX_MOAT_PROJECT_ROOT=");
+    output.extend_from_slice(&nix_moat::shell_quote(project.as_os_str().as_bytes()));
+    output.push(b'\n');
+    output.extend_from_slice(b"export __NIX_MOAT_CONTAINER=");
+    output.extend_from_slice(&nix_moat::shell_quote(container.as_bytes()));
+    output.push(b'\n');
+    output.extend_from_slice(b"export PATH=");
+    output.extend_from_slice(&nix_moat::shell_quote(&expected_host_path(
+        managed_bin_paths,
+        project,
+        process_path,
+    )));
+    output.push(b'\n');
+    output
+}
+
+pub(crate) fn expected_stdout(project: &Path, container: &str, process_path: &OsStr) -> String {
+    let output = expected_host_output_bytes(project, container, Some(process_path.as_bytes()), &[]);
+    String::from_utf8_lossy(&output).into_owned()
 }
 
 pub(crate) fn shell_quote(value: &str) -> String {

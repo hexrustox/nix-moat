@@ -16,11 +16,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Args, Parser, Subcommand};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
-    command_wrappers::{render_shell_export, runtime_wrapper_dir},
     ctl_config::CtlConfig,
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     fingerprint::Fingerprint,
+    host_path::{compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     owned_environment::{
@@ -55,7 +55,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Ensure the moat container is current and running and print project identity exports
+    /// Ensure the moat container is current and running and print host devshell assignments for the project root, container, and PATH
     ShellHook,
     /// Ensure the moat container is current, running, and ready without printing exports
     Start,
@@ -88,6 +88,7 @@ struct Config {
     derivation: OsString,
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
+    managed_host_bin_paths: Vec<String>,
     podman_create_options: Vec<OsString>,
 }
 
@@ -253,8 +254,7 @@ fn run_host_devshell(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let config = load_lifecycle_config(environment)?;
     let identity = resolve_shell_hook(env::current_dir)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())?;
-    let wrapper_dir = runtime_wrapper_dir(identity.project_root());
-    print_assignments(&identity, &wrapper_dir)
+    print_assignments(&identity, &config)
 }
 
 fn resolve_required_identity(environment: &OwnedEnvironment) -> Result<ProjectIdentity, Failure> {
@@ -391,6 +391,7 @@ fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
         derivation: OsString::from(config.image_drv()),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
+        managed_host_bin_paths: config.managed_host_bin_paths().to_vec(),
         podman_create_options: config
             .podman_create_options()
             .iter()
@@ -903,9 +904,15 @@ fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
         .output()
 }
 
-fn print_assignments(identity: &ProjectIdentity, wrapper_dir: &Path) -> Result<(), Failure> {
+fn print_assignments(identity: &ProjectIdentity, config: &Config) -> Result<(), Failure> {
+    let process_path = env::var_os("PATH");
+    let host_path = compute_host_path(
+        &config.managed_host_bin_paths,
+        identity.project_root(),
+        process_path.as_deref(),
+    );
     let mut output = identity.render_shell_exports();
-    output.extend_from_slice(&render_shell_export(wrapper_dir));
+    output.extend_from_slice(&render_path_export(&host_path));
 
     let mut stdout = io::stdout().lock();
     stdout
