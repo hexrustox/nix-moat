@@ -31,6 +31,8 @@ mod first_start;
 mod harness;
 #[path = "launcher/nested_selectors.rs"]
 mod nested_selectors;
+#[path = "launcher/owned_environment.rs"]
+mod owned_environment;
 #[path = "launcher/root_selectors.rs"]
 mod root_selectors;
 #[path = "launcher/runtime_command_wrappers.rs"]
