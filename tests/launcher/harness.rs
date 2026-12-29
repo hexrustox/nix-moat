@@ -530,6 +530,7 @@ if [ -n "${FAKE_BASH_ENV_LOG:-}" ]; then
   printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_BASH_ENV_LOG"
   printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_BASH_ENV_LOG"
 fi
+export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES='[]'
 export PATH
 FAKE_DEVSHELL_VARIABLE=from-devshell
 export FAKE_DEVSHELL_VARIABLE
