@@ -43,10 +43,6 @@ fn nested_selector_spellings_canonicalize_in_launcher_config() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end container lifecycle checks equivalent spellings, named target, and path changes"
-)]
 fn equivalent_nested_selector_spellings_and_changed_selector_reuse_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
