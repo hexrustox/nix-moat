@@ -284,6 +284,30 @@ impl OwnedEnvironment {
         );
     }
 
+    /// Returns the raw value when it is present and non-empty.
+    ///
+    /// Absence yields `None`, while a present zero-byte value yields a
+    /// structured [`PresenceFailure`]. Callers that derive an absent default
+    /// lazily use this before choosing a domain default.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured [`PresenceFailure`] when the variable was present
+    /// with zero bytes.
+    pub(crate) fn supplied(
+        &self,
+        variable: OwnedVariable,
+    ) -> Result<Option<&OsStr>, PresenceFailure> {
+        self.debug_assert_owned(variable);
+        match self.values.get(&variable) {
+            None => Ok(None),
+            Some(value) if value.as_os_str().is_empty() => {
+                Err(PresenceFailure::new(variable, PresenceReason::Empty))
+            }
+            Some(value) => Ok(Some(value.as_os_str())),
+        }
+    }
+
     /// Returns a required raw value, rejecting both absence and zero bytes.
     ///
     /// # Errors
@@ -291,14 +315,8 @@ impl OwnedEnvironment {
     /// Returns a structured [`PresenceFailure`] when the variable was not set
     /// or was present with zero bytes.
     pub fn required(&self, variable: OwnedVariable) -> Result<&OsStr, PresenceFailure> {
-        self.debug_assert_owned(variable);
-        match self.values.get(&variable) {
-            None => Err(PresenceFailure::new(variable, PresenceReason::NotSet)),
-            Some(value) if value.as_os_str().is_empty() => {
-                Err(PresenceFailure::new(variable, PresenceReason::Empty))
-            }
-            Some(value) => Ok(value.as_os_str()),
-        }
+        self.supplied(variable)?
+            .ok_or_else(|| PresenceFailure::new(variable, PresenceReason::NotSet))
     }
 
     /// Applies the default-when-unset policy to a raw value.
@@ -316,13 +334,9 @@ impl OwnedEnvironment {
         variable: OwnedVariable,
         default: &OsStr,
     ) -> Result<OsString, PresenceFailure> {
-        self.debug_assert_owned(variable);
-        match self.values.get(&variable) {
+        match self.supplied(variable)? {
             None => Ok(default.to_owned()),
-            Some(value) if value.as_os_str().is_empty() => {
-                Err(PresenceFailure::new(variable, PresenceReason::Empty))
-            }
-            Some(value) => Ok(value.clone()),
+            Some(value) => Ok(value.to_owned()),
         }
     }
 

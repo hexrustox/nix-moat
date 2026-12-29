@@ -31,6 +31,8 @@ mod identity;
 mod log;
 #[path = "ctl/nested_selectors.rs"]
 mod nested_selectors;
+#[path = "ctl/owned_environment.rs"]
+mod owned_environment;
 #[path = "ctl/podman_options.rs"]
 mod podman_options;
 #[path = "ctl/restart.rs"]
