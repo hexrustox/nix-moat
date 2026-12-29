@@ -22,6 +22,8 @@ let
     in
     if lib.hasInfix "'" text then "\"${text}\"" else "'${text}'";
 
+  shellQuote = value: "'" + lib.replaceStrings [ "'" ] [ "'\\''" ] value + "'";
+
   invalid = message: throw "nix-moat: invalid ${message}";
 
   normalizeEntry =
@@ -102,9 +104,7 @@ let
           validatedPackage = builtins.seq name (builtins.seq options package);
           binPackage = lib.getBin validatedPackage;
           wrapperScript =
-            "exec moat "
-            + lib.concatStringsSep " " (map lib.escapeShellArg (options ++ commandTokens))
-            + " \"$@\"";
+            "exec moat " + lib.concatStringsSep " " (map shellQuote (options ++ commandTokens)) + " \"$@\"";
           wrapper = builtins.seq validatedPackage (pkgs.writeShellScriptBin name wrapperScript);
         in
         {
