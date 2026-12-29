@@ -672,12 +672,12 @@ exit 0
     assert_eq!(
         value_for("path_0"),
         moat_dir,
-        "the managed host hook must place the built-in moat bin directory first on PATH"
+        "the host shellHook must place the built-in moat bin directory first on PATH"
     );
     assert_eq!(
         value_for("path_1"),
         moat_ctl_dir,
-        "the managed host hook must place the built-in moat-ctl bin directory second on PATH"
+        "the host shellHook must place the built-in moat-ctl bin directory second on PATH"
     );
     for (path_index, wrapper_key) in [
         (2, "moat_wrapper_path"),
@@ -694,7 +694,7 @@ exit 0
         assert_eq!(
             value_for(&format!("path_{path_index}")),
             wrapper_parent,
-            "the managed host hook must place explicit command wrapper bin directories in declaration order after built-in binaries"
+            "the host shellHook must place explicit command wrapper bin directories in declaration order after built-in binaries"
         );
     }
     for path_index in [6, 7] {
@@ -710,7 +710,7 @@ exit 0
     assert_eq!(
         value_for("path_8"),
         wrapper_dir_text,
-        "the managed host hook must place the runtime wrapper directory after built-in and explicit wrapper bin directories"
+        "the host shellHook must place the runtime wrapper directory after built-in and explicit wrapper bin directories"
     );
     for key in ["wrapper_path_count_before", "wrapper_path_count_after"] {
         assert_eq!(
@@ -722,7 +722,7 @@ exit 0
     assert_has_line(
         &stdout,
         "path_dedup=same",
-        "re-evaluating the managed host shellHook must deduplicate the runtime wrapper directory on PATH",
+        "re-evaluating the host shellHook must deduplicate the runtime wrapper directory on PATH",
     );
     for wrapper in [
         "moat-e2e-moat-tool",
@@ -1111,17 +1111,17 @@ exit 0
     assert_eq!(
         value_for("path_0"),
         moat_dir,
-        "the managed host hook must place the built-in moat bin directory first on PATH"
+        "the host shellHook must place the built-in moat bin directory first on PATH"
     );
     assert_eq!(
         value_for("path_1"),
         moat_ctl_dir,
-        "the managed host hook must place the built-in moat-ctl bin directory second on PATH"
+        "the host shellHook must place the built-in moat-ctl bin directory second on PATH"
     );
     assert_eq!(
         value_for("path_2"),
         wrapper_dir_text,
-        "runtime wrapper directory must follow built-in binaries on PATH after the managed host hook"
+        "runtime wrapper directory must follow built-in binaries on PATH after the host shellHook"
     );
     for (key, wrapper) in [
         ("moat_tool_path", "moat-e2e-moat-tool"),

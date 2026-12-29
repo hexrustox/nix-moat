@@ -319,7 +319,7 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
         "moatDevShell.packages should be empty for this slice; expected: []; actual: {moat_package_paths:?}"
     );
 
-    let host_hook = string_field(&fragments, "hostDevShellShellHook");
+    let host_hook = string_field(&fragments, "hostShellHook");
     for marker in [
         "export __NIX_MOAT_CTL_CONFIG=",
         "export __NIX_MOAT_CLIENT_CONFIG=",
@@ -328,7 +328,7 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
     ] {
         assert!(
             host_hook.contains(marker),
-            "hostDevShell.shellHook should contain nix-moat's managed host setup marker {marker:?}; actual hook: {host_hook:?}"
+            "hostDevShell.shellHook should contain nix-moat's host shellHook setup marker {marker:?}; actual hook: {host_hook:?}"
         );
     }
     for forbidden in [
@@ -344,7 +344,7 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
             "hostDevShell.shellHook must not contain PATH ordering or wrapper-directory logic {forbidden:?}; actual hook: {host_hook:?}"
         );
     }
-    let moat_hook = string_field(&fragments, "moatDevShellShellHook");
+    let moat_hook = string_field(&fragments, "moatShellHook");
     assert_eq!(
         shell_json_array_export(&moat_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         Vec::<String>::new(),
@@ -360,15 +360,15 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
         "composed host devshell should include hostDevShell fragment packages followed by project host packages; expected: {expected_composed_packages:?}; actual: {composed_packages:?}"
     );
     let extra_hook = string_field(&fragments, "extraHostShellHook");
-    let composed_hook = string_field(&fragments, "composedHostDevShellShellHook");
+    let composed_hook = string_field(&fragments, "composedHostShellHook");
     let expected_composed_hook = format!("{host_hook}\n{extra_hook}");
     assert_eq!(
         composed_hook, expected_composed_hook,
-        "composed host devshell shellHook should append the project hook after the managed host hook; expected: {expected_composed_hook:?}; actual: {composed_hook:?}"
+        "composed host devshell shellHook should append the project hook after the host shellHook; expected: {expected_composed_hook:?}; actual: {composed_hook:?}"
     );
     assert!(
         !host_hook.contains(&extra_hook),
-        "hostDevShell.shellHook should contain only managed host setup, not project hook {extra_hook:?}; actual hook: {host_hook:?}"
+        "hostDevShell.shellHook should contain only host shellHook setup, not project hook {extra_hook:?}; actual hook: {host_hook:?}"
     );
     let composed_drv = string_field(&fragments, "composedHostDevShellDrv");
     assert!(
@@ -443,7 +443,7 @@ fn assert_evaluated_host_hook_matches(
 
 fn evaluate_host_hook(hook: &str, emitted_path: &str) -> EvaluatedHostHook {
     let bash = find_executable_on_path("bash")
-        .unwrap_or_else(|| panic!("bash should be available on PATH to run the managed host hook"));
+        .unwrap_or_else(|| panic!("bash should be available on PATH to run the host shellHook"));
     let script = r#"set -eu
 moat-ctl() {
   if [ "$#" -ne 1 ] || [ "$1" != "shell-hook" ]; then
@@ -471,10 +471,10 @@ printf 'second_path=%s\n' "$PATH"
         .env("FAKE_EMITTED_PATH", emitted_path)
         .env("PATH", "/fake/initial")
         .output()
-        .unwrap_or_else(|error| panic!("managed host hook shell should run: {error}"));
+        .unwrap_or_else(|error| panic!("host shellHook shell should run: {error}"));
     assert_success(
         &output,
-        "managed host hook should evaluate moat-ctl shell-hook assignments",
+        "host shellHook should evaluate moat-ctl shell-hook assignments",
     );
     let stdout = output_text(&output.stdout);
     let field = |name: &str| {
@@ -482,14 +482,14 @@ printf 'second_path=%s\n' "$PATH"
             .lines()
             .find_map(|line| line.strip_prefix(&format!("{name}=")))
             .unwrap_or_else(|| {
-                panic!("managed host hook should print {name}; actual stdout: {stdout:?}")
+                panic!("host shellHook should print {name}; actual stdout: {stdout:?}")
             })
             .to_owned()
     };
     let parse_json = |name: &str| {
         let text = field(name);
         serde_json::from_str(&text).unwrap_or_else(|error| {
-            panic!("managed host hook field {name} should be JSON: {error}; actual: {text:?}")
+            panic!("host shellHook field {name} should be JSON: {error}; actual: {text:?}")
         })
     };
     EvaluatedHostHook {
@@ -503,21 +503,18 @@ printf 'second_path=%s\n' "$PATH"
     }
 }
 
-pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
-    let _phase = Phase::new("verify_managed_host_hook_delegates_path");
+pub(super) fn verify_host_shell_hook_delegates_path(project: &Path) {
+    let _phase = Phase::new("verify_host_shell_hook_delegates_path");
     let output = run_nix(project, &["eval", "--json", ".#moatFragments.x86_64-linux"]);
-    assert_success(
-        &output,
-        "fixture managed host shell hook values should be evaluable",
-    );
+    assert_success(&output, "fixture host shellHook values should be evaluable");
     let text = output_text(&output.stdout);
     let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
         panic!(
-            "fixture managed host shell hook values should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+            "fixture host shellHook values should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
         )
     });
     let Value::Object(fragments) = value else {
-        panic!("fixture managed host shell hook values should be a JSON object; actual: {value:?}");
+        panic!("fixture host shellHook values should be a JSON object; actual: {value:?}");
     };
 
     let built_ins = borrowed_object(&fragments, "builtInPackagePaths");
@@ -525,14 +522,14 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
         package_bin_dir(&string_field(built_ins, "moat")),
         package_bin_dir(&string_field(built_ins, "moat-ctl")),
     ];
-    let default_hook = string_field(&fragments, "hostDevShellShellHook");
+    let default_hook = string_field(&fragments, "hostShellHook");
     let default_config = shell_export_json(&default_hook, "__NIX_MOAT_CTL_CONFIG");
     assert_eq!(
         string_list_field(
             default_config.as_object().unwrap_or_else(|| {
                 panic!("control configuration should be a JSON object; actual: {default_config:?}")
             }),
-            "managedHostBinPaths",
+            "hostBinPaths",
         ),
         builtin_bin_dirs,
         "default control configuration should carry built-in package bin directories in order; actual hook: {default_hook:?}"
@@ -543,23 +540,23 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
         &default_evaluated,
         &default_config,
         emitted_path,
-        "managed host hook",
+        "host shellHook",
     );
     assert!(
         default_evaluated.client_config.is_object(),
-        "managed host hook must export client configuration to the invoked moat-ctl; actual: {:?}",
+        "host shellHook must export client configuration to the invoked moat-ctl; actual: {:?}",
         default_evaluated.client_config
     );
     assert_eq!(
         default_evaluated.project_root, "/fake/project",
-        "managed host hook must evaluate project root assignments emitted by moat-ctl"
+        "host shellHook must evaluate project root assignments emitted by moat-ctl"
     );
     assert_eq!(
         default_evaluated.container, "fake-container",
-        "managed host hook must evaluate container assignments emitted by moat-ctl"
+        "host shellHook must evaluate container assignments emitted by moat-ctl"
     );
 
-    let compiled_hook = string_field(&fragments, "compiledHostDevShellShellHook");
+    let compiled_hook = string_field(&fragments, "compiledHostShellHook");
     let compiled_packages = string_list_field(&fragments, "compiledHostDevShellPackagePaths");
     assert_eq!(
         compiled_packages.len(),
@@ -575,18 +572,18 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
         "compiled host devshell packages should start with built-in moat and moat-ctl; actual: {compiled_packages:?}"
     );
     let compiled_config = shell_export_json(&compiled_hook, "__NIX_MOAT_CTL_CONFIG");
-    let compiled_managed_bin_paths = string_list_field(
+    let compiled_host_bin_paths = string_list_field(
         compiled_config.as_object().unwrap_or_else(|| {
             panic!("control configuration should be a JSON object; actual: {compiled_config:?}")
         }),
-        "managedHostBinPaths",
+        "hostBinPaths",
     );
-    let expected_compiled_managed_bin_paths: Vec<String> = compiled_packages
+    let expected_compiled_host_bin_paths: Vec<String> = compiled_packages
         .iter()
         .map(|package| package_bin_dir(package))
         .collect();
     assert_eq!(
-        compiled_managed_bin_paths, expected_compiled_managed_bin_paths,
+        compiled_host_bin_paths, expected_compiled_host_bin_paths,
         "control configuration should carry the exact built-in package bin directories followed by explicit command wrapper package bin directories in declaration order; actual hook: {compiled_hook:?}"
     );
     let compiled_evaluated = evaluate_host_hook(&compiled_hook, emitted_path);
@@ -594,7 +591,7 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
         &compiled_evaluated,
         &compiled_config,
         emitted_path,
-        "compiled managed host hook",
+        "compiled host shellHook",
     );
 }
 
@@ -668,19 +665,19 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             panic!("default wrapper config should be an object; actual configs: {configs:?}")
         })
         .clone();
-    let default_managed_bin_paths = default_fingerprint_inputs
-        .get("managedHostBinPaths")
+    let default_host_bin_paths = default_fingerprint_inputs
+        .get("hostBinPaths")
         .and_then(Value::as_array)
         .unwrap_or_else(|| {
             panic!(
-                "default control configuration should include managedHostBinPaths array; actual config: {default_fingerprint_inputs:?}"
+                "default control configuration should include hostBinPaths array; actual config: {default_fingerprint_inputs:?}"
             )
         })
         .clone();
     assert_eq!(
-        default_managed_bin_paths.len(),
+        default_host_bin_paths.len(),
         2,
-        "default control configuration managedHostBinPaths should contain built-in moat and moat-ctl bin directories; actual: {default_managed_bin_paths:?}"
+        "default control configuration hostBinPaths should contain built-in moat and moat-ctl bin directories; actual: {default_host_bin_paths:?}"
     );
     assert!(
         !default_fingerprint_inputs.contains_key("commandWrappers")
@@ -688,18 +685,18 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
         "mkMoat control configuration must no longer emit command wrapper declarations or the moat client path; actual config: {default_fingerprint_inputs:?}"
     );
     let mut default_fingerprint_inputs_without_bins = default_fingerprint_inputs;
-    default_fingerprint_inputs_without_bins.remove("managedHostBinPaths");
+    default_fingerprint_inputs_without_bins.remove("hostBinPaths");
     for (name, config) in &configs {
         let Value::Object(config) = config else {
             panic!("wrapper config '{name}' should be a JSON object; actual: {config:?}");
         };
         let mut fingerprint_inputs = config.clone();
-        let managed_bin_paths = fingerprint_inputs
-            .remove("managedHostBinPaths")
+        let host_bin_paths = fingerprint_inputs
+            .remove("hostBinPaths")
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_else(|| {
                 panic!(
-                    "wrapper config '{name}' should include managedHostBinPaths array; actual config: {config:?}"
+                    "wrapper config '{name}' should include hostBinPaths array; actual config: {config:?}"
                 )
             });
         assert_eq!(
@@ -707,25 +704,25 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             "commandWrappers configuration '{name}' must not alter control configuration fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs_without_bins:?}; actual: {fingerprint_inputs:?}"
         );
         assert!(
-            managed_bin_paths.starts_with(default_managed_bin_paths.as_slice()),
-            "commandWrappers configuration '{name}' should place built-in package bin directories before explicit wrapper package bin directories; actual: {managed_bin_paths:?}"
+            host_bin_paths.starts_with(default_host_bin_paths.as_slice()),
+            "commandWrappers configuration '{name}' should place built-in package bin directories before explicit wrapper package bin directories; actual: {host_bin_paths:?}"
         );
         if matches!(name.as_str(), "default" | "package" | "splitPackage") {
             assert_eq!(
-                managed_bin_paths, default_managed_bin_paths,
-                "bare package commandWrappers configuration '{name}' should not add explicit wrapper bin directories; actual: {managed_bin_paths:?}"
+                host_bin_paths, default_host_bin_paths,
+                "bare package commandWrappers configuration '{name}' should not add explicit wrapper bin directories; actual: {host_bin_paths:?}"
             );
         } else if name == "identicalWrappers" {
             assert_eq!(
-                managed_bin_paths.len(),
-                default_managed_bin_paths.len() + 2,
-                "identical explicit command wrapper declarations must preserve both package bin directories; actual: {managed_bin_paths:?}"
+                host_bin_paths.len(),
+                default_host_bin_paths.len() + 2,
+                "identical explicit command wrapper declarations must preserve both package bin directories; actual: {host_bin_paths:?}"
             );
-            let first = &managed_bin_paths[default_managed_bin_paths.len()];
-            let second = &managed_bin_paths[default_managed_bin_paths.len() + 1];
+            let first = &host_bin_paths[default_host_bin_paths.len()];
+            let second = &host_bin_paths[default_host_bin_paths.len() + 1];
             assert_eq!(
                 first, second,
-                "identical explicit command wrapper declarations must preserve declaration-order duplicates; actual: {managed_bin_paths:?}"
+                "identical explicit command wrapper declarations must preserve declaration-order duplicates; actual: {host_bin_paths:?}"
             );
             let first = first.as_str().unwrap_or_else(|| {
                 panic!(
@@ -738,8 +735,8 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             );
         } else {
             assert!(
-                managed_bin_paths.len() > default_managed_bin_paths.len(),
-                "explicit commandWrappers configuration '{name}' should append explicit wrapper bin directories; actual: {managed_bin_paths:?}"
+                host_bin_paths.len() > default_host_bin_paths.len(),
+                "explicit commandWrappers configuration '{name}' should append explicit wrapper bin directories; actual: {host_bin_paths:?}"
             );
         }
     }

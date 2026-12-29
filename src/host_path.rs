@@ -1,4 +1,4 @@
-//! Managed host devshell `PATH` ordering and shell export rendering.
+//! Host devshell `PATH` ordering and shell export rendering.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -8,35 +8,31 @@ use crate::command_wrappers::runtime_wrapper_dir;
 use crate::failure::Detail;
 use crate::shell_quote;
 
-/// A validated managed host `bin` directory from control configuration.
+/// A validated host `bin` directory from control configuration.
 ///
-/// Managed host `bin` directories are non-empty absolute paths without `:` so
+/// Host `bin` directories are non-empty absolute paths without `:` so
 /// each entry is one `PATH` component.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManagedHostBinPath(String);
+pub struct HostBinPath(String);
 
-impl ManagedHostBinPath {
-    /// Validates a configured managed host `bin` directory.
+impl HostBinPath {
+    /// Validates a configured host `bin` directory.
     ///
     /// # Errors
     ///
-    /// Returns a detail naming `managedHostBinPaths` when `value` is empty, is
+    /// Returns a detail naming `hostBinPaths` when `value` is empty, is
     /// not an absolute path, or contains `:`.
     pub fn parse(value: String) -> Result<Self, Detail> {
         if value.is_empty() {
             return Err(Detail::new(
-                "managedHostBinPaths entries must be non-empty strings",
+                "hostBinPaths entries must be non-empty strings",
             ));
         }
         if !value.starts_with('/') {
-            return Err(Detail::new(
-                "managedHostBinPaths entries must be absolute paths",
-            ));
+            return Err(Detail::new("hostBinPaths entries must be absolute paths"));
         }
         if value.contains(':') {
-            return Err(Detail::new(
-                "managedHostBinPaths entries must not contain ':'",
-            ));
+            return Err(Detail::new("hostBinPaths entries must not contain ':'"));
         }
         Ok(Self(value))
     }
@@ -48,9 +44,9 @@ impl ManagedHostBinPath {
     }
 }
 
-/// Computes the managed host `PATH` value.
+/// Computes the host `PATH` value.
 ///
-/// Deduplicates `managed_bin_paths` in first-occurrence order, excluding the
+/// Deduplicates `host_bin_paths` in first-occurrence order, excluding the
 /// fixed runtime command wrapper directory derived from `project_root`, then
 /// prepends those directories followed by that runtime directory once. Entries
 /// from `process_path` follow in their original order after removing every
@@ -59,22 +55,22 @@ impl ManagedHostBinPath {
 /// leading, middle, and trailing ones, are preserved.
 #[must_use]
 pub fn compute_host_path(
-    managed_bin_paths: &[ManagedHostBinPath],
+    host_bin_paths: &[HostBinPath],
     project_root: &Path,
     process_path: Option<&OsStr>,
 ) -> Vec<u8> {
     let runtime_dir = runtime_wrapper_dir(project_root);
     let runtime_bytes = runtime_dir.as_os_str().as_bytes();
 
-    let mut managed: Vec<&[u8]> = Vec::with_capacity(managed_bin_paths.len());
-    for path in managed_bin_paths {
+    let mut deduplicated: Vec<&[u8]> = Vec::with_capacity(host_bin_paths.len());
+    for path in host_bin_paths {
         let bytes = path.0.as_bytes();
-        if bytes != runtime_bytes && !managed.contains(&bytes) {
-            managed.push(bytes);
+        if bytes != runtime_bytes && !deduplicated.contains(&bytes) {
+            deduplicated.push(bytes);
         }
     }
 
-    let mut entries: Vec<&[u8]> = managed;
+    let mut entries: Vec<&[u8]> = deduplicated;
     entries.push(runtime_bytes);
     let prepended_len = entries.len();
 
@@ -115,81 +111,80 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{ManagedHostBinPath, compute_host_path, render_path_export};
+    use super::{HostBinPath, compute_host_path, render_path_export};
 
     fn bytes(value: &[u8]) -> String {
         String::from_utf8_lossy(value).into_owned()
     }
 
-    fn managed(values: &[&str]) -> Vec<ManagedHostBinPath> {
+    fn host_bin_paths(values: &[&str]) -> Vec<HostBinPath> {
         values
             .iter()
             .map(|value| {
-                ManagedHostBinPath::parse((*value).to_owned())
-                    .expect("test managed host bin path should be valid")
+                HostBinPath::parse((*value).to_owned()).expect("test host bin path should be valid")
             })
             .collect()
     }
 
     #[test]
-    fn compute_host_path_deduplicates_managed_entries_then_prepends_runtime_dir() {
-        let managed = managed(&[
+    fn compute_host_path_deduplicates_host_bin_paths_then_prepends_runtime_dir() {
+        let host_bin_paths = host_bin_paths(&[
             "/nix/store/second/bin",
             "/nix/store/first/bin",
             "/nix/store/second/bin",
         ]);
         let path = compute_host_path(
-            &managed,
+            &host_bin_paths,
             Path::new("/work/project"),
             Some(OsStr::new("/base/bin:/nix/store/first/bin:/tail")),
         );
         assert_eq!(
             bytes(&path),
             "/nix/store/second/bin:/nix/store/first/bin:/work/project/.nix-moat/command-wrapper-binaries:/base/bin:/tail",
-            "managed directories must be deduplicated in first-occurrence order before the runtime directory"
+            "host bin directories must be deduplicated in first-occurrence order before the runtime directory"
         );
     }
 
     #[test]
-    fn compute_host_path_includes_runtime_dir_once_after_deduplicated_managed_entries() {
-        let managed = managed(&[
+    fn compute_host_path_includes_runtime_dir_once_after_deduplicated_host_bin_paths() {
+        let host_bin_paths = host_bin_paths(&[
             "/nix/store/second/bin",
             "/project/.nix-moat/command-wrapper-binaries",
             "/nix/store/first/bin",
             "/project/.nix-moat/command-wrapper-binaries",
         ]);
-        let path = compute_host_path(&managed, Path::new("/project"), None);
+        let path = compute_host_path(&host_bin_paths, Path::new("/project"), None);
         assert_eq!(
             bytes(&path),
             "/nix/store/second/bin:/nix/store/first/bin:/project/.nix-moat/command-wrapper-binaries",
-            "the runtime directory must appear exactly once after the other deduplicated managed directories"
+            "the runtime directory must appear exactly once after the other deduplicated host bin directories"
         );
     }
 
     #[test]
     fn compute_host_path_preserves_empty_entries_and_raw_non_utf8_bytes() {
-        let managed = managed(&["/managed/bin"]);
+        let host_bin_paths = host_bin_paths(&["/host/bin"]);
         let path = compute_host_path(
-            &managed,
+            &host_bin_paths,
             Path::new("/project"),
             Some(OsStr::from_bytes(b":/one::\xff:/two:")),
         );
         assert_eq!(
             path,
-            b"/managed/bin:/project/.nix-moat/command-wrapper-binaries::/one::\xff:/two:".to_vec(),
+            b"/host/bin:/project/.nix-moat/command-wrapper-binaries::/one::\xff:/two:".to_vec(),
             "leading, middle, and trailing empty entries and non-UTF-8 bytes must be preserved"
         );
     }
 
     #[test]
     fn compute_host_path_treats_unset_and_empty_process_path_as_no_entries() {
-        let managed = managed(&["/managed/bin"]);
+        let host_bin_paths = host_bin_paths(&["/host/bin"]);
         for process_path in [None, Some(OsStr::new(""))] {
-            let path = compute_host_path(&managed, Path::new("/project"), process_path);
+            let path = compute_host_path(&host_bin_paths, Path::new("/project"), process_path);
             assert_eq!(
                 bytes(&path),
-                "/managed/bin:/project/.nix-moat/command-wrapper-binaries",
-                "unset or empty PATH must yield only managed and runtime directories"
+                "/host/bin:/project/.nix-moat/command-wrapper-binaries",
+                "unset or empty PATH must yield only host bin and runtime directories"
             );
         }
     }
