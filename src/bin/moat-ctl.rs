@@ -20,7 +20,7 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     fingerprint::Fingerprint,
-    host_path::{compute_host_path, render_path_export},
+    host_path::{ManagedHostBinPath, compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     owned_environment::{
@@ -88,7 +88,7 @@ struct Config {
     derivation: OsString,
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
-    managed_host_bin_paths: Vec<String>,
+    managed_host_bin_paths: Vec<ManagedHostBinPath>,
     podman_create_options: Vec<OsString>,
 }
 

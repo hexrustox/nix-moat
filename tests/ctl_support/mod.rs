@@ -694,6 +694,16 @@ fail() {
   exit "${FAKE_PODMAN_FAIL_STATUS:-1}"
 }
 
+print_label_file() {
+  if [ -f "$1" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      printf '%s\n' "$line"
+    done < "$1"
+  else
+    printf '<no value>\n'
+  fi
+}
+
 subcommand=$1
 shift
 case "$subcommand" in
@@ -727,28 +737,13 @@ case "$subcommand" in
         printf '%s\n' "$running"
         ;;
       '{{index .Config.Labels "nix-moat.moat-devshell-fingerprint"}}')
-        label_file="$FAKE_PODMAN_STATE/$name/label.nix-moat.moat-devshell-fingerprint"
-        if [ -f "$label_file" ]; then
-          cat "$label_file"
-        else
-          printf '<no value>\n'
-        fi
+        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.moat-devshell-fingerprint"
         ;;
       '{{index .Config.Labels "nix-moat.options-fingerprint"}}')
-        label_file="$FAKE_PODMAN_STATE/$name/label.nix-moat.options-fingerprint"
-        if [ -f "$label_file" ]; then
-          cat "$label_file"
-        else
-          printf '<no value>\n'
-        fi
+        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.options-fingerprint"
         ;;
       '{{index .Config.Labels "nix-moat.startup-handshake"}}')
-        label_file="$FAKE_PODMAN_STATE/$name/label.nix-moat.startup-handshake"
-        if [ -f "$label_file" ]; then
-          cat "$label_file"
-        else
-          printf '<no value>\n'
-        fi
+        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.startup-handshake"
         ;;
       *)
         fail "unexpected inspect format: $format"
@@ -1086,47 +1081,10 @@ pub(crate) fn expected_command_wrapper_dir(project: &Path) -> PathBuf {
     project.join(".nix-moat/command-wrapper-binaries")
 }
 
-pub(crate) fn expected_host_path(
-    managed_bin_paths: &[&str],
-    project: &Path,
-    process_path: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut entries: Vec<Vec<u8>> = Vec::new();
-    for path in managed_bin_paths {
-        let bytes = path.as_bytes().to_vec();
-        if !entries.contains(&bytes) {
-            entries.push(bytes);
-        }
-    }
-    let runtime_dir = expected_command_wrapper_dir(project);
-    let runtime_bytes = runtime_dir.as_os_str().as_bytes().to_vec();
-    entries.push(runtime_bytes.clone());
-    let prepended_len = entries.len();
-
-    if let Some(process_path) = process_path.filter(|path| !path.is_empty()) {
-        for entry in process_path.split(|byte| *byte == b':') {
-            let entry = entry.to_vec();
-            if entry != runtime_bytes && !entries[..prepended_len].contains(&entry) {
-                entries.push(entry);
-            }
-        }
-    }
-
-    let mut joined = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        if index > 0 {
-            joined.push(b':');
-        }
-        joined.extend_from_slice(entry);
-    }
-    joined
-}
-
 pub(crate) fn expected_host_output_bytes(
     project: &Path,
     container: &str,
-    process_path: Option<&[u8]>,
-    managed_bin_paths: &[&str],
+    expected_path: &[u8],
 ) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(b"export __NIX_MOAT_PROJECT_ROOT=");
@@ -1136,17 +1094,24 @@ pub(crate) fn expected_host_output_bytes(
     output.extend_from_slice(&nix_moat::shell_quote(container.as_bytes()));
     output.push(b'\n');
     output.extend_from_slice(b"export PATH=");
-    output.extend_from_slice(&nix_moat::shell_quote(&expected_host_path(
-        managed_bin_paths,
-        project,
-        process_path,
-    )));
+    output.extend_from_slice(&nix_moat::shell_quote(expected_path));
     output.push(b'\n');
     output
 }
 
+fn expected_host_path_without_managed(project: &Path, process_path: &[u8]) -> Vec<u8> {
+    let runtime_dir = expected_command_wrapper_dir(project);
+    let mut expected_path = runtime_dir.as_os_str().as_bytes().to_vec();
+    if !process_path.is_empty() {
+        expected_path.push(b':');
+        expected_path.extend_from_slice(process_path);
+    }
+    expected_path
+}
+
 pub(crate) fn expected_stdout(project: &Path, container: &str, process_path: &OsStr) -> String {
-    let output = expected_host_output_bytes(project, container, Some(process_path.as_bytes()), &[]);
+    let expected_path = expected_host_path_without_managed(project, process_path.as_bytes());
+    let output = expected_host_output_bytes(project, container, &expected_path);
     String::from_utf8_lossy(&output).into_owned()
 }
 
