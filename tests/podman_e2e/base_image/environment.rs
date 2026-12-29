@@ -5,8 +5,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use crate::harness::{Phase, TestWorkspace, output_text, shell_quote};
-use crate::layers::load_image_package_untraced;
+use crate::harness::{Phase, TestWorkspace, load_image_package_untraced, output_text, shell_quote};
 
 use super::evaluation::{BaseImagePackages, BaseImageTags};
 use super::{BASE_IMAGE_MARKER, BASE_STORE_SENTINEL, DEFAULT_IMAGE_ENV, MOAT_SSL_CERT_FILE};
