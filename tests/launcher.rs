@@ -33,6 +33,8 @@ mod harness;
 mod nested_selectors;
 #[path = "launcher/root_selectors.rs"]
 mod root_selectors;
+#[path = "launcher/runtime_command_wrappers.rs"]
+mod runtime_command_wrappers;
 #[path = "launcher/snapshot_verification.rs"]
 mod snapshot_verification;
 #[path = "launcher/startup_handshake.rs"]
