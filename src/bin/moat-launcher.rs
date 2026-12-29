@@ -1,9 +1,13 @@
 //! `moat-launcher` reuses or generates the moat devshell cache and starts `moat-server`.
 
+#[path = "moat-launcher/runtime_command_wrappers.rs"]
+mod runtime_command_wrappers;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -26,6 +30,8 @@ use nix_moat::{
 const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
 const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
 const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
+const INTERNAL_PUBLISH_FD: i32 = 9;
+const INTERNAL_PUBLISH_TOKEN: &[u8] = b"nix-moat-internal-publish-runtime-wrappers\n";
 
 struct Config {
     moat_dev_shell_fingerprint: MoatDevShellFingerprint,
@@ -34,7 +40,12 @@ struct Config {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let result = if internal_publish_requested() {
+        publish_runtime_wrappers()
+    } else {
+        run()
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
@@ -42,6 +53,50 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
+}
+
+fn internal_publish_requested() -> bool {
+    // SAFETY: zero-initialized `libc::stat` is valid plain data for fstat to fill.
+    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `INTERNAL_PUBLISH_FD` is only inspected through fstat; a closed or
+    // unrelated descriptor leaves the launcher in its normal server-start path.
+    let stat_result = unsafe { libc::fstat(INTERNAL_PUBLISH_FD, &raw mut metadata) };
+    if stat_result != 0 || metadata.st_mode & libc::S_IFMT != libc::S_IFIFO {
+        return false;
+    }
+    let mut poll_descriptor = libc::pollfd {
+        fd: INTERNAL_PUBLISH_FD,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll_descriptor` is a valid initialized `pollfd` with a zero timeout,
+    // so this never blocks normal startup when the handoff pipe is absent.
+    let ready = unsafe { libc::poll(&raw mut poll_descriptor, 1, 0) };
+    if ready <= 0 || poll_descriptor.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+        return false;
+    }
+    let mut buffer = [0u8; 64];
+    // SAFETY: `buffer` is writable for its full length and `INTERNAL_PUBLISH_FD`
+    // was confirmed open and readable by fstat and poll.
+    let read = unsafe {
+        libc::read(
+            INTERNAL_PUBLISH_FD,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    let Ok(read) = usize::try_from(read) else {
+        return false;
+    };
+    read == INTERNAL_PUBLISH_TOKEN.len() && &buffer[..read] == INTERNAL_PUBLISH_TOKEN
+}
+
+fn publish_runtime_wrappers() -> Result<(), Failure> {
+    let project_root = env::args_os().nth(1).map(PathBuf::from).ok_or_else(|| {
+        Failure::cannot("publish", "runtime command wrappers")
+            .cause(Detail::new("missing project root argument"))
+    })?;
+    runtime_command_wrappers::publish(&project_root)
 }
 
 fn run() -> Result<(), Failure> {
@@ -60,7 +115,7 @@ fn run() -> Result<(), Failure> {
     let cache = DevshellCache::new(&moat_dir);
     let store = NixDevshellStore::new(&root);
     if let Some(usable) = cache.restore(&config.moat_dev_shell_fingerprint, &store) {
-        return exec_server(usable.env_script_path(), &server_path);
+        return exec_server(usable.env_script_path(), &server_path, &root);
     }
 
     notify_launcher_state(GENERATING_CACHE_STATE);
@@ -81,7 +136,7 @@ fn run() -> Result<(), Failure> {
         &profile_target,
         &store,
     )?;
-    exec_server(usable.env_script_path(), &server_path)
+    exec_server(usable.env_script_path(), &server_path, &root)
 }
 
 fn configured_server_path() -> OsString {
@@ -224,9 +279,48 @@ fn export_profile_target(
     Ok(())
 }
 
-fn exec_server(env_script: &Path, server_path: &OsStr) -> Result<(), Failure> {
-    let script = r#"
+fn configure_internal_publish_handoff(handoff_fd: i32) -> io::Result<()> {
+    // SAFETY: `handoff_fd` is an open owned read end in the forked child.
+    let duplicated = unsafe { libc::dup2(handoff_fd, INTERNAL_PUBLISH_FD) };
+    if duplicated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl reads the descriptor flags of the newly duplicated fd.
+    let flags = unsafe { libc::fcntl(INTERNAL_PUBLISH_FD, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl clears FD_CLOEXEC so bash and the internal launcher
+    // invocation inherit the handoff pipe on the fixed descriptor.
+    let cleared = unsafe {
+        libc::fcntl(
+            INTERNAL_PUBLISH_FD,
+            libc::F_SETFD,
+            flags & !libc::FD_CLOEXEC,
+        )
+    };
+    if cleared < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn exec_server(env_script: &Path, server_path: &OsStr, project_root: &Path) -> Result<(), Failure> {
+    let launcher_path = env::current_exe()
+        .map_err(|error| Failure::cannot("locate", "moat-launcher executable").cause(error))?;
+    let (reader, mut writer) = io::pipe().map_err(|error| {
+        Failure::cannot("prepare", "runtime command wrapper publication handoff").cause(error)
+    })?;
+    writer.write_all(INTERNAL_PUBLISH_TOKEN).map_err(|error| {
+        Failure::cannot("prepare", "runtime command wrapper publication handoff").cause(error)
+    })?;
+    drop(writer);
+    let handoff_fd = reader.as_raw_fd();
+    let mut script = String::from(
+        r#"
 __nix_moat_server_path=$2
+__nix_moat_project_root=$3
+__nix_moat_launcher_path=$4
 set -a
 if source "$1"; then
   :
@@ -240,18 +334,38 @@ else
   exit "$status"
 fi
 set +a
-while IFS= read -r line; do
+"$__nix_moat_launcher_path" "$__nix_moat_project_root"
+__nix_moat_publish_status=$?
+if [ "$__nix_moat_publish_status" -ne 0 ]; then
+  exit "$__nix_moat_publish_status"
+fi
+"#,
+    );
+    script.push_str("exec ");
+    script.push_str(&INTERNAL_PUBLISH_FD.to_string());
+    script.push_str("<&-\n");
+    script.push_str(
+        r#"while IFS= read -r line; do
   export -f "${line##* }" || exit $?
 done < <(declare -F)
 exec "$__nix_moat_server_path"
-"#;
-    let error = Command::new("bash")
+"#,
+    );
+    let mut command = Command::new("bash");
+    command
         .arg("-c")
         .arg(script)
         .arg("moat-launcher")
         .arg(env_script)
         .arg(server_path)
-        .exec();
+        .arg(project_root)
+        .arg(launcher_path);
+    // SAFETY: the child callback only invokes async-signal-safe dup2 and fcntl
+    // on descriptors created before fork, then returns any OS error to exec.
+    unsafe {
+        command.pre_exec(move || configure_internal_publish_handoff(handoff_fd));
+    }
+    let error = command.exec();
     Err(spawn_failure("bash", error))
 }
 
