@@ -42,7 +42,7 @@
               ;
           };
           devShells = {
-            default = pkgs.mkShellNoCC {
+            default = pkgs.mkShell {
               packages = with pkgs; [
                 (pkgs.rust-bin.stable.${nixMoat.rustVersion}.default.override {
                   extensions = [
@@ -52,11 +52,9 @@
                 })
 
                 cargo-nextest
-                clang
                 convco
                 go-task
                 lefthook
-                mold
                 nixfmt
                 typos
               ];
