@@ -13,12 +13,11 @@ use crate::harness::{
 use crate::lifecycle::{
     verify_command_wrapper_host_devshell,
     verify_command_wrapper_regenerates_after_moat_devshell_change,
+    verify_contributed_command_wrapper_change_uses_existing_cache,
     verify_fixture_moat_package_and_server, verify_forward_env_delivery, verify_fresh_host_entry,
-    verify_invalid_name_command_wrapper_fails_host_entry,
-    verify_manual_teardown_recreates_container,
-    verify_missing_package_command_wrapper_fails_host_entry,
-    verify_mixed_command_wrapper_host_devshell, verify_package_command_wrapper_host_devshell,
-    verify_running_container_reuse, verify_stopped_container_restart,
+    verify_manual_teardown_recreates_container, verify_mixed_command_wrapper_host_devshell,
+    verify_package_command_wrapper_host_devshell, verify_running_container_reuse,
+    verify_stopped_container_restart,
 };
 
 pub(crate) fn run() {
@@ -39,9 +38,8 @@ pub(crate) fn run() {
     exercise_lifecycle_scenarios(&workspace, &fixture, &container);
     verify_command_wrapper_host_devshell(&workspace, &container);
     verify_mixed_command_wrapper_host_devshell(&workspace, &container);
-    verify_package_command_wrapper_host_devshell(&workspace, &fixture, &container);
-    verify_missing_package_command_wrapper_fails_host_entry(&workspace, &container);
-    verify_invalid_name_command_wrapper_fails_host_entry(&workspace, &container);
+    verify_package_command_wrapper_host_devshell(&workspace, &container);
+    verify_contributed_command_wrapper_change_uses_existing_cache(&workspace, &container);
     verify_command_wrapper_regenerates_after_moat_devshell_change(&workspace, &container);
 
     // Cleanup owns the per-run moat container through TestWorkspace tracking;

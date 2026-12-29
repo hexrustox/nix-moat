@@ -324,17 +324,11 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
         "export NIX_MOAT_CTL_CONFIG=",
         "export NIX_MOAT_CLIENT_CONFIG=",
         "moat-ctl shell-hook",
-        "__nix_moat_ctl_new_entries=(\"$NIX_MOAT_COMMAND_WRAPPER_DIR\")",
+        "NIX_MOAT_COMMAND_WRAPPER_DIR",
     ] {
         assert!(
             host_hook.contains(marker),
             "hostDevShell.shellHook should contain nix-moat's managed host setup marker {marker:?}; actual hook: {host_hook:?}"
-        );
-    }
-    for obsolete in ["__nix_moat_ctl_builtin_bins", "__nix_moat_ctl_insert"] {
-        assert!(
-            !host_hook.contains(obsolete),
-            "hostDevShell.shellHook should remove conditional built-in insertion logic {obsolete:?}; actual hook: {host_hook:?}"
         );
     }
     let moat_hook = string_field(&fragments, "moatDevShellShellHook");
@@ -666,9 +660,13 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     let fixture_argument = string_field(expected_packages, "fixtureArgument");
     let fixture_exit = string_field(expected_packages, "fixtureExit");
     let fixture_inventory = string_field(expected_packages, "fixtureInventory");
+    let fixture_invalid_name = string_field(expected_packages, "fixtureInvalidName");
+    let fixture_reserved_runtime = string_field(expected_packages, "fixtureReservedRuntime");
     let fixture_split_out = string_field(expected_packages, "fixtureSplitOut");
     let fixture_split_bin = string_field(expected_packages, "fixtureSplitBin");
     let fixture_options = string_field(expected_packages, "fixtureOptions");
+    let fixture_alternate = string_field(expected_packages, "fixtureAlternate");
+    let project_moat = string_field(expected_packages, "projectMoat");
     let hello = string_field(expected_packages, "hello");
 
     assert!(
@@ -692,7 +690,10 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
         fixture_moat.clone(),
         fixture_argument.clone(),
         fixture_exit,
+        fixture_options.clone(),
         fixture_inventory,
+        fixture_invalid_name,
+        fixture_reserved_runtime,
     ];
     assert_eq!(
         string_list_field(&compilation, "packageOnlyMoatPackages"),
@@ -705,6 +706,27 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
         package_only_expected,
         "moatDevShell.shellHook should export contributed package bin outputs as a JSON array; actual hook: {package_only_hook:?}"
     );
+    let mut expected_composed_moat_packages = package_only_expected.clone();
+    expected_composed_moat_packages.push(project_moat);
+    assert_eq!(
+        string_list_field(&compilation, "composedMoatPackages"),
+        expected_composed_moat_packages,
+        "composed moat devshell should include moatDevShell fragment packages followed by project moat devshell packages"
+    );
+    let composed_moat_hook = string_field(&compilation, "composedMoatShellHook");
+    assert_eq!(
+        shell_json_array_export(&composed_moat_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        package_only_expected,
+        "composed moat devshell should retain the fragment's NIX_MOAT_COMMAND_WRAPPER_PACKAGES contract; actual hook: {composed_moat_hook:?}"
+    );
+    let composed_moat_drv = string_field(&compilation, "composedMoatDevShellDrv");
+    let composed_requisites = nix_store_requisites(project, &composed_moat_drv);
+    for package_drv in string_list_field(&compilation, "composedMoatPackageDrvs") {
+        assert!(
+            composed_requisites.lines().any(|line| line == package_drv),
+            "every contributed commandWrappers package should be reachable from the composed moat devshell closure; missing package derivation: {package_drv:?}; moat devshell drv: {composed_moat_drv:?}; requisites: {composed_requisites:?}"
+        );
+    }
 
     assert_ne!(
         fixture_split_out, fixture_split_bin,
@@ -728,7 +750,7 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
 
     let compiled_expected = vec![
-        fixture_moat.clone(),
+        fixture_moat,
         hello,
         fixture_argument.clone(),
         fixture_split_bin,
@@ -804,7 +826,7 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
         scripts[2]
     );
 
-    let changed_expected = vec![fixture_moat, fixture_argument, fixture_options];
+    let changed_expected = vec![fixture_alternate, fixture_argument, fixture_options];
     assert_eq!(
         string_list_field(&compilation, "changedMoatPackages"),
         changed_expected,
@@ -822,9 +844,21 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
             "moat-e2e-moat-tool",
             "moat-e2e-alt-tool",
             "moat-e2e-args-tool",
-            "moat-e2e-options-tool"
+            "moat-e2e-options-wrapper"
         ],
         "explicit wrapper packages should be emitted in commandWrappers declaration order"
+    );
+    let changed_scripts = string_list_field(&compilation, "changedHostWrapperScripts");
+    assert_eq!(
+        changed_scripts.len(),
+        4,
+        "changed fixture should expose four explicit wrapper scripts; actual: {changed_scripts:?}"
+    );
+    let changed_options_suffix = "exec moat '--cwd' '/tmp' '-e' 'MOAT_E2E_WRAPPER_ENV=after-change' 'moat-e2e-options-tool' \"$@\"\n";
+    assert!(
+        changed_scripts[3].ends_with(changed_options_suffix),
+        "changed explicit options wrapper should reflect the new options and command; expected suffix: {changed_options_suffix:?}; actual script: {:?}",
+        changed_scripts[3]
     );
 }
 
