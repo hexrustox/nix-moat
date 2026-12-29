@@ -115,7 +115,7 @@
             printf '#!/bin/sh\nprintf "split-tool\\n"\n' > $bin/bin/moat-e2e-split-tool
             chmod 755 $bin/bin/moat-e2e-split-tool
           '';
-      mkFixtureMoat = extra: nix-moat.lib.nixMoat.mkMoat (mkMoatArgs // extra);
+      mkFixtureMoat = extra: nix-moat.lib.mkMoat (mkMoatArgs // extra);
       moat = mkFixtureMoat { };
       moatWithForwardEnv = mkFixtureMoat {
         forwardEnv = [
