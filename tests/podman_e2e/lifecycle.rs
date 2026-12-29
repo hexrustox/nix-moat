@@ -590,7 +590,13 @@ count_wrapper_entries() {
   printf '%s' "$count"
 }
 printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
-printf 'first_path=%s\n' "${PATH%%:*}"
+old_ifs=$IFS
+IFS=:
+read -r -a path_entries <<< "$PATH"
+IFS=$old_ifs
+for path_index in 0 1 2 3 4 5 6 7 8; do
+  printf 'path_%s=%s\n' "$path_index" "${path_entries[$path_index]-}"
+done
 printf 'wrapper_path_count_before=%s\n' "$(count_wrapper_entries)"
 printf 'moat_path=%s\n' "$(command -v moat)"
 printf 'moat_ctl_path=%s\n' "$(command -v moat-ctl)"
@@ -650,10 +656,60 @@ exit 0
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-wrappers");
     let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
+    let moat_path = value_for("moat_path");
+    let moat_ctl_path = value_for("moat_ctl_path");
+    let moat_dir = Path::new(&moat_path)
+        .parent()
+        .expect("built-in moat path should have a bin directory")
+        .to_string_lossy()
+        .into_owned();
+    let moat_ctl_dir = Path::new(&moat_ctl_path)
+        .parent()
+        .expect("built-in moat-ctl path should have a bin directory")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
-        value_for("first_path"),
+        value_for("path_0"),
+        moat_dir,
+        "the managed host hook must place the built-in moat bin directory first on PATH"
+    );
+    assert_eq!(
+        value_for("path_1"),
+        moat_ctl_dir,
+        "the managed host hook must place the built-in moat-ctl bin directory second on PATH"
+    );
+    for (path_index, wrapper_key) in [
+        (2, "moat_wrapper_path"),
+        (3, "args_wrapper_path"),
+        (4, "exit_wrapper_path"),
+        (5, "options_wrapper_path"),
+    ] {
+        let wrapper_path = value_for(wrapper_key);
+        let wrapper_parent = Path::new(&wrapper_path)
+            .parent()
+            .expect("explicit wrapper path should have a bin directory")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            value_for(&format!("path_{path_index}")),
+            wrapper_parent,
+            "the managed host hook must place explicit command wrapper bin directories in declaration order after built-in binaries"
+        );
+    }
+    for path_index in [6, 7] {
+        let reserved_wrapper_dir = value_for(&format!("path_{path_index}"));
+        assert!(
+            reserved_wrapper_dir.starts_with("/nix/store/")
+                && reserved_wrapper_dir != moat_dir
+                && reserved_wrapper_dir != moat_ctl_dir
+                && !reserved_wrapper_dir.starts_with(&wrapper_dir_text),
+            "explicit wrappers named moat and moat-ctl must remain after built-in binaries and before the runtime wrapper directory; actual path_{path_index}: {reserved_wrapper_dir:?}"
+        );
+    }
+    assert_eq!(
+        value_for("path_8"),
         wrapper_dir_text,
-        "the managed host hook must unconditionally prepend __NIX_MOAT_COMMAND_WRAPPER_DIR to PATH"
+        "the managed host hook must place the runtime wrapper directory after built-in and explicit wrapper bin directories"
     );
     for key in ["wrapper_path_count_before", "wrapper_path_count_after"] {
         assert_eq!(
@@ -686,14 +742,12 @@ exit 0
     ] {
         assert_absent_runtime_wrapper(&wrapper_dir, excluded, "host-wrappers");
     }
-    let moat_path = value_for("moat_path");
     assert!(
         moat_path.starts_with("/nix/store/")
             && !moat_path.starts_with(&wrapper_dir_text)
             && !moat_path.contains("nix-moat-e2e-host-reserved-package"),
         "built-in moat must remain reachable ahead of explicit and host-package wrappers named moat; expected /nix/store built-in path outside runtime directory {wrapper_dir:?} and host package; actual: {moat_path:?}"
     );
-    let moat_ctl_path = value_for("moat_ctl_path");
     assert!(
         moat_ctl_path.starts_with("/nix/store/")
             && !moat_ctl_path.starts_with(&wrapper_dir_text)
@@ -890,7 +944,7 @@ exit 0
     );
     let output = run_ok(
         &mut command,
-        "host-mixed-wrappers devshell should enter via nix develop --command and apply runtime wrapper precedence",
+        "host-mixed-wrappers devshell should enter via nix develop --command and apply explicit wrapper precedence",
     );
     assert_lifecycle_work(
         workspace,
@@ -907,31 +961,39 @@ exit 0
     let value_for = |key: &str| output_value(&output, key, "host-mixed-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-mixed-wrappers");
-    assert_eq!(
-        value_for("moat_tool_path"),
-        wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
-        "the unconditionally prepended runtime directory must take precedence over a same-named explicit wrapper and host package"
-    );
-    assert_eq!(
-        value_for("args_tool_path"),
-        wrapper_dir.join("moat-e2e-args-tool").to_string_lossy(),
-        "the unconditionally prepended runtime directory must take precedence over a same-named explicit wrapper and host package"
-    );
+    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
+    for key in ["moat_tool_path", "args_tool_path"] {
+        let path = value_for(key);
+        assert!(
+            path.starts_with("/nix/store/")
+                && !path.starts_with(&wrapper_dir_text)
+                && !path.contains("nix-moat-e2e-host-package"),
+            "explicit wrapper {key} must take precedence over a same-named runtime wrapper and host package; expected /nix/store explicit wrapper path outside runtime directory {wrapper_dir:?}, actual: {path:?}"
+        );
+    }
     assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-moat-tool", "host-mixed-wrappers");
     assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-args-tool", "host-mixed-wrappers");
     assert_has_line(
         &stdout,
-        "moat-tool",
-        "runtime wrapper moat-e2e-moat-tool should run the contributed package binary inside the moat devshell",
+        "args:mixed one",
+        "the first explicit wrapper moat-e2e-moat-tool should forward its fixed command and arguments inside the moat devshell",
     );
     assert_has_line(
         &stdout,
-        "args:mixed two",
-        "runtime wrapper moat-e2e-args-tool should forward arguments to the contributed package binary inside the moat devshell",
+        "moat-tool",
+        "the second explicit wrapper moat-e2e-args-tool should forward its fixed command inside the moat devshell",
     );
     assert!(
-        !stdout.lines().any(|line| line == "args:mixed one"),
-        "the shadowed explicit wrapper must not run when the runtime wrapper directory takes precedence; actual stdout: {stdout:?}"
+        !stdout.lines().any(|line| line == "args:mixed two"),
+        "the same-named runtime wrapper must not run when an explicit wrapper takes precedence; actual stdout: {stdout:?}"
+    );
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| *line == "args:mixed one")
+            .count(),
+        1,
+        "the declared explicit wrapper should run exactly once for its invocation; actual stdout: {stdout:?}"
     );
     assert!(
         !stdout
@@ -959,9 +1021,20 @@ pub(crate) fn verify_package_command_wrapper_host_devshell(
 ) {
     let _phase = Phase::new("verify_package_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
+    let base_tool = workspace.root.join("bin").join("moat-e2e-moat-tool");
+    fs::write(&base_tool, "#!/bin/sh\nprintf 'base-path-tool\\n'\n")
+        .unwrap_or_else(|error| panic!("base PATH fixture tool should be writable: {error}"));
+    fs::set_permissions(&base_tool, PermissionsExt::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("base PATH fixture tool should be executable: {error}"));
     let script = r#"
 printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
-printf 'first_path=%s\n' "${PATH%%:*}"
+old_ifs=$IFS
+IFS=:
+read -r -a path_entries <<< "$PATH"
+IFS=$old_ifs
+printf 'path_0=%s\n' "${path_entries[0]-}"
+printf 'path_1=%s\n' "${path_entries[1]-}"
+printf 'path_2=%s\n' "${path_entries[2]-}"
 printf 'moat_path=%s\n' "$(command -v moat)"
 printf 'moat_ctl_path=%s\n' "$(command -v moat-ctl)"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
@@ -1022,10 +1095,32 @@ exit 0
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
     assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-package-wrappers");
     let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
+    let moat_path = value_for("moat_path");
+    let moat_ctl_path = value_for("moat_ctl_path");
+    let moat_dir = Path::new(&moat_path)
+        .parent()
+        .expect("built-in moat path should have a bin directory")
+        .to_string_lossy()
+        .into_owned();
+    let moat_ctl_dir = Path::new(&moat_ctl_path)
+        .parent()
+        .expect("built-in moat-ctl path should have a bin directory")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
-        value_for("first_path"),
+        value_for("path_0"),
+        moat_dir,
+        "the managed host hook must place the built-in moat bin directory first on PATH"
+    );
+    assert_eq!(
+        value_for("path_1"),
+        moat_ctl_dir,
+        "the managed host hook must place the built-in moat-ctl bin directory second on PATH"
+    );
+    assert_eq!(
+        value_for("path_2"),
         wrapper_dir_text,
-        "runtime wrapper directory must be first on PATH after the managed host hook"
+        "runtime wrapper directory must follow built-in binaries on PATH after the managed host hook"
     );
     for (key, wrapper) in [
         ("moat_tool_path", "moat-e2e-moat-tool"),
@@ -1054,14 +1149,12 @@ exit 0
     ] {
         assert_absent_runtime_wrapper(&wrapper_dir, skipped, "host-package-wrappers");
     }
-    let moat_path = value_for("moat_path");
     assert!(
         moat_path.starts_with("/nix/store/")
             && !moat_path.starts_with(&wrapper_dir_text)
             && !moat_path.contains("nix-moat-e2e-host-reserved-package"),
         "built-in moat must remain reachable outside the runtime wrapper directory even when a contributed package contains a moat binary; actual: {moat_path:?}"
     );
-    let moat_ctl_path = value_for("moat_ctl_path");
     assert!(
         moat_ctl_path.starts_with("/nix/store/")
             && !moat_ctl_path.starts_with(&wrapper_dir_text)
@@ -1135,6 +1228,10 @@ exit 0
     assert!(
         !stdout.lines().any(|line| line.trim() == "host-tool"),
         "runtime wrapper must shadow the colliding host package output; actual stdout: {stdout:?}"
+    );
+    assert!(
+        !stdout.lines().any(|line| line.trim() == "base-path-tool"),
+        "runtime wrapper must shadow the colliding base PATH command output; actual stdout: {stdout:?}"
     );
     assert!(
         workspace
@@ -1398,10 +1495,17 @@ exit 0
     assert_absent_runtime_wrapper(&wrapper_dir, "moat", "host-wrappers-alt");
     assert_absent_runtime_wrapper(&wrapper_dir, "moat-ctl", "host-wrappers-alt");
     let moat_tool_path = value_for("moat_tool_path");
-    assert_eq!(
-        moat_tool_path,
-        wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
-        "regenerated runtime wrapper should be selected for the changed moat devshell"
+    assert!(
+        moat_tool_path.starts_with("/nix/store/")
+            && !moat_tool_path.starts_with(&wrapper_dir.to_string_lossy().into_owned()),
+        "explicit wrapper moat-e2e-moat-tool should take precedence over the regenerated same-named runtime wrapper; actual: {moat_tool_path:?}"
+    );
+    let moat_tool_script = fs::read_to_string(&moat_tool_path).unwrap_or_else(|error| {
+        panic!("explicit moat-e2e-moat-tool wrapper script should be readable: {error}")
+    });
+    assert!(
+        moat_tool_script.ends_with("exec moat 'moat-e2e-moat-tool' \"$@\"\n"),
+        "explicit moat-e2e-moat-tool wrapper script should forward its fixed command; actual script: {moat_tool_script:?}"
     );
     let alt_tool_path = value_for("alt_tool_path");
     assert!(
