@@ -521,20 +521,86 @@ pub(crate) fn verify_manual_teardown_recreates_container_in_shell(
     })
 }
 
+fn fixed_runtime_wrapper_dir(workspace: &TestWorkspace) -> PathBuf {
+    workspace.project.join(".nix-moat/command-wrapper-binaries")
+}
+
+fn assert_fixed_wrapper_dir(workspace: &TestWorkspace, wrapper_dir: &Path, context: &str) {
+    let expected = fixed_runtime_wrapper_dir(workspace);
+    assert_eq!(
+        wrapper_dir, expected,
+        "{context}; NIX_MOAT_COMMAND_WRAPPER_DIR should always point at the fixed project-local runtime wrapper directory"
+    );
+}
+
+fn assert_runtime_wrapper_script(wrapper_dir: &Path, name: &str, context: &str) -> PathBuf {
+    let path = wrapper_dir.join(name);
+    assert!(
+        path.is_file(),
+        "{context}; expected runtime wrapper {path:?} to exist"
+    );
+    let script = fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("{context}; runtime wrapper {path:?} should be readable: {error}")
+    });
+    let expected = format!("#!/usr/bin/env bash\nexec moat {name} \"$@\"\n");
+    assert_eq!(
+        script, expected,
+        "{context}; runtime wrapper {name:?} should invoke moat with the command name and forward all arguments"
+    );
+    let mode = fs::metadata(&path)
+        .unwrap_or_else(|error| {
+            panic!("{context}; runtime wrapper {path:?} should be inspectable: {error}")
+        })
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o755,
+        "{context}; runtime wrapper {name:?} should be mode 0755; actual mode: {mode:o}"
+    );
+    path
+}
+
+fn assert_absent_runtime_wrapper(wrapper_dir: &Path, name: &str, context: &str) {
+    let path = wrapper_dir.join(name);
+    assert!(
+        path.symlink_metadata().is_err(),
+        "{context}; runtime wrapper {name:?} must not exist at {path:?}"
+    );
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "the smoke workflow checks both --command and interactive host devshell wrapper behavior"
+    reason = "explicit host wrapper checks cover PATH precedence, fixed runtime directory, launcher wrappers, options, arguments, and exit status"
 )]
 pub(crate) fn verify_command_wrapper_host_devshell(workspace: &TestWorkspace, container: &str) {
     let _phase = Phase::new("verify_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
+count_wrapper_entries() {
+  count=0
+  old_ifs=$IFS
+  IFS=:
+  for entry in $PATH; do
+    if [ "$entry" = "$NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
+      count=$((count + 1))
+    fi
+  done
+  IFS=$old_ifs
+  printf '%s' "$count"
+}
 printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'first_path=%s\n' "${PATH%%:*}"
+printf 'wrapper_path_count_before=%s\n' "$(count_wrapper_entries)"
 printf 'moat_path=%s\n' "$(command -v moat)"
 printf 'moat_ctl_path=%s\n' "$(command -v moat-ctl)"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'args_tool_path=%s\n' "$(command -v moat-e2e-args-tool)"
 printf 'options_tool_path=%s\n' "$(command -v moat-e2e-options-tool)"
+printf 'moat_wrapper_path=%s\n' "$(command -v moat-e2e-moat-wrapper)"
+printf 'args_wrapper_path=%s\n' "$(command -v moat-e2e-args-wrapper)"
+printf 'options_wrapper_path=%s\n' "$(command -v moat-e2e-options-wrapper)"
+printf 'exit_wrapper_path=%s\n' "$(command -v moat-e2e-exit-wrapper)"
 path_before_eval=$PATH
 eval "$shellHook"
 eval "$shellHook"
@@ -544,14 +610,15 @@ if [ "$path_before_eval" = "$path_after_eval" ]; then
 else
   printf 'path_dedup=changed\n'
 fi
-moat-e2e-moat-tool
+printf 'wrapper_path_count_after=%s\n' "$(count_wrapper_entries)"
+moat-e2e-moat-wrapper
 args_status=0
-moat-e2e-args-tool "one two" "it's" || args_status=$?
+moat-e2e-args-wrapper "one two" "it's" || args_status=$?
 printf 'args_status=%s\n' "$args_status"
-moat-e2e-exit-tool
+moat-e2e-exit-wrapper
 exit_status=$?
 printf 'exit_status=%s\n' "$exit_status"
-moat-e2e-options-tool "option arg one" "it's"
+moat-e2e-options-wrapper "option arg one" "it's"
 options_status=$?
 printf 'options_status=%s\n' "$options_status"
 exit 0
@@ -565,7 +632,7 @@ exit 0
     );
     let output = run_ok(
         &mut command,
-        "host-wrappers devshell should enter via nix develop --command and run wrappers",
+        "host-wrappers devshell should enter via nix develop --command and run explicit wrappers and runtime wrappers",
     );
     assert_lifecycle_work(
         workspace,
@@ -581,130 +648,161 @@ exit 0
     let stdout = output_text(&output.stdout);
     let value_for = |key: &str| output_value(&output, key, "host-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
-    let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
-    assert!(
-        wrapper_dir.starts_with(&expected_wrappers_root) && wrapper_dir.ends_with("bin"),
-        "NIX_MOAT_COMMAND_WRAPPER_DIR should point to the generated bin directory under .nix-moat/command-wrappers; expected root: {expected_wrappers_root:?}; actual: {wrapper_dir:?}"
+    assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-wrappers");
+    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
+    assert_eq!(
+        value_for("first_path"),
+        wrapper_dir_text,
+        "the managed host hook must unconditionally prepend NIX_MOAT_COMMAND_WRAPPER_DIR to PATH"
+    );
+    for key in ["wrapper_path_count_before", "wrapper_path_count_after"] {
+        assert_eq!(
+            value_for(key),
+            "1",
+            "{key} should count exactly one runtime wrapper directory entry after repeated shellHook evaluation; actual stdout: {stdout:?}"
+        );
+    }
+    assert_has_line(
+        &stdout,
+        "path_dedup=same",
+        "re-evaluating the managed host shellHook must deduplicate the runtime wrapper directory on PATH",
     );
     for wrapper in [
         "moat-e2e-moat-tool",
         "moat-e2e-args-tool",
         "moat-e2e-exit-tool",
         "moat-e2e-options-tool",
+        "moat-e2e-reserved-tool",
+    ] {
+        assert_runtime_wrapper_script(&wrapper_dir, wrapper, "host-wrappers");
+    }
+    for excluded in [
         "moat",
         "moat-ctl",
+        "moat-e2e-moat-wrapper",
+        "moat-e2e-args-wrapper",
+        "moat-e2e-exit-wrapper",
+        "moat-e2e-options-wrapper",
     ] {
-        let path = wrapper_dir.join(wrapper);
-        assert!(
-            path.is_file(),
-            "generated wrapper {path:?} should exist after host-wrappers devshell entry"
-        );
+        assert_absent_runtime_wrapper(&wrapper_dir, excluded, "host-wrappers");
     }
-    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
     let moat_path = value_for("moat_path");
     assert!(
         moat_path.starts_with("/nix/store/")
             && !moat_path.starts_with(&wrapper_dir_text)
             && !moat_path.contains("nix-moat-e2e-host-reserved-package"),
-        "built-in moat must shadow both a reserved wrapper named moat and the colliding host package; expected /nix/store built-in path outside wrapper directory {wrapper_dir:?} and host package; actual: {moat_path:?}"
+        "built-in moat must remain reachable ahead of explicit and host-package wrappers named moat; expected /nix/store built-in path outside runtime directory {wrapper_dir:?} and host package; actual: {moat_path:?}"
     );
     let moat_ctl_path = value_for("moat_ctl_path");
     assert!(
         moat_ctl_path.starts_with("/nix/store/")
             && !moat_ctl_path.starts_with(&wrapper_dir_text)
             && !moat_ctl_path.contains("nix-moat-e2e-host-reserved-package"),
-        "built-in moat-ctl must remain selected from PATH ahead of reserved wrappers and the colliding host package; expected /nix/store built-in path outside wrapper directory {wrapper_dir:?} and host package; actual: {moat_ctl_path:?}"
+        "built-in moat-ctl must remain reachable ahead of explicit and host-package wrappers named moat-ctl; expected /nix/store built-in path outside runtime directory {wrapper_dir:?} and host package; actual: {moat_ctl_path:?}"
     );
-    assert_eq!(
-        value_for("moat_tool_path"),
-        wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
-        "command wrapper must shadow the same-named host package on PATH"
-    );
-    assert_eq!(
-        value_for("args_tool_path"),
-        wrapper_dir.join("moat-e2e-args-tool").to_string_lossy(),
-        "command wrapper must be selected on PATH for its declared command"
-    );
-    assert_eq!(
-        value_for("options_tool_path"),
-        wrapper_dir.join("moat-e2e-options-tool").to_string_lossy(),
-        "command wrapper with moat client options must be selected on PATH for its declared command"
-    );
-    let options_script = fs::read_to_string(wrapper_dir.join("moat-e2e-options-tool"))
+    for (key, tool) in [
+        ("moat_tool_path", "moat-e2e-moat-tool"),
+        ("args_tool_path", "moat-e2e-args-tool"),
+        ("options_tool_path", "moat-e2e-options-tool"),
+    ] {
+        assert_eq!(
+            value_for(key),
+            wrapper_dir.join(tool).to_string_lossy(),
+            "{key} must select the launcher-published runtime wrapper for {tool}"
+        );
+    }
+    for (key, wrapper) in [
+        ("moat_wrapper_path", "moat-e2e-moat-wrapper"),
+        ("args_wrapper_path", "moat-e2e-args-wrapper"),
+        ("options_wrapper_path", "moat-e2e-options-wrapper"),
+        ("exit_wrapper_path", "moat-e2e-exit-wrapper"),
+    ] {
+        let path = value_for(key);
+        assert!(
+            path.starts_with("/nix/store/")
+                && !path.starts_with(&wrapper_dir_text)
+                && !path.contains("nix-moat-e2e-host-package"),
+            "explicit wrapper {wrapper:?} should resolve to its Nix-built host package ahead of project host packages and outside the runtime wrapper directory; expected /nix/store package path outside {wrapper_dir:?}, actual: {path:?}"
+        );
+    }
+    let options_wrapper_script = fs::read_to_string(value_for("options_wrapper_path"))
         .unwrap_or_else(|error| {
-            panic!("options command wrapper script should be readable: {error}")
+            panic!("options explicit wrapper script should be readable: {error}")
         });
     assert!(
-        options_script.ends_with(
-            " '--cwd' '/tmp' '-e' 'MOAT_E2E_WRAPPER_ENV=from-wrapper-options' 'moat-e2e-options-tool' \"$@\"\n"
+        options_wrapper_script.ends_with(
+            "exec moat '--cwd' '/tmp' '-e' 'MOAT_E2E_WRAPPER_ENV=from-wrapper-options' 'moat-e2e-options-tool' \"$@\"\n"
         ),
-        "command wrapper script must place moat client options before fixed command tokens and forward caller arguments; actual script: {options_script:?}"
-    );
-    assert_has_line(
-        &stdout,
-        "path_dedup=same",
-        "re-evaluating the managed host shellHook must deduplicate the wrapper directory on PATH",
+        "explicit wrapper script must execute moat via PATH with options, fixed command tokens, and forwarded arguments; actual script: {options_wrapper_script:?}"
     );
     assert_has_line(
         &stdout,
         "moat-tool",
-        "wrapped fixture moat package should run inside the moat devshell and not select the host package",
-    );
-    assert!(
-        !stdout.lines().any(|line| line == "host-tool"),
-        "wrapper invocation must not run the colliding host package output; actual stdout: {stdout:?}"
+        "explicit wrapper should execute its declared command inside the moat devshell",
     );
     assert_has_line(
         &stdout,
         "args:one two it's",
-        "wrapper must forward arguments verbatim to the moat devshell command",
+        "explicit wrapper must forward arguments verbatim to the moat devshell command",
     );
     assert_has_line(
         &stdout,
         "args_status=0",
-        "wrapped command should exit successfully",
+        "explicit wrapper command should exit successfully",
     );
     assert_has_line(
         &stdout,
         "failing",
-        "wrapped command output should be forwarded",
+        "explicit wrapper command output should be forwarded",
     );
     assert_has_line(
         &stdout,
         "exit_status=7",
-        "wrapper must preserve the wrapped command exit status",
+        "explicit wrapper must preserve the wrapped command exit status",
     );
     assert_has_line(
         &stdout,
         "options-pwd:/tmp",
-        "wrapper must pass moat client options before the command so --cwd changes the command working directory",
+        "explicit wrapper must pass moat client options before the command so --cwd changes the command working directory",
     );
     assert_has_line(
         &stdout,
         "options-env:from-wrapper-options",
-        "wrapper must pass moat client options before the command so -e overrides the command environment",
+        "explicit wrapper must pass moat client options before the command so -e overrides the command environment",
     );
     assert_has_line(
         &stdout,
         "options-args:option arg one it's",
-        "wrapper must forward caller arguments verbatim after fixed command tokens",
+        "explicit wrapper must forward caller arguments verbatim after fixed command tokens",
     );
     assert_has_line(
         &stdout,
         "options_status=0",
-        "wrapper with moat client options should exit successfully",
+        "explicit wrapper with moat client options should exit successfully",
     );
+    for host_output in [
+        "host-tool",
+        "host-args-tool",
+        "host-options-wrapper",
+        "host-moat",
+        "host-moat-ctl",
+    ] {
+        assert!(
+            !stdout.lines().any(|line| line == host_output),
+            "wrapper invocation must not run colliding host package output {host_output:?}; actual stdout: {stdout:?}"
+        );
+    }
     assert!(
         workspace
             .podman_log()
             .lines()
             .all(|line| line != "exec" && !line.starts_with("exec ")),
-        "explicit wrapper generation must not invoke podman exec; podman log: {:?}",
+        "command wrapper host entry must not inspect packages with podman exec; podman log: {:?}",
         workspace.podman_log()
     );
 
     workspace.reset_tool_logs();
-    let interactive_script = "printf 'interactive-entry-start\\n'\nmoat-e2e-moat-tool\nmoat-e2e-args-tool 'interactive arg'\nmoat-e2e-options-tool 'interactive opt'\nprintf 'interactive_options_status=%s\\n' \"$?\"\nmoat-e2e-exit-tool\nprintf 'interactive_exit_status=%s\\n' \"$?\"\nexit\n";
+    let interactive_script = "printf 'interactive-entry-start\\n'\nmoat-e2e-moat-wrapper\nmoat-e2e-args-wrapper 'interactive arg'\nmoat-e2e-options-wrapper 'interactive opt'\nprintf 'interactive_options_status=%s\\n' \"$?\"\nmoat-e2e-exit-wrapper\nprintf 'interactive_exit_status=%s\\n' \"$?\"\nexit\n";
     let interactive_home = workspace.root.join("interactive-home");
     fs::create_dir_all(&interactive_home)
         .unwrap_or_else(|error| panic!("interactive home directory should be creatable: {error}"));
@@ -742,44 +840,20 @@ exit 0
         stdout.contains("interactive-entry-start"),
         "interactive host devshell entry should run stdin commands; actual stdout: {stdout:?}"
     );
-    assert!(
-        stdout.lines().any(|line| line.trim() == "moat-tool"),
-        "generated wrapper should work in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.trim() == "args:interactive arg"),
-        "generated wrapper should forward arguments in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
-    assert!(
-        stdout.lines().any(|line| line.trim() == "options-pwd:/tmp"),
-        "generated wrapper should apply moat client options in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.trim() == "options-env:from-wrapper-options"),
-        "generated wrapper should apply environment options in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.trim() == "options-args:interactive opt"),
-        "generated wrapper should forward arguments with options in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.trim() == "interactive_options_status=0"),
-        "generated wrapper with options should preserve success status in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.trim() == "interactive_exit_status=7"),
-        "generated wrapper should preserve command exit status in an interactive host devshell entry; actual stdout: {stdout:?}"
-    );
+    for expected in [
+        "moat-tool",
+        "args:interactive arg",
+        "options-pwd:/tmp",
+        "options-env:from-wrapper-options",
+        "options-args:interactive opt",
+        "interactive_options_status=0",
+        "interactive_exit_status=7",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line.trim() == expected),
+            "interactive host-wrappers entry should produce {expected:?}; actual stdout: {stdout:?}"
+        );
+    }
     assert_lifecycle_work(
         workspace,
         "interactive host-wrappers devshell entry with a running current container",
@@ -816,7 +890,7 @@ exit 0
     );
     let output = run_ok(
         &mut command,
-        "host-mixed-wrappers devshell should enter via nix develop --command and resolve mixed wrappers",
+        "host-mixed-wrappers devshell should enter via nix develop --command and apply runtime wrapper precedence",
     );
     assert_lifecycle_work(
         workspace,
@@ -832,82 +906,90 @@ exit 0
     let stdout = output_text(&output.stdout);
     let value_for = |key: &str| output_value(&output, key, "host-mixed-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
-    let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
-    assert!(
-        wrapper_dir.starts_with(&expected_wrappers_root) && wrapper_dir.ends_with("bin"),
-        "NIX_MOAT_COMMAND_WRAPPER_DIR should point to the mixed wrapper bin directory under .nix-moat/command-wrappers; expected root: {expected_wrappers_root:?}; actual: {wrapper_dir:?}"
-    );
-    for wrapper in ["moat-e2e-moat-tool", "moat-e2e-args-tool"] {
-        let path = wrapper_dir.join(wrapper);
-        assert!(
-            path.is_file(),
-            "mixed command wrapper {path:?} should exist after host-mixed-wrappers devshell entry"
-        );
-    }
+    assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-mixed-wrappers");
     assert_eq!(
         value_for("moat_tool_path"),
         wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
-        "a first explicit wrapper must shadow both a later package wrapper and a same-named host package on PATH"
+        "the unconditionally prepended runtime directory must take precedence over a same-named explicit wrapper and host package"
     );
     assert_eq!(
         value_for("args_tool_path"),
         wrapper_dir.join("moat-e2e-args-tool").to_string_lossy(),
-        "a package wrapper declared before an explicit duplicate must be selected on PATH ahead of the host package"
+        "the unconditionally prepended runtime directory must take precedence over a same-named explicit wrapper and host package"
     );
+    assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-moat-tool", "host-mixed-wrappers");
+    assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-args-tool", "host-mixed-wrappers");
     assert_has_line(
         &stdout,
-        "args:mixed one",
-        "an explicit wrapper before a package entry must win the duplicate name and forward arguments",
+        "moat-tool",
+        "runtime wrapper moat-e2e-moat-tool should run the contributed package binary inside the moat devshell",
     );
     assert_has_line(
         &stdout,
         "args:mixed two",
-        "a package wrapper before an explicit duplicate must win the name and forward arguments",
+        "runtime wrapper moat-e2e-args-tool should forward arguments to the contributed package binary inside the moat devshell",
+    );
+    assert!(
+        !stdout.lines().any(|line| line == "args:mixed one"),
+        "the shadowed explicit wrapper must not run when the runtime wrapper directory takes precedence; actual stdout: {stdout:?}"
     );
     assert!(
         !stdout
             .lines()
-            .any(|line| line == "moat-tool" || line == "host-tool" || line == "host-args-tool"),
-        "mixed wrapper collisions must not execute package-shadowed or host-package commands; actual stdout: {stdout:?}"
+            .any(|line| line == "host-tool" || line == "host-args-tool"),
+        "mixed wrapper invocations must not execute colliding host package commands; actual stdout: {stdout:?}"
     );
-    let podman_log = workspace.podman_log();
-    let exec_count = podman_log
-        .lines()
-        .filter(|line| line.starts_with("exec "))
-        .count();
-    assert_eq!(
-        exec_count, 2,
-        "one host-mixed-wrappers entry should inspect each of two package entries with podman exec; actual podman log: {podman_log:?}"
+    assert!(
+        workspace
+            .podman_log()
+            .lines()
+            .all(|line| line != "exec" && !line.starts_with("exec ")),
+        "mixed wrapper host entry must not inspect packages with podman exec; podman log: {:?}",
+        workspace.podman_log()
     );
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "the package wrapper workflow checks discovery, skipped entries, PATH shadowing, forwarding, and Podman inspection"
+    reason = "runtime package wrapper checks cover launcher publication, skipped entries, reserved names, PATH precedence, forwarding, environment, and exit status"
 )]
 pub(crate) fn verify_package_command_wrapper_host_devshell(
     workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
     container: &str,
 ) {
     let _phase = Phase::new("verify_package_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
 printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'first_path=%s\n' "${PATH%%:*}"
+printf 'moat_path=%s\n' "$(command -v moat)"
+printf 'moat_ctl_path=%s\n' "$(command -v moat-ctl)"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
+printf 'args_tool_path=%s\n' "$(command -v moat-e2e-args-tool)"
+printf 'exit_tool_path=%s\n' "$(command -v moat-e2e-exit-tool)"
+printf 'options_tool_path=%s\n' "$(command -v moat-e2e-options-tool)"
 printf 'inventory_tool_path=%s\n' "$(command -v moat-e2e-inventory-tool)"
 printf 'inventory_link_path=%s\n' "$(command -v moat-e2e-inventory-link)"
-if command -v moat-e2e-not-executable >/dev/null 2>&1; then
-  printf 'not_exec_visible=yes\n'
-else
-  printf 'not_exec_visible=no\n'
-fi
+printf 'good_tool_path=%s\n' "$(command -v moat-e2e-good-tool)"
+printf 'reserved_tool_path=%s\n' "$(command -v moat-e2e-reserved-tool)"
+for tool in moat-e2e-not-executable moat-e2e-broken-link ignored-dir; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    printf '%s_visible=yes\n' "$tool"
+  else
+    printf '%s_visible=no\n' "$tool"
+  fi
+done
 moat-e2e-moat-tool
 moat-e2e-args-tool "package arg" "it's"
 args_status=$?
 printf 'args_status=%s\n' "$args_status"
 moat-e2e-inventory-tool
 moat-e2e-inventory-link
+moat-e2e-good-tool
+moat-e2e-reserved-tool
+moat-e2e-options-tool "runtime option arg"
+options_status=$?
+printf 'options_status=%s\n' "$options_status"
 moat-e2e-exit-tool
 exit_status=$?
 printf 'exit_status=%s\n' "$exit_status"
@@ -922,7 +1004,7 @@ exit 0
     );
     let output = run_ok(
         &mut command,
-        "host-package-wrappers devshell should enter via nix develop --command and run package wrappers",
+        "host-package-wrappers devshell should enter via nix develop --command and run launcher-published runtime wrappers",
     );
     assert_lifecycle_work(
         workspace,
@@ -938,73 +1020,78 @@ exit 0
     let stdout = output_text(&output.stdout);
     let value_for = |key: &str| output_value(&output, key, "host-package-wrappers");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
-    let expected_wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
-    assert!(
-        wrapper_dir.starts_with(&expected_wrappers_root) && wrapper_dir.ends_with("bin"),
-        "NIX_MOAT_COMMAND_WRAPPER_DIR should point to the package wrapper bin directory under .nix-moat/command-wrappers; expected root: {expected_wrappers_root:?}; actual: {wrapper_dir:?}"
+    assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-package-wrappers");
+    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
+    assert_eq!(
+        value_for("first_path"),
+        wrapper_dir_text,
+        "runtime wrapper directory must be first on PATH after the managed host hook"
     );
-    for wrapper in [
-        "moat-e2e-moat-tool",
-        "moat-e2e-args-tool",
-        "moat-e2e-exit-tool",
-        "moat-e2e-inventory-tool",
-        "moat-e2e-inventory-link",
+    for (key, wrapper) in [
+        ("moat_tool_path", "moat-e2e-moat-tool"),
+        ("args_tool_path", "moat-e2e-args-tool"),
+        ("exit_tool_path", "moat-e2e-exit-tool"),
+        ("options_tool_path", "moat-e2e-options-tool"),
+        ("inventory_tool_path", "moat-e2e-inventory-tool"),
+        ("inventory_link_path", "moat-e2e-inventory-link"),
+        ("good_tool_path", "moat-e2e-good-tool"),
+        ("reserved_tool_path", "moat-e2e-reserved-tool"),
     ] {
-        let path = wrapper_dir.join(wrapper);
-        assert!(
-            path.is_file(),
-            "package command wrapper {path:?} should exist after host-package-wrappers devshell entry"
+        assert_eq!(
+            value_for(key),
+            wrapper_dir.join(wrapper).to_string_lossy(),
+            "{key} must select the launcher-published runtime wrapper {wrapper:?} from the fixed runtime directory"
         );
+        assert_runtime_wrapper_script(&wrapper_dir, wrapper, "host-package-wrappers");
     }
     for skipped in [
+        "moat",
+        "moat-ctl",
         "moat-e2e-not-executable",
         "moat-e2e-broken-link",
         "ignored-dir",
+        "bad name",
     ] {
-        let path = wrapper_dir.join(skipped);
-        assert!(
-            !path.exists(),
-            "non-executable, broken symlink, or directory bin entry must not become a package command wrapper: {path:?}"
-        );
+        assert_absent_runtime_wrapper(&wrapper_dir, skipped, "host-package-wrappers");
     }
-    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
-    for key in [
-        "moat_tool_path",
-        "inventory_tool_path",
-        "inventory_link_path",
-    ] {
-        let selected = value_for(key);
-        assert!(
-            selected.starts_with(&wrapper_dir_text),
-            "{key} must select the generated package wrapper from {wrapper_dir:?}; actual: {selected:?}"
-        );
-    }
-    let wrapper_script = fs::read_to_string(wrapper_dir.join("moat-e2e-moat-tool"))
-        .unwrap_or_else(|error| panic!("package wrapper script should be readable: {error}"));
+    let moat_path = value_for("moat_path");
     assert!(
-        wrapper_script.starts_with("#!/bin/sh\nexec '")
-            && wrapper_script.ends_with("' 'moat-e2e-moat-tool' \"$@\"\n"),
-        "package wrapper script must exec the absolute moat client with the discovered command and forward \"$@\"; actual script: {wrapper_script:?}"
+        moat_path.starts_with("/nix/store/")
+            && !moat_path.starts_with(&wrapper_dir_text)
+            && !moat_path.contains("nix-moat-e2e-host-reserved-package"),
+        "built-in moat must remain reachable outside the runtime wrapper directory even when a contributed package contains a moat binary; actual: {moat_path:?}"
+    );
+    let moat_ctl_path = value_for("moat_ctl_path");
+    assert!(
+        moat_ctl_path.starts_with("/nix/store/")
+            && !moat_ctl_path.starts_with(&wrapper_dir_text)
+            && !moat_ctl_path.contains("nix-moat-e2e-host-reserved-package"),
+        "built-in moat-ctl must remain reachable outside the runtime wrapper directory even when a contributed package contains a moat-ctl binary; actual: {moat_ctl_path:?}"
     );
     assert_has_line(
         &stdout,
-        "moat-tool",
-        "package wrapper for the fixture moat package should run inside the moat devshell",
+        "forwarded=runtime-wrapper-env",
+        "runtime wrapper should preserve moat client forwarded environment delivery to the moat devshell command",
     );
     assert_has_line(
         &stdout,
         "args:package arg it's",
-        "package wrapper must forward arguments verbatim to the wrapped command",
+        "runtime wrapper must forward arguments verbatim to the wrapped command",
     );
     assert_has_line(
         &stdout,
         "args_status=0",
-        "package wrapper command should exit successfully",
+        "runtime wrapper command should exit successfully",
     );
     assert_has_line(
         &stdout,
-        "not_exec_visible=no",
-        "non-executable bin entries must not expose a command wrapper on PATH",
+        "valid-tool",
+        "runtime wrapper should publish binaries with valid names from a package bin directory",
+    );
+    assert_has_line(
+        &stdout,
+        "reserved-tool",
+        "runtime wrapper should publish non-reserved binaries from a contributed package",
     );
     let inventory_lines = stdout
         .lines()
@@ -1012,159 +1099,191 @@ exit 0
         .count();
     assert_eq!(
         inventory_lines, 2,
-        "package wrapper for the inventory executable and its symlink should both run inside the moat devshell; actual stdout: {stdout:?}"
+        "runtime wrappers for the inventory executable and its symlink should both run inside the moat devshell; actual stdout: {stdout:?}"
+    );
+    assert_has_line(
+        &stdout,
+        "options-env:unset",
+        "runtime wrapper should not invent moat client environment options",
+    );
+    assert_has_line(
+        &stdout,
+        "options-args:runtime option arg",
+        "runtime wrapper must forward arguments verbatim to the wrapped options fixture command",
+    );
+    assert_has_line(
+        &stdout,
+        "options_status=0",
+        "runtime wrapper command should exit successfully",
     );
     assert_has_line(
         &stdout,
         "exit_status=7",
-        "package wrapper must preserve the wrapped command exit status",
+        "runtime wrapper must preserve the wrapped command exit status",
     );
+    for expected in [
+        "moat-e2e-not-executable_visible=no",
+        "moat-e2e-broken-link_visible=no",
+        "ignored-dir_visible=no",
+    ] {
+        assert_has_line(
+            &stdout,
+            expected,
+            "unusable package bin entries must not expose runtime wrappers on PATH",
+        );
+    }
     assert!(
         !stdout.lines().any(|line| line.trim() == "host-tool"),
-        "package wrapper must shadow the colliding host package output; actual stdout: {stdout:?}"
+        "runtime wrapper must shadow the colliding host package output; actual stdout: {stdout:?}"
     );
-
-    let podman_log = workspace.podman_log();
-    let exec_count = podman_log
-        .lines()
-        .filter(|line| line.starts_with("exec "))
-        .count();
-    assert_eq!(
-        exec_count, 4,
-        "one host-package-wrappers entry should inspect each of four package entries with podman exec; actual podman log: {podman_log:?}"
-    );
-    let package_path = fixture
-        .fixture_moat_package_paths
-        .first()
-        .unwrap_or_else(|| panic!("fixture moat package paths should include the fixture package"));
     assert!(
-        podman_log
+        workspace
+            .podman_log()
             .lines()
-            .any(|line| line.starts_with("exec ") && line.ends_with(package_path)),
-        "podman exec package inspection must pass the package bin output store path {package_path:?} verbatim; actual podman log: {podman_log:?}"
-    );
-}
-
-pub(crate) fn verify_missing_package_command_wrapper_fails_host_entry(
-    workspace: &TestWorkspace,
-    container: &str,
-) {
-    let _phase = Phase::new("verify_missing_package_command_wrapper_fails_host_entry");
-    let wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
-    let wrappers_before = directory_entry_names(&wrappers_root);
-    workspace.reset_tool_logs();
-    let mut command = nix_develop(
-        workspace,
-        &workspace.project,
-        "host-missing-package-wrapper",
-        &["sh", "-c", "printf 'should-not-run\\n'"],
-    );
-    let output = command.output().unwrap_or_else(|error| {
-        panic!("failed to run nix develop for host-missing-package-wrapper: {error}")
-    });
-    assert!(
-        !output.status.success(),
-        "host-missing-package-wrapper devshell entry should fail when a package output is missing in the moat container; expected: nonzero exit status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr)
-    );
-    let stderr = output_text(&output.stderr);
-    assert!(
-        stderr.contains("moat-ctl: cannot inspect package '/nix/store/")
-            && stderr.contains("-nix-moat-e2e-missing-package-wrapper")
-            && stderr.contains("store path does not exist in the moat container"),
-        "missing package wrapper failure should name the package store path and missing store path cause; actual stderr: {stderr:?}"
-    );
-    assert!(
-        !output_text(&output.stdout).contains("should-not-run"),
-        "host devshell entry must not run shell commands when package wrapper generation fails; actual stdout: {:?}",
-        output_text(&output.stdout)
-    );
-    assert_eq!(
-        directory_entry_names(&wrappers_root),
-        wrappers_before,
-        "missing package wrapper failure must not publish or stage partial wrapper directories"
-    );
-    assert_container_running(
-        workspace,
-        container,
-        "missing package wrapper failure",
-        "the existing moat container must remain running",
-    );
-}
-
-pub(crate) fn verify_invalid_name_command_wrapper_fails_host_entry(
-    workspace: &TestWorkspace,
-    container: &str,
-) {
-    let _phase = Phase::new("verify_invalid_name_command_wrapper_fails_host_entry");
-    let wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
-    let wrappers_before = directory_entry_names(&wrappers_root);
-    workspace.reset_tool_logs();
-    let mut command = nix_develop(
-        workspace,
-        &workspace.project,
-        "host-invalid-name-wrapper",
-        &["sh", "-c", "printf 'should-not-run\\n'"],
-    );
-    let output = command.output().unwrap_or_else(|error| {
-        panic!("failed to run nix develop for host-invalid-name-wrapper: {error}")
-    });
-    assert!(
-        !output.status.success(),
-        "host-invalid-name-wrapper devshell entry should fail when a package bin contains an invalid wrapper name; expected: nonzero exit status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr)
-    );
-    let stderr = output_text(&output.stderr);
-    assert!(
-        stderr
-            .contains("moat-ctl: invalid command wrapper name 'bad name' for package '/nix/store/")
-            && stderr.contains("-nix-moat-e2e-invalid-name-package")
-            && stderr.contains("must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'"),
-        "invalid discovered wrapper name failure should name the invalid entry, package store path, and required pattern; actual stderr: {stderr:?}"
-    );
-    assert!(
-        !output_text(&output.stdout).contains("should-not-run"),
-        "host devshell entry must not run shell commands when invalid discovered wrapper name generation fails; actual stdout: {:?}",
-        output_text(&output.stdout)
-    );
-    assert_eq!(
-        directory_entry_names(&wrappers_root),
-        wrappers_before,
-        "invalid discovered wrapper name failure must not publish or stage partial wrapper directories"
-    );
-    assert_container_running(
-        workspace,
-        container,
-        "invalid discovered wrapper name failure",
-        "the existing moat container must remain running",
+            .all(|line| line != "exec" && !line.starts_with("exec ")),
+        "launcher-published runtime wrappers must not rely on podman exec package inspection; podman log: {:?}",
+        workspace.podman_log()
     );
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one later host devshell entry checks automatic container recreation, wrapper regeneration, preserved directories, and updated command behavior"
+    reason = "contributed package change checks cover host wrapper updates, unchanged container and cache, runtime wrapper reuse, and normal cache rules"
+)]
+pub(crate) fn verify_contributed_command_wrapper_change_uses_existing_cache(
+    workspace: &TestWorkspace,
+    container: &str,
+) {
+    let _phase = Phase::new("verify_contributed_command_wrapper_change_uses_existing_cache");
+    let context = "changing contributed command wrapper packages with the same moat devshell name";
+    let container_id = workspace.inspect_container(container, "{{.Id}}");
+    let preserved_cache = snapshot_moat_devshell_cache(&workspace.project, context);
+    let wrapper_dir_before = fixed_runtime_wrapper_dir(workspace);
+    let wrappers_before = directory_entry_names(&wrapper_dir_before);
+    let script = r#"
+printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
+printf 'changed_wrapper_path=%s\n' "$(command -v moat-e2e-changed-options-wrapper)"
+if command -v moat-e2e-split-tool >/dev/null 2>&1; then
+  printf 'split_visible=yes\n'
+else
+  printf 'split_visible=no\n'
+fi
+moat-e2e-moat-tool
+moat-e2e-changed-options-wrapper "cache change"
+options_status=$?
+printf 'options_status=%s\n' "$options_status"
+exit 0
+"#;
+    workspace.reset_tool_logs();
+    let mut command = nix_develop(
+        workspace,
+        &workspace.project,
+        "host-contributed-change",
+        &["bash", "-c", script],
+    );
+    let output = run_ok(
+        &mut command,
+        "host-contributed-change devshell should enter with changed host wrappers while following normal moat devshell cache rules",
+    );
+    assert_lifecycle_work(workspace, context, LifecycleWork::NONE);
+    assert_container_id(
+        workspace,
+        container,
+        &container_id,
+        &format!("{context}; moat devshell fingerprint inputs did not change"),
+    );
+    assert_moat_devshell_cache_restored(
+        &workspace.project,
+        &preserved_cache,
+        &format!(
+            "{context}; changing contributed packages must follow normal moat devshell cache rules and reuse the existing cache"
+        ),
+    );
+    let stdout = output_text(&output.stdout);
+    let value_for = |key: &str| output_value(&output, key, "host-contributed-change");
+    let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
+    assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-contributed-change");
+    assert_eq!(
+        directory_entry_names(&wrapper_dir),
+        wrappers_before,
+        "{context}; reusing the running container must leave the runtime wrapper directory unchanged"
+    );
+    assert_eq!(
+        value_for("moat_tool_path"),
+        wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
+        "{context}; existing runtime wrapper should remain selected"
+    );
+    let changed_wrapper_path = value_for("changed_wrapper_path");
+    assert!(
+        changed_wrapper_path.starts_with("/nix/store/")
+            && !changed_wrapper_path.starts_with(&wrapper_dir.to_string_lossy().into_owned()),
+        "{context}; changed explicit wrapper should be an ordinary Nix host package outside the runtime wrapper directory; actual: {changed_wrapper_path:?}"
+    );
+    let changed_script = fs::read_to_string(&changed_wrapper_path).unwrap_or_else(|error| {
+        panic!("{context}; changed explicit wrapper script {changed_wrapper_path:?} should be readable: {error}")
+    });
+    assert!(
+        changed_script.ends_with(
+            "exec moat '--cwd' '/tmp' '-e' 'MOAT_E2E_WRAPPER_ENV=contributed-change' 'moat-e2e-options-tool' \"$@\"\n"
+        ),
+        "{context}; changed explicit wrapper script should reflect the new options and command immediately; actual script: {changed_script:?}"
+    );
+    assert_has_line(
+        &stdout,
+        "moat-tool",
+        "{context}; existing runtime wrapper should continue running the contributed package binary",
+    );
+    assert_has_line(
+        &stdout,
+        "split_visible=no",
+        "{context}; a newly declared contributed package must not appear in runtime wrappers without cache regeneration",
+    );
+    assert_absent_runtime_wrapper(&wrapper_dir, "moat-e2e-split-tool", context);
+    assert_has_line(
+        &stdout,
+        "options-pwd:/tmp",
+        "{context}; changed explicit wrapper should apply its moat client --cwd option",
+    );
+    assert_has_line(
+        &stdout,
+        "options-env:contributed-change",
+        "{context}; changed explicit wrapper should apply its moat client -e option",
+    );
+    assert_has_line(
+        &stdout,
+        "options-args:cache change",
+        "{context}; changed explicit wrapper should forward arguments",
+    );
+    assert_has_line(
+        &stdout,
+        "options_status=0",
+        "{context}; changed explicit wrapper should preserve success status",
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one later host devshell entry checks automatic container recreation, runtime wrapper replacement, fixed runtime directory, and updated command behavior"
 )]
 pub(crate) fn verify_command_wrapper_regenerates_after_moat_devshell_change(
     workspace: &TestWorkspace,
     container: &str,
 ) {
     let _phase = Phase::new("verify_command_wrapper_regenerates_after_moat_devshell_change");
-    let wrappers_root = workspace.project.join(".nix-moat/command-wrappers");
-    let old_wrapper_dirs = directory_entry_names(&wrappers_root);
     let old_container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
 printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'alt_tool_path=%s\n' "$(command -v moat-e2e-alt-tool)"
-printf 'options_tool_path=%s\n' "$(command -v moat-e2e-options-tool)"
+printf 'options_wrapper_path=%s\n' "$(command -v moat-e2e-options-wrapper)"
+printf 'moat_ctl_path=%s\n' "$(command -v moat-ctl)"
 moat-e2e-moat-tool
 moat-e2e-alt-tool
 moat-e2e-args-tool "after change"
-moat-e2e-options-tool "alt option arg"
+moat-e2e-options-wrapper "alt option arg"
+options_status=$?
+printf 'options_status=%s\n' "$options_status"
 exit 0
 "#;
     workspace.reset_tool_logs();
@@ -1176,7 +1295,7 @@ exit 0
     );
     let output = run_ok(
         &mut command,
-        "host-wrappers-alt devshell should enter after a moat devshell change and regenerate wrappers",
+        "host-wrappers-alt devshell should enter after a moat devshell change and republish runtime wrappers",
     );
     assert_lifecycle_work(
         workspace,
@@ -1205,58 +1324,54 @@ exit 0
     let stdout = output_text(&output.stdout);
     let value_for = |key: &str| output_value(&output, key, "host-wrappers-alt");
     let wrapper_dir = PathBuf::from(value_for("wrapper_dir"));
-    assert!(
-        wrapper_dir.starts_with(&wrappers_root) && wrapper_dir.ends_with("bin"),
-        "NIX_MOAT_COMMAND_WRAPPER_DIR should point to the regenerated wrapper bin directory under .nix-moat/command-wrappers; expected root: {wrappers_root:?}; actual: {wrapper_dir:?}"
+    assert_fixed_wrapper_dir(workspace, &wrapper_dir, "host-wrappers-alt");
+    assert_eq!(
+        directory_entry_names(&wrapper_dir),
+        vec![
+            "moat-e2e-args-tool".to_owned(),
+            "moat-e2e-moat-tool".to_owned(),
+            "moat-e2e-options-tool".to_owned(),
+        ],
+        "recreated moat devshell should replace the fixed runtime wrapper directory with wrappers for the new contributed packages"
     );
-    let new_hash_dir = wrapper_dir
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .unwrap_or_else(|| {
-            panic!(
-                "regenerated wrapper bin directory {wrapper_dir:?} should have a UTF-8 hash parent"
-            )
-        });
-    assert!(
-        !old_wrapper_dirs.iter().any(|name| name == new_hash_dir),
-        "changed moat devshell and wrapper configuration must publish a new content-addressed wrapper directory; previous directories: {old_wrapper_dirs:?}; actual hash directory: {new_hash_dir:?}"
+    assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-moat-tool", "host-wrappers-alt");
+    assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-args-tool", "host-wrappers-alt");
+    assert_runtime_wrapper_script(&wrapper_dir, "moat-e2e-options-tool", "host-wrappers-alt");
+    assert_absent_runtime_wrapper(&wrapper_dir, "moat", "host-wrappers-alt");
+    assert_absent_runtime_wrapper(&wrapper_dir, "moat-ctl", "host-wrappers-alt");
+    let moat_tool_path = value_for("moat_tool_path");
+    assert_eq!(
+        moat_tool_path,
+        wrapper_dir.join("moat-e2e-moat-tool").to_string_lossy(),
+        "regenerated runtime wrapper should be selected for the changed moat devshell"
     );
-    for old_wrapper_dir in &old_wrapper_dirs {
-        assert!(
-            wrappers_root.join(old_wrapper_dir).is_dir(),
-            "regenerating wrappers after a moat devshell change must leave old wrapper directory {old_wrapper_dir:?} untouched"
-        );
-    }
-    for wrapper in [
-        "moat-e2e-moat-tool",
-        "moat-e2e-alt-tool",
-        "moat-e2e-args-tool",
-        "moat-e2e-options-tool",
-    ] {
-        let path = wrapper_dir.join(wrapper);
-        assert!(
-            path.is_file(),
-            "regenerated command wrapper {path:?} should exist after host-wrappers-alt devshell entry"
-        );
-    }
-    let wrapper_dir_text = wrapper_dir.to_string_lossy().into_owned();
-    for key in ["moat_tool_path", "alt_tool_path", "options_tool_path"] {
-        let selected = value_for(key);
-        assert!(
-            selected.starts_with(&wrapper_dir_text),
-            "{key} must select a regenerated wrapper from {wrapper_dir:?}; actual: {selected:?}"
-        );
-    }
-    let options_script = fs::read_to_string(wrapper_dir.join("moat-e2e-options-tool"))
-        .unwrap_or_else(|error| {
-            panic!("regenerated options wrapper script should be readable: {error}")
-        });
+    let alt_tool_path = value_for("alt_tool_path");
+    assert!(
+        alt_tool_path.starts_with("/nix/store/")
+            && !alt_tool_path.starts_with(&wrapper_dir.to_string_lossy().into_owned()),
+        "moat-e2e-alt-tool should resolve to its Nix-built explicit wrapper package outside the runtime wrapper directory; actual: {alt_tool_path:?}"
+    );
+    let alt_script = fs::read_to_string(&alt_tool_path)
+        .unwrap_or_else(|error| panic!("alt explicit wrapper script should be readable: {error}"));
+    assert!(
+        alt_script.ends_with("exec moat 'moat-e2e-moat-tool' \"$@\"\n"),
+        "changed explicit alt wrapper script should execute the changed fixed command through moat; actual script: {alt_script:?}"
+    );
+    let options_wrapper_path = value_for("options_wrapper_path");
+    let options_script = fs::read_to_string(&options_wrapper_path).unwrap_or_else(|error| {
+        panic!("changed options explicit wrapper script should be readable: {error}")
+    });
     assert!(
         options_script.ends_with(
-            " '--cwd' '/tmp' '-e' 'MOAT_E2E_WRAPPER_ENV=after-change' 'moat-e2e-options-tool' \"$@\"\n"
+            "exec moat '--cwd' '/tmp' '-e' 'MOAT_E2E_WRAPPER_ENV=after-change' 'moat-e2e-options-tool' \"$@\"\n"
         ),
-        "regenerated command wrapper script must reflect the changed options configuration; actual script: {options_script:?}"
+        "changed explicit wrapper script must reflect the changed options configuration; actual script: {options_script:?}"
+    );
+    let moat_ctl_path = value_for("moat_ctl_path");
+    assert!(
+        moat_ctl_path.starts_with("/nix/store/")
+            && !moat_ctl_path.starts_with(&wrapper_dir.to_string_lossy().into_owned()),
+        "built-in moat-ctl must remain reachable after the moat devshell change; actual: {moat_ctl_path:?}"
     );
     let updated_tool_lines = stdout
         .lines()
@@ -1264,7 +1379,7 @@ exit 0
         .count();
     assert_eq!(
         updated_tool_lines, 2,
-        "wrappers should execute commands from the changed moat devshell after regeneration; expected 2 'moat-tool-alt' lines; actual stdout: {stdout:?}"
+        "runtime and explicit wrappers should execute commands from the changed moat devshell after regeneration; expected 2 'moat-tool-alt' lines; actual stdout: {stdout:?}"
     );
     assert!(
         !stdout.lines().any(|line| line.trim() == "moat-tool"),
@@ -1273,25 +1388,29 @@ exit 0
     assert_has_line(
         &stdout,
         "args:after change",
-        "regenerated wrapper should forward arguments after a moat devshell change",
+        "regenerated runtime wrapper should forward arguments after a moat devshell change",
     );
     assert_has_line(
         &stdout,
         "options-pwd:/tmp",
-        "regenerated wrapper should apply moat client options after a moat devshell change",
+        "regenerated explicit wrapper should apply moat client options after a moat devshell change",
     );
     assert_has_line(
         &stdout,
         "options-env:after-change",
-        "regenerated wrapper should apply changed environment options after a moat devshell change",
+        "regenerated explicit wrapper should apply changed environment options after a moat devshell change",
     );
     assert_has_line(
         &stdout,
         "options-args:alt option arg",
-        "regenerated wrapper should forward arguments with options after a moat devshell change",
+        "regenerated explicit wrapper should forward arguments with options after a moat devshell change",
+    );
+    assert_has_line(
+        &stdout,
+        "options_status=0",
+        "regenerated explicit wrapper should preserve success status after a moat devshell change",
     );
 }
-
 fn directory_entry_names(path: &Path) -> Vec<String> {
     let entries = match fs::read_dir(path) {
         Ok(entries) => entries,

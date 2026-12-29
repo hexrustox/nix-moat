@@ -22,8 +22,6 @@ in
   mkMoat =
     {
       pkgs,
-      packages ? [ ],
-      shellHook ? "",
       forwardEnv ? [ ],
       watchFiles ? [ ],
       moatDevShellName ? "moat",
@@ -46,10 +44,16 @@ in
       imageRef = "${imageName}:${builtPackages.image.imageTag}";
       imagePath = builtins.unsafeDiscardStringContext "${builtPackages.image}";
       imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
-      moatClientPath = builtins.unsafeDiscardStringContext "${builtPackages.moat}/bin/moat";
-      normalizedCommandWrappers =
-        (import ./command-wrappers.nix { inherit (pkgs) lib; }).normalize
+      commandWrapperCompilation =
+        (import ./command-wrappers.nix { inherit pkgs; }).compile
           commandWrappers;
+      commandWrapperPackagePaths = map (
+        package: builtins.unsafeDiscardStringContext "${package}"
+      ) commandWrapperCompilation.packages;
+      moatDevShellShellHook =
+        "export NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
+        + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
+        + "\n";
       lifecycleConfig = builtins.toJSON {
         inherit
           imageRef
@@ -57,23 +61,12 @@ in
           imageDrv
           watchFiles
           moatDevShellName
-          moatClientPath
           ;
         podmanCreateOptions = podmanOptions;
-        commandWrappers = normalizedCommandWrappers;
       };
       clientConfig = builtins.toJSON {
         inherit forwardEnv;
       };
-
-      builtInBinPaths = [
-        "${builtPackages.moat}/bin"
-        "${builtPackages.moat-ctl}/bin"
-      ];
-      hostPackageBinPaths = map (package: "${pkgs.lib.getBin package}/bin") packages;
-      shellArray =
-        values:
-        "( " + builtins.concatStringsSep " " (map (value: pkgs.lib.escapeShellArg value) values) + " )";
 
       managedHostShellHook = ''
         export NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
@@ -84,80 +77,37 @@ in
         fi
         eval "$__nix_moat_ctl_assignments"
         unset __nix_moat_ctl_assignments
-        if [ -n "''${NIX_MOAT_COMMAND_WRAPPER_DIR-}" ]; then
-          __nix_moat_ctl_builtin_bins=${shellArray builtInBinPaths}
-          __nix_moat_ctl_host_bins=${shellArray hostPackageBinPaths}
-          __nix_moat_ctl_entries=()
-          __nix_moat_ctl_old_ifs=$IFS
-          if [ -n "''${PATH-}" ]; then
-            IFS=:
-            read -r -a __nix_moat_ctl_path_entries <<< "$PATH"
-            IFS=$__nix_moat_ctl_old_ifs
-            for __nix_moat_ctl_entry in "''${__nix_moat_ctl_path_entries[@]}"; do
-              if [ "$__nix_moat_ctl_entry" != "$NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
-                __nix_moat_ctl_entries+=("$__nix_moat_ctl_entry")
-              fi
-            done
-          fi
-          __nix_moat_ctl_builtin_last=-1
-          __nix_moat_ctl_index=0
-          for __nix_moat_ctl_entry in "''${__nix_moat_ctl_entries[@]}"; do
-            for __nix_moat_ctl_builtin in "''${__nix_moat_ctl_builtin_bins[@]}"; do
-              if [ "$__nix_moat_ctl_entry" = "$__nix_moat_ctl_builtin" ]; then
-                __nix_moat_ctl_builtin_last=$__nix_moat_ctl_index
-              fi
-            done
-            __nix_moat_ctl_index=$((__nix_moat_ctl_index + 1))
-          done
-          __nix_moat_ctl_insert=$((__nix_moat_ctl_builtin_last + 1))
-          __nix_moat_ctl_index=0
-          __nix_moat_ctl_host_checked=0
-          for __nix_moat_ctl_entry in "''${__nix_moat_ctl_entries[@]}"; do
-            if [ "$__nix_moat_ctl_host_checked" -eq 0 ] && [ "$__nix_moat_ctl_index" -ge "$__nix_moat_ctl_insert" ]; then
-              for __nix_moat_ctl_host in "''${__nix_moat_ctl_host_bins[@]}"; do
-                if [ "$__nix_moat_ctl_entry" = "$__nix_moat_ctl_host" ]; then
-                  __nix_moat_ctl_insert=$__nix_moat_ctl_index
-                  __nix_moat_ctl_host_checked=1
-                fi
-              done
-            fi
-            __nix_moat_ctl_index=$((__nix_moat_ctl_index + 1))
-          done
-          __nix_moat_ctl_new_entries=()
-          __nix_moat_ctl_inserted=0
-          __nix_moat_ctl_index=0
-          for __nix_moat_ctl_entry in "''${__nix_moat_ctl_entries[@]}"; do
-            if [ "$__nix_moat_ctl_inserted" -eq 0 ] && [ "$__nix_moat_ctl_index" -eq "$__nix_moat_ctl_insert" ]; then
-              __nix_moat_ctl_new_entries+=("$NIX_MOAT_COMMAND_WRAPPER_DIR")
-              __nix_moat_ctl_inserted=1
-            fi
-            __nix_moat_ctl_new_entries+=("$__nix_moat_ctl_entry")
-            __nix_moat_ctl_index=$((__nix_moat_ctl_index + 1))
-          done
-          if [ "$__nix_moat_ctl_inserted" -eq 0 ]; then
-            __nix_moat_ctl_new_entries+=("$NIX_MOAT_COMMAND_WRAPPER_DIR")
-          fi
+        __nix_moat_ctl_new_entries=("$NIX_MOAT_COMMAND_WRAPPER_DIR")
+        __nix_moat_ctl_old_ifs=$IFS
+        if [ -n "''${PATH-}" ]; then
           IFS=:
-          export PATH="''${__nix_moat_ctl_new_entries[*]}"
+          read -r -a __nix_moat_ctl_path_entries <<< "$PATH"
           IFS=$__nix_moat_ctl_old_ifs
-          unset __nix_moat_ctl_builtin_bins __nix_moat_ctl_host_bins __nix_moat_ctl_entries
-          unset __nix_moat_ctl_path_entries __nix_moat_ctl_entry __nix_moat_ctl_builtin __nix_moat_ctl_host
-          unset __nix_moat_ctl_builtin_last __nix_moat_ctl_index __nix_moat_ctl_insert __nix_moat_ctl_host_checked
-          unset __nix_moat_ctl_new_entries __nix_moat_ctl_inserted __nix_moat_ctl_old_ifs
+          for __nix_moat_ctl_entry in "''${__nix_moat_ctl_path_entries[@]}"; do
+            if [ "$__nix_moat_ctl_entry" != "$NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
+              __nix_moat_ctl_new_entries+=("$__nix_moat_ctl_entry")
+            fi
+          done
         fi
+        IFS=:
+        export PATH="''${__nix_moat_ctl_new_entries[*]}"
+        IFS=$__nix_moat_ctl_old_ifs
+        unset __nix_moat_ctl_new_entries __nix_moat_ctl_path_entries __nix_moat_ctl_entry __nix_moat_ctl_old_ifs
       '';
-
-      hostShell = managedHostShellHook + pkgs.lib.optionalString (shellHook != "") ("\n" + shellHook);
     in
     {
       inherit (builtPackages) image;
-      hostDevShell = pkgs.mkShellNoCC {
+      hostDevShell = {
         packages = [
           builtPackages.moat
           builtPackages.moat-ctl
         ]
-        ++ packages;
-        shellHook = hostShell;
+        ++ commandWrapperCompilation.wrappers;
+        shellHook = managedHostShellHook;
+      };
+      moatDevShell = {
+        packages = commandWrapperCompilation.packages;
+        shellHook = moatDevShellShellHook;
       };
     };
 }
