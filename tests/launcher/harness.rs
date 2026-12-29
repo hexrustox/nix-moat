@@ -301,6 +301,11 @@ impl Workspace {
                         value, "<unset>",
                         "{context}: {process} must not inherit NIX_MOAT_SERVER_PATH; actual log: {contents:?}"
                     );
+                } else if let Some(value) = line.strip_prefix("package-list=") {
+                    assert_eq!(
+                        value, "<unset>",
+                        "{context}: {process} must not inherit NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual log: {contents:?}"
+                    );
                 } else {
                     panic!(
                         "{context}: {process} wrote an unexpected environment log line: {line:?}"
@@ -372,6 +377,7 @@ set -u
 if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_ENV_LOG"
   printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_ENV_LOG"
+  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_NIX_ENV_LOG"
 fi
 printf '%s\n' "$PWD" >> "$FAKE_NIX_CWD_LOG"
 
@@ -522,6 +528,7 @@ unset shellHook
 if [ -n "${FAKE_BASH_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_BASH_ENV_LOG"
   printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_BASH_ENV_LOG"
+  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_BASH_ENV_LOG"
 fi
 export PATH
 FAKE_DEVSHELL_VARIABLE=from-devshell
@@ -544,6 +551,7 @@ set -u
 if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
   printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
 fi
 
 fail() {
@@ -638,6 +646,7 @@ set -u
 if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
   printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
 fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
 if [ "${FAKE_SERVER_WAIT_FOR_RELEASE:-0}" = "1" ]; then
