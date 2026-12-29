@@ -88,10 +88,6 @@ fn nested_selector_spellings_canonicalize_the_print_dev_env_installable() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end cache workflow checks equivalent spellings and selector changes"
-)]
 fn equivalent_nested_selector_spellings_and_changed_selector_reuse_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
