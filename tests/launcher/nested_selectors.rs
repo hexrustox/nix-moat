@@ -44,10 +44,8 @@ fn nested_selector_spellings_canonicalize_the_print_dev_env_installable() {
         let workspace = Workspace::new();
         let relative_directory = selector_parts(canonical).0;
         create_nested_flake(&workspace.project, relative_directory);
-        let fingerprint = expected_moat_dev_shell_fingerprint(
-            canonical,
-            &[("flake.nix", Some(FLAKE_NIX_CONTENT))],
-        );
+        let fingerprint =
+            expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
 
         let output = workspace
             .launcher_with_optional_fingerprint_and_name(
@@ -90,28 +88,18 @@ fn nested_selector_spellings_canonicalize_the_print_dev_env_installable() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end cache workflow checks reuse, named target change, and path change"
-)]
-fn equivalent_nested_selector_spellings_reuse_cache_and_changed_target_regenerates() {
+fn equivalent_nested_selector_spellings_and_changed_selector_reuse_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
     create_nested_flake(&workspace.project, "sub");
     create_nested_flake(&workspace.project, "other");
-    let default_fingerprint =
-        expected_moat_dev_shell_fingerprint("./sub", &[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
-    let named_fingerprint = expected_moat_dev_shell_fingerprint(
-        "./sub#moat",
-        &[("flake.nix", Some(FLAKE_NIX_CONTENT))],
-    );
-    let other_fingerprint =
-        expected_moat_dev_shell_fingerprint("./other", &[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
 
     let first = workspace
         .launcher_with_optional_fingerprint_and_name_and_store_paths(
             "./sub",
-            Some(&default_fingerprint),
+            Some(&fingerprint),
             WATCH_FILES,
             &profile_target,
             &closure_path,
@@ -138,11 +126,18 @@ fn equivalent_nested_selector_spellings_reuse_cache_and_changed_target_regenerat
     );
     workspace.clear_logs();
 
-    for configured in ["./sub#default", "./sub/", "./sub/.", "./a/../sub"] {
+    for configured in [
+        "./sub#default",
+        "./sub/",
+        "./sub/.",
+        "./a/../sub",
+        "./sub#moat",
+        "./other",
+    ] {
         let output = workspace
             .launcher_with_optional_fingerprint_and_name_and_store_paths(
                 configured,
-                Some(&default_fingerprint),
+                Some(&fingerprint),
                 WATCH_FILES,
                 &profile_target,
                 &closure_path,
@@ -150,162 +145,79 @@ fn equivalent_nested_selector_spellings_reuse_cache_and_changed_target_regenerat
             .run("moat-launcher should run");
         assert_success(
             &output,
-            &format!("equivalent nested spelling {configured:?} must reuse the cache"),
+            &format!(
+                "nested selector {configured:?} with unchanged watch files must reuse the cache"
+            ),
         );
         assert!(
             workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
-            "equivalent nested spelling {configured:?} must restore the cache without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
+            "nested selector {configured:?} must restore the cache without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
             workspace.nix.calls(),
             workspace.nix_store.calls()
         );
         assert_eq!(
             workspace.server_log(),
             "started\n",
-            "equivalent nested spelling {configured:?} cache hit must start moat-server"
+            "nested selector {configured:?} cache hit must start moat-server"
         );
         workspace.clear_logs();
     }
-
-    let named = workspace
-        .launcher_with_optional_fingerprint_and_name_and_store_paths(
-            "./sub#moat",
-            Some(&named_fingerprint),
-            WATCH_FILES,
-            &profile_target,
-            &closure_path,
-        )
-        .run("moat-launcher should run");
-    assert_success(
-        &named,
-        "changing the nested devshell name must miss the cache and regenerate",
-    );
-    let named_prints = workspace.print_dev_env_calls();
-    assert_eq!(
-        named_prints.len(),
-        1,
-        "changed nested name must evaluate the devshell once; actual calls: {:?}",
-        workspace.nix.calls()
-    );
-    assert_eq!(
-        named_prints[0].get(3),
-        Some(&expected_installable(
-            &workspace.snapshot_root.join("snapshot-2"),
-            "./sub#moat"
-        )),
-        "changed nested name must evaluate <snapshot>/sub#moat"
-    );
     let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
-        .expect("regenerated metadata should be readable");
+        .expect("published metadata should be readable");
     assert!(
-        metadata.contains(&format!("moat-devshell-fingerprint={named_fingerprint}"))
-            && !metadata.contains(&format!("moat-devshell-fingerprint={default_fingerprint}")),
-        "regenerated metadata must record the named selector fingerprint; actual: {metadata:?}"
-    );
-    assert_ne!(
-        default_fingerprint, named_fingerprint,
-        "changing the nested devshell name must change the fingerprint"
-    );
-    workspace.clear_logs();
-
-    let other = workspace
-        .launcher_with_optional_fingerprint_and_name_and_store_paths(
-            "./other",
-            Some(&other_fingerprint),
-            WATCH_FILES,
-            &profile_target,
-            &closure_path,
-        )
-        .run("moat-launcher should run");
-    assert_success(
-        &other,
-        "changing the nested path must miss the cache and regenerate",
-    );
-    let other_prints = workspace.print_dev_env_calls();
-    assert_eq!(
-        other_prints.len(),
-        1,
-        "changed nested path must evaluate the devshell once; actual calls: {:?}",
-        workspace.nix.calls()
-    );
-    assert_eq!(
-        other_prints[0].get(3),
-        Some(&expected_installable(
-            &workspace.snapshot_root.join("snapshot-3"),
-            "./other"
-        )),
-        "changed nested path must evaluate <snapshot>/other"
-    );
-    assert_ne!(
-        named_fingerprint, other_fingerprint,
-        "changing the nested path must change the fingerprint"
+        metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
+        "reused metadata must keep the watch-file fingerprint; actual: {metadata:?}"
     );
 }
 
 #[test]
-fn nested_selector_fingerprint_verification_uses_the_canonical_selector() {
-    let positive = Workspace::new();
-    create_nested_flake(&positive.project, "sub");
-    let canonical_fingerprint =
-        expected_moat_dev_shell_fingerprint("./sub", &[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
-    let output = positive
-        .launcher_with_optional_fingerprint_and_name(
-            "./sub/",
-            Some(&canonical_fingerprint),
-            WATCH_FILES,
-        )
-        .run("moat-launcher should run");
-    assert_success(
-        &output,
-        "fingerprint verification must accept the canonical selector for an equivalent spelling",
-    );
-    let metadata = fs::read_to_string(positive.project.join(".nix-moat/metadata"))
-        .expect("published metadata should be readable");
-    assert!(
-        metadata.contains(&format!(
-            "moat-devshell-fingerprint={canonical_fingerprint}"
-        )),
-        "metadata must record the canonical selector fingerprint; actual: {metadata:?}"
-    );
+fn nested_selector_fingerprint_verification_ignores_selector_spelling() {
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
+    for (configured, canonical) in [
+        ("./sub", "./sub"),
+        ("./sub/", "./sub"),
+        ("./sub#moat", "./sub#moat"),
+    ] {
+        let workspace = Workspace::new();
+        create_nested_flake(&workspace.project, "sub");
 
-    let negative = Workspace::new();
-    create_nested_flake(&negative.project, "sub");
-    let raw_spelling_fingerprint =
-        expected_moat_dev_shell_fingerprint("./sub/", &[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
-    assert_ne!(
-        canonical_fingerprint, raw_spelling_fingerprint,
-        "raw and canonical selector spellings must produce different fingerprints"
-    );
-    let output = negative
-        .launcher_with_optional_fingerprint_and_name(
-            "./sub/",
-            Some(&raw_spelling_fingerprint),
-            WATCH_FILES,
-        )
-        .run("moat-launcher should run");
-    assert_failure(
-        &output,
-        "verification must reject a fingerprint computed from the non-canonical spelling",
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("moat devshell fingerprint mismatch")
-            && stderr.contains("'moat-server' was not started"),
-        "canonical mismatch diagnostic must identify the mismatch and lack of a started server; actual: {stderr:?}"
-    );
-    assert_eq!(
-        negative.archive_calls().len(),
-        1,
-        "mismatch must still create one evaluation snapshot before verification"
-    );
-    assert!(
-        negative.print_dev_env_calls().is_empty(),
-        "mismatch must not evaluate the devshell; actual calls: {:?}",
-        negative.nix.calls()
-    );
-    assert!(
-        negative.server_log().is_empty() && negative.hook_log().is_empty(),
-        "mismatch must not run shellHook or start moat-server"
-    );
+        let output = workspace
+            .launcher_with_optional_fingerprint_and_name(
+                configured,
+                Some(&fingerprint),
+                WATCH_FILES,
+            )
+            .run("moat-launcher should run");
+
+        assert_success(
+            &output,
+            &format!(
+                "fingerprint verification must accept nested selector {configured:?} when watch files match"
+            ),
+        );
+        let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
+            .expect("published metadata should be readable");
+        assert!(
+            metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
+            "metadata must record the watch-file fingerprint for selector {configured:?}; actual: {metadata:?}"
+        );
+        let print_calls = workspace.print_dev_env_calls();
+        assert_eq!(
+            print_calls.len(),
+            1,
+            "nested selector {configured:?} must evaluate once; actual calls: {:?}",
+            workspace.nix.calls()
+        );
+        assert_eq!(
+            print_calls[0].get(3),
+            Some(&expected_installable(
+                &workspace.snapshot_root.join("snapshot-1"),
+                canonical
+            )),
+            "nested selector {configured:?} must evaluate canonical installable {canonical:?}"
+        );
+    }
 }
 
 #[test]
@@ -317,8 +229,7 @@ fn tracked_nested_flake_is_evaluated_from_the_existing_snapshot_without_implicit
         .expect("nested flake.nix should be writable");
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("./sub", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     let first = workspace
         .launcher_with_optional_fingerprint_and_name_and_store_paths(
@@ -405,7 +316,7 @@ fn excluded_nested_flake_file_is_supplied_through_explicit_watch_files() {
     fs::write(workspace.project.join("sub/extra.nix"), "{} # unwatched\n")
         .expect("nested extra file should be writable");
     let fingerprint =
-        expected_moat_dev_shell_fingerprint("./sub", &[("sub/flake.nix", Some("{} # watched\n"))]);
+        expected_moat_dev_shell_fingerprint(&[("sub/flake.nix", Some("{} # watched\n"))]);
 
     let output = workspace
         .launcher_with_optional_fingerprint_and_name(

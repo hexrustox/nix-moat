@@ -225,7 +225,34 @@ fn client_ignores_legacy_namespace_variables() {
 }
 
 #[test]
-fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
+fn client_without_client_config_reports_invalid_environment_variable_and_exits_one() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+
+    let output = run_command(
+        client(&workspace, &root)
+            .env_remove("__NIX_MOAT_CLIENT_CONFIG")
+            .arg("anything"),
+        "moat client should run",
+    );
+
+    let context = "input: missing __NIX_MOAT_CLIENT_CONFIG";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is not set\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected: structured diagnostic with host devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_with_nonexistent_project_root_reports_invalid_environment_variable_and_exits_one() {
     let workspace = Workspace::new();
     let missing_root = workspace.root().join("does-not-exist");
 
@@ -237,16 +264,115 @@ fn client_with_nonexistent_project_root_reports_chdir_failure_and_exits_one() {
     let context = format!("input: nonexistent project root {missing_root:?}");
     assert_exit_code(&output, 1, &context);
     assert_empty_stdout(&output, &context);
-    let expected = format!(
-        "moat: cannot change working directory to '{}': No such file or directory (os error 2)\n",
-        missing_root.display()
-    );
     assert_eq!(
         output.stderr,
-        expected.as_bytes(),
-        "{context}; expected: {expected:?}; actual: {:?}",
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value does not exist\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected: structured validation diagnostic with host devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn client_with_relative_project_root_reports_invalid_environment_variable_and_exits_one() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+
+    let output = run_command(
+        client(&workspace, &root)
+            .env("__NIX_MOAT_PROJECT_ROOT", "relative-root")
+            .arg("anything"),
+        "moat client should run",
+    );
+
+    let context = "input: relative __NIX_MOAT_PROJECT_ROOT";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is not an absolute path\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected: structured validation diagnostic with host devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_with_non_directory_project_root_reports_invalid_environment_variable_and_exits_one() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let file_root = root.join("not-a-directory");
+    fs::write(&file_root, b"file content").expect("non-directory project root should be creatable");
+
+    let output = run_command(
+        client(&workspace, &root)
+            .env("__NIX_MOAT_PROJECT_ROOT", &file_root)
+            .arg("anything"),
+        "moat client should run",
+    );
+
+    let context = format!("input: non-directory project root {file_root:?}");
+    assert_exit_code(&output, 1, &context);
+    assert_empty_stdout(&output, &context);
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is not a directory\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected: structured validation diagnostic with host devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_reports_empty_required_owned_values_before_parsing_json_or_path() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let cases = [
+        (
+            "malformed client config with empty project root",
+            "{not-json",
+            "",
+            "__NIX_MOAT_PROJECT_ROOT",
+        ),
+        (
+            "empty client config with relative project root",
+            "",
+            "relative-root",
+            "__NIX_MOAT_CLIENT_CONFIG",
+        ),
+    ];
+
+    for (label, config, root_value, expected_variable) in cases {
+        let output = run_command(
+            client(&workspace, &root)
+                .env("__NIX_MOAT_CLIENT_CONFIG", config)
+                .env("__NIX_MOAT_PROJECT_ROOT", root_value)
+                .arg("anything"),
+            "moat client should run",
+        );
+
+        let context = format!("input: {label}");
+        assert_exit_code(&output, 1, &context);
+        assert_empty_stdout(&output, &context);
+        assert_eq!(
+            output.stderr,
+            format!(
+                "moat: invalid environment variable {expected_variable}: value is empty\nmoat: hint: enter the host devshell\n"
+            )
+            .as_bytes(),
+            "{context}; expected: empty-value cause for {expected_variable} before JSON or path parsing; actual: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -381,6 +507,87 @@ fn client_help_and_version_ignore_missing_empty_malformed_and_non_utf8_owned_val
 }
 
 #[test]
+fn client_usage_errors_ignore_missing_empty_and_malformed_owned_values() {
+    type EnvChanges<'a> = Vec<(&'a str, Option<OsString>)>;
+
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let env_cases: Vec<(&str, EnvChanges<'_>)> = vec![
+        (
+            "missing",
+            vec![
+                ("__NIX_MOAT_PROJECT_ROOT", None),
+                ("__NIX_MOAT_CLIENT_CONFIG", None),
+            ],
+        ),
+        (
+            "empty",
+            vec![
+                ("__NIX_MOAT_PROJECT_ROOT", Some(OsString::new())),
+                ("__NIX_MOAT_CLIENT_CONFIG", Some(OsString::new())),
+            ],
+        ),
+        (
+            "malformed",
+            vec![
+                (
+                    "__NIX_MOAT_PROJECT_ROOT",
+                    Some(OsString::from("relative-root")),
+                ),
+                (
+                    "__NIX_MOAT_CLIENT_CONFIG",
+                    Some(OsString::from("{not-json")),
+                ),
+            ],
+        ),
+    ];
+    let usage_cases: [(&str, &[&str], &str); 3] = [
+        ("missing command", &[], "Usage: moat"),
+        (
+            "unknown option",
+            &["--not-a-client-option"],
+            "unexpected argument '--not-a-client-option' found",
+        ),
+        (
+            "malformed --env value",
+            &["--env", "=value", "anything"],
+            "environment key is empty",
+        ),
+    ];
+
+    for (env_label, changes) in env_cases {
+        for (usage_label, args, expected_fragment) in usage_cases {
+            let mut command = client(&workspace, &root);
+            command.args(args);
+            for (key, value) in &changes {
+                match value {
+                    Some(value) => {
+                        command.env(key, value);
+                    }
+                    None => {
+                        command.env_remove(key);
+                    }
+                }
+            }
+            let context = format!("input: {usage_label} with {env_label} owned values");
+            let output = run_command(&mut command, &context);
+            assert_exit_code(&output, 2, &context);
+            assert_empty_stdout(&output, &context);
+            assert_contains(
+                &output.stderr,
+                expected_fragment,
+                &format!("{context}; expected clap error fragment {expected_fragment:?}"),
+            );
+            assert_not_contains(
+                &output.stderr,
+                b"moat: ",
+                &format!("{context}; expected no structured runtime diagnostic"),
+            );
+        }
+    }
+}
+
+#[test]
 fn client_rejects_zero_byte_client_config_with_empty_value_cause_before_running_command() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
@@ -406,8 +613,12 @@ fn client_rejects_zero_byte_client_config_with_empty_value_cause_before_running_
     assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
-        b"moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is empty\n",
-        "{context}; expected uniform empty-value cause naming the shared variable; actual: {:?}",
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is empty\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected uniform empty-value cause naming the shared variable with host devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
     let marker_exists = marker.exists();
@@ -436,8 +647,12 @@ fn client_reports_non_utf8_config_with_schema_cause_not_presence_failure() {
     assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
-        b"moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is not valid UTF-8\n",
-        "{context}; expected schema cause for raw non-UTF-8 configuration; actual: {:?}",
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is not valid UTF-8\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected schema cause for raw non-UTF-8 configuration with host devshell hint; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }

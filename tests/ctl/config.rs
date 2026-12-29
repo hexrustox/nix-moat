@@ -148,15 +148,12 @@ fn ctl_config_serializes_special_characters_safely() {
         "--add-host",
         "example.test:127.0.0.1",
     ];
-    let expected_moat_dev_shell_fingerprint = expected_moat_dev_shell_fingerprint(
-        "moat",
-        &[
-            ("back\\slash.lock", Some("content-2")),
-            ("naïve-日本語.lock", Some("content-3")),
-            ("quoted \"name\".lock", Some("content-1")),
-            ("spaced name.lock", Some("content-0")),
-        ],
-    );
+    let expected_moat_dev_shell_fingerprint = expected_moat_dev_shell_fingerprint(&[
+        ("back\\slash.lock", Some("content-2")),
+        ("naïve-日本語.lock", Some("content-3")),
+        ("quoted \"name\".lock", Some("content-1")),
+        ("spaced name.lock", Some("content-0")),
+    ]);
     let expected_options_fingerprint = expected_options_fingerprint(&options);
 
     workspace.arm_ready_once(&project);
