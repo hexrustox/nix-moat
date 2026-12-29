@@ -21,7 +21,7 @@ use crate::harness::{
 };
 use crate::support::polling::wait_until;
 use crate::support::process::{
-    ChildIo, OutputTarget, RunningChild, StdinInput, run_command_with_stdin,
+    ChildIo, OutputTarget, RunningChild, StdinInput, run_command, run_command_with_stdin,
 };
 use crate::support::workspace::Workspace;
 use crate::wire;
@@ -116,11 +116,10 @@ fn wait_for_stream_close(stream: &mut UnixStream, context: &str) {
 }
 
 #[test]
-fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
+fn server_rejects_malformed_probe_timeout_at_startup_with_operational_log() {
     for value in [
         "abc",
         "-1",
-        "",
         "1.5",
         "999999999999999999999999999999999999999",
     ] {
@@ -163,19 +162,109 @@ fn server_rejects_invalid_probe_timeout_at_startup_with_operational_log() {
         );
         assert!(
             !stderr.contains("NIX_MOAT_PROBE_TIMEOUT")
-                && (value.is_empty()
-                    || (!stderr.contains(&format!(" {value}"))
-                        && !stderr.contains(&format!("'{value}'"))
-                        && !stderr.contains(&format!("\"{value}\"")))),
+                && !stderr.contains(&format!(" {value}"))
+                && !stderr.contains(&format!("'{value}'"))
+                && !stderr.contains(&format!("\"{value}\"")),
             "{context}; startup log must not include environment names or values; actual stderr: {stderr:?}"
         );
         assert!(
-            !server.socket.exists(),
-            "{context}; expected socket {:?} absent after invalid probe timeout; actual socket exists: {}",
+            !server.socket.exists() && !root.join(".nix-moat").exists(),
+            "{context}; expected socket {:?} and .nix-moat absent after invalid probe timeout; actual socket exists: {}, .nix-moat exists: {}",
             server.socket,
-            server.socket.exists()
+            server.socket.exists(),
+            root.join(".nix-moat").exists()
         );
     }
+}
+
+#[test]
+fn server_rejects_empty_probe_timeout_at_startup_before_filesystem_work() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let mut server = Server::spawn_with(
+        &workspace,
+        &root,
+        &[("NIX_MOAT_PROBE_TIMEOUT", "")],
+        Stdio::null(),
+    );
+    let context = "input: zero-byte NIX_MOAT_PROBE_TIMEOUT";
+    let status = wait_until(
+        Duration::from_secs(5),
+        POLL_INTERVAL,
+        &format!("{context}; expected server to fail startup within 5s"),
+        || match server.child.try_wait() {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => Err(format!("still running; stderr: {:?}", server.stderr_text())),
+            Err(error) => panic!("{context}; status read error: {error}"),
+        },
+    );
+    assert!(
+        !status.success(),
+        "{context}; expected nonzero exit status; actual: {status:?}, stderr: {:?}",
+        server.stderr_text()
+    );
+    let stderr = server.stderr_text();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "{context}; expected one startup failure line; actual stderr: {stderr:?}"
+    );
+    assert_log_line_format(lines[0]);
+    assert!(
+        lines[0].contains("ERROR moat-server: failed to start moat server:")
+            && lines[0].contains("read probe timeout configuration: value is empty"),
+        "{context}; expected uniform empty-value startup failure log; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("NIX_MOAT_PROBE_TIMEOUT"),
+        "{context}; startup log must not include environment names; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !server.socket.exists() && !root.join(".nix-moat").exists(),
+        "{context}; expected socket {:?} and .nix-moat absent after empty probe timeout; actual socket exists: {}, .nix-moat exists: {}",
+        server.socket,
+        server.socket.exists(),
+        root.join(".nix-moat").exists()
+    );
+}
+
+#[test]
+fn server_removes_probe_timeout_from_forwarded_command_environment() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "show-owned-environment",
+        &host_shell(),
+        concat!(
+            "printf 'timeout=%s\\n' \"${NIX_MOAT_PROBE_TIMEOUT-unset}\"\n",
+            "printf 'unowned=%s\\n' \"${NIX_MOAT_CLIENT_CONFIG-unset}\"\n",
+        ),
+    );
+    let _server = Server::start_with(
+        &workspace,
+        &root,
+        &[
+            ("NIX_MOAT_PROBE_TIMEOUT", "1"),
+            ("NIX_MOAT_CLIENT_CONFIG", "server-inherited"),
+        ],
+        Stdio::null(),
+    );
+    let output = run_command(
+        client(&workspace, &root).current_dir(&root).arg(&script),
+        "moat client should run against server with probe timeout",
+    );
+    let context =
+        "input: server started with NIX_MOAT_PROBE_TIMEOUT=1 and unowned NIX_MOAT_CLIENT_CONFIG";
+    assert_success(&output, context);
+    assert_eq!(
+        output.stdout,
+        b"timeout=unset\nunowned=server-inherited\n",
+        "{context}; expected server-owned probe timeout removed and unowned variable kept; actual stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
