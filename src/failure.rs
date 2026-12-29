@@ -602,13 +602,13 @@ mod tests {
     fn render_cli_omits_completely_empty_stderr_block() {
         let failure = Failure::invalid("configuration")
             .stderr(b"")
-            .hint("check NIX_MOAT_CONFIG");
+            .hint("check __NIX_MOAT_CONFIG");
 
         assert_eq!(
             failure.render_cli("moat").as_slice(),
             concat!(
                 "moat: invalid configuration\n",
-                "moat: hint: check NIX_MOAT_CONFIG",
+                "moat: hint: check __NIX_MOAT_CONFIG",
             )
             .as_bytes(),
             "empty captured stderr must not produce a blank block"

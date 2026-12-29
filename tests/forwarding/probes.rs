@@ -128,10 +128,10 @@ fn server_rejects_malformed_probe_timeout_at_startup_with_operational_log() {
         let mut server = Server::spawn_with(
             &workspace,
             &root,
-            &[("NIX_MOAT_PROBE_TIMEOUT", value)],
+            &[("__NIX_MOAT_PROBE_TIMEOUT", value)],
             Stdio::null(),
         );
-        let context = format!("input: NIX_MOAT_PROBE_TIMEOUT={value:?}");
+        let context = format!("input: __NIX_MOAT_PROBE_TIMEOUT={value:?}");
         let status = wait_until(
             Duration::from_secs(5),
             POLL_INTERVAL,
@@ -161,7 +161,7 @@ fn server_rejects_malformed_probe_timeout_at_startup_with_operational_log() {
             "{context}; expected operational startup failure log; actual stderr: {stderr:?}"
         );
         assert!(
-            !stderr.contains("NIX_MOAT_PROBE_TIMEOUT")
+            !stderr.contains("__NIX_MOAT_PROBE_TIMEOUT")
                 && !stderr.contains(&format!(" {value}"))
                 && !stderr.contains(&format!("'{value}'"))
                 && !stderr.contains(&format!("\"{value}\"")),
@@ -184,10 +184,10 @@ fn server_rejects_empty_probe_timeout_at_startup_before_filesystem_work() {
     let mut server = Server::spawn_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "")],
         Stdio::null(),
     );
-    let context = "input: zero-byte NIX_MOAT_PROBE_TIMEOUT";
+    let context = "input: zero-byte __NIX_MOAT_PROBE_TIMEOUT";
     let status = wait_until(
         Duration::from_secs(5),
         POLL_INTERVAL,
@@ -217,7 +217,7 @@ fn server_rejects_empty_probe_timeout_at_startup_before_filesystem_work() {
         "{context}; expected uniform empty-value startup failure log; actual stderr: {stderr:?}"
     );
     assert!(
-        !stderr.contains("NIX_MOAT_PROBE_TIMEOUT"),
+        !stderr.contains("__NIX_MOAT_PROBE_TIMEOUT"),
         "{context}; startup log must not include environment names; actual stderr: {stderr:?}"
     );
     assert!(
@@ -238,16 +238,16 @@ fn server_removes_probe_timeout_from_forwarded_command_environment() {
         "show-owned-environment",
         &host_shell(),
         concat!(
-            "printf 'timeout=%s\\n' \"${NIX_MOAT_PROBE_TIMEOUT-unset}\"\n",
-            "printf 'unowned=%s\\n' \"${NIX_MOAT_CLIENT_CONFIG-unset}\"\n",
+            "printf 'timeout=%s\\n' \"${__NIX_MOAT_PROBE_TIMEOUT-unset}\"\n",
+            "printf 'unowned=%s\\n' \"${__NIX_MOAT_CLIENT_CONFIG-unset}\"\n",
         ),
     );
     let _server = Server::start_with(
         &workspace,
         &root,
         &[
-            ("NIX_MOAT_PROBE_TIMEOUT", "1"),
-            ("NIX_MOAT_CLIENT_CONFIG", "server-inherited"),
+            ("__NIX_MOAT_PROBE_TIMEOUT", "1"),
+            ("__NIX_MOAT_CLIENT_CONFIG", "server-inherited"),
         ],
         Stdio::null(),
     );
@@ -255,8 +255,7 @@ fn server_removes_probe_timeout_from_forwarded_command_environment() {
         client(&workspace, &root).current_dir(&root).arg(&script),
         "moat client should run against server with probe timeout",
     );
-    let context =
-        "input: server started with NIX_MOAT_PROBE_TIMEOUT=1 and unowned NIX_MOAT_CLIENT_CONFIG";
+    let context = "input: server started with __NIX_MOAT_PROBE_TIMEOUT=1 and unowned __NIX_MOAT_CLIENT_CONFIG";
     assert_success(&output, context);
     assert_eq!(
         output.stdout,
@@ -268,6 +267,31 @@ fn server_removes_probe_timeout_from_forwarded_command_environment() {
 }
 
 #[test]
+fn server_ignores_legacy_namespace_probe_timeout() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(&root, "legacy-probe-noop", &host_shell(), "exit 0");
+    let _server = Server::start_with(
+        &workspace,
+        &root,
+        &[
+            ("NIX_MOAT_PROBE_TIMEOUT", "not-a-number"),
+            ("NIX_MOAT_CLIENT_CONFIG", "legacy-inherited"),
+        ],
+        Stdio::null(),
+    );
+
+    let output = run_command(
+        client(&workspace, &root).current_dir(&root).arg(&script),
+        "moat client should run against server started with legacy variables",
+    );
+    assert_success(
+        &output,
+        "input: server started with malformed legacy probe timeout; expected legacy name ignored and default timeout used",
+    );
+}
+
+#[test]
 fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
@@ -275,7 +299,7 @@ fn server_sends_probe_after_connection_is_idle_for_probe_timeout() {
     let _server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
     let (mut stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
@@ -371,7 +395,7 @@ fn server_terminates_process_group_when_client_misses_probe() {
     let server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
     let (mut stream, _) = raw_handshake(&root, wire::VERSION);
@@ -484,7 +508,7 @@ fn live_client_answers_probes_while_stdout_blocked_and_survives() {
     let _server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
 
@@ -619,7 +643,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
     let disabled_server = Server::start_with(
         &disabled_workspace,
         &disabled_root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "0")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "0")],
         Stdio::null(),
     );
     let enabled_workspace = Workspace::new();
@@ -627,7 +651,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
     let enabled_server = Server::start_with(
         &enabled_workspace,
         &enabled_root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
 
@@ -668,7 +692,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
     let slow_drip_server = Server::start_with(
         &slow_drip_workspace,
         &slow_drip_root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "0")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "0")],
         Stdio::null(),
     );
     let slow_drip = spawn_slow_drip_request_close(
@@ -704,20 +728,20 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) => {}
         Ok(Some((kind, payload))) => panic!(
-            "input: NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected no probe; actual frame kind 0x{kind:02x} with {} bytes",
+            "input: __NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected no probe; actual frame kind 0x{kind:02x} with {} bytes",
             payload.len()
         ),
         Ok(None) => panic!(
-            "input: NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected connection open; actual closed"
+            "input: __NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected connection open; actual closed"
         ),
         Err(error) => panic!(
-            "input: NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected no probe; actual error: {error}"
+            "input: __NIX_MOAT_PROBE_TIMEOUT=0 idle session for 10.6s; expected no probe; actual error: {error}"
         ),
     }
     let idle_elapsed = idle_started.elapsed();
     assert!(
         idle_elapsed >= Duration::from_millis(10_300),
-        "input: NIX_MOAT_PROBE_TIMEOUT=0; expected no probe through 10s default interval; actual wait: {idle_elapsed:?}"
+        "input: __NIX_MOAT_PROBE_TIMEOUT=0; expected no probe through 10s default interval; actual wait: {idle_elapsed:?}"
     );
     idle_stream
         .write_all(&frame(wire::KIND_STDIN_EOF, &[]))

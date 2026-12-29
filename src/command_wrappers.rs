@@ -48,7 +48,7 @@ mod tests {
                 "/work/it's/.nix-moat/command-wrapper-binaries"
             )))
             .expect("export assignment should be UTF-8"),
-            "export NIX_MOAT_COMMAND_WRAPPER_DIR='/work/it'\\''s/.nix-moat/command-wrapper-binaries'\n",
+            "export __NIX_MOAT_COMMAND_WRAPPER_DIR='/work/it'\\''s/.nix-moat/command-wrapper-binaries'\n",
             "shell export must quote embedded single quotes safely"
         );
     }

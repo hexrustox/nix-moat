@@ -51,7 +51,7 @@ in
         package: builtins.unsafeDiscardStringContext "${package}"
       ) commandWrapperCompilation.packages;
       moatDevShellShellHook =
-        "export NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
+        "export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
         + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
         + "\n";
       lifecycleConfig = builtins.toJSON {
@@ -69,22 +69,22 @@ in
       };
 
       managedHostShellHook = ''
-        export NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
-        export NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
-        unset NIX_MOAT_COMMAND_WRAPPER_DIR
+        export __NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
+        export __NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
+        unset __NIX_MOAT_COMMAND_WRAPPER_DIR
         if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
           exit 1
         fi
         eval "$__nix_moat_ctl_assignments"
         unset __nix_moat_ctl_assignments
-        __nix_moat_ctl_new_entries=("$NIX_MOAT_COMMAND_WRAPPER_DIR")
+        __nix_moat_ctl_new_entries=("$__NIX_MOAT_COMMAND_WRAPPER_DIR")
         __nix_moat_ctl_old_ifs=$IFS
         if [ -n "''${PATH-}" ]; then
           IFS=:
           read -r -a __nix_moat_ctl_path_entries <<< "$PATH"
           IFS=$__nix_moat_ctl_old_ifs
           for __nix_moat_ctl_entry in "''${__nix_moat_ctl_path_entries[@]}"; do
-            if [ "$__nix_moat_ctl_entry" != "$NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
+            if [ "$__nix_moat_ctl_entry" != "$__NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
               __nix_moat_ctl_new_entries+=("$__nix_moat_ctl_entry")
             fi
           done

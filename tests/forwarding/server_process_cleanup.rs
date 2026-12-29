@@ -773,7 +773,7 @@ fn server_cleans_up_command_immediately_on_client_socket_eof() {
     let server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "30")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "30")],
         Stdio::null(),
     );
     let (mut stream, _) = raw_handshake(&root, wire::VERSION);

@@ -280,7 +280,7 @@ fn missing_configured_server_fails_after_sourcing_without_cache_regeneration_hin
     let missing_server = workspace.root().join("missing-server");
     let output = workspace
         .launcher()
-        .env("NIX_MOAT_SERVER_PATH", &missing_server)
+        .env("__NIX_MOAT_SERVER_PATH", &missing_server)
         .run("moat-launcher should run");
 
     assert_eq!(

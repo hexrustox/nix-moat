@@ -9,20 +9,20 @@ fn help_and_version_ignore_missing_empty_and_malformed_owned_values() {
         (
             "empty",
             vec![
-                ("NIX_MOAT_CTL_CONFIG", OsString::from("")),
-                ("NIX_MOAT_PROJECT_ROOT", OsString::from("")),
-                ("NIX_MOAT_CONTAINER", OsString::from("")),
+                ("__NIX_MOAT_CTL_CONFIG", OsString::from("")),
+                ("__NIX_MOAT_PROJECT_ROOT", OsString::from("")),
+                ("__NIX_MOAT_CONTAINER", OsString::from("")),
             ],
         ),
         (
             "malformed",
             vec![
-                ("NIX_MOAT_CTL_CONFIG", OsString::from("{not valid")),
+                ("__NIX_MOAT_CTL_CONFIG", OsString::from("{not valid")),
                 (
-                    "NIX_MOAT_PROJECT_ROOT",
+                    "__NIX_MOAT_PROJECT_ROOT",
                     OsString::from("relative-project-root"),
                 ),
-                ("NIX_MOAT_CONTAINER", OsString::from("-invalid/container")),
+                ("__NIX_MOAT_CONTAINER", OsString::from("-invalid/container")),
             ],
         ),
     ];
@@ -97,16 +97,19 @@ fn container_targeted_commands_accept_missing_empty_relative_and_non_utf8_projec
         let container = "container-override";
         workspace.set_container_running(container, true);
         let context = format!(
-            "input: moat-ctl {command_name} with NIX_MOAT_CONTAINER={container} and {root_case} NIX_MOAT_PROJECT_ROOT"
+            "input: moat-ctl {command_name} with __NIX_MOAT_CONTAINER={container} and {root_case} __NIX_MOAT_PROJECT_ROOT"
         );
         let mut command = workspace
             .base_command(&project)
             .arg(command_name)
-            .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-            .env("NIX_MOAT_CONTAINER", container)
+            .env(
+                "__NIX_MOAT_CTL_CONFIG",
+                "{not valid lifecycle configuration",
+            )
+            .env("__NIX_MOAT_CONTAINER", container)
             .env("FAKE_PODMAN_LOGS_STDOUT", "override logs\n");
         if let Some(root_value) = root_value {
-            command = command.env("NIX_MOAT_PROJECT_ROOT", root_value);
+            command = command.env("__NIX_MOAT_PROJECT_ROOT", root_value);
         }
         let output = command.run(&format!("{context}: moat-ctl should run"));
 
@@ -181,14 +184,13 @@ fn shell_hook_derives_identity_and_removes_malformed_inherited_identity_from_chi
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    let context =
-        "input: shell-hook with malformed inherited NIX_MOAT_PROJECT_ROOT and NIX_MOAT_CONTAINER";
+    let context = "input: shell-hook with malformed inherited __NIX_MOAT_PROJECT_ROOT and __NIX_MOAT_CONTAINER";
 
     workspace.arm_ready_once(&project);
     let output = workspace
         .command(&project)
-        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
-        .env("NIX_MOAT_CONTAINER", "-invalid/container")
+        .env("__NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+        .env("__NIX_MOAT_CONTAINER", "-invalid/container")
         .run(&format!("{context}: moat-ctl should run"));
 
     assert_success_with_states(
@@ -209,23 +211,86 @@ fn shell_hook_derives_identity_and_removes_malformed_inherited_identity_from_chi
 }
 
 #[test]
+fn shell_hook_ignores_legacy_namespace_configuration_and_identity() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command(&project)
+        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
+        .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
+        .env("NIX_MOAT_CONTAINER", "-invalid/container")
+        .run("moat-ctl should run");
+
+    let context =
+        "input: shell-hook with only legacy malformed configuration and identity overrides";
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        context,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "{context}; expected legacy names ignored and identity derived from the current directory; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn missing_private_ctl_config_ignores_legacy_namespace_config() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let legacy_config = ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]);
+
+    let output = workspace
+        .base_command(&project)
+        .arg("shell-hook")
+        .env("NIX_MOAT_CTL_CONFIG", legacy_config)
+        .run("moat-ctl should run");
+
+    let context = "input: missing __NIX_MOAT_CTL_CONFIG with valid legacy NIX_MOAT_CTL_CONFIG";
+    assert_failure(&output, context);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: value is not set\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "{context}; expected legacy configuration ignored and missing private configuration reported"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "{context}; expected failure before tool calls; actual podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+}
+
+#[test]
 fn empty_ctl_config_fails_with_uniform_empty_cause_and_host_devshell_hint() {
     for command_name in ["shell-hook", "start", "restart", "status"] {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
-        let context = format!("input: moat-ctl {command_name} with zero-byte NIX_MOAT_CTL_CONFIG");
+        let context =
+            format!("input: moat-ctl {command_name} with zero-byte __NIX_MOAT_CTL_CONFIG");
 
         let output = workspace
             .base_command(&project)
             .arg(command_name)
-            .env("NIX_MOAT_CTL_CONFIG", "")
+            .env("__NIX_MOAT_CTL_CONFIG", "")
             .run(&format!("{context}: moat-ctl should run"));
 
         assert_failure(&output, &context);
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             concat!(
-                "moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: value is empty\n",
+                "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: value is empty\n",
                 "moat-ctl: hint: enter the host devshell\n",
             ),
             "{context}; expected uniform empty-value cause and host devshell hint; actual stderr: {:?}",

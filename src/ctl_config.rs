@@ -181,7 +181,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "invalid environment variable NIX_MOAT_CTL_CONFIG: imageRef must be a non-empty string",
+            "invalid environment variable __NIX_MOAT_CTL_CONFIG: imageRef must be a non-empty string",
             "invalid control configuration must render one environment summary and one validation cause"
         );
         assert_eq!(
@@ -238,7 +238,7 @@ mod tests {
             let error = CtlConfig::parse(value.as_bytes()).expect_err(label);
             let message = error.to_string();
             assert!(
-                message.starts_with("invalid environment variable NIX_MOAT_CTL_CONFIG: "),
+                message.starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: "),
                 "{label} must render one environment-variable summary; actual: {message:?}"
             );
             assert!(

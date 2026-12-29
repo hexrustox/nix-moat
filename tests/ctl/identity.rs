@@ -141,8 +141,8 @@ fn exported_assignments_remain_exported_and_safe_to_evaluate_for_hostile_paths()
     let eval_script = r#"
 set -eu
 eval "$(cat "$1")"
-printf '%s\0' "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"
-sh -c 'printf "%s\0" "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"'
+printf '%s\0' "$__NIX_MOAT_PROJECT_ROOT" "$__NIX_MOAT_CONTAINER"
+sh -c 'printf "%s\0" "$__NIX_MOAT_PROJECT_ROOT" "$__NIX_MOAT_CONTAINER"'
 "#;
     let shell = find_program_on_path("sh").expect("test environment should provide sh");
     let evaluated = workspace
@@ -168,15 +168,15 @@ sh -c 'printf "%s\0" "$NIX_MOAT_PROJECT_ROOT" "$NIX_MOAT_CONTAINER"'
     assert_eq!(
         fields[0],
         project.as_os_str().as_bytes(),
-        "NIX_MOAT_PROJECT_ROOT must equal the canonical project root after shell evaluation"
+        "__NIX_MOAT_PROJECT_ROOT must equal the canonical project root after shell evaluation"
     );
     assert_eq!(
         fields[2], fields[0],
-        "NIX_MOAT_PROJECT_ROOT must be exported to child processes"
+        "__NIX_MOAT_PROJECT_ROOT must be exported to child processes"
     );
     assert_eq!(
         fields[1], fields[3],
-        "NIX_MOAT_CONTAINER must be exported to child processes"
+        "__NIX_MOAT_CONTAINER must be exported to child processes"
     );
     let container = String::from_utf8_lossy(fields[1]);
     assert!(

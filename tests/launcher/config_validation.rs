@@ -25,17 +25,17 @@ fn invalid_launcher_config_syntax_cases() -> Vec<InvalidLauncherConfigCase> {
         (
             "malformed JSON",
             OsString::from("{"),
-            "NIX_MOAT_LAUNCHER_CONFIG",
+            "__NIX_MOAT_LAUNCHER_CONFIG",
         ),
         (
             "non-JSON",
             OsString::from("not json"),
-            "NIX_MOAT_LAUNCHER_CONFIG",
+            "__NIX_MOAT_LAUNCHER_CONFIG",
         ),
         (
             "non-object JSON",
             OsString::from("[]"),
-            "NIX_MOAT_LAUNCHER_CONFIG",
+            "__NIX_MOAT_LAUNCHER_CONFIG",
         ),
         (
             "duplicate fingerprint field",
@@ -295,7 +295,7 @@ fn missing_launcher_config_fails_without_running_tools() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         concat!(
-            "moat-launcher: invalid environment variable NIX_MOAT_LAUNCHER_CONFIG: value is not set\n",
+            "moat-launcher: invalid environment variable __NIX_MOAT_LAUNCHER_CONFIG: value is not set\n",
             "moat-launcher: hint: enter the host devshell\n",
         ),
         "missing configuration error must name the environment variable and include the host-devshell hint"
@@ -319,14 +319,14 @@ fn invalid_launcher_config_fails_without_touching_cache_or_running_tools() {
         let workspace = Workspace::new();
         let output = workspace
             .launcher_without_config()
-            .env("NIX_MOAT_LAUNCHER_CONFIG", &value)
+            .env("__NIX_MOAT_LAUNCHER_CONFIG", &value)
             .run("moat-launcher should run");
 
         assert_failure(&output, &format!("{label} must fail startup"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("NIX_MOAT_LAUNCHER_CONFIG") && stderr.contains(expected_detail),
-            "{label} error must name NIX_MOAT_LAUNCHER_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
+            stderr.contains("__NIX_MOAT_LAUNCHER_CONFIG") && stderr.contains(expected_detail),
+            "{label} error must name __NIX_MOAT_LAUNCHER_CONFIG and the violated contract ({expected_detail:?}); actual: {stderr:?}"
         );
         assert!(
             stderr.contains("moat-launcher: hint: enter the host devshell"),
@@ -364,13 +364,13 @@ fn invalid_launcher_config_leaves_existing_cache_untouched() {
 
     let output = workspace
         .launcher_without_config()
-        .env("NIX_MOAT_LAUNCHER_CONFIG", "{")
+        .env("__NIX_MOAT_LAUNCHER_CONFIG", "{")
         .run("moat-launcher should run");
 
     assert_failure(&output, "invalid launcher configuration must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG")
+        stderr.contains("__NIX_MOAT_LAUNCHER_CONFIG")
             && stderr.contains("moat-launcher: hint: enter the host devshell"),
         "invalid configuration error must name the environment variable and include the host-devshell hint; actual: {stderr:?}"
     );

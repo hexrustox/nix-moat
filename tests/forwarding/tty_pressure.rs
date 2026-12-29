@@ -692,7 +692,7 @@ wait"
     let server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
     let context = "input: TTY client stdout PTY not drained while child streams large output";
@@ -1011,7 +1011,7 @@ while :; do sleep 0.05; done"#,
     let server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
     let context = "input: raw TTY command that never answers liveness probes";
@@ -1149,7 +1149,7 @@ while :; do sleep 0.05; done"#,
     let server = Server::start_with(
         &workspace,
         &root,
-        &[("NIX_MOAT_PROBE_TIMEOUT", "1")],
+        &[("__NIX_MOAT_PROBE_TIMEOUT", "1")],
         Stdio::null(),
     );
     let context = "input: raw TTY command times out with escaped descendant holding PTY slave";

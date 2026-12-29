@@ -47,15 +47,15 @@ impl OwnedVariable {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ClientConfig => "NIX_MOAT_CLIENT_CONFIG",
-            Self::CtlConfig => "NIX_MOAT_CTL_CONFIG",
-            Self::LauncherConfig => "NIX_MOAT_LAUNCHER_CONFIG",
-            Self::ProjectRoot => "NIX_MOAT_PROJECT_ROOT",
-            Self::Container => "NIX_MOAT_CONTAINER",
-            Self::ServerPath => "NIX_MOAT_SERVER_PATH",
-            Self::CommandWrapperPackages => "NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
-            Self::CommandWrapperDir => "NIX_MOAT_COMMAND_WRAPPER_DIR",
-            Self::ProbeTimeout => "NIX_MOAT_PROBE_TIMEOUT",
+            Self::ClientConfig => "__NIX_MOAT_CLIENT_CONFIG",
+            Self::CtlConfig => "__NIX_MOAT_CTL_CONFIG",
+            Self::LauncherConfig => "__NIX_MOAT_LAUNCHER_CONFIG",
+            Self::ProjectRoot => "__NIX_MOAT_PROJECT_ROOT",
+            Self::Container => "__NIX_MOAT_CONTAINER",
+            Self::ServerPath => "__NIX_MOAT_SERVER_PATH",
+            Self::CommandWrapperPackages => "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
+            Self::CommandWrapperDir => "__NIX_MOAT_COMMAND_WRAPPER_DIR",
+            Self::ProbeTimeout => "__NIX_MOAT_PROBE_TIMEOUT",
         }
     }
 
@@ -429,47 +429,47 @@ mod tests {
     fn ownership_manifest_names_every_variable_and_its_owners() {
         let expected: [(&str, OwnedVariable, &[Owner]); 9] = [
             (
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 OwnedVariable::ClientConfig,
                 &[Owner::MoatClient],
             ),
             (
-                "NIX_MOAT_CTL_CONFIG",
+                "__NIX_MOAT_CTL_CONFIG",
                 OwnedVariable::CtlConfig,
                 &[Owner::MoatCtl],
             ),
             (
-                "NIX_MOAT_LAUNCHER_CONFIG",
+                "__NIX_MOAT_LAUNCHER_CONFIG",
                 OwnedVariable::LauncherConfig,
                 &[Owner::MoatLauncher],
             ),
             (
-                "NIX_MOAT_PROJECT_ROOT",
+                "__NIX_MOAT_PROJECT_ROOT",
                 OwnedVariable::ProjectRoot,
                 &[Owner::MoatClient, Owner::MoatCtl],
             ),
             (
-                "NIX_MOAT_CONTAINER",
+                "__NIX_MOAT_CONTAINER",
                 OwnedVariable::Container,
                 &[Owner::MoatCtl],
             ),
             (
-                "NIX_MOAT_SERVER_PATH",
+                "__NIX_MOAT_SERVER_PATH",
                 OwnedVariable::ServerPath,
                 &[Owner::MoatLauncher],
             ),
             (
-                "NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
+                "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
                 OwnedVariable::CommandWrapperPackages,
                 &[Owner::MoatLauncher],
             ),
             (
-                "NIX_MOAT_COMMAND_WRAPPER_DIR",
+                "__NIX_MOAT_COMMAND_WRAPPER_DIR",
                 OwnedVariable::CommandWrapperDir,
                 &[Owner::HostShell],
             ),
             (
-                "NIX_MOAT_PROBE_TIMEOUT",
+                "__NIX_MOAT_PROBE_TIMEOUT",
                 OwnedVariable::ProbeTimeout,
                 &[Owner::MoatServer],
             ),
@@ -503,13 +503,13 @@ mod tests {
         assert_eq!(
             OwnedVariable::ProjectRoot.owners(),
             &[Owner::MoatClient, Owner::MoatCtl],
-            "input: NIX_MOAT_PROJECT_ROOT; expected overlapping client and moat-ctl ownership; actual: {:?}",
+            "input: __NIX_MOAT_PROJECT_ROOT; expected overlapping client and moat-ctl ownership; actual: {:?}",
             OwnedVariable::ProjectRoot.owners()
         );
         assert_eq!(
             OwnedVariable::CommandWrapperDir.owners(),
             &[Owner::HostShell],
-            "input: NIX_MOAT_COMMAND_WRAPPER_DIR; expected host-shell-only ownership; actual: {:?}",
+            "input: __NIX_MOAT_COMMAND_WRAPPER_DIR; expected host-shell-only ownership; actual: {:?}",
             OwnedVariable::CommandWrapperDir.owners()
         );
     }
@@ -517,20 +517,20 @@ mod tests {
     #[test]
     fn capture_selects_only_owned_variables_and_removes_them_immediately() {
         let all_variables: [(&str, &[u8]); 9] = [
-            ("NIX_MOAT_CLIENT_CONFIG", b"client"),
-            ("NIX_MOAT_CTL_CONFIG", b"ctl"),
-            ("NIX_MOAT_LAUNCHER_CONFIG", b"launcher"),
-            ("NIX_MOAT_PROJECT_ROOT", b"/project"),
-            ("NIX_MOAT_CONTAINER", b"container"),
-            ("NIX_MOAT_SERVER_PATH", b"/bin/moat-server"),
-            ("NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"[]"),
-            ("NIX_MOAT_COMMAND_WRAPPER_DIR", b"/project/.nix-moat/bin"),
-            ("NIX_MOAT_PROBE_TIMEOUT", b"7"),
+            ("__NIX_MOAT_CLIENT_CONFIG", b"client"),
+            ("__NIX_MOAT_CTL_CONFIG", b"ctl"),
+            ("__NIX_MOAT_LAUNCHER_CONFIG", b"launcher"),
+            ("__NIX_MOAT_PROJECT_ROOT", b"/project"),
+            ("__NIX_MOAT_CONTAINER", b"container"),
+            ("__NIX_MOAT_SERVER_PATH", b"/bin/moat-server"),
+            ("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"[]"),
+            ("__NIX_MOAT_COMMAND_WRAPPER_DIR", b"/project/.nix-moat/bin"),
+            ("__NIX_MOAT_PROBE_TIMEOUT", b"7"),
         ];
         let mut entries = all_variables.to_vec();
         let unowned: [(&str, &[u8]); 3] = [
-            ("NIX_MOAT_UNOWNED", b"keep-prefixed"),
-            ("NIX_MOAT_TEST_CONFIG", b"keep-test"),
+            ("__NIX_MOAT_UNOWNED", b"keep-prefixed"),
+            ("__NIX_MOAT_TEST_CONFIG", b"keep-test"),
             ("UNRELATED", b"keep-unrelated"),
         ];
         entries.extend(unowned);
@@ -538,25 +538,25 @@ mod tests {
         let cases: [(Owner, &[&str]); 4] = [
             (
                 Owner::MoatClient,
-                &["NIX_MOAT_CLIENT_CONFIG", "NIX_MOAT_PROJECT_ROOT"],
+                &["__NIX_MOAT_CLIENT_CONFIG", "__NIX_MOAT_PROJECT_ROOT"],
             ),
             (
                 Owner::MoatCtl,
                 &[
-                    "NIX_MOAT_CONTAINER",
-                    "NIX_MOAT_CTL_CONFIG",
-                    "NIX_MOAT_PROJECT_ROOT",
+                    "__NIX_MOAT_CONTAINER",
+                    "__NIX_MOAT_CTL_CONFIG",
+                    "__NIX_MOAT_PROJECT_ROOT",
                 ],
             ),
             (
                 Owner::MoatLauncher,
                 &[
-                    "NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
-                    "NIX_MOAT_LAUNCHER_CONFIG",
-                    "NIX_MOAT_SERVER_PATH",
+                    "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
+                    "__NIX_MOAT_LAUNCHER_CONFIG",
+                    "__NIX_MOAT_SERVER_PATH",
                 ],
             ),
-            (Owner::MoatServer, &["NIX_MOAT_PROBE_TIMEOUT"]),
+            (Owner::MoatServer, &["__NIX_MOAT_PROBE_TIMEOUT"]),
         ];
 
         for (owner, expected_removed) in cases {
@@ -567,7 +567,7 @@ mod tests {
                 "input: capture for {owner:?}; expected removed variables {expected_removed:?}; actual: {:?}",
                 source.removed
             );
-            for kept in ["NIX_MOAT_UNOWNED", "NIX_MOAT_TEST_CONFIG", "UNRELATED"] {
+            for kept in ["__NIX_MOAT_UNOWNED", "__NIX_MOAT_TEST_CONFIG", "UNRELATED"] {
                 assert!(
                     source.values.contains_key(kept),
                     "input: capture for {owner:?}; expected unowned variable {kept} to remain; actual keys: {:?}",
@@ -592,15 +592,15 @@ mod tests {
         let (captured, _source) = capture(
             Owner::MoatClient,
             &[
-                ("NIX_MOAT_CLIENT_CONFIG", raw.as_bytes()),
-                ("NIX_MOAT_PROJECT_ROOT", b""),
+                ("__NIX_MOAT_CLIENT_CONFIG", raw.as_bytes()),
+                ("__NIX_MOAT_PROJECT_ROOT", b""),
             ],
         );
 
         assert_eq!(
             captured.required(OwnedVariable::ClientConfig),
             Ok(raw.as_os_str()),
-            "input: non-UTF-8 NIX_MOAT_CLIENT_CONFIG; expected raw bytes preserved; actual: {:?}",
+            "input: non-UTF-8 __NIX_MOAT_CLIENT_CONFIG; expected raw bytes preserved; actual: {:?}",
             captured.required(OwnedVariable::ClientConfig)
         );
         let empty = captured
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(
             empty.reason,
             PresenceReason::Empty,
-            "input: zero-byte NIX_MOAT_PROJECT_ROOT; expected Empty presence failure; actual: {:?}",
+            "input: zero-byte __NIX_MOAT_PROJECT_ROOT; expected Empty presence failure; actual: {:?}",
             empty.reason
         );
     }
@@ -628,7 +628,7 @@ mod tests {
         );
         assert_eq!(
             error.variable_name(),
-            "NIX_MOAT_PROBE_TIMEOUT",
+            "__NIX_MOAT_PROBE_TIMEOUT",
             "input: missing probe timeout; expected shared vocabulary name; actual: {:?}",
             error.variable_name()
         );
@@ -645,7 +645,7 @@ mod tests {
             error.to_string()
         );
 
-        let (empty, _source) = capture(Owner::MoatServer, &[("NIX_MOAT_PROBE_TIMEOUT", b"")]);
+        let (empty, _source) = capture(Owner::MoatServer, &[("__NIX_MOAT_PROBE_TIMEOUT", b"")]);
         let error = empty
             .required(OwnedVariable::ProbeTimeout)
             .expect_err("empty probe timeout must fail required");
@@ -662,7 +662,7 @@ mod tests {
             error.to_string()
         );
 
-        let (present, _source) = capture(Owner::MoatServer, &[("NIX_MOAT_PROBE_TIMEOUT", b"17")]);
+        let (present, _source) = capture(Owner::MoatServer, &[("__NIX_MOAT_PROBE_TIMEOUT", b"17")]);
         assert_eq!(
             present.required(OwnedVariable::ProbeTimeout),
             Ok(OsStr::new("17")),
@@ -683,7 +683,7 @@ mod tests {
             missing.default_when_unset(OwnedVariable::ProbeTimeout, default)
         );
 
-        let (empty, _source) = capture(Owner::MoatServer, &[("NIX_MOAT_PROBE_TIMEOUT", b"")]);
+        let (empty, _source) = capture(Owner::MoatServer, &[("__NIX_MOAT_PROBE_TIMEOUT", b"")]);
         let error = empty
             .default_when_unset(OwnedVariable::ProbeTimeout, default)
             .expect_err("empty probe timeout must be rejected by default-when-unset");
@@ -695,12 +695,66 @@ mod tests {
         );
 
         let raw = vec![0xff, b'1'];
-        let (present, _source) = capture(Owner::MoatServer, &[("NIX_MOAT_PROBE_TIMEOUT", &raw)]);
+        let (present, _source) = capture(Owner::MoatServer, &[("__NIX_MOAT_PROBE_TIMEOUT", &raw)]);
         assert_eq!(
             present.default_when_unset(OwnedVariable::ProbeTimeout, default),
             Ok(OsString::from_vec(raw)),
             "input: non-UTF-8 probe timeout; expected raw supplied value; actual: {:?}",
             present.default_when_unset(OwnedVariable::ProbeTimeout, default)
+        );
+    }
+
+    #[test]
+    fn owned_environment_uses_private_namespace_and_ignores_old_prefix() {
+        let expected = [
+            (OwnedVariable::ClientConfig, "__NIX_MOAT_CLIENT_CONFIG"),
+            (OwnedVariable::CtlConfig, "__NIX_MOAT_CTL_CONFIG"),
+            (OwnedVariable::LauncherConfig, "__NIX_MOAT_LAUNCHER_CONFIG"),
+            (OwnedVariable::ProjectRoot, "__NIX_MOAT_PROJECT_ROOT"),
+            (OwnedVariable::Container, "__NIX_MOAT_CONTAINER"),
+            (OwnedVariable::ServerPath, "__NIX_MOAT_SERVER_PATH"),
+            (
+                OwnedVariable::CommandWrapperPackages,
+                "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
+            ),
+            (
+                OwnedVariable::CommandWrapperDir,
+                "__NIX_MOAT_COMMAND_WRAPPER_DIR",
+            ),
+            (OwnedVariable::ProbeTimeout, "__NIX_MOAT_PROBE_TIMEOUT"),
+        ];
+        for (variable, name) in expected {
+            assert_eq!(
+                variable.name(),
+                name,
+                "input: {variable:?}; expected private namespace name {name:?}; actual: {:?}",
+                variable.name()
+            );
+        }
+
+        let old_client_config = concat!("NIX", "_MOAT_CLIENT_CONFIG");
+        let old_project_root = concat!("NIX", "_MOAT_PROJECT_ROOT");
+        let (captured, source) = capture(
+            Owner::MoatClient,
+            &[
+                (old_client_config, b"old-client"),
+                (old_project_root, b"/old-root"),
+            ],
+        );
+        assert!(
+            source.values.contains_key(old_client_config)
+                && source.values.contains_key(old_project_root),
+            "input: old namespace variables; expected old names to remain unowned and untouched; actual keys: {:?}",
+            source.values.keys().collect::<Vec<_>>()
+        );
+        let missing = captured
+            .required(OwnedVariable::ProjectRoot)
+            .expect_err("old namespace project root must not satisfy the private name");
+        assert_eq!(
+            missing.reason,
+            PresenceReason::NotSet,
+            "input: only old namespace variables; expected missing private project root; actual: {:?}",
+            missing.reason
         );
     }
 
@@ -716,7 +770,7 @@ mod tests {
 
         let (empty, _source) = capture(
             Owner::MoatLauncher,
-            &[("NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"")],
+            &[("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"")],
         );
         assert_eq!(
             empty.unset_or_empty_as_absent(OwnedVariable::CommandWrapperPackages),
@@ -728,7 +782,7 @@ mod tests {
         let raw = vec![b'[', 0xff, b']'];
         let (present, _source) = capture(
             Owner::MoatLauncher,
-            &[("NIX_MOAT_COMMAND_WRAPPER_PACKAGES", &raw)],
+            &[("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES", &raw)],
         );
         assert_eq!(
             present.unset_or_empty_as_absent(OwnedVariable::CommandWrapperPackages),

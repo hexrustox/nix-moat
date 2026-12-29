@@ -479,9 +479,9 @@ fn prepared_commands_remove_inherited_nix_moat_variables_and_preserve_explicit_e
     command
         .args(["--exact", test_name, "--nocapture"])
         .env("SELFTEST_ENV_CHILD", "1")
-        .env("NIX_MOAT_LEAK", "leaked")
-        .env("NIX_MOAT_LAUNCHER_CONFIG", "leaked-config")
-        .env("NIX_MOAT_PROBE_TIMEOUT", "0")
+        .env("__NIX_MOAT_LEAK", "leaked")
+        .env("__NIX_MOAT_LAUNCHER_CONFIG", "leaked-config")
+        .env("__NIX_MOAT_PROBE_TIMEOUT", "0")
         .env("SELFTEST_HOST_ENV", "preserved-host");
     let output =
         crate::support::process::run_command(&mut command, "inherited environment child selftest");
@@ -501,9 +501,9 @@ fn prepared_commands_remove_inherited_nix_moat_variables_and_preserve_explicit_e
 
 fn assert_inherited_nix_moat_environment_cleared() {
     assert_eq!(
-        env::var("NIX_MOAT_LEAK").as_deref(),
+        env::var("__NIX_MOAT_LEAK").as_deref(),
         Ok("leaked"),
-        "input: child selftest inherited environment; expected: NIX_MOAT_LEAK leak setup; actual: different value"
+        "input: child selftest inherited environment; expected: __NIX_MOAT_LEAK leak setup; actual: different value"
     );
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
@@ -512,9 +512,9 @@ fn assert_inherited_nix_moat_environment_cleared() {
         .prepare_command("sh", &project)
         .args([
             "-c",
-            r#"env | while IFS= read -r line; do case "$line" in NIX_MOAT_*) printf 'leaked:%s\n' "$line";; esac; done; printf 'host=%s' "${SELFTEST_HOST_ENV-<unset>}""#,
+            r#"env | while IFS= read -r line; do case "$line" in __NIX_MOAT_*) printf 'leaked:%s\n' "$line";; esac; done; printf 'host=%s' "${SELFTEST_HOST_ENV-<unset>}""#,
         ])
-        .run("inherited NIX_MOAT clearing selftest");
+        .run("inherited __NIX_MOAT clearing selftest");
     assert!(
         leftover.status.success(),
         "input: inherited environment probe; expected: success; actual status: {:?}; stderr: {:?}",
@@ -524,7 +524,7 @@ fn assert_inherited_nix_moat_environment_cleared() {
     assert_eq!(
         String::from_utf8_lossy(&leftover.stdout),
         "host=preserved-host",
-        "input: prepared command with inherited NIX_MOAT_* variables; expected: all removed and unrelated host env preserved; actual stdout: {:?}",
+        "input: prepared command with inherited __NIX_MOAT_* variables; expected: all removed and unrelated host env preserved; actual stdout: {:?}",
         String::from_utf8_lossy(&leftover.stdout)
     );
 
@@ -532,9 +532,9 @@ fn assert_inherited_nix_moat_environment_cleared() {
         .prepare_command("sh", &project)
         .args([
             "-c",
-            r#"printf 'project=%s failure=%s' "${NIX_MOAT_PROJECT_ROOT-<unset>}" "${FAKE_FAILURE-<unset>}""#,
+            r#"printf 'project=%s failure=%s' "${__NIX_MOAT_PROJECT_ROOT-<unset>}" "${FAKE_FAILURE-<unset>}""#,
         ])
-        .env("NIX_MOAT_PROJECT_ROOT", "/explicit/project/root")
+        .env("__NIX_MOAT_PROJECT_ROOT", "/explicit/project/root")
         .env("FAKE_FAILURE", "injected-failure")
         .run("explicit environment selftest");
     assert!(
@@ -703,7 +703,7 @@ fn prepared_command_diagnostics_include_command_working_directory_and_environmen
     let command = workspace
         .prepare_command(&missing, &project)
         .arg("--flag")
-        .env("NIX_MOAT_PROJECT_ROOT", "/explicit/project/root")
+        .env("__NIX_MOAT_PROJECT_ROOT", "/explicit/project/root")
         .env("FAKE_FAILURE", "injected-failure")
         .path_mode(PathMode::Isolated);
 
@@ -734,8 +734,8 @@ fn prepared_command_diagnostics_include_command_working_directory_and_environmen
         "input: prepared command panic message; expected: working directory {project_text:?}; actual: {message:?}"
     );
     assert!(
-        message.contains("NIX_MOAT_PROJECT_ROOT=/explicit/project/root"),
-        "input: prepared command panic message; expected: NIX_MOAT_PROJECT_ROOT environment context; actual: {message:?}"
+        message.contains("__NIX_MOAT_PROJECT_ROOT=/explicit/project/root"),
+        "input: prepared command panic message; expected: __NIX_MOAT_PROJECT_ROOT environment context; actual: {message:?}"
     );
     assert!(
         message.contains("FAKE_FAILURE=injected-failure"),
