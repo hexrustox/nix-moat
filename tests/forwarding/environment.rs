@@ -794,7 +794,7 @@ fn client_prepends_configured_env_before_command_line_overrides() {
 }
 
 #[test]
-fn client_treats_unset_and_empty_forward_env_configuration_as_empty() {
+fn client_treats_configured_empty_forward_env_list_as_empty() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");
     let script = workspace.install_script_in(
@@ -804,22 +804,6 @@ fn client_treats_unset_and_empty_forward_env_configuration_as_empty() {
         "printf '%s\\n' \"${MOAT_180_HOST_ONLY-unset}\"",
     );
     let _server = Server::start(&workspace, &root);
-
-    let unset_output = run_command(
-        client(&workspace, &root)
-            .current_dir(&root)
-            .env("MOAT_180_HOST_ONLY", "host-not-forwarded")
-            .arg(&script),
-        "moat client should run",
-    );
-    let unset_context = "input: unset __NIX_MOAT_CLIENT_CONFIG";
-    assert_success(&unset_output, unset_context);
-    assert_eq!(
-        unset_output.stdout,
-        b"unset\n",
-        "{unset_context}; expected unset configuration to forward no environment variables; actual: {:?}",
-        String::from_utf8_lossy(&unset_output.stdout)
-    );
 
     let empty_output = run_command(
         client(&workspace, &root)
@@ -912,6 +896,10 @@ fn client_rejects_malformed_client_config_before_connecting_or_running_command()
             stderr.contains(expected_cause_fragment),
             "{context}; expected cause containing {expected_cause_fragment:?}; actual stderr: {stderr:?}"
         );
+        assert!(
+            stderr.contains("moat: hint: enter the host devshell"),
+            "{context}; expected host devshell hint; actual stderr: {stderr:?}"
+        );
         assert_not_contains(
             &output.stderr,
             b"cannot connect to socket",
@@ -979,6 +967,11 @@ fn client_rejects_invalid_configured_env_entry_before_connecting_or_running_comm
             &output.stderr,
             &format!("{expected_quoted_value}: {expected_cause_fragment}"),
             &format!("{context}; expected quoted invalid entry and cause"),
+        );
+        assert_contains(
+            &output.stderr,
+            "moat: hint: enter the host devshell",
+            &format!("{context}; expected host devshell hint"),
         );
         let marker_exists = marker.exists();
         assert!(

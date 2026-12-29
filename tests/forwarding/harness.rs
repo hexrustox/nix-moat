@@ -254,7 +254,7 @@ pub(crate) fn client(workspace: &Workspace, root: &Path) -> Command {
     workspace
         .prepare_command(CLIENT_BIN, working_directory)
         .env("__NIX_MOAT_PROJECT_ROOT", root)
-        .env_remove("__NIX_MOAT_CLIENT_CONFIG")
+        .env("__NIX_MOAT_CLIENT_CONFIG", r#"{"forwardEnv":[]}"#)
         .build()
 }
 
