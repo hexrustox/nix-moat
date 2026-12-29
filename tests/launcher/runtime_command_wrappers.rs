@@ -393,3 +393,66 @@ fn failure_removing_runtime_wrapper_directory_fails_before_starting_server() {
         workspace.server_log()
     );
 }
+
+#[test]
+fn ambient_internal_publish_marker_does_not_hijack_normal_startup() {
+    let workspace = Workspace::new();
+    let package = create_package(&workspace, "ambient");
+    create_executable(&package.join("bin/ambient-tool"));
+
+    let output = workspace
+        .launcher()
+        .env("NIX_MOAT_INTERNAL_PUBLISH_RUNTIME_WRAPPERS", "1")
+        .env("FAKE_NIX_ENV_EXTRA", export_packages_env(&[&package]))
+        .run("moat-launcher should run");
+
+    assert_success(
+        &output,
+        "ambient internal publish marker must not hijack normal launcher startup",
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "ambient internal publish marker must not prevent moat-server from starting"
+    );
+    assert_runtime_wrappers(
+        &runtime_dir(&workspace),
+        &["ambient-tool"],
+        "normal startup must still publish runtime wrappers after sourcing the environment",
+    );
+}
+
+#[test]
+fn failure_writing_runtime_wrapper_fails_before_starting_server() {
+    let workspace = Workspace::new();
+    let package = create_package(&workspace, "unwritable");
+    create_executable(&package.join("bin/blocked"));
+    let env_extra = format!(
+        "{}\ntrap '' XFSZ\nulimit -f 0",
+        export_packages_env(&[&package])
+    );
+
+    let output = workspace
+        .launcher()
+        .env("FAKE_NIX_ENV_EXTRA", env_extra)
+        .run("moat-launcher should run");
+
+    assert_failure(
+        &output,
+        "runtime wrapper write failure must fail launcher startup",
+    );
+    let wrapper = runtime_dir(&workspace).join("blocked");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "moat-launcher: cannot write runtime command wrapper '{}': ",
+            wrapper.display()
+        )),
+        "write failure must name the runtime command wrapper path; actual: {stderr:?}"
+    );
+    assert!(
+        workspace.server_log().is_empty(),
+        "runtime wrapper write failure must not start moat-server; actual log: {:?}",
+        workspace.server_log()
+    );
+}

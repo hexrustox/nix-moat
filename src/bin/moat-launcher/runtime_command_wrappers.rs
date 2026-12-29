@@ -7,16 +7,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use nix_moat::{Detail, Failure, MOAT_DIR, quote};
+use nix_moat::{Detail, Failure, command_wrappers::runtime_wrapper_dir, quote};
 
 const COMMAND_WRAPPER_PACKAGES_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
-const RUNTIME_WRAPPER_DIR_NAME: &str = "command-wrapper-binaries";
 const RESERVED_WRAPPER_NAMES: &[&str] = &["moat", "moat-ctl"];
 
 /// Publishes runtime command wrappers under `<project root>/.nix-moat/`.
 pub(super) fn publish(project_root: &Path) -> Result<(), Failure> {
     let packages = command_wrapper_packages()?;
-    let runtime_dir = project_root.join(MOAT_DIR).join(RUNTIME_WRAPPER_DIR_NAME);
+    let runtime_dir = runtime_wrapper_dir(project_root);
     reset_runtime_dir(&runtime_dir)?;
     for package in &packages {
         publish_package_binaries(package, &runtime_dir)?;
@@ -36,24 +35,12 @@ fn publish_package_binaries(package: &Path, runtime_dir: &Path) -> Result<(), Fa
         {
             return Ok(());
         }
-        Err(error) => {
-            return Err(Failure::cannot(
-                "read",
-                format!("package bin directory {}", quote(bin_dir.display())),
-            )
-            .cause(error));
-        }
+        Err(error) => return Err(package_bin_read_failure(&bin_dir, error)),
     };
 
     let mut names = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| {
-            Failure::cannot(
-                "read",
-                format!("package bin directory {}", quote(bin_dir.display())),
-            )
-            .cause(error)
-        })?;
+        let entry = entry.map_err(|error| package_bin_read_failure(&bin_dir, error))?;
         names.push(entry.file_name());
     }
     names.sort_by(|left, right| {
@@ -98,33 +85,44 @@ fn is_valid_wrapper_name(name: &str) -> bool {
     })
 }
 
+fn package_bin_read_failure(bin_dir: &Path, error: io::Error) -> Failure {
+    Failure::cannot(
+        "read",
+        format!("package bin directory {}", quote(bin_dir.display())),
+    )
+    .cause(error)
+}
+
+fn runtime_directory_failure(action: &str, runtime_dir: &Path, error: io::Error) -> Failure {
+    Failure::cannot(
+        action,
+        format!(
+            "runtime command wrapper directory {}",
+            quote(runtime_dir.display())
+        ),
+    )
+    .cause(error)
+}
+
+fn runtime_wrapper_failure(action: &str, path: &Path, error: io::Error) -> Failure {
+    Failure::cannot(
+        action,
+        format!("runtime command wrapper {}", quote(path.display())),
+    )
+    .cause(error)
+}
+
 fn write_wrapper(path: &Path, name: &str) -> Result<(), Failure> {
     let contents = format!("#!/usr/bin/env bash\nexec moat {name} \"$@\"\n");
     let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => {
-            return Err(Failure::cannot(
-                "write",
-                format!("runtime command wrapper {}", quote(path.display())),
-            )
-            .cause(error));
-        }
+        Err(error) => return Err(runtime_wrapper_failure("write", path, error)),
     };
-    file.write_all(contents.as_bytes()).map_err(|error| {
-        Failure::cannot(
-            "write",
-            format!("runtime command wrapper {}", quote(path.display())),
-        )
-        .cause(error)
-    })?;
-    fs::set_permissions(path, Permissions::from_mode(0o755)).map_err(|error| {
-        Failure::cannot(
-            "prepare",
-            format!("runtime command wrapper {}", quote(path.display())),
-        )
-        .cause(error)
-    })
+    file.write_all(contents.as_bytes())
+        .map_err(|error| runtime_wrapper_failure("write", path, error))?;
+    fs::set_permissions(path, Permissions::from_mode(0o755))
+        .map_err(|error| runtime_wrapper_failure("prepare", path, error))
 }
 
 fn command_wrapper_packages() -> Result<Vec<PathBuf>, Failure> {
@@ -168,50 +166,17 @@ fn reset_runtime_dir(runtime_dir: &Path) -> Result<(), Failure> {
             } else {
                 fs::remove_file(runtime_dir)
             };
-            result.map_err(|error| {
-                Failure::cannot(
-                    "remove",
-                    format!(
-                        "runtime command wrapper directory {}",
-                        quote(runtime_dir.display())
-                    ),
-                )
-                .cause(error)
-            })?;
+            result.map_err(|error| runtime_directory_failure("remove", runtime_dir, error))?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(Failure::cannot(
-                "remove",
-                format!(
-                    "runtime command wrapper directory {}",
-                    quote(runtime_dir.display())
-                ),
-            )
-            .cause(error));
+            return Err(runtime_directory_failure("remove", runtime_dir, error));
         }
     }
     DirBuilder::new()
         .mode(0o755)
         .create(runtime_dir)
-        .map_err(|error| {
-            Failure::cannot(
-                "create",
-                format!(
-                    "runtime command wrapper directory {}",
-                    quote(runtime_dir.display())
-                ),
-            )
-            .cause(error)
-        })?;
-    fs::set_permissions(runtime_dir, Permissions::from_mode(0o755)).map_err(|error| {
-        Failure::cannot(
-            "prepare",
-            format!(
-                "runtime command wrapper directory {}",
-                quote(runtime_dir.display())
-            ),
-        )
-        .cause(error)
-    })
+        .map_err(|error| runtime_directory_failure("create", runtime_dir, error))?;
+    fs::set_permissions(runtime_dir, Permissions::from_mode(0o755))
+        .map_err(|error| runtime_directory_failure("prepare", runtime_dir, error))
 }
