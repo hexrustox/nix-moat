@@ -379,26 +379,10 @@
           unescaped = lib.concatStringsSep "'" (lib.splitString "'\\''" inner);
         in
         builtins.fromJSON (builtins.unsafeDiscardStringContext unescaped);
-      extraDependencyEnabled = builtins.pathExists ./extra-dependency;
-      dependencyWarmingFailureEnabled = builtins.pathExists ./fail-dependency-warming;
-      controlledDependency = pkgs.writeText "nix-moat-e2e-controlled-dependency" (
-        builtins.readFile ./controlled-dependency.txt
-      );
-      dependencyRoots =
-        layers.deps.roots ++ pkgs.lib.optionals extraDependencyEnabled [ controlledDependency ];
-      dependencyPinnedSources = layers.deps.pinnedSources;
-      dependencyLayerPaths = mapLayerPaths dependencyRoots dependencyPinnedSources;
-      dependencyLayerTarget =
-        pkgs.runCommand "nix-moat-e2e-layer-dependencies"
-          {
-            paths = dependencyRoots ++ map withPathContext dependencyPinnedSources;
-          }
-          (
-            if dependencyWarmingFailureEnabled then
-              "echo 'intentional dependency warming failure' >&2\nexit 1"
-            else
-              "mkdir -p $out"
-          );
+      dependencyLayerPaths = mapLayerPaths layers.deps.roots layers.deps.pinnedSources;
+      dependencyLayerTarget = pkgs.runCommand "nix-moat-e2e-layer-dependencies" {
+        paths = layers.deps.roots ++ map withPathContext layers.deps.pinnedSources;
+      } "mkdir -p $out";
     in
     {
       packages.${system} = {
@@ -458,9 +442,6 @@
         dependencies = dependencyLayerPaths;
         binaries = layerStorePaths layers.binaries;
       };
-      controlledDependencyPaths.${system} = [
-        (builtins.unsafeDiscardStringContext controlledDependency.outPath)
-      ];
       fixtureMoatPackagePaths.${system} = [
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
       ];

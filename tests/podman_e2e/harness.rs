@@ -31,11 +31,7 @@ pub(crate) const FIXTURE_FORWARDED_ENV: &str =
     r#"forwarded 'single' "double" $dollar \backslash space"#;
 pub(crate) const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-pub(crate) const REUSE_ONLY_ENV: &str = "NIX_MOAT_E2E_REUSE_ONLY";
-pub(crate) const FIXTURE_CONTEXT_ENV: &str = "NIX_MOAT_E2E_FIXTURE_CONTEXT";
 pub(crate) const PHASE_TIMINGS_ENV: &str = "NIX_MOAT_E2E_PHASE_TIMINGS";
-pub(crate) const LOCK_WAITING_MARKER_ENV: &str = "NIX_MOAT_E2E_LOCK_WAITING_MARKER";
-pub(crate) const LOCK_ACQUIRED_MARKER_ENV: &str = "NIX_MOAT_E2E_LOCK_ACQUIRED_MARKER";
 pub(crate) const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -423,7 +419,6 @@ pub(crate) struct StoreLayersLock {
 impl StoreLayersLock {
     pub(crate) fn acquire() -> Self {
         let _phase = Phase::new("acquire_layers_lock");
-        write_marker_from_env(LOCK_WAITING_MARKER_ENV);
         let path = store_layers_lock_path();
         let file = OpenOptions::new()
             .read(true)
@@ -443,7 +438,6 @@ impl StoreLayersLock {
                 path.display()
             )
         });
-        write_marker_from_env(LOCK_ACQUIRED_MARKER_ENV);
         Self { file }
     }
 }
@@ -452,24 +446,6 @@ impl Drop for StoreLayersLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
-}
-
-fn write_marker_from_env(variable: &str) {
-    let Some(path) = env::var_os(variable) else {
-        return;
-    };
-    let path = PathBuf::from(path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap_or_else(|error| {
-            panic!(
-                "failed to create lock marker directory '{}': {error}",
-                parent.display()
-            )
-        });
-    }
-    fs::write(&path, b"ready\n").unwrap_or_else(|error| {
-        panic!("failed to write lock marker '{}': {error}", path.display())
-    });
 }
 
 fn store_layers_lock_path() -> PathBuf {

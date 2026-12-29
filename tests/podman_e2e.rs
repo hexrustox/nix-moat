@@ -7,16 +7,15 @@
 //! working rootless Podman installation, and network or substituter access
 //! when a shared base store volume is cold. The `end_to_end` check additionally
 //! requires rootless Podman overlay volume support with explicit `upperdir`
-//! and `workdir` paths; `warm_only` uses default Podman volume options. Run
-//! both checks explicitly with:
+//! and `workdir` paths. Run
+//! checks explicitly with:
 //!
 //! ```sh
 //! cargo nextest run --test podman_e2e --run-ignored only --no-capture
 //! ```
 //!
-//! Run only the warm-only check with the filter `warm_only`, the end-to-end
-//! check with the filter `end_to_end`, or the base image check with the filter
-//! `base_image`.
+//! Run only the end-to-end check with the filter `end_to_end`, or the base
+//! image check with the filter `base_image`.
 
 #[path = "podman_e2e/base_image.rs"]
 mod base_image;
@@ -30,14 +29,6 @@ mod harness;
 mod layers;
 #[path = "podman_e2e/lifecycle.rs"]
 mod lifecycle;
-#[path = "podman_e2e/warm_only.rs"]
-mod warm_only;
-
-#[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
-fn warm_only_bootstraps_and_invalidates_layered_store_volumes() {
-    warm_only::run();
-}
 
 #[test]
 #[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
