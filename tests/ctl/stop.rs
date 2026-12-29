@@ -18,6 +18,7 @@ fn stop_stops_running_container_announces_phase_and_preserves_container_and_cach
     let output = workspace
         .base_command(&project)
         .arg("stop")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
@@ -65,6 +66,7 @@ fn stop_succeeds_silently_for_absent_container_without_stopping_it() {
     let output = workspace
         .base_command(&project)
         .arg("stop")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success(
@@ -106,6 +108,7 @@ fn stop_succeeds_silently_for_stopped_container_without_stopping_it() {
     let output = workspace
         .base_command(&project)
         .arg("stop")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success(
@@ -254,54 +257,7 @@ fn stop_with_container_override_skips_project_root_discovery_outside_project() {
 }
 
 #[test]
-fn stop_uses_canonicalized_nix_moat_project_root_environment_value() {
-    let workspace = Workspace::new();
-    let project = workspace.create_project("project");
-    let other_project = workspace.create_project("other-project");
-    let link = workspace.root().join("project-link");
-    std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
-    let canonical_container = expected_container_name("project", &project);
-    let link_container = expected_container_name("project-link", &link);
-    workspace.set_container_running(&canonical_container, true);
-    workspace.set_container_running(&link_container, true);
-
-    let output = workspace
-        .base_command(&other_project)
-        .arg("stop")
-        .env("__NIX_MOAT_PROJECT_ROOT", &link)
-        .run("moat-ctl should run");
-
-    assert_success_with_states(
-        &output,
-        &[&format!("stopping moat container '{canonical_container}'")],
-        "__NIX_MOAT_PROJECT_ROOT must be canonicalized before deriving the container name",
-    );
-    assert_eq!(
-        workspace.podman_lifecycle_calls(),
-        vec![
-            string_args(&["container", "exists", &canonical_container]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{.State.Running}}",
-                &canonical_container,
-            ]),
-            string_args(&["stop", &canonical_container]),
-        ],
-        "stop must target the canonical project root's container instead of the working directory's"
-    );
-    assert!(
-        !workspace.container_running(&canonical_container),
-        "canonical project container must be stopped"
-    );
-    assert!(
-        workspace.container_running(&link_container),
-        "container derived from the non-canonical symlink path must remain running"
-    );
-}
-
-#[test]
-fn stop_discovers_project_root_from_current_directory_subdirectory() {
+fn stop_requires_container_identity_without_project_root_discovery_in_subdirectory() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let nested = project.join("nested/working-directory");
@@ -314,21 +270,25 @@ fn stop_discovers_project_root_from_current_directory_subdirectory() {
         .arg("stop")
         .run("moat-ctl should run");
 
-    assert_success_with_states(
-        &output,
-        &[&format!("stopping moat container '{container}'")],
-        "stop must discover the project root from a nested current directory",
+    let context = "input: stop from a nested project directory without exported container identity";
+    assert_failure(&output, context);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-ctl: invalid environment variable __NIX_MOAT_CONTAINER: value is not set\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "{context}; expected missing container identity error without discovery fallback"
     );
     assert!(
-        !workspace.container_running(&container),
-        "discovered project's container must be stopped"
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "{context}; expected failure before invoking tools; actual podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
     );
     assert!(
-        workspace
-            .podman_lifecycle_calls()
-            .iter()
-            .all(|call| call.iter().any(|arg| arg == &container)),
-        "stop must inspect and stop only the discovered project's container"
+        workspace.container_running(&container),
+        "{context}; expected the discovered-style project container to remain untouched"
     );
 }
 
@@ -365,34 +325,32 @@ fn stop_rejects_empty_container_override_before_invoking_tools() {
 }
 
 #[test]
-fn stop_rejects_empty_project_root_when_container_override_is_absent() {
+fn stop_ignores_empty_project_root_when_container_is_exported() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    workspace.set_container_running(&container, true);
 
     let output = workspace
         .base_command(&project)
         .arg("stop")
         .env("__NIX_MOAT_PROJECT_ROOT", OsStr::new(""))
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
-    assert_failure(
+    assert_success_with_states(
         &output,
-        "empty __NIX_MOAT_PROJECT_ROOT must fail when project identity is needed",
+        &[&format!("stopping moat container '{container}'")],
+        "empty __NIX_MOAT_PROJECT_ROOT must be ignored when the container identity is exported",
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "moat-ctl: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is empty\nmoat-ctl: hint: enter the host devshell\n",
-        "empty __NIX_MOAT_PROJECT_ROOT must include the host devshell hint"
-    );
-    assert!(
-        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
-        "invalid identity must fail before invoking tools; podman: {:?}, nix-store: {:?}",
         workspace.podman_lifecycle_calls(),
-        workspace.nix_store_calls()
-    );
-    assert!(
-        !project.join(".nix-moat").exists(),
-        "invalid identity must fail before any filesystem action"
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&["stop", &container]),
+        ],
+        "stop must use only the exported container identity when the project root is empty"
     );
 }
 
@@ -450,47 +408,45 @@ fn stop_rejects_malformed_container_override_before_invoking_tools() {
 }
 
 #[test]
-fn stop_rejects_invalid_project_root_before_invoking_tools() {
+fn stop_ignores_invalid_project_root_when_container_is_exported() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
     let missing = workspace.root().join("missing-project");
     let cases = [
-        (
-            OsString::from("relative-project-root"),
-            "value is not an absolute path",
-        ),
-        (missing.into_os_string(), "value does not exist"),
+        OsString::from("relative-project-root"),
+        missing.into_os_string(),
     ];
 
-    for (value, detail) in cases {
+    for value in cases {
+        workspace.clear_logs();
         let output = workspace
             .base_command(&project)
             .arg("stop")
             .env("__NIX_MOAT_PROJECT_ROOT", &value)
+            .env("__NIX_MOAT_CONTAINER", &container)
             .run("moat-ctl should run");
 
-        assert_failure(
+        assert_success(
             &output,
-            "invalid __NIX_MOAT_PROJECT_ROOT must fail as an invalid environment value",
+            &format!(
+                "invalid __NIX_MOAT_PROJECT_ROOT {value:?} must be ignored when the container identity is exported"
+            ),
         );
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!(
-                "moat-ctl: invalid environment variable __NIX_MOAT_PROJECT_ROOT: {detail}\nmoat-ctl: hint: enter the host devshell\n"
-            ),
-            "invalid __NIX_MOAT_PROJECT_ROOT {value:?} must report validation detail and host devshell hint"
+            workspace.podman_lifecycle_calls(),
+            vec![string_args(&["container", "exists", &container])],
+            "stop must target only the exported container identity for invalid project root {value:?}"
         );
     }
-
     assert!(
-        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
-        "invalid project root must fail before invoking tools; podman: {:?}, nix-store: {:?}",
-        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls().is_empty(),
+        "stop must not invoke nix-store; actual: {:?}",
         workspace.nix_store_calls()
     );
     assert!(
         !project.join(".nix-moat").exists(),
-        "invalid project root must fail before any filesystem action"
+        "stop must not create filesystem state"
     );
 }
 
@@ -503,6 +459,7 @@ fn stop_reports_container_exists_failure_without_inspecting_or_stopping() {
     let output = workspace
         .base_command(&project)
         .arg("stop")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_EXISTS_STATUS", "2")
         .run("moat-ctl should run");
 
@@ -539,6 +496,7 @@ fn stop_reports_inspect_failure_without_stopping_container() {
     let output = workspace
         .base_command(&project)
         .arg("stop")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_FAIL_INSPECT", "1")
         .run("moat-ctl should run");
 
@@ -579,6 +537,7 @@ fn stop_reports_stop_failure_after_stopping_state_message_and_leaves_container_r
     let output = workspace
         .base_command(&project)
         .arg("stop")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_FAIL_STOP", "1")
         .run("moat-ctl should run");
 

@@ -416,33 +416,40 @@ fn start_honors_container_override_and_canonicalized_project_root() {
 }
 
 #[test]
-fn start_discovers_project_root_from_nested_current_directory() {
+fn start_requires_exported_identity_without_project_root_discovery() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let nested = project.join("nested/deeper");
     fs::create_dir_all(&nested).expect("nested project directory should be creatable");
-    let container = expected_container_name("project", &project);
-    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
 
     let output = workspace
-        .command_for("start", &nested, &["flake.lock"])
+        .base_command(&nested)
+        .arg("start")
+        .env(
+            "__NIX_MOAT_CTL_CONFIG",
+            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]),
+        )
         .run("moat-ctl should run");
 
-    assert_success_with_states(
-        &output,
-        &[],
-        "start must discover the project root from a nested current directory",
+    let context = "input: start in a nested project directory without exported project identity";
+    assert_failure(&output, context);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-ctl: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is not set\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "{context}; expected missing exported project root error without discovery fallback"
     );
-    assert_stdout_empty(&output, "start must not print exports");
     assert!(
-        workspace
-            .podman_lifecycle_calls()
-            .iter()
-            .all(|call| call.iter().any(|arg| arg == &container)),
-        "start must target the discovered project's container; actual calls: {:?}",
-        workspace.podman_lifecycle_calls()
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "{context}; expected failure before invoking tools; actual podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "{context}; expected failure before filesystem work"
     );
 }
 
@@ -451,7 +458,10 @@ fn start_rejects_empty_and_malformed_identity_overrides_before_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let cases: [(&str, &str, OsString, &str); 5] = [
+    let missing_project = workspace.root().join("missing-project");
+    let project_file = workspace.root().join("project-file");
+    fs::write(&project_file, "not a directory").expect("project file should be writable");
+    let cases: [(&str, &str, OsString, &str); 7] = [
         (
             "empty container",
             "__NIX_MOAT_CONTAINER",
@@ -482,6 +492,18 @@ fn start_rejects_empty_and_malformed_identity_overrides_before_tools() {
             OsString::from("relative-project-root"),
             "value is not an absolute path",
         ),
+        (
+            "missing project root",
+            "__NIX_MOAT_PROJECT_ROOT",
+            missing_project.into_os_string(),
+            "value does not exist",
+        ),
+        (
+            "non-directory project root",
+            "__NIX_MOAT_PROJECT_ROOT",
+            project_file.into_os_string(),
+            "value is not a directory",
+        ),
     ];
 
     for (case, variable, value, detail) in cases {
@@ -500,6 +522,28 @@ fn start_rejects_empty_and_malformed_identity_overrides_before_tools() {
                 "moat-ctl: invalid environment variable {variable}: {detail}\nmoat-ctl: hint: enter the host devshell\n"
             ),
             "{case} must report validation detail and host devshell hint"
+        );
+    }
+
+    for (case, variable) in [
+        ("missing project root", "__NIX_MOAT_PROJECT_ROOT"),
+        ("missing container", "__NIX_MOAT_CONTAINER"),
+    ] {
+        let output = workspace
+            .command_for("start", &project, &[])
+            .env_remove(variable)
+            .run("moat-ctl should run");
+
+        assert_failure(
+            &output,
+            &format!("{case} must fail as a missing required environment value"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "moat-ctl: invalid environment variable {variable}: value is not set\nmoat-ctl: hint: enter the host devshell\n"
+            ),
+            "{case} must report the uniform missing-value cause and host devshell hint"
         );
     }
     assert!(

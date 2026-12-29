@@ -26,8 +26,8 @@ use nix_moat::{
     owned_environment::{LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner},
     podman,
     project_identity::{
-        ContainerName, ManagementTarget, ProjectIdentity, RootRequirement, resolve_management,
-        resolve_management_identity, resolve_shell_hook,
+        ContainerName, ProjectIdentity, resolve_management_container, resolve_management_identity,
+        resolve_shell_hook,
     },
     quote, server_start_wait, spawn_failure,
     startup_handshake::{
@@ -143,8 +143,8 @@ fn print_message(tool: &str, phrase: &str) {
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
-fn resolve_management_target(environment: &OwnedEnvironment) -> Result<ManagementTarget, Failure> {
-    resolve_management(environment, RootRequirement::NotRequired, env::current_dir)
+fn resolve_container(environment: &OwnedEnvironment) -> Result<ContainerName, Failure> {
+    resolve_management_container(environment)
 }
 
 #[derive(Clone, Copy)]
@@ -165,9 +165,9 @@ impl ManagementContainerState {
 }
 
 fn run_log(environment: &OwnedEnvironment, args: &LogArgs) -> Result<ExitStatus, Failure> {
-    let target = resolve_management_target(environment)?;
+    let container = resolve_container(environment)?;
     podman::logs(
-        target.container().as_str(),
+        container.as_str(),
         &podman::LogsOptions {
             follow: args.follow,
             tail: args.tail,
@@ -197,21 +197,21 @@ fn inspect_management_container(
 }
 
 fn run_stop(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let target = resolve_management_target(environment)?;
-    match inspect_management_container(target.container())? {
+    let container = resolve_container(environment)?;
+    match inspect_management_container(&container)? {
         ManagementContainerState::Absent | ManagementContainerState::Stopped => Ok(()),
-        ManagementContainerState::Running => stop_management_container(target.container()),
+        ManagementContainerState::Running => stop_management_container(&container),
     }
 }
 
 fn run_teardown(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let target = resolve_management_target(environment)?;
-    match inspect_management_container(target.container())? {
+    let container = resolve_container(environment)?;
+    match inspect_management_container(&container)? {
         ManagementContainerState::Absent => Ok(()),
-        ManagementContainerState::Stopped => remove_management_container(target.container()),
+        ManagementContainerState::Stopped => remove_management_container(&container),
         ManagementContainerState::Running => {
-            stop_management_container(target.container())?;
-            remove_management_container(target.container())
+            stop_management_container(&container)?;
+            remove_management_container(&container)
         }
     }
 }
@@ -260,7 +260,7 @@ fn run_host_devshell(environment: &OwnedEnvironment) -> Result<(), Failure> {
 }
 
 fn resolve_required_identity(environment: &OwnedEnvironment) -> Result<ProjectIdentity, Failure> {
-    resolve_management_identity(environment, env::current_dir)
+    resolve_management_identity(environment)
 }
 
 fn run_start(environment: &OwnedEnvironment) -> Result<(), Failure> {
