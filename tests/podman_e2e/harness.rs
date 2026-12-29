@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::{CStr, CString};
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -21,7 +21,6 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nix_moat::hex_encode;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub(crate) const HOST_SHELL: &str = "host";
@@ -32,7 +31,6 @@ pub(crate) const FIXTURE_FORWARDED_ENV: &str =
 pub(crate) const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub(crate) const PHASE_TIMINGS_ENV: &str = "NIX_MOAT_E2E_PHASE_TIMINGS";
-pub(crate) const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
 pub(crate) const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 pub(crate) const SHARED_STORE_VOLUME: &str = "nix-moat-e2e-test-store";
 
@@ -253,14 +251,6 @@ pub(crate) fn check_prerequisites(requirement: &str) {
     );
 }
 
-pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: &str) -> Output {
-    let output = workspace.podman(&["rm", "--force", container]);
-    if !workspace.container_exists(container) {
-        workspace.untrack_temp_container(container);
-    }
-    output
-}
-
 fn require_command(name: &str, version_args: &[&str], requirement: &str) {
     let mut command = Command::new(name);
     command.args(version_args);
@@ -277,56 +267,6 @@ fn require_command(name: &str, version_args: &[&str], requirement: &str) {
     assert_success(&output, &context);
 }
 
-pub(crate) struct StoreLayersLock {
-    file: fs::File,
-}
-
-impl StoreLayersLock {
-    pub(crate) fn acquire() -> Self {
-        let _phase = Phase::new("acquire_layers_lock");
-        let path = store_layers_lock_path();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "failed to open exclusive store-layer lock '{}': {error}",
-                    path.display()
-                )
-            });
-        file.lock().unwrap_or_else(|error| {
-            panic!(
-                "failed to acquire exclusive store-layer lock '{}': {error}",
-                path.display()
-            )
-        });
-        Self { file }
-    }
-}
-
-impl Drop for StoreLayersLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn store_layers_lock_path() -> PathBuf {
-    if let Some(directory) = env::var_os("XDG_RUNTIME_DIR") {
-        let directory = PathBuf::from(directory);
-        if directory.is_dir() {
-            return directory.join("nix-moat-e2e-store-layers.lock");
-        }
-    }
-    let uid = fs::metadata("/proc/self").map_or(0, |metadata| {
-        use std::os::unix::fs::MetadataExt;
-        metadata.uid()
-    });
-    env::temp_dir().join(format!("nix-moat-e2e-store-layers-{uid}.lock"))
-}
-
 pub(crate) struct TestWorkspace {
     pub(crate) root: PathBuf,
     pub(crate) project: PathBuf,
@@ -335,7 +275,6 @@ pub(crate) struct TestWorkspace {
     podman_log: PathBuf,
     nix_store_log: PathBuf,
     containers_to_remove: Mutex<Vec<String>>,
-    volumes_to_remove: Mutex<Vec<String>>,
     images_to_remove: Mutex<Vec<String>>,
 }
 
@@ -380,7 +319,6 @@ impl TestWorkspace {
                         podman_log,
                         nix_store_log,
                         containers_to_remove: Mutex::new(Vec::new()),
-                        volumes_to_remove: Mutex::new(Vec::new()),
                         images_to_remove: Mutex::new(Vec::new()),
                     };
                 }
@@ -489,18 +427,6 @@ impl TestWorkspace {
         lock_ignoring_poison(&self.containers_to_remove).push(name.to_owned());
     }
 
-    pub(crate) fn untrack_temp_container(&self, name: &str) {
-        lock_ignoring_poison(&self.containers_to_remove).retain(|tracked| tracked != name);
-    }
-
-    pub(crate) fn track_temp_volume(&self, name: &str) {
-        lock_ignoring_poison(&self.volumes_to_remove).push(name.to_owned());
-    }
-
-    pub(crate) fn untrack_temp_volume(&self, name: &str) {
-        lock_ignoring_poison(&self.volumes_to_remove).retain(|tracked| tracked != name);
-    }
-
     pub(crate) fn track_image_for_cleanup(&self, image_ref: &str) {
         lock_ignoring_poison(&self.images_to_remove).push(image_ref.to_owned());
     }
@@ -526,14 +452,6 @@ impl TestWorkspace {
             &format!("Podman container '{container}' should be inspectable"),
         );
         output_text(&output.stdout).trim().to_owned()
-    }
-
-    pub(crate) fn inspect_container_mounts(&self, container: &str) -> Vec<ContainerMount> {
-        let mounts = self.inspect_container(
-            container,
-            "{{range .Mounts}}{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}}|{{range .Options}}{{.}},{{end}};{{end}}",
-        );
-        parse_container_mounts(&mounts, container)
     }
 
     pub(crate) fn container_env(&self, container: &str, key: &str) -> Option<String> {
@@ -611,12 +529,6 @@ impl TestWorkspace {
         });
     }
 
-    pub(crate) fn cleanup_tracked_volumes(&self) {
-        Self::cleanup_tracked(&self.volumes_to_remove, "volume", |volume| {
-            let _ = run_quiet_podman(&self.real_podman, &["volume", "rm", "--force", volume]);
-        });
-    }
-
     pub(crate) fn cleanup_tracked_images(&self) {
         Self::cleanup_tracked(&self.images_to_remove, "image", |image_ref| {
             let local_ref = format!("localhost/{image_ref}");
@@ -631,7 +543,6 @@ impl Drop for TestWorkspace {
     fn drop(&mut self) {
         let _cleanup = Phase::new("cleanup");
         self.cleanup_tracked_containers();
-        self.cleanup_tracked_volumes();
         self.cleanup_tracked_images();
         let _phase = Phase::new("workspace");
         let _ = fs::remove_dir_all(&self.root);
@@ -1178,132 +1089,6 @@ pub(crate) fn assert_nix_store_invocation_count(
         actual, expected,
         "{context}; expected nix-store invocations: {expected}; actual: {actual}; nix-store log: {log:?}"
     );
-}
-
-pub(crate) fn assert_reuse_without_layer_work(workspace: &TestWorkspace, context: &str) {
-    let log = workspace.podman_log();
-    for line in log.lines() {
-        let read_only_query =
-            line.starts_with("volume exists ") || line.starts_with("volume inspect ");
-        assert!(
-            read_only_query,
-            "{context}; expected only read-only volume queries, unexpected podman invocation: {line:?}; podman log: {log:?}"
-        );
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ContainerMount {
-    pub(crate) mount_type: String,
-    pub(crate) name: String,
-    pub(crate) source: String,
-    pub(crate) destination: String,
-    pub(crate) read_write: bool,
-    pub(crate) options: Vec<String>,
-}
-
-fn parse_container_mounts(mounts: &str, container: &str) -> Vec<ContainerMount> {
-    mounts
-        .split(';')
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| {
-            let fields: Vec<&str> = entry.split('|').collect();
-            assert!(
-                fields.len() == 6,
-                "container '{container}' mount inspection entry should have 6 fields; actual fields: {fields:?}; raw mounts: {mounts:?}"
-            );
-            let read_write = match fields[4] {
-                "true" => true,
-                "false" => false,
-                actual => panic!(
-                    "container '{container}' mount inspection should report RW as true or false; actual: {actual:?}; raw mounts: {mounts:?}"
-                ),
-            };
-            ContainerMount {
-                mount_type: fields[0].to_owned(),
-                name: fields[1].to_owned(),
-                source: fields[2].to_owned(),
-                destination: fields[3].to_owned(),
-                read_write,
-                options: fields[5]
-                    .split(',')
-                    .filter(|option| !option.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            }
-        })
-        .collect()
-}
-
-#[derive(Clone)]
-pub(crate) struct VolumeInfo {
-    pub(crate) name: String,
-    pub(crate) label: Option<String>,
-    pub(crate) created_at: String,
-    pub(crate) mountpoint: PathBuf,
-}
-
-pub(crate) fn inspect_volume(workspace: &TestWorkspace, name: &str) -> Option<VolumeInfo> {
-    inspect_volume_with(name, |args| workspace.podman(args))
-}
-
-pub(crate) fn inspect_volume_untraced(workspace: &TestWorkspace, name: &str) -> Option<VolumeInfo> {
-    // Bypass the workspace logging wrapper for concurrent read-only checks so
-    // they do not perturb lifecycle invocation-count assertions.
-    inspect_volume_with(name, |args| workspace.raw_podman(args))
-}
-
-fn inspect_volume_with(name: &str, run_podman: impl Fn(&[&str]) -> Output) -> Option<VolumeInfo> {
-    let exists = run_podman(&["volume", "exists", name]);
-    match exists.status.code() {
-        Some(0) => {}
-        Some(1) => return None,
-        _ => panic!(
-            "cannot check whether Podman volume '{name}' exists; expected exit status 0 or 1; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-            exists.status,
-            output_text(&exists.stdout),
-            output_text(&exists.stderr)
-        ),
-    }
-
-    let output = run_podman(&["volume", "inspect", name]);
-    assert_success(
-        &output,
-        &format!("Podman volume should be inspectable; `podman volume inspect {name}`"),
-    );
-    let text = output_text(&output.stdout);
-    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!("cannot parse `podman volume inspect {name}` JSON {text:?}: {error}")
-    });
-    let object = value
-        .as_array()
-        .and_then(|volumes| volumes.first())
-        .and_then(Value::as_object)
-        .unwrap_or_else(|| panic!("unexpected `podman volume inspect {name}` JSON: {text:?}"));
-    let label = object
-        .get("Labels")
-        .and_then(Value::as_object)
-        .and_then(|labels| labels.get(LAYER_KEY_LABEL))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let created_at = object
-        .get("CreatedAt")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("volume '{name}' inspect output lacks CreatedAt: {text:?}"))
-        .to_owned();
-    let mountpoint = object
-        .get("Mountpoint")
-        .and_then(Value::as_str)
-        .map_or_else(
-            || panic!("volume '{name}' inspect output lacks Mountpoint: {text:?}"),
-            PathBuf::from,
-        );
-    Some(VolumeInfo {
-        name: name.to_owned(),
-        label,
-        created_at,
-        mountpoint,
-    })
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
