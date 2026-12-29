@@ -37,6 +37,7 @@ pub(crate) const PHASE_TIMINGS_ENV: &str = "NIX_MOAT_E2E_PHASE_TIMINGS";
 pub(crate) const LOCK_WAITING_MARKER_ENV: &str = "NIX_MOAT_E2E_LOCK_WAITING_MARKER";
 pub(crate) const LOCK_ACQUIRED_MARKER_ENV: &str = "NIX_MOAT_E2E_LOCK_ACQUIRED_MARKER";
 pub(crate) const LAYER_KEY_LABEL: &str = "nix-moat.layer-key";
+pub(crate) const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -808,6 +809,155 @@ pub(crate) fn run_quiet_podman(
         .stderr(Stdio::null())
         .status()
         .ok()
+}
+
+fn package_build_command(project: &Path, attributes: &[&str]) -> Command {
+    let mut command = Command::new("nix");
+    command.current_dir(project).args([
+        "build",
+        "--no-link",
+        "--print-out-paths",
+        "--no-write-lock-file",
+    ]);
+    command.args(attributes);
+    command
+}
+
+pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
+    let _phase = Phase::new(format!("build_package/{attribute}"));
+    let mut command = package_build_command(project, &[attribute]);
+    let output = run_ok(
+        &mut command,
+        &format!(
+            "package '{attribute}' should build; a cold build requires network access or configured substituters"
+        ),
+    );
+    let path = output_text(&output.stdout).trim().to_owned();
+    assert!(
+        !path.is_empty() && PathBuf::from(&path).is_file(),
+        "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
+    );
+    path
+}
+
+pub(crate) fn build_package_images<const N: usize>(
+    project: &Path,
+    attributes: [&str; N],
+) -> [String; N] {
+    let _phase = Phase::new("build_packages");
+    let attribute_list = attributes
+        .iter()
+        .map(|attribute| format!("'{attribute}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut command = package_build_command(project, &attributes);
+    let context = format!(
+        "packages {attribute_list} should build; a cold build requires network access or configured substituters"
+    );
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("{context}; failed to spawn command: {error}"));
+    if !output.status.success() {
+        // A batched Nix build reports only the group, losing the per-attribute
+        // build context and file-path diagnostics from `build_package_image`.
+        // Fall back to individual builds in submission order on the failure
+        // path only, so success stays a single multi-attribute build.
+        eprintln!(
+            "nix-moat e2e multi-attribute package build failed; falling back to per-attribute builds: status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        return std::array::from_fn(|index| build_package_image(project, attributes[index]));
+    }
+    let stdout = output_text(&output.stdout);
+    let paths = stdout
+        .lines()
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths.len(),
+        N,
+        "multi-attribute package build should print one output path per package; input: packages {attribute_list}; expected: {N} output paths in installable order; actual stdout: {stdout:?}"
+    );
+    let paths: [String; N] = paths.try_into().unwrap_or_else(|actual: Vec<String>| {
+        panic!(
+            "multi-attribute package build should map one output path per package; expected: {N} output paths in installable order; actual paths: {actual:?}"
+        )
+    });
+    for (attribute, path) in attributes.iter().zip(&paths) {
+        assert!(
+            PathBuf::from(path).is_file(),
+            "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
+        );
+    }
+    paths
+}
+
+pub(crate) fn load_image_package(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+) -> String {
+    load_image_package_with(workspace, canonical_ref, image_path, false)
+}
+
+pub(crate) fn load_image_package_untraced(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+) -> String {
+    load_image_package_with(workspace, canonical_ref, image_path, true)
+}
+
+fn load_image_package_with(
+    workspace: &TestWorkspace,
+    canonical_ref: &str,
+    image_path: &str,
+    untraced: bool,
+) -> String {
+    let _phase = Phase::new("load_image");
+    workspace.track_image_for_cleanup(canonical_ref);
+    let context = format!(
+        "pinned fixture moat image '{canonical_ref}' should load into Podman from '{image_path}'"
+    );
+    if untraced {
+        workspace.raw_podman_ok(&["load", "-i", image_path], &context);
+    } else {
+        workspace.podman_ok(&["load", "-i", image_path], &context);
+    }
+    let loaded = loaded_image_reference(workspace, canonical_ref);
+    assert!(
+        podman_image_loaded(workspace, canonical_ref),
+        "pinned fixture moat image '{canonical_ref}' should be loaded after `podman load -i '{image_path}'`; expected: loaded reference, actual: loaded reference '{loaded}'"
+    );
+    loaded
+}
+
+pub(crate) fn podman_image_exists(workspace: &TestWorkspace, reference: &str) -> bool {
+    // Invoke Podman directly rather than through the logging wrapper so
+    // image-presence checks do not perturb observed invocation logs.
+    run_quiet_podman(workspace.real_podman(), &["image", "exists", reference])
+        .is_some_and(|status| status.success())
+}
+
+pub(crate) fn podman_image_loaded(workspace: &TestWorkspace, canonical_ref: &str) -> bool {
+    podman_image_exists(workspace, canonical_ref)
+        || podman_image_exists(workspace, &format!("localhost/{canonical_ref}"))
+}
+
+pub(crate) fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> String {
+    if podman_image_exists(workspace, canonical_ref) {
+        canonical_ref.to_owned()
+    } else {
+        let local_ref = format!("localhost/{canonical_ref}");
+        assert!(
+            podman_image_exists(workspace, &local_ref),
+            "pinned fixture moat image should be loaded in Podman; expected reference: '{canonical_ref}' or '{local_ref}'; actual: neither is loaded"
+        );
+        local_ref
+    }
 }
 
 fn write_tool_wrapper(wrapper_dir: &Path, tool: &str, real_tool: &Path, log: &Path) {
