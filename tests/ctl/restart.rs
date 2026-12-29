@@ -52,8 +52,7 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
     workspace.set_container_label_for(
         &container,
@@ -124,8 +123,7 @@ fn restart_stops_running_current_legacy_container_then_starts_without_waiting() 
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
     let output = workspace
@@ -159,7 +157,7 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "new-lock").expect("watch file should be writable");
     workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
-    let expected = expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("new-lock"))]);
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("new-lock"))]);
     let cache = seed_devshell_cache(&project, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
@@ -228,8 +226,7 @@ fn restart_starts_stopped_current_container_without_stopping_it() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
     workspace.set_container_label_for(
         &container,
@@ -408,8 +405,7 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
     let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let derived_container = expected_container_name("project", &project);
     let override_container = "management-target";
     workspace.set_current_container(&derived_container, true, &fingerprint);
@@ -472,8 +468,7 @@ fn restart_discovers_project_root_from_nested_current_directory() {
     fs::create_dir_all(&nested).expect("nested project directory should be creatable");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
     workspace.set_container_label_for(
         &container,
@@ -676,8 +671,7 @@ fn restart_running_container_with_active_startup_listener_fails_before_stopping(
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
     workspace.set_container_label_for(
         &container,

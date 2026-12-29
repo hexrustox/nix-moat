@@ -113,8 +113,7 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -166,8 +165,7 @@ fn existing_running_container_is_left_untouched() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
     let output = workspace
@@ -221,8 +219,7 @@ fn existing_stopped_container_is_started_without_image_work() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, false, &fingerprint);
 
     let output = workspace
@@ -345,7 +342,7 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         "initial container creation should succeed",
     );
     let combined_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let cache = seed_devshell_cache(&project, &combined_fingerprint);
     workspace.clear_logs();
     let changed_ref = "nix-moat:changed-image";
@@ -506,8 +503,7 @@ fn manual_invocations_reuse_exported_config_and_refresh_on_reentry() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let first_config = ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]);
     let second_config = ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &["flake.lock"], &[]);
     let script = r#"

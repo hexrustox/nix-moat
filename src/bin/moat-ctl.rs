@@ -324,7 +324,7 @@ fn load_lifecycle_config(environment: &OwnedEnvironment) -> Result<Config, Failu
 fn compute_fingerprints(config: &Config, root: &Path) -> Result<Fingerprints, Failure> {
     let watch_files = WatchFiles::new(&config.watch_files)?;
     Ok(Fingerprints {
-        moat_dev_shell_fingerprint: watch_files.fingerprint(root, &config.moat_dev_shell_name)?,
+        moat_dev_shell_fingerprint: watch_files.fingerprint(root)?,
         options: podman_create_options_fingerprint(&config.podman_create_options)?,
     })
 }
