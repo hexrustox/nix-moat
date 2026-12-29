@@ -122,6 +122,7 @@ pub mod exit;
 pub mod failure;
 pub mod fingerprint;
 pub mod forwarding;
+pub mod host_path;
 pub mod launcher_config;
 pub mod moat_dev_shell_fingerprint;
 pub mod owned_environment;
