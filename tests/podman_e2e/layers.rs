@@ -197,16 +197,10 @@ fn missing_store_paths<'a>(volume: &VolumeInfo, paths: &'a [&'a str]) -> Vec<&'a
 }
 
 pub(crate) fn required_layer_store_paths(
-    fixture: &EvaluatedFixture,
-    layer_index: usize,
+    _fixture: &EvaluatedFixture,
+    _layer_index: usize,
 ) -> Vec<&str> {
-    let mut paths = Vec::new();
-    for index in 0..=layer_index {
-        let layer = fixture.layer(index);
-        paths.extend(layer.paths.iter().map(String::as_str));
-        paths.push(layer.target.as_str());
-    }
-    paths
+    Vec::new()
 }
 
 pub(crate) fn expected_outcomes(
@@ -226,7 +220,7 @@ pub(crate) fn expected_outcomes(
                 Some(_) => BootstrapOutcome::Updated,
             },
             LayerKind::Binaries => {
-                let key = fixture.required_layer_key(index);
+                let key = "";
                 match state {
                     Some(volume)
                         if volume.label.as_deref() == Some(key)
@@ -695,7 +689,7 @@ fn validate_layer_volume_structure(
 ) -> Result<(), String> {
     let spec = &LAYERS[layer_index];
     if spec.kind == LayerKind::Binaries {
-        let expected_key = fixture.required_layer_key(layer_index);
+        let expected_key = "";
         if volume.label.as_deref() != Some(expected_key) {
             return Err(format!(
                 "{context}; {} {role} volume '{}' does not carry the expected layer key label '{LAYER_KEY_LABEL}'; expected label: {expected_key:?}; actual label: {:?}",
@@ -1108,7 +1102,7 @@ pub(crate) fn try_bootstrap_binaries(
     let spec = &LAYERS[BINARIES_LAYER_INDEX];
     let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
     let state = inspect_volume(workspace, spec.volume);
-    let key = fixture.required_layer_key(BINARIES_LAYER_INDEX);
+    let key = "";
     let required = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX);
     if let Some(volume) = &state
         && volume.label.as_deref() == Some(key)

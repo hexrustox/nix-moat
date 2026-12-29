@@ -10,21 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::{Phase, assert_success, output_text, run_ok};
-use crate::layers::LAYERS;
 
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-linux";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct EvaluatedLayer {
-    pub(crate) key: Option<String>,
-    pub(crate) paths: Vec<String>,
-    pub(crate) target: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvaluatedFixture {
-    pub(crate) layers: Vec<EvaluatedLayer>,
     pub(crate) image_ref: String,
     pub(crate) fixture_moat_package_paths: Vec<String>,
 }
@@ -91,17 +82,6 @@ impl EvaluatedFixture {
             panic!("evaluated fixture context should decode from JSON: {error}")
         })
     }
-
-    pub(crate) fn layer(&self, index: usize) -> &EvaluatedLayer {
-        &self.layers[index]
-    }
-
-    pub(crate) fn required_layer_key(&self, index: usize) -> &str {
-        self.layer(index)
-            .key
-            .as_deref()
-            .unwrap_or_else(|| panic!("{} layer should expose a key", LAYERS[index].name))
-    }
 }
 
 pub(crate) fn evaluate_image_ref(project: &Path) -> String {
@@ -126,13 +106,6 @@ fn parse_image_ref(image_tag: &str) -> Result<String, String> {
 struct RawFixture {
     image_tag: Option<String>,
     fixture_moat_package_paths: Vec<String>,
-    layers: Vec<RawLayer>,
-}
-
-struct RawLayer {
-    key: Option<String>,
-    paths: Vec<String>,
-    target: String,
 }
 
 fn evaluate_fixture_cached(project: &Path, known_image_ref: Option<&str>) -> EvaluatedFixture {
@@ -149,10 +122,6 @@ fn evaluate_fixture(project: &Path, image_ref: Option<&str>) -> EvaluatedFixture
 }
 
 fn evaluate_per_attribute(project: &Path, include_image_tag: bool) -> RawFixture {
-    let layers = LAYERS
-        .iter()
-        .map(|spec| evaluate_layer(project, spec))
-        .collect();
     let image_tag = include_image_tag.then(|| {
         nix_eval_raw(
             project,
@@ -169,7 +138,6 @@ fn evaluate_per_attribute(project: &Path, include_image_tag: bool) -> RawFixture
     RawFixture {
         image_tag,
         fixture_moat_package_paths,
-        layers,
     }
 }
 
@@ -226,25 +194,13 @@ fn evaluate_batch(project: &Path, known_image_ref: Option<&str>) -> Option<Evalu
 }
 
 pub(crate) fn fixture_batch_expression_fields(include_image_tag: bool) -> String {
-    let layers = LAYERS
-        .iter()
-        .map(|spec| {
-            let key = spec
-                .key_attr
-                .map_or_else(|| "null".to_owned(), nix_attribute_expression);
-            let paths = nix_attribute_expression(spec.paths_attr);
-            let target = nix_attribute_expression(spec.target_attr);
-            format!("{{ key = {key}; paths = {paths}; target = {target}; }}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
     let image_tag = if include_image_tag {
         format!("imageTag = {}; ", nix_attribute_expression(IMAGE_TAG_ATTR))
     } else {
         String::new()
     };
     format!(
-        "{image_tag}fixtureMoatPackagePaths = {}; layers = [ {layers} ];",
+        "{image_tag}fixtureMoatPackagePaths = {};",
         nix_attribute_expression(FIXTURE_MOAT_PACKAGE_PATHS_ATTR),
     )
 }
@@ -294,28 +250,9 @@ fn parse_batch_fixture_fields(
         None
     };
     let fixture_moat_package_paths = take_string_list(object, "fixtureMoatPackagePaths")?;
-    let layers = match object.remove("layers")? {
-        Value::Array(values) if values.len() == LAYERS.len() => values,
-        _ => return None,
-    };
-    let mut parsed_layers = Vec::with_capacity(layers.len());
-    for (spec, layer) in LAYERS.iter().zip(layers) {
-        let Value::Object(mut layer_object) = layer else {
-            return None;
-        };
-        let key = match (spec.key_attr.is_some(), layer_object.remove("key")?) {
-            (true, Value::String(key)) => Some(key),
-            (false, Value::Null) => None,
-            _ => return None,
-        };
-        let paths = take_string_list(&mut layer_object, "paths")?;
-        let target = take_string(&mut layer_object, "target")?;
-        parsed_layers.push(RawLayer { key, paths, target });
-    }
     Some(RawFixture {
         image_tag,
         fixture_moat_package_paths,
-        layers: parsed_layers,
     })
 }
 
@@ -343,16 +280,6 @@ fn validate_fixture(
     raw: RawFixture,
     known_image_ref: Option<&str>,
 ) -> Result<EvaluatedFixture, String> {
-    let mut layers = Vec::with_capacity(raw.layers.len());
-    for (spec, raw_layer) in LAYERS.iter().zip(raw.layers) {
-        if raw_layer.key.is_some() != spec.key_attr.is_some() {
-            return Err(format!(
-                "fixture {} layer key presence should match key attribute {:?}; actual key: {:?}",
-                spec.name, spec.key_attr, raw_layer.key
-            ));
-        }
-        layers.push(validate_layer(spec.name, raw_layer)?);
-    }
     let image_ref = match (known_image_ref, raw.image_tag) {
         (Some(image_ref), _) => image_ref.to_owned(),
         (None, Some(image_tag)) => parse_image_ref(&image_tag)?,
@@ -368,71 +295,9 @@ fn validate_fixture(
         return Err("fixture moat package store paths must be non-empty".to_owned());
     }
     Ok(EvaluatedFixture {
-        layers,
         image_ref,
         fixture_moat_package_paths: raw.fixture_moat_package_paths,
     })
-}
-
-fn validate_layer(layer_name: &str, raw_layer: RawLayer) -> Result<EvaluatedLayer, String> {
-    if let Some(key) = &raw_layer.key
-        && key.is_empty()
-    {
-        return Err(format!(
-            "fixture {layer_name} layer key must be non-empty; actual: {key:?}"
-        ));
-    }
-    validate_store_paths(
-        &raw_layer.paths,
-        &format!("fixture {layer_name} layer store paths should be evaluable"),
-    )?;
-    if !raw_layer.target.starts_with("/nix/store/") {
-        return Err(format!(
-            "fixture {layer_name} layer target must be a Nix store path; actual: {:?}",
-            raw_layer.target
-        ));
-    }
-    if raw_layer.paths.is_empty() {
-        return Err(format!(
-            "fixture {layer_name} layer store paths must be non-empty"
-        ));
-    }
-    Ok(EvaluatedLayer {
-        key: raw_layer.key,
-        paths: raw_layer.paths,
-        target: raw_layer.target,
-    })
-}
-
-fn evaluate_layer(project: &Path, spec: &crate::layers::LayerSpec) -> RawLayer {
-    let _phase = Phase::new(format!("evaluate_layer/{}", spec.name));
-    let key = spec.key_attr.map(|attribute| {
-        nix_eval_raw(
-            project,
-            attribute,
-            &format!(
-                "fixture {} layer key should be evaluable; the rootless Podman checks require Nix with flakes enabled",
-                spec.name
-            ),
-        )
-    });
-    let target = nix_eval_raw(
-        project,
-        spec.target_attr,
-        &format!(
-            "fixture canonical {} layer target should be evaluable",
-            spec.name
-        ),
-    );
-    let paths = nix_eval_json_paths(
-        project,
-        spec.paths_attr,
-        &format!(
-            "fixture {} layer store paths should be evaluable",
-            spec.name
-        ),
-    );
-    RawLayer { key, paths, target }
 }
 
 pub(crate) fn nix_eval_raw(project: &Path, attribute: &str, context: &str) -> String {
@@ -582,7 +447,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        EvaluatedFixture, EvaluatedLayer, FixtureEvaluationKey, fixture_evaluation_cache,
+        EvaluatedFixture, FixtureEvaluationKey, fixture_evaluation_cache,
         memoized_fixture_evaluation,
     };
     use crate::harness::unique_name;
@@ -615,19 +480,6 @@ mod tests {
     #[test]
     fn evaluated_fixture_context_round_trips() {
         let fixture = EvaluatedFixture {
-            layers: vec![
-                EvaluatedLayer {
-                    key: None,
-                    paths: vec!["/nix/store/00000000000000000000000000000000-deps".to_owned()],
-                    target: "/nix/store/11111111111111111111111111111111-layer-dependencies"
-                        .to_owned(),
-                },
-                EvaluatedLayer {
-                    key: Some("binaries-key".to_owned()),
-                    paths: vec!["/nix/store/22222222222222222222222222222222-bin".to_owned()],
-                    target: "/nix/store/33333333333333333333333333333333-layer-binaries".to_owned(),
-                },
-            ],
             image_ref: "localhost/fixture:image".to_owned(),
             fixture_moat_package_paths: vec![
                 "/nix/store/44444444444444444444444444444444-moat-package".to_owned(),
@@ -650,7 +502,6 @@ mod tests {
         let evaluate = || {
             let evaluation = evaluations.fetch_add(1, Ordering::SeqCst) + 1;
             EvaluatedFixture {
-                layers: Vec::new(),
                 image_ref: format!("evaluated-{evaluation}"),
                 fixture_moat_package_paths: Vec::new(),
             }

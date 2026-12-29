@@ -1,7 +1,6 @@
 {
   src,
   rustOverlay,
-  rustOverlaySrc,
 }:
 let
   version = (builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"))).package.version;
@@ -12,41 +11,6 @@ let
     sandbox = false
     build-users-group =
   '';
-
-  layerKeyFormat = "nix-moat-layer-v1";
-
-  normalizeStorePath = p: builtins.unsafeDiscardStringContext (toString p);
-
-  rootOutPaths = roots: map (r: normalizeStorePath r.outPath) roots;
-
-  sortStorePaths = paths: builtins.sort builtins.lessThan (map normalizeStorePath paths);
-
-  isPlainNonEmptyString = s: builtins.isString s && s != "" && !(builtins.hasContext s);
-
-  mkLayerKey =
-    {
-      name,
-      roots,
-      pinnedSources,
-      chainedKey,
-    }:
-    let
-      lines = [
-        "${layerKeyFormat}:${name}"
-      ]
-      ++ (if chainedKey == null then [ ] else [ "chained:${chainedKey}" ])
-      ++ map (p: "root:${p}") (builtins.sort builtins.lessThan (rootOutPaths roots))
-      ++ map (p: "pinned:${p}") (sortStorePaths pinnedSources);
-    in
-    "${layerKeyFormat}:${name}:" + builtins.hashString "sha256" (builtins.concatStringsSep "\n" lines);
-
-  withPathContext =
-    s:
-    builtins.appendContext s {
-      ${s} = {
-        path = true;
-      };
-    };
 
   mkBuildPlan =
     pkgs:
@@ -171,93 +135,6 @@ let
         };
       };
 
-      # Shared build inputs fed into the project binary builds, owned here so
-      # later layer selection uses the same derivations as the package builds.
-      sharedBuildInputs = [
-        rust
-        rustPlatform.cargoBuildHook
-        rustPlatform.cargoCheckHook
-        rustPlatform.cargoInstallHook
-        rustPlatform.cargoSetupHook
-        (rustPkgs.cargo-auditable-cargo-wrapper.override {
-          cargo = rust;
-          cargo-auditable = rustPkgs.cargo-auditable;
-        })
-      ];
-
-      pinnedSources = [
-        (normalizeStorePath pkgs.path)
-        (normalizeStorePath rustOverlaySrc)
-      ];
-
-      # Layer membership is explicit data owned by the build plan, so layer
-      # consumers use the same derivations as the package builds.
-      depsRoots = sharedBuildInputs ++ imageSupportPackages ++ [ cargoDeps ];
-      binaryRoots = [
-        moat
-        moat-ctl
-        moat-launcher
-        moat-server
-      ];
-
-      makeLayerTarget =
-        {
-          name,
-          roots,
-          pinnedSources,
-          ...
-        }:
-        pkgs.runCommand "nix-moat-layer-${name}" {
-          paths = roots ++ map withPathContext pinnedSources;
-        } "mkdir -p $out";
-
-      makeLayer = spec: {
-        key = mkLayerKey spec;
-        inherit (spec) roots pinnedSources;
-        target = makeLayerTarget spec;
-      };
-
-      depsLayer = makeLayer {
-        name = "deps";
-        roots = depsRoots;
-        inherit pinnedSources;
-        chainedKey = null;
-      };
-      binariesLayer = makeLayer {
-        name = "binaries";
-        roots = binaryRoots;
-        pinnedSources = [ ];
-        chainedKey = depsLayer.key;
-      };
-
-      layers = {
-        deps = depsLayer;
-        binaries = binariesLayer;
-      };
-
-      allRoots = depsRoots ++ binaryRoots;
-      allRootsAreDerivations = builtins.all (
-        r: builtins.isAttrs r && r ? outPath && r ? drvPath
-      ) allRoots;
-      pinnedSourcesValid =
-        pinnedSources != [ ]
-        && builtins.all (s: isPlainNonEmptyString s && pkgs.lib.isStorePath s) pinnedSources;
-      excludedDepsPaths = [ (normalizeStorePath projectSource.outPath) ] ++ rootOutPaths binaryRoots;
-      depsRootOutPaths = rootOutPaths depsRoots;
-      depsRootsExcludeProjectPaths = builtins.all (
-        p: !(builtins.elem p depsRootOutPaths)
-      ) excludedDepsPaths;
-      layerKeys = map (l: l.key) [
-        depsLayer
-        binariesLayer
-      ];
-      layerKeysValid = builtins.all isPlainNonEmptyString layerKeys;
-      layerKeysDistinct = depsLayer.key != binariesLayer.key;
-
-      assertInvariant =
-        condition: message:
-        if condition then true else throw "nix-moat build plan invariant violated: ${message}";
-
       packages = {
         inherit
           image
@@ -268,15 +145,8 @@ let
           ;
       };
     in
-    assert assertInvariant depsRootsExcludeProjectPaths
-      "deps roots must not contain the project source or project binaries";
-    assert assertInvariant allRootsAreDerivations
-      "layer roots must be derivations with outPath and drvPath";
-    assert assertInvariant pinnedSourcesValid "pinned sources must be plain non-empty store paths";
-    assert assertInvariant layerKeysValid "layer keys must be plain non-empty strings";
-    assert assertInvariant layerKeysDistinct "layer keys must be pairwise distinct";
     {
-      inherit layers packages;
+      inherit packages;
     };
 in
 {

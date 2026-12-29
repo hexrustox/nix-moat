@@ -9,12 +9,11 @@
       nixMoat = import ./lib {
         src = ./.;
         rustOverlay = rust-overlay.overlays.default;
-        rustOverlaySrc = rust-overlay.outPath;
       };
     in
     {
       lib.nixMoat = {
-        inherit (nixMoat) layers mkMoat rustVersion;
+        inherit (nixMoat) mkMoat rustVersion;
       };
     };
 }
