@@ -134,11 +134,17 @@ impl Workspace {
         cwd: &Path,
         watch_files: &[&str],
     ) -> PreparedCommand<'_> {
+        let root = fs::canonicalize(cwd).unwrap_or_else(|error| {
+            panic!("command_for working directory {cwd:?} should canonicalize: {error}")
+        });
+        let container = exported_container_name(&root);
         self.command_with_config_json(
             subcommand,
             cwd,
             ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[]),
         )
+        .env("__NIX_MOAT_PROJECT_ROOT", &root)
+        .env("__NIX_MOAT_CONTAINER", container)
     }
 
     fn command_with_config_json(
@@ -1027,6 +1033,30 @@ pub(crate) fn project_id(project: &Path) -> String {
 
 pub(crate) fn expected_container_name(basename: &str, project: &Path) -> String {
     format!("nix-moat-{basename}-{}", project_id(project))
+}
+
+fn exported_container_name(project: &Path) -> String {
+    let name = project
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let sanitized: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed =
+        sanitized.trim_start_matches(|character: char| !character.is_ascii_alphanumeric());
+    let basename = if trimmed.is_empty() {
+        "project"
+    } else {
+        trimmed
+    };
+    expected_container_name(basename, project)
 }
 
 pub(crate) fn expected_command_wrapper_dir(project: &Path) -> PathBuf {

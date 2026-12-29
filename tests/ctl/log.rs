@@ -11,6 +11,7 @@ fn log_streams_podman_logs_to_inherited_streams_without_config_or_state_messages
     let output = workspace
         .base_command(&project)
         .arg("log")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_LOGS_STDOUT", "server ready\nlog line\n")
         .env("FAKE_PODMAN_LOGS_STDERR", "podman warning\n")
         .run("moat-ctl should run");
@@ -80,6 +81,7 @@ fn log_forwards_follow_and_tail_options_and_accepts_hidden_logs_alias() {
             .base_command(&project)
             .arg(subcommand)
             .args(*options)
+            .env("__NIX_MOAT_CONTAINER", &container)
             .env("FAKE_PODMAN_LOGS_STDOUT", format!("{case}\n"))
             .run(&format!("{case}: moat-ctl should run"));
 
@@ -210,6 +212,7 @@ fn log_returns_podman_nonzero_exit_status_unchanged_without_error_format() {
         let output = workspace
             .base_command(&project)
             .arg("log")
+            .env("__NIX_MOAT_CONTAINER", &container)
             .env("FAKE_PODMAN_LOGS_STDOUT", format!("stdout for {status}\n"))
             .env("FAKE_PODMAN_LOGS_STDERR", format!("stderr for {status}\n"))
             .env("FAKE_PODMAN_LOGS_STATUS", status.to_string())
@@ -254,6 +257,7 @@ fn log_spawn_failure_reports_structured_error_and_exits_1() {
     let output = workspace
         .base_command(&project)
         .arg("log")
+        .env("__NIX_MOAT_CONTAINER", "log-spawn-failure-container")
         .path_mode(PathMode::Isolated)
         .run("moat-ctl should run");
 
@@ -334,63 +338,78 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
 }
 
 #[test]
-fn log_discovers_project_root_from_nested_directory_and_respects_identity_validation() {
+fn log_requires_container_identity_without_project_root_discovery() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let nested = project.join("nested/working-directory");
     fs::create_dir_all(&nested).expect("nested project directory should be creatable");
     let container = expected_container_name("project", &project);
 
-    let output = workspace
+    let missing = workspace
         .base_command(&nested)
         .arg("log")
         .env("FAKE_PODMAN_LOGS_STDOUT", "nested logs\n")
         .run("moat-ctl should run");
+    let context = "input: log from a nested project directory without exported container identity";
+    assert_failure(&missing, context);
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr),
+        concat!(
+            "moat-ctl: invalid environment variable __NIX_MOAT_CONTAINER: value is not set\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "{context}; expected missing container identity error without discovery fallback"
+    );
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "{context}; expected failure before invoking tools; actual podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
 
+    let output = workspace
+        .base_command(&project)
+        .arg("log")
+        .env("__NIX_MOAT_PROJECT_ROOT", OsStr::new(""))
+        .env("__NIX_MOAT_CONTAINER", &container)
+        .env("FAKE_PODMAN_LOGS_STDOUT", "exported logs\n")
+        .run("moat-ctl should run");
     assert_eq!(
         output.status.code(),
         Some(0),
-        "log must discover the project root from a nested current directory; stdout: {:?}, stderr: {:?}",
+        "log with exported container and empty project root must succeed; stdout: {:?}, stderr: {:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "nested logs\n",
+        "exported logs\n",
         "log must pass Podman stdout through unchanged"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![string_args(&["logs", &container])],
-        "log must derive the container name from the discovered project root"
+        "log must target the exported container identity without project root resolution"
     );
 
-    let invalid_cases: [(&str, &str, OsString, &str); 3] = [
+    let invalid_cases: [(&str, OsString, &str); 2] = [
         (
-            "empty container override",
-            "__NIX_MOAT_CONTAINER",
+            "empty container identity",
             OsString::from(""),
             "invalid environment variable __NIX_MOAT_CONTAINER: value is empty",
         ),
         (
-            "leading dash container override",
-            "__NIX_MOAT_CONTAINER",
+            "leading dash container identity",
             OsString::from("-leading-dash"),
             "invalid environment variable __NIX_MOAT_CONTAINER: value must not start with '-'",
         ),
-        (
-            "empty project root override",
-            "__NIX_MOAT_PROJECT_ROOT",
-            OsString::from(""),
-            "invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is empty",
-        ),
     ];
-    for (case, name, value, expected) in invalid_cases {
+    for (case, value, expected) in invalid_cases {
         workspace.clear_logs();
         let output = workspace
             .base_command(&project)
             .arg("log")
-            .env(name, &value)
+            .env("__NIX_MOAT_CONTAINER", &value)
             .run(&format!("{case}: moat-ctl should run"));
 
         assert_failure(
@@ -420,6 +439,7 @@ fn log_gives_podman_null_stdin_and_inherits_stdout_and_stderr() {
     let output = workspace
         .base_command(&project)
         .arg("log")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_LOGS_READ_STDIN", "1")
         .env("FAKE_PODMAN_LOGS_STDOUT", "streamed stdout\n")
         .env("FAKE_PODMAN_LOGS_STDERR", "streamed stderr\n")
@@ -462,6 +482,7 @@ fn log_mirrors_podman_termination_signal() {
     let output = workspace
         .base_command(&project)
         .arg("log")
+        .env("__NIX_MOAT_CONTAINER", &container)
         .env("FAKE_PODMAN_LOGS_SIGNAL", "TERM")
         .env("FAKE_PODMAN_LOGS_STDERR", "terminated\n")
         .run("moat-ctl should run");
