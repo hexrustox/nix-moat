@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::failure::{Detail, Failure, quote};
 use crate::hex_encode;
+use crate::owned_environment::{OwnedEnvironment, OwnedVariable, PresenceFailure};
 use crate::shell_quote;
 
 pub use crate::owned_environment::{CONTAINER_ENV, PROJECT_ROOT_ENV};
@@ -174,38 +175,41 @@ pub fn resolve_shell_hook(
     resolve_identity(None, None, current_dir)
 }
 
-/// Resolves project identity for a management command.
+/// Resolves project identity for a management command from its captured owned
+/// environment.
 ///
-/// `project_root` and `container` are the raw identity environment values
-/// captured before resolution. Present-but-empty values are rejected even when
-/// resolution would not otherwise consult them. When `root_requirement` is
-/// [`RootRequirement::NotRequired`] and `container` is set, project-root
-/// resolution and `current_dir` are skipped entirely.
+/// When `root_requirement` is [`RootRequirement::NotRequired`] and the
+/// container variable is supplied, project-root resolution, project-root
+/// validation, and `current_dir` are skipped entirely. Present-but-empty
+/// consumed identity values are rejected with the uniform presence failures.
 ///
 /// # Errors
 ///
-/// Returns a structured failure when a present identity value is empty or
-/// malformed, when a provided project root is relative, missing, or not a
+/// Returns a structured failure when a consumed identity value is empty or
+/// malformed, when a consumed project root is relative, missing, or not a
 /// directory, when the project root cannot be resolved, or when the current
 /// directory cannot be read, canonicalized, or searched for `flake.nix`.
 pub fn resolve_management(
-    project_root: Option<&OsStr>,
-    container: Option<&OsStr>,
+    environment: &OwnedEnvironment,
     root_requirement: RootRequirement,
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ManagementTarget, Failure> {
-    let container_override = parse_management_inputs(project_root, container)?;
     if root_requirement == RootRequirement::NotRequired
-        && let Some(container) = container_override
+        && let Some(raw_container) = supplied(environment, OwnedVariable::Container)?
     {
-        return Ok(ManagementTarget::ContainerOnly(container));
+        return Ok(ManagementTarget::ContainerOnly(parse_container_env(
+            raw_container,
+        )?));
     }
 
+    let project_root = supplied(environment, OwnedVariable::ProjectRoot)?;
+    let container = supplied(environment, OwnedVariable::Container)?;
+    let container_override = container.map(parse_container_env).transpose()?;
     resolve_identity(project_root, container_override, current_dir).map(ManagementTarget::Project)
 }
 
 /// Resolves the full project identity for a management command that requires a
-/// project root.
+/// project root from its captured owned environment.
 ///
 /// Behaves like [`resolve_management`] with [`RootRequirement::Required`] but
 /// returns the resolved project identity directly.
@@ -215,21 +219,26 @@ pub fn resolve_management(
 /// Returns a structured failure under the same conditions as
 /// [`resolve_management`] when a project root is required.
 pub fn resolve_management_identity(
-    project_root: Option<&OsStr>,
-    container: Option<&OsStr>,
+    environment: &OwnedEnvironment,
     current_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> Result<ProjectIdentity, Failure> {
-    let container_override = parse_management_inputs(project_root, container)?;
+    let project_root = supplied(environment, OwnedVariable::ProjectRoot)?;
+    let container = supplied(environment, OwnedVariable::Container)?;
+    let container_override = container.map(parse_container_env).transpose()?;
     resolve_identity(project_root, container_override, current_dir)
 }
 
-fn parse_management_inputs(
-    project_root: Option<&OsStr>,
-    container: Option<&OsStr>,
-) -> Result<Option<ContainerName>, Failure> {
-    reject_empty(PROJECT_ROOT_ENV, project_root)?;
-    reject_empty(CONTAINER_ENV, container)?;
-    container.map(parse_container_env).transpose()
+fn supplied<'a>(
+    environment: &'a OwnedEnvironment,
+    variable: OwnedVariable,
+) -> Result<Option<&'a OsStr>, Failure> {
+    environment
+        .supplied(variable)
+        .map_err(presence_environment_failure)
+}
+
+fn presence_environment_failure(failure: PresenceFailure) -> Failure {
+    invalid_environment_variable(failure.variable_name(), failure)
 }
 
 fn resolve_identity(
@@ -249,17 +258,6 @@ fn resolve_identity(
         project_root,
         container,
     })
-}
-
-fn reject_empty(name: &str, value: Option<&OsStr>) -> Result<(), Failure> {
-    if value.is_some_and(|value| value.as_bytes().is_empty()) {
-        Err(invalid_environment_variable(
-            name,
-            Detail::new("value is empty"),
-        ))
-    } else {
-        Ok(())
-    }
 }
 
 fn parse_container_env(raw: &OsStr) -> Result<ContainerName, Failure> {
