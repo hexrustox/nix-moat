@@ -417,6 +417,30 @@ struct EvaluatedHostHook {
     stale_wrapper_dir: String,
 }
 
+fn assert_evaluated_host_hook_matches(
+    evaluated: &EvaluatedHostHook,
+    expected_config: &Value,
+    emitted_path: &str,
+    label: &str,
+) {
+    assert_eq!(
+        &evaluated.ctl_config, expected_config,
+        "{label} must export its control configuration to the invoked moat-ctl"
+    );
+    assert_eq!(
+        evaluated.path, emitted_path,
+        "{label} must evaluate PATH assignments emitted by moat-ctl"
+    );
+    assert_eq!(
+        evaluated.second_path, emitted_path,
+        "re-evaluating the {label} must preserve the emitted PATH"
+    );
+    assert_eq!(
+        evaluated.stale_wrapper_dir, "/stale/wrapper/dir",
+        "{label} must leave inherited __NIX_MOAT_COMMAND_WRAPPER_DIR untouched"
+    );
+}
+
 fn evaluate_host_hook(hook: &str, emitted_path: &str) -> EvaluatedHostHook {
     let bash = find_executable_on_path("bash")
         .unwrap_or_else(|| panic!("bash should be available on PATH to run the managed host hook"));
@@ -479,10 +503,6 @@ printf 'second_path=%s\n' "$PATH"
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "default and explicit-wrapper hook evaluation share one fixture contract check"
-)]
 pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
     let _phase = Phase::new("verify_managed_host_hook_delegates_path");
     let output = run_nix(project, &["eval", "--json", ".#moatFragments.x86_64-linux"]);
@@ -519,9 +539,11 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
     );
     let emitted_path = "/fake/emitted:/fake/second";
     let default_evaluated = evaluate_host_hook(&default_hook, emitted_path);
-    assert_eq!(
-        default_evaluated.ctl_config, default_config,
-        "managed host hook must export the control configuration to the invoked moat-ctl"
+    assert_evaluated_host_hook_matches(
+        &default_evaluated,
+        &default_config,
+        emitted_path,
+        "managed host hook",
     );
     assert!(
         default_evaluated.client_config.is_object(),
@@ -535,18 +557,6 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
     assert_eq!(
         default_evaluated.container, "fake-container",
         "managed host hook must evaluate container assignments emitted by moat-ctl"
-    );
-    assert_eq!(
-        default_evaluated.path, emitted_path,
-        "managed host hook must accept PATH exactly as emitted by moat-ctl without reordering it"
-    );
-    assert_eq!(
-        default_evaluated.second_path, emitted_path,
-        "re-evaluating the managed host hook must preserve the PATH emitted by moat-ctl"
-    );
-    assert_eq!(
-        default_evaluated.stale_wrapper_dir, "/stale/wrapper/dir",
-        "managed host hook must leave inherited __NIX_MOAT_COMMAND_WRAPPER_DIR untouched"
     );
 
     let compiled_hook = string_field(&fragments, "compiledHostDevShellShellHook");
@@ -580,21 +590,11 @@ pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
         "control configuration should carry the exact built-in package bin directories followed by explicit command wrapper package bin directories in declaration order; actual hook: {compiled_hook:?}"
     );
     let compiled_evaluated = evaluate_host_hook(&compiled_hook, emitted_path);
-    assert_eq!(
-        compiled_evaluated.ctl_config, compiled_config,
-        "compiled managed host hook must export its control configuration to moat-ctl"
-    );
-    assert_eq!(
-        compiled_evaluated.path, emitted_path,
-        "compiled managed host hook must evaluate PATH assignments emitted by moat-ctl"
-    );
-    assert_eq!(
-        compiled_evaluated.second_path, emitted_path,
-        "re-evaluating the compiled managed host hook must preserve the emitted PATH"
-    );
-    assert_eq!(
-        compiled_evaluated.stale_wrapper_dir, "/stale/wrapper/dir",
-        "compiled managed host hook must leave inherited __NIX_MOAT_COMMAND_WRAPPER_DIR untouched"
+    assert_evaluated_host_hook_matches(
+        &compiled_evaluated,
+        &compiled_config,
+        emitted_path,
+        "compiled managed host hook",
     );
 }
 
