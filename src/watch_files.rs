@@ -53,26 +53,20 @@ impl WatchFiles {
     /// Returns [`MoatDevShellFingerprint::Empty`] when the normalized
     /// watch-file list is empty, which signals that freshness cannot be
     /// determined and callers must treat state as stale. Otherwise the
-    /// fingerprint is [`MoatDevShellFingerprint::Active`] and begins with the
-    /// length-prefixed UTF-8 bytes of `moat_dev_shell_name` and continues with
-    /// each normalized watch file's configured path bytes and either its
-    /// content or a missing-file marker.
+    /// fingerprint is [`MoatDevShellFingerprint::Active`], encoding each
+    /// normalized watch file's length-prefixed configured path bytes and
+    /// either its content or a missing-file marker.
     ///
     /// # Errors
     ///
     /// Returns an error when a watch file cannot be inspected or read, is not
     /// a regular file, or changes while being read.
-    pub fn fingerprint(
-        &self,
-        root: &Path,
-        moat_dev_shell_name: &str,
-    ) -> Result<MoatDevShellFingerprint, Failure> {
+    pub fn fingerprint(&self, root: &Path) -> Result<MoatDevShellFingerprint, Failure> {
         if self.paths.is_empty() {
             return Ok(MoatDevShellFingerprint::Empty);
         }
 
         let mut fingerprint = Fingerprint::new();
-        fingerprint.write_length_prefixed(moat_dev_shell_name.as_bytes())?;
         for watch_file in &self.paths {
             fingerprint_watch_file(root, watch_file.as_os_str(), &mut fingerprint)?;
         }
@@ -416,64 +410,74 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_encodes_length_prefixed_name_before_sorted_watch_file_entries() {
+    fn fingerprint_encodes_sorted_watch_file_entries_with_content_and_missing_markers() {
         let temp = TempDir::new();
         fs::write(temp.path.join("a.lock"), "alpha").expect("a.lock should be writable");
 
         let fingerprint = watch_files(&["b.lock", "a.lock"])
-            .fingerprint(&temp.path, "moat")
+            .fingerprint(&temp.path)
             .expect("valid watch files should fingerprint");
 
         assert_eq!(
             fingerprint,
             MoatDevShellFingerprint::Active(
-                "41511934b4ba87982a41609dee6a461c9b55ba2f8ebefaf0d7bc17230634fbdc".to_owned()
+                "5cc9d77e9a2d3d78701578c9d153e99e0619e3015f146e8b7e83fbd0641b0ac9".to_owned()
             ),
-            "fingerprint must encode the length-prefixed name first, then sorted watch-file entries with content and missing markers unchanged"
+            "fingerprint must encode only sorted watch-file entries with content and missing markers unchanged"
         );
     }
 
     #[test]
-    fn empty_watch_files_yield_empty_fingerprint_regardless_of_moat_devshell_name() {
+    fn empty_watch_files_yield_empty_fingerprint() {
         let temp = TempDir::new();
-        let watch_files = watch_files(&[]);
+        let fingerprint = watch_files(&[])
+            .fingerprint(&temp.path)
+            .expect("empty watch files must not fail");
 
-        for name in ["moat", "my-moat"] {
-            let fingerprint = watch_files
-                .fingerprint(&temp.path, name)
-                .unwrap_or_else(|error| panic!("name {name:?} must not fail: {error}"));
-
-            assert_eq!(
-                fingerprint,
-                MoatDevShellFingerprint::Empty,
-                "empty normalized watch files must yield an empty fingerprint for name {name:?}"
-            );
-        }
+        assert_eq!(
+            fingerprint,
+            MoatDevShellFingerprint::Empty,
+            "empty normalized watch files must yield an empty fingerprint"
+        );
     }
 
     #[test]
-    fn changing_only_moat_devshell_name_changes_fingerprint() {
+    fn watch_file_content_and_existence_determine_the_fingerprint() {
         let temp = TempDir::new();
         fs::write(temp.path.join("flake.lock"), "locked").expect("flake.lock should be writable");
         let watch_files = watch_files(&["flake.lock"]);
 
         let first = watch_files
-            .fingerprint(&temp.path, "moat")
+            .fingerprint(&temp.path)
             .expect("fingerprint should succeed");
-        let second = watch_files
-            .fingerprint(&temp.path, "my-moat")
-            .expect("fingerprint should succeed");
-
         assert_eq!(
             first,
             MoatDevShellFingerprint::Active(
-                "e172c48e72df5e0c6a63eda971d50450d0300200b06add1972b16aa0fcac8af1".to_owned()
+                "7c5a6a99ab2ae221834e4acc3b189657dc6de783251a3b893f14cac66f1b6810".to_owned()
             ),
-            "known name and watch-file input must match the documented length-prefixed encoding"
+            "known watch-file input must match the documented length-prefixed encoding"
+        );
+
+        fs::write(temp.path.join("flake.lock"), "changed").expect("flake.lock should be writable");
+        let changed = watch_files
+            .fingerprint(&temp.path)
+            .expect("changed watch file should fingerprint");
+        assert_ne!(
+            first, changed,
+            "changing watch-file content must change the fingerprint"
+        );
+
+        fs::remove_file(temp.path.join("flake.lock")).expect("flake.lock should be removable");
+        let missing = watch_files
+            .fingerprint(&temp.path)
+            .expect("missing watch file should fingerprint");
+        assert_ne!(
+            first, missing,
+            "removing a watch file must change the fingerprint"
         );
         assert_ne!(
-            first, second,
-            "changing only the moat devshell name must change the fingerprint"
+            changed, missing,
+            "missing watch file must differ from present watch file content"
         );
     }
 
@@ -484,7 +488,7 @@ mod tests {
             .expect("test watch directory should be creatable");
 
         let error = watch_files(&["watched-dir"])
-            .fingerprint(&temp.path, "moat")
+            .fingerprint(&temp.path)
             .expect_err("directory watch path must be rejected");
 
         assert_eq!(
@@ -502,7 +506,7 @@ mod tests {
             UnixListener::bind(&socket_path).expect("test watch socket should be bindable");
 
         let error = watch_files(&["watched-socket"])
-            .fingerprint(&temp.path, "moat")
+            .fingerprint(&temp.path)
             .expect_err("non-regular watch path must be rejected");
 
         assert_eq!(
@@ -519,7 +523,7 @@ mod tests {
             .expect("test watch symlink loop should be creatable");
 
         let error = watch_files(&["loop.lock"])
-            .fingerprint(&temp.path, "moat")
+            .fingerprint(&temp.path)
             .expect_err("uninspectable watch file must be rejected");
 
         let message = error.to_string();
@@ -548,7 +552,7 @@ mod tests {
         }
 
         let error = watch_files(&["secret.lock"])
-            .fingerprint(&temp.path, "moat")
+            .fingerprint(&temp.path)
             .expect_err("unreadable watch file must be rejected");
         fs::set_permissions(&watch_file, fs::Permissions::from_mode(0o600))
             .expect("test watch file permissions should be restorable");
@@ -671,10 +675,10 @@ mod tests {
             .materialize_into(&project.path, &snapshot.path)
             .unwrap_or_else(|error| panic!("watch files should materialize: {error}"));
         let live = watch_files
-            .fingerprint(&project.path, "moat")
+            .fingerprint(&project.path)
             .expect("live project watch files should fingerprint");
         let materialized = watch_files
-            .fingerprint(&snapshot.path, "moat")
+            .fingerprint(&snapshot.path)
             .expect("materialized snapshot watch files should fingerprint");
 
         assert!(

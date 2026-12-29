@@ -12,10 +12,8 @@ use crate::harness::{FLAKE_NIX_CONTENT, WATCH_FILES, Workspace, assert_failure, 
 fn root_selector_spellings_canonicalize_the_print_dev_env_installable() {
     for &(configured, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
         let workspace = Workspace::new();
-        let fingerprint = expected_moat_dev_shell_fingerprint(
-            canonical,
-            &[("flake.nix", Some(FLAKE_NIX_CONTENT))],
-        );
+        let fingerprint =
+            expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
 
         let output = workspace
             .launcher_with_optional_fingerprint_and_name(
@@ -51,15 +49,15 @@ fn root_selector_spellings_canonicalize_the_print_dev_env_installable() {
 }
 
 #[test]
-fn equivalent_root_selector_spellings_reuse_cache_and_changed_target_regenerates() {
+fn equivalent_root_selector_spellings_and_changed_name_reuse_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let moat_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
     let first = workspace
         .launcher_with_optional_fingerprint_and_name_and_store_paths(
             "moat",
-            Some(&moat_fingerprint),
+            Some(&fingerprint),
             WATCH_FILES,
             &profile_target,
             &closure_path,
@@ -68,74 +66,40 @@ fn equivalent_root_selector_spellings_reuse_cache_and_changed_target_regenerates
     assert_success(&first, "initial bare-name start should generate the cache");
     workspace.clear_logs();
 
-    let second = workspace
-        .launcher_with_optional_fingerprint_and_name_and_store_paths(
-            "./#moat",
-            Some(&moat_fingerprint),
-            WATCH_FILES,
-            &profile_target,
-            &closure_path,
-        )
-        .run("moat-launcher should run");
-    assert_success(
-        &second,
-        "equivalent root selector spelling with canonical fingerprint must reuse the cache",
-    );
-    assert!(
-        workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
-        "equivalent root selector spelling must restore the cache without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
-        workspace.nix.calls(),
-        workspace.nix_store.calls()
-    );
-    assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "equivalent root selector cache hit must start moat-server"
-    );
-    workspace.clear_logs();
-
-    let default_fingerprint =
-        expected_moat_dev_shell_fingerprint("default", &[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
-    let third = workspace
-        .launcher_with_optional_fingerprint_and_name_and_store_paths(
-            "./",
-            Some(&default_fingerprint),
-            WATCH_FILES,
-            &profile_target,
-            &closure_path,
-        )
-        .run("moat-launcher should run");
-    assert_success(
-        &third,
-        "changing the root selector target must miss the cache and regenerate",
-    );
-    let print_calls = workspace.print_dev_env_calls();
-    assert_eq!(
-        print_calls.len(),
-        1,
-        "changed root selector target must evaluate the devshell once; actual calls: {:?}",
-        workspace.nix.calls()
-    );
-    let expected_installable = format!(
-        "{}#default",
-        workspace.snapshot_root.join("snapshot-2").display()
-    );
-    assert_eq!(
-        print_calls[0].get(3),
-        Some(&expected_installable),
-        "regenerated cache must evaluate the canonical default selector installable"
-    );
+    for configured in ["./#moat", "./", "./#default"] {
+        let output = workspace
+            .launcher_with_optional_fingerprint_and_name_and_store_paths(
+                configured,
+                Some(&fingerprint),
+                WATCH_FILES,
+                &profile_target,
+                &closure_path,
+            )
+            .run("moat-launcher should run");
+        assert_success(
+            &output,
+            &format!(
+                "root selector {configured:?} with unchanged watch files must reuse the cache"
+            ),
+        );
+        assert!(
+            workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
+            "root selector {configured:?} must restore the cache without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
+            workspace.nix.calls(),
+            workspace.nix_store.calls()
+        );
+        assert_eq!(
+            workspace.server_log(),
+            "started\n",
+            "root selector {configured:?} cache hit must start moat-server"
+        );
+        workspace.clear_logs();
+    }
     let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
-        .expect("regenerated metadata should be readable");
+        .expect("published metadata should be readable");
     assert!(
-        metadata.contains(&format!("moat-devshell-fingerprint={default_fingerprint}"))
-            && !metadata.contains(&format!("moat-devshell-fingerprint={moat_fingerprint}")),
-        "regenerated metadata must record the default-selector fingerprint; actual: {metadata:?}"
-    );
-    assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "regenerated default-selector cache must start moat-server"
+        metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
+        "reused metadata must keep the watch-file fingerprint; actual: {metadata:?}"
     );
 }
 

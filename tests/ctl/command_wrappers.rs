@@ -49,8 +49,7 @@ fn shell_hook_exports_fixed_runtime_wrapper_directory_when_reusing_running_conta
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
     let output = workspace
