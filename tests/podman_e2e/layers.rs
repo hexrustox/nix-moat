@@ -30,7 +30,6 @@ const HOST_STORE_CONTAINER_MOUNT: &str = "/host-nix/nix";
 const HOST_STORE_READ_ONLY_STORE_URL: &str = "local?root=/host-nix&read-only=true";
 const HOST_STORE_NIX_CONFIG: &str = "extra-experimental-features = read-only-local-store\nextra-substituters = local?root=/host-nix&read-only=true&trusted=true";
 pub(crate) const HOST_STORE_DISABLED_ENV: &str = "NIX_MOAT_E2E_DISABLE_HOST_STORE";
-const BINARIES_WARMING_FAILURE_MARKER: &str = ".nix-moat-e2e-fail-binaries-warming";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostStoreSubstitution {
@@ -314,19 +313,6 @@ fn volume_baseline_change(
         });
     }
     (observed.snapshot != baseline.snapshot).then_some(VolumeBaselineChange::Mutated)
-}
-
-fn assert_volume_identity_preserved(
-    baseline: &VolumeInfo,
-    observed: &VolumeInfo,
-    description: &str,
-    context: &str,
-) {
-    if let Some((old_created_at, new_created_at)) = created_at_mismatch(baseline, observed) {
-        panic!(
-            "{context}; {description} should not be recreated; old CreatedAt: {old_created_at}, new CreatedAt: {new_created_at}"
-        );
-    }
 }
 
 fn assert_volume_baseline_preserved(
@@ -790,82 +776,6 @@ pub(crate) fn bootstrap_layers_with_validation(
     bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).into_volumes()
 }
 
-fn reuse_layer_expectations(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    context: &str,
-) -> (Vec<Option<VolumeInfo>>, Vec<BootstrapOutcome>) {
-    let states: Vec<Option<VolumeInfo>> = LAYERS
-        .iter()
-        .map(|spec| inspect_volume(workspace, spec.volume))
-        .collect();
-    let mut expected = Vec::with_capacity(LAYERS.len());
-    for (index, spec) in LAYERS.iter().enumerate() {
-        let volume = states[index].as_ref().unwrap_or_else(|| {
-            panic!(
-                "{context}; {} layer volume '{}' should exist before reuse check",
-                spec.name, spec.volume
-            )
-        });
-        let required = required_layer_store_paths(fixture, index);
-        let missing = missing_store_paths(volume, &required);
-        assert!(
-            missing.is_empty(),
-            "{context}; {} layer volume '{}' should contain every required store path before reuse check; missing: {missing:?}",
-            spec.name,
-            spec.volume
-        );
-        if spec.kind == LayerKind::Binaries {
-            let expected_key = fixture.required_layer_key(index);
-            assert_eq!(
-                volume.label.as_deref(),
-                Some(expected_key),
-                "{context}; {} layer volume '{}' should carry matching key label '{LAYER_KEY_LABEL}'; actual label: {:?}",
-                spec.name,
-                spec.volume,
-                volume.label
-            );
-        }
-        expected.push(BootstrapOutcome::Reused);
-    }
-    (states, expected)
-}
-
-pub(crate) fn reuse_layers_without_work(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    context: &str,
-) -> Vec<VolumeInfo> {
-    let _phase = Phase::new("reuse_layers");
-    let (states, expected) = reuse_layer_expectations(workspace, fixture, context);
-    bootstrap_and_check_layers(workspace, fixture, &expected, &states, context).into_volumes()
-}
-
-pub(crate) fn reuse_layers_without_work_without_snapshots_or_verification(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    context: &str,
-) -> Vec<VolumeInfo> {
-    let _phase = Phase::new("reuse_layers");
-    let (states, expected) = reuse_layer_expectations(workspace, fixture, context);
-    assert_layer_collection_lengths(&expected, &states, context);
-    let mut layers: Vec<LayerEvidence> = Vec::with_capacity(LAYERS.len());
-    for index in 0..LAYERS.len() {
-        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
-        let volume = inspect_validated_layer_volume(workspace, fixture, index, context);
-        assert_dependency_label_unchanged(index, &volume, &states, &expected, context);
-        if let Some(marker) = marker {
-            marker.assert_copied_to(&volume, LAYERS[index].name, context);
-        }
-        assert_reused_volume_identity(index, &volume, &states, &expected, context);
-        layers.push(LayerEvidence {
-            volume,
-            snapshot: None,
-        });
-    }
-    LayerBootstrapEvidence { layers }.into_volumes()
-}
-
 fn assert_layer_collection_lengths(
     expected: &[BootstrapOutcome],
     initial_volumes: &[Option<VolumeInfo>],
@@ -990,30 +900,6 @@ fn assert_binaries_rebuild_avoids_export(
             spec.name
         );
     }
-}
-
-fn assert_reused_volume_identity(
-    index: usize,
-    volume: &VolumeInfo,
-    initial_volumes: &[Option<VolumeInfo>],
-    expected: &[BootstrapOutcome],
-    context: &str,
-) {
-    if expected[index] != BootstrapOutcome::Reused {
-        return;
-    }
-    let initial = initial_volumes[index].as_ref().unwrap_or_else(|| {
-        panic!(
-            "{context}; reused {} layer should have existed before bootstrap",
-            LAYERS[index].name
-        )
-    });
-    assert_volume_identity_preserved(
-        initial,
-        volume,
-        &format!("reusing {} volume", LAYERS[index].name),
-        context,
-    );
 }
 
 fn pre_bootstrap_baselines(
@@ -1298,11 +1184,6 @@ fn host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
     *state == HostStoreSubstitution::Available
 }
 
-pub(crate) fn host_store_substitution_was_available() -> bool {
-    env::var_os(HOST_STORE_DISABLED_ENV).is_none()
-        && *host_store_substitution_state() == HostStoreSubstitution::Available
-}
-
 fn probe_host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
     let _phase = Phase::new("probe_host_store_substitution");
     let probe_path = match validate_host_store_layout() {
@@ -1511,20 +1392,6 @@ fn assert_host_store_mount_read_only(mounts: &[crate::harness::ContainerMount], 
     );
 }
 
-pub(crate) fn set_binaries_warming_failure_injection(project: &Path, enabled: bool) {
-    let _phase = Phase::new(format!("set_binaries_warming_failure_injection/{enabled}"));
-    let path = project.join(BINARIES_WARMING_FAILURE_MARKER);
-    if enabled {
-        fs::write(&path, b"enabled\n").unwrap_or_else(|error| {
-            panic!("failed to write binaries warming failure marker {path:?}: {error}")
-        });
-    } else if path.exists() {
-        fs::remove_file(&path).unwrap_or_else(|error| {
-            panic!("failed to remove binaries warming failure marker {path:?}: {error}")
-        });
-    }
-}
-
 fn warm_layer(
     workspace: &TestWorkspace,
     image_ref: &str,
@@ -1541,17 +1408,8 @@ fn warm_layer(
     let project_text = path_text(&workspace.project);
     let volume_mount = format!("{volume}:/nix");
     let project_mount = format!("{project_text}:{project_text}:rw");
-    let failure_injection = if spec.kind == LayerKind::Binaries {
-        let marker = workspace.project.join(BINARIES_WARMING_FAILURE_MARKER);
-        format!(
-            "if [ -e {} ]; then echo 'intentional binaries warming failure' >&2; exit 1; fi\n",
-            shell_quote(path_text(&marker))
-        )
-    } else {
-        String::new()
-    };
     let script = format!(
-        "set -eu\n{failure_injection}nix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {}",
+        "set -eu\nnix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {}",
         spec.target_attr
     );
     let mut args: Vec<&str> = vec![
@@ -1722,15 +1580,7 @@ pub(crate) fn copy_volume(
     source: &str,
     destination: &str,
 ) -> CopyOutcome {
-    copy_volume_impl(workspace, source, destination, false)
-}
-
-pub(crate) fn copy_volume_with_injected_reflink_failure(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-) -> CopyOutcome {
-    copy_volume_impl(workspace, source, destination, true)
+    copy_volume_impl(workspace, source, destination)
 }
 
 struct CopyPlan {
@@ -1755,38 +1605,9 @@ impl CopyPlan {
     }
 }
 
-fn copy_volume_impl(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-    inject_reflink_failure: bool,
-) -> CopyOutcome {
+fn copy_volume_impl(workspace: &TestWorkspace, source: &str, destination: &str) -> CopyOutcome {
     let _phase = Phase::new(format!("copy_volume/{source}->{destination}"));
     let plan = inspect_copy_plan(workspace, source, destination);
-    if inject_reflink_failure && plan.mechanism == CopyMechanism::Reflink {
-        let partial_path = plan
-            .destination_root
-            .join(".nix-moat-e2e-injected-partial-copy");
-        fs::write(&partial_path, b"partial reflink copy\n").unwrap_or_else(|error| {
-            panic!(
-                "{}; failed to write injected partial copy file '{}': {error}",
-                plan.context,
-                partial_path.display()
-            )
-        });
-        return fallback_to_normal_copy(
-            &plan,
-            &plan.context,
-            &format!(
-                "injected copy-time reflink failure after probe success; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; diagnostic: {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.probe_diagnostics,
-            ),
-        );
-    }
     match run_copy_command(&plan, plan.mechanism) {
         Ok(output) if output.status.success() => plan.outcome(plan.mechanism),
         Ok(output) => {
@@ -1978,67 +1799,6 @@ fn best_effort_clean_mountpoint(mountpoint: &Path) {
         }
     }
 }
-pub(crate) fn remove_volume(workspace: &TestWorkspace, volume: &str, context: &str) {
-    workspace.podman_ok(&["volume", "rm", volume], context);
-}
-
-fn create_labeled_volume(
-    workspace: &TestWorkspace,
-    layer_index: usize,
-    label: &str,
-    context: &str,
-) -> VolumeInfo {
-    let spec = &LAYERS[layer_index];
-    remove_volume(
-        workspace,
-        spec.volume,
-        &format!(
-            "{} layer volume should be removable before {context}",
-            spec.name
-        ),
-    );
-    workspace.podman_ok(
-        &["volume", "create", "--label", label, spec.volume],
-        &format!(
-            "{} layer volume should be creatable for {context}",
-            spec.name
-        ),
-    );
-    inspect_volume(workspace, spec.volume).unwrap_or_else(|| {
-        panic!(
-            "{} layer volume '{}' should exist after creation for {context}",
-            spec.name, spec.volume
-        )
-    })
-}
-
-pub(crate) fn create_stale_labeled_volume(
-    workspace: &TestWorkspace,
-    layer_index: usize,
-) -> VolumeInfo {
-    let stale_label = format!(
-        "{LAYER_KEY_LABEL}=stale-{}-{}",
-        LAYERS[layer_index].name,
-        unique_name("label")
-    );
-    create_labeled_volume(workspace, layer_index, &stale_label, "stale-label scenario")
-}
-
-pub(crate) fn create_matching_labeled_volume(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    layer_index: usize,
-) -> VolumeInfo {
-    let key = fixture.required_layer_key(layer_index);
-    let label = format!("{LAYER_KEY_LABEL}={key}");
-    create_labeled_volume(
-        workspace,
-        layer_index,
-        &label,
-        "missing-required-paths scenario",
-    )
-}
-
 struct CopyMarker {
     source_path: PathBuf,
     file_name: String,
