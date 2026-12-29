@@ -225,6 +225,12 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn install_tool(&self, name: &str, body: &str) -> PathBuf {
+        let shell = find_program_on_path("sh")
+            .unwrap_or_else(|| panic!("test environment should provide sh on PATH"));
+        self.shared.install_tool(name, &shell, body)
+    }
+
     pub(crate) fn remove_tool(&self, name: &str) {
         let path = self.shared.bin_dir().join(name);
         fs::remove_file(&path)
