@@ -723,7 +723,7 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             managed_bin_paths.starts_with(default_managed_bin_paths.as_slice()),
             "commandWrappers configuration '{name}' should place built-in package bin directories before explicit wrapper package bin directories; actual: {managed_bin_paths:?}"
         );
-        if matches!(name.as_str(), "package" | "splitPackage") {
+        if matches!(name.as_str(), "default" | "package" | "splitPackage") {
             assert_eq!(
                 managed_bin_paths, default_managed_bin_paths,
                 "bare package commandWrappers configuration '{name}' should not add explicit wrapper bin directories; actual: {managed_bin_paths:?}"
