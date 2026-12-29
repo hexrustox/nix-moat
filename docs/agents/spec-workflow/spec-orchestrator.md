@@ -2,7 +2,7 @@
 
 This document adds nix-moat worktree, subagent role, check, and build-caching conventions to the `implement-spec` workflow.
 
-Implementer subagents follow `docs/agents/ticket-implementer.md`. Merger subagents follow `docs/agents/ticket-merger.md`.
+Implementer subagents follow `docs/agents/spec-workflow/ticket-implementer.md`. Merger subagents follow `docs/agents/spec-workflow/ticket-merger.md`.
 
 ## Worktrees
 

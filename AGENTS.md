@@ -16,9 +16,9 @@ When creating a commit, follow `docs/agents/commits.md`.
 
 ## Spec and ticket workflow
 
-- Spec orchestrator: follow `docs/agents/spec-orchestrator.md`.
-- Ticket implementer: follow `docs/agents/ticket-implementer.md`.
-- Ticket merger: follow `docs/agents/ticket-merger.md`.
+- Spec orchestrator: follow `docs/agents/spec-workflow/spec-orchestrator.md`.
+- Ticket implementer: follow `docs/agents/spec-workflow/ticket-implementer.md`.
+- Ticket merger: follow `docs/agents/spec-workflow/ticket-merger.md`.
 
 ## Rust
 
