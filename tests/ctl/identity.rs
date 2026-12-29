@@ -3,6 +3,177 @@
 use super::*;
 
 #[test]
+fn git_repository_root_wins_over_nested_flake_without_root_flake() {
+    let workspace = Workspace::new();
+    let root = workspace.root().join("repo-root");
+    fs::create_dir(&root).expect("git root directory should be creatable");
+    let root = fs::canonicalize(&root).expect("git root should canonicalize");
+    let nested = root.join("packages/inner");
+    fs::create_dir_all(&nested).expect("nested directory should be creatable");
+    fs::write(nested.join("flake.nix"), "{}\n").expect("nested flake should be writable");
+    let log = workspace.root().join("git-calls.log");
+    workspace.install_tool(
+        "git",
+        &format!(
+            "printf '%s %s\\n' \"$PWD\" \"$*\" >> {}\nprintf '%s\\n' {}\n",
+            shell_quote(&log.to_string_lossy()),
+            shell_quote(&root.to_string_lossy()),
+        ),
+    );
+    let container = expected_container_name("repo-root", &root);
+    let context = "input: git repository root without flake.nix with cwd in nested flake";
+
+    workspace.arm_ready_once(&root);
+    let output = workspace
+        .command(&nested)
+        .run(&format!("{context}: moat-ctl should run"));
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        context,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&root, &container),
+        "{context}; expected identity derived from the git repository root; actual stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["load", "-i", IMAGE_PATH]),
+            expected_create_call(&root, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            string_args(&["start", &container]),
+        ],
+        "{context}; expected create to mount and use the git repository root"
+    );
+    assert!(
+        workspace.container_exists(&container),
+        "{context}; expected container '{container}' named from the git repository root"
+    );
+    let git_calls = fs::read_to_string(&log).expect("fake git call log should be readable");
+    assert_eq!(
+        git_calls,
+        format!("{} rev-parse --show-toplevel\n", nested.display()),
+        "{context}; expected git to run rev-parse --show-toplevel from the canonical current directory"
+    );
+}
+
+#[test]
+fn git_repository_root_is_canonicalized_after_symlink_resolution() {
+    let workspace = Workspace::new();
+    let actual_root = workspace.root().join("actual-root");
+    fs::create_dir(&actual_root).expect("actual git root should be creatable");
+    let actual_root = fs::canonicalize(&actual_root).expect("actual root should canonicalize");
+    let nested = actual_root.join("nested");
+    fs::create_dir(&nested).expect("nested directory should be creatable");
+    let link = workspace.root().join("root-link");
+    std::os::unix::fs::symlink(&actual_root, &link).expect("root symlink should be creatable");
+    workspace.install_tool(
+        "git",
+        &format!("printf '%s\\n' {}\n", shell_quote(&link.to_string_lossy())),
+    );
+    let container = expected_container_name("actual-root", &actual_root);
+    let context = "input: git reports a symlink to the repository root";
+
+    workspace.arm_ready_once(&actual_root);
+    let output = workspace
+        .command(&nested)
+        .run(&format!("{context}: moat-ctl should run"));
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        context,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&actual_root, &container),
+        "{context}; expected the canonical resolved git root in exported identity"
+    );
+    assert!(
+        workspace.container_exists(&container),
+        "{context}; expected container named from the canonical resolved root"
+    );
+}
+
+#[test]
+fn git_nonzero_exit_falls_back_to_nearest_ancestor_flake() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let deep = project.join("one/two");
+    fs::create_dir_all(&deep).expect("deep directory should be creatable");
+    workspace.install_tool("git", "exit 128");
+    let container = expected_container_name("project", &project);
+    let context = "input: git exits nonzero outside any repository";
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command(&deep)
+        .run(&format!("{context}: moat-ctl should run"));
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        context,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "{context}; expected fallback to the nearest ancestor flake.nix root"
+    );
+    assert!(
+        workspace.container_exists(&container),
+        "{context}; expected container named from the flake fallback root"
+    );
+}
+
+#[test]
+fn git_spawn_failure_falls_back_to_nearest_ancestor_flake() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let deep = project.join("one/two");
+    fs::create_dir_all(&deep).expect("deep directory should be creatable");
+    let container = expected_container_name("project", &project);
+    let context = "input: git is unavailable on PATH";
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command(&deep)
+        .path_mode(PathMode::Isolated)
+        .run(&format!("{context}: moat-ctl should run"));
+
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        context,
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected_stdout(&project, &container),
+        "{context}; expected fallback to the nearest ancestor flake.nix root"
+    );
+    assert!(
+        workspace.container_exists(&container),
+        "{context}; expected container named from the flake fallback root"
+    );
+}
+
+#[test]
 fn project_root_is_nearest_ancestor_flake_after_canonicalizing_symlinks() {
     let workspace = Workspace::new();
     let outer = workspace.create_project("outer");
@@ -86,31 +257,46 @@ fn container_basename_is_sanitized_deterministically() {
 }
 
 #[test]
-fn missing_flake_nix_fails_clearly_without_invoking_tools() {
+fn missing_project_root_reports_searched_directory_and_both_discovery_methods() {
     let workspace = Workspace::new();
-    let directory = workspace.root().join("no-flake");
-    fs::create_dir(&directory).expect("directory without flake should be creatable");
+    let directory = workspace.root().join("no-root");
+    fs::create_dir(&directory).expect("directory without root markers should be creatable");
+    let log = workspace.root().join("git-calls.log");
+    workspace.install_tool(
+        "git",
+        &format!(
+            "printf '%s %s\\n' \"$PWD\" \"$*\" >> {}\nexit 128\n",
+            shell_quote(&log.to_string_lossy()),
+        ),
+    );
 
     let output = workspace.command(&directory).run("moat-ctl should run");
 
-    assert_failure(&output, "missing flake.nix must fail setup");
+    assert_failure(&output, "missing project root must fail setup");
     let canonical = fs::canonicalize(&directory).expect("directory should canonicalize");
+    let expected = format!(
+        "moat-ctl: cannot find project root for '{}': no git repository root from 'git rev-parse --show-toplevel' and no 'flake.nix' in the searched directory or any parent directory\n",
+        canonical.display()
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        format!(
-            "moat-ctl: cannot find 'flake.nix' in '{}' or any parent directory\n",
-            canonical.display()
-        ),
-        "missing flake error must identify the searched directory in standard format"
+        expected,
+        "missing root error must identify the searched directory and both discovery methods"
+    );
+    let git_calls = fs::read_to_string(&log).expect("fake git call log should be readable");
+    assert_eq!(
+        git_calls,
+        format!("{} rev-parse --show-toplevel\n", canonical.display()),
+        "missing root discovery must attempt git rev-parse --show-toplevel from the canonical directory before fallback"
     );
     assert!(
         workspace.podman_lifecycle_calls().is_empty(),
-        "missing flake must fail before invoking podman; actual: {:?}",
+        "missing root must fail before invoking podman; actual: {:?}",
         workspace.podman_lifecycle_calls()
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
-        "missing flake must fail before invoking nix-store; actual: {:?}",
+        "missing root must fail before invoking nix-store; actual: {:?}",
         workspace.nix_store_calls()
     );
 }
