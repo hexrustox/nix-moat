@@ -216,6 +216,11 @@
           {
             name = "pytest";
             command = "hello";
+            package = fixtureExitPackage;
+          }
+          {
+            name = "shorthand";
+            command = "python -m pytest";
             package = fixtureMoatPackage;
           }
           fixtureSplitPackage
@@ -435,7 +440,7 @@
         printf '[{"Config":"config.json","RepoTags":[],"Layers":["missing-layer/layer.tar"]}]\n' > root/manifest.json
       '';
       lib = pkgs.lib;
-      composeHostDevShell =
+      composeDevShell =
         fragment:
         {
           packages ? [ ],
@@ -445,16 +450,8 @@
           packages = fragment.packages ++ packages;
           shellHook = fragment.shellHook + lib.optionalString (shellHook != "") ("\n" + shellHook);
         };
-      composeMoatDevShell =
-        fragment:
-        {
-          packages ? [ ],
-          shellHook ? "",
-        }:
-        pkgs.mkShellNoCC {
-          packages = fragment.packages ++ packages;
-          shellHook = fragment.shellHook + lib.optionalString (shellHook != "") ("\n" + shellHook);
-        };
+      composeHostDevShell = composeDevShell;
+      composeMoatDevShell = composeDevShell;
       extraHostShellHook = "printf 'fixture-host-hook\\n'";
       hostShell = composeHostDevShell moat.hostDevShell { };
       forwardEnvHostShell = composeHostDevShell moatWithForwardEnv.hostDevShell { };

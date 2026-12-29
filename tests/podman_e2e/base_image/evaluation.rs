@@ -689,7 +689,7 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     let package_only_expected = vec![
         fixture_moat.clone(),
         fixture_argument.clone(),
-        fixture_exit,
+        fixture_exit.clone(),
         fixture_options.clone(),
         fixture_inventory,
         fixture_invalid_name,
@@ -753,12 +753,13 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
         fixture_moat,
         hello,
         fixture_argument.clone(),
+        fixture_exit,
         fixture_split_bin,
     ];
     assert_eq!(
         string_list_field(&compilation, "compiledMoatPackages"),
         compiled_expected,
-        "compiled commandWrappers should contribute explicit, default, deduplicated, and split bin packages to moatDevShell.packages in first-declaration order"
+        "compiled commandWrappers should contribute explicit, default, duplicate-named, deduplicated, and split bin packages to moatDevShell.packages in first-declaration order"
     );
     let compiled_hook = string_field(&compilation, "compiledMoatShellHook");
     assert_eq!(
@@ -770,8 +771,8 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     let compiled_host_packages = string_list_field(&compilation, "compiledHostPackages");
     assert_eq!(
         compiled_host_packages.len(),
-        5,
-        "compiled hostDevShell.packages should contain built-in moat and moat-ctl followed by three explicit wrapper packages; actual: {compiled_host_packages:?}"
+        6,
+        "compiled hostDevShell.packages should contain built-in moat and moat-ctl followed by four explicit wrapper packages; actual: {compiled_host_packages:?}"
     );
     assert_eq!(
         &compiled_host_packages[..2],
@@ -792,14 +793,14 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     assert_eq!(
         string_list_field(&compilation, "compiledHostWrapperNames"),
-        vec!["hello", "pytest", "pytest"],
+        vec!["hello", "pytest", "pytest", "shorthand"],
         "explicit wrappers should be named from the command basename default or explicit name in declaration order"
     );
     let scripts = string_list_field(&compilation, "compiledHostWrapperScripts");
     assert_eq!(
         scripts.len(),
-        3,
-        "compiled fixture should expose three explicit wrapper scripts; actual: {scripts:?}"
+        4,
+        "compiled fixture should expose four explicit wrapper scripts; actual: {scripts:?}"
     );
     for script in &scripts {
         assert!(
@@ -824,6 +825,12 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
         scripts[2].ends_with(hello_suffix),
         "duplicate explicit wrapper package should retain its own declaration-order script; expected suffix: {hello_suffix:?}; actual script: {:?}",
         scripts[2]
+    );
+    let shorthand_suffix = "exec moat 'python -m pytest' \"$@\"\n";
+    assert!(
+        scripts[3].ends_with(shorthand_suffix),
+        "string shorthand command should remain one quoted argv token without shell word splitting; expected suffix: {shorthand_suffix:?}; actual script: {:?}",
+        scripts[3]
     );
 
     let changed_expected = vec![fixture_alternate, fixture_argument, fixture_options];
@@ -960,12 +967,12 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "wrong command type",
             ".#invalidCommandWrappers.x86_64-linux.wrongCommandType",
-            "command must be",
+            "commandWrappers[0].command: expected a non-empty plain string",
         ),
         (
             "wrong command list token type",
             ".#invalidCommandWrappers.x86_64-linux.wrongCommandListTokenType",
-            "command must be",
+            "commandWrappers[0].command: expected a non-empty plain string",
         ),
         (
             "invalid derived name",
@@ -990,17 +997,17 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "empty option",
             ".#invalidCommandWrappers.x86_64-linux.emptyOption",
-            "options must be",
+            "commandWrappers[0].options: expected a list",
         ),
         (
             "wrong options type",
             ".#invalidCommandWrappers.x86_64-linux.wrongOptionsType",
-            "options must be",
+            "commandWrappers[0].options: expected a list",
         ),
         (
             "wrong option token type",
             ".#invalidCommandWrappers.x86_64-linux.wrongOptionTokenType",
-            "options must be",
+            "commandWrappers[0].options: expected a list",
         ),
         (
             "context option",
@@ -1010,22 +1017,22 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "wrong name type",
             ".#invalidCommandWrappers.x86_64-linux.wrongNameType",
-            "name must be",
+            "commandWrappers[0].name: expected a non-empty plain string",
         ),
         (
             "empty name",
             ".#invalidCommandWrappers.x86_64-linux.emptyName",
-            "name must be",
+            "commandWrappers[0].name: expected a non-empty plain string",
         ),
         (
             "invalid explicit name",
             ".#invalidCommandWrappers.x86_64-linux.invalidExplicitName",
-            "name 'bad/name' must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+            "name 'bad/name': must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "invalid explicit name with single quote",
             ".#invalidCommandWrappers.x86_64-linux.invalidExplicitNameWithSingleQuote",
-            "name \"bad'name\" must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+            "name \"bad'name\": must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "context name",
@@ -1035,17 +1042,17 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "null explicit package",
             ".#invalidCommandWrappers.x86_64-linux.explicitPackageNull",
-            "package must be a derivation",
+            "commandWrappers[0].package: expected a derivation",
         ),
         (
             "string explicit package",
             ".#invalidCommandWrappers.x86_64-linux.explicitPackageString",
-            "package must be a derivation",
+            "commandWrappers[0].package: expected a derivation",
         ),
         (
             "attrset explicit package",
             ".#invalidCommandWrappers.x86_64-linux.explicitPackageAttrset",
-            "package must be a derivation",
+            "commandWrappers[0].package: expected a derivation",
         ),
         (
             "missing default package",
@@ -1080,8 +1087,8 @@ pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
         );
         let stderr = output_text(&output.stderr);
         assert!(
-            stderr.contains("nix-moat:") && stderr.contains(expected),
-            "invalid commandWrappers ({label}) should fail with a nix-moat error containing {expected:?}; actual stderr: {stderr:?}"
+            stderr.contains("nix-moat: invalid ") && stderr.contains(expected),
+            "invalid commandWrappers ({label}) should fail with a nix-moat invalid error containing {expected:?}; actual stderr: {stderr:?}"
         );
     }
 }
