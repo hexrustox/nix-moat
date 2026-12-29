@@ -157,8 +157,10 @@ fn server_rejects_malformed_probe_timeout_at_startup_with_operational_log() {
         assert_log_line_format(lines[0]);
         assert!(
             lines[0].contains("ERROR moat-server: failed to start moat server:")
-                && lines[0].contains("invalid probe timeout"),
-            "{context}; expected operational startup failure log; actual stderr: {stderr:?}"
+                && lines[0].contains(
+                    "read probe timeout configuration: invalid probe timeout: expected a non-negative integer number of seconds"
+                ),
+            "{context}; expected operational startup failure log with specific validation cause; actual stderr: {stderr:?}"
         );
         assert!(
             !stderr.contains("__NIX_MOAT_PROBE_TIMEOUT")
@@ -289,6 +291,92 @@ fn server_ignores_legacy_namespace_probe_timeout() {
         &output,
         "input: server started with malformed legacy probe timeout; expected legacy name ignored and default timeout used",
     );
+}
+
+#[test]
+fn server_probes_idle_connection_after_default_ten_seconds_when_probe_timeout_unset() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script =
+        workspace.install_script_in(&root, "default-timeout-cat", &host_shell(), "exec cat");
+    let _server = Server::start(&workspace, &root);
+    let (mut stream, _) = raw_handshake(&root, wire::VERSION);
+    let started = Instant::now();
+    stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[script.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("raw command frame should be writable");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("raw stream should accept default timeout read timeout");
+
+    let (probe_kind, probe_payload) = read_test_frame(&mut stream)
+        .expect("raw client should read default idle probe")
+        .expect("server with unset probe timeout must send an idle probe");
+    let elapsed = started.elapsed();
+    let context = "input: __NIX_MOAT_PROBE_TIMEOUT unset; idle session with exec cat";
+    assert_eq!(
+        probe_kind,
+        wire::KIND_PROBE,
+        "{context}; expected probe frame after default probe timeout; actual kind: 0x{probe_kind:02x}"
+    );
+    assert!(
+        probe_payload.is_empty(),
+        "{context}; expected empty probe payload; actual: {probe_payload:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(9),
+        "{context}; expected probe not before the 10s default timeout; actual elapsed: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "{context}; expected probe within the 15s read window; actual elapsed: {elapsed:?}"
+    );
+
+    stream
+        .write_all(&frame(wire::KIND_STDIN_EOF, &[]))
+        .expect("raw stdin EOF frame should be writable");
+    stream
+        .write_all(&frame(wire::KIND_PONG, &[]))
+        .expect("raw pong frame should be writable");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("raw stream should accept short read timeout");
+    loop {
+        let (kind, payload) = read_test_frame(&mut stream)
+            .expect("raw client should read frames after default-timeout probe")
+            .expect("server must send exit status after stdin EOF");
+        match kind {
+            wire::KIND_PROBE => {
+                stream
+                    .write_all(&frame(wire::KIND_PONG, &[]))
+                    .expect("raw client should answer probe");
+            }
+            wire::KIND_EXIT_STATUS => {
+                let (status_kind, value) = decode_exit_status_payload(&payload);
+                assert_eq!(
+                    status_kind, 0,
+                    "{context}; expected normal exit status kind; actual: {status_kind}"
+                );
+                assert_eq!(
+                    value, 0,
+                    "{context}; expected cat exit status 0; actual: {value}"
+                );
+                break;
+            }
+            other => {
+                panic!(
+                    "{context}; unexpected server frame kind 0x{other:02x} after default-timeout probe"
+                );
+            }
+        }
+    }
 }
 
 #[test]
