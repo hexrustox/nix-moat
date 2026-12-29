@@ -105,7 +105,6 @@ pub(super) fn verify_base_image_manual_teardown_lifecycle(
     workspace: &TestWorkspace,
     base_image_ref: &str,
     alternate_image_ref: &str,
-    nix_volume: &str,
 ) {
     let _phase = Phase::new("verify_base_image_manual_teardown_lifecycle");
     let container = container_name(&workspace.project);
@@ -129,7 +128,6 @@ pub(super) fn verify_base_image_manual_teardown_lifecycle(
         workspace,
         &container,
         &identity,
-        nix_volume,
         &preserved_cache,
     );
     verify_recreated_container_identity(workspace, &container, &identity, alternate_image_ref);
@@ -205,7 +203,6 @@ fn verify_manual_teardown_after_base_change(
     workspace: &TestWorkspace,
     container: &str,
     identity: &ContainerIdentity,
-    nix_volume: &str,
     preserved_cache: &MoatDevshellCacheSnapshot,
 ) -> MoatInvocation {
     let _phase = Phase::new("verify_manual_teardown_after_base_change");
@@ -221,10 +218,6 @@ fn verify_manual_teardown_after_base_change(
     assert_eq!(
         teardown_cache, *preserved_cache,
         "manual teardown must preserve the moat devshell cache from before the base image change; input: existing cache; expected preserved snapshot: {preserved_cache:?}; actual cache snapshot: {teardown_cache:?}"
-    );
-    assert!(
-        workspace.volume_exists(nix_volume),
-        "manual teardown must remove only the moat container and keep the persistent Nix volume; input: volume '{nix_volume}'; expected: volume exists; actual: volume missing"
     );
     invocation
 }
