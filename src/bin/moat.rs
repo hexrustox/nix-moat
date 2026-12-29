@@ -22,7 +22,8 @@ use clap::{CommandFactory, Parser};
 use nix_moat::client_config::ClientConfig;
 use nix_moat::env_spec::EnvSpec;
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
-use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
+use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner};
+use nix_moat::project_identity::resolve_project_root;
 use nix_moat::protocol::{
     self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ExitStatusFrame, FrameKind,
     FrameReadError, ProtocolError, ServerFrame,
@@ -71,7 +72,7 @@ struct Cli {
     command: Vec<OsString>,
 }
 
-const DEFAULT_CLIENT_CONFIG_JSON: &str = r#"{"forwardEnv":[]}"#;
+const HOST_DEVSHELL_HINT: &str = "enter the host devshell";
 
 fn main() -> ExitCode {
     let environment = OwnedEnvironment::capture(Owner::MoatClient);
@@ -86,8 +87,8 @@ fn main() -> ExitCode {
                 .exit();
         }
     };
-    let client_config = match client_config(&environment) {
-        Ok(config) => config,
+    let (client_config, root) = match forwarding_requirements(&environment) {
+        Ok(requirements) => requirements,
         Err(failure) => return finish_with_failure(&failure),
     };
     let env_specs: Vec<EnvSpec> = client_config
@@ -106,21 +107,26 @@ fn main() -> ExitCode {
     if tty {
         add_implicit_term(&mut env);
     }
-    match forward(&environment, &cli.command, cli.cwd.as_deref(), env, tty) {
+    match forward(&root, &cli.command, cli.cwd.as_deref(), env, tty) {
         Ok(ClientOutcome::Status(status)) => finish_with_status(status),
         Ok(ClientOutcome::BrokenPipe) => finish_with_broken_pipe(),
         Err(failure) => finish_with_failure(&failure),
     }
 }
 
-fn client_config(environment: &OwnedEnvironment) -> Result<ClientConfig, Failure> {
-    let value = environment
-        .default_when_unset(
-            OwnedVariable::ClientConfig,
-            OsStr::new(DEFAULT_CLIENT_CONFIG_JSON),
-        )
-        .map_err(PresenceFailure::into_failure)?;
-    ClientConfig::parse(value.as_bytes())
+fn forwarding_requirements(
+    environment: &OwnedEnvironment,
+) -> Result<(ClientConfig, PathBuf), Failure> {
+    let config_value = environment
+        .required(OwnedVariable::ClientConfig)
+        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))?;
+    let root_value = environment
+        .required(OwnedVariable::ProjectRoot)
+        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))?;
+    let config = ClientConfig::parse(config_value.as_bytes())
+        .map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
+    let root = resolve_project_root(root_value)?;
+    Ok((config, root))
 }
 
 fn finish_with_failure(failure: &Failure) -> ExitCode {
@@ -203,7 +209,7 @@ fn add_implicit_term(overrides: &mut Vec<EnvOverride>) {
 }
 
 fn forward(
-    environment: &OwnedEnvironment,
+    root: &Path,
     command: &[OsString],
     requested_cwd: Option<&Path>,
     env: Vec<EnvOverride>,
@@ -212,8 +218,7 @@ fn forward(
     let host_cwd = env::current_dir()
         .map_err(|error| Failure::cannot("read", "current working directory").cause(error))?;
     let command_cwd = resolve_command_cwd(&host_cwd, requested_cwd);
-    let root = project_root(environment)?;
-    env::set_current_dir(&root).map_err(|error| {
+    env::set_current_dir(root).map_err(|error| {
         Failure::cannot("change working directory to", quote(root.display())).cause(error)
     })?;
 
@@ -396,11 +401,4 @@ fn finish_with_status(status: ExitStatusFrame) -> ExitCode {
 fn finish_with_broken_pipe() -> ExitCode {
     raise_default_signal(libc::SIGPIPE);
     ExitCode::from(1)
-}
-
-fn project_root(environment: &OwnedEnvironment) -> Result<PathBuf, Failure> {
-    environment
-        .required(OwnedVariable::ProjectRoot)
-        .map(|value| PathBuf::from(value.to_os_string()))
-        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))
 }
