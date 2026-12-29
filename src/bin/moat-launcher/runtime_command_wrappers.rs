@@ -1,6 +1,5 @@
 //! Runtime command wrapper publication for the moat container.
 
-use std::env;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -8,14 +7,16 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix_moat::{
-    Detail, Failure, command_wrappers::runtime_wrapper_dir,
-    owned_environment::COMMAND_WRAPPER_PACKAGES_ENV, quote,
+    Detail, Failure,
+    command_wrappers::runtime_wrapper_dir,
+    owned_environment::{COMMAND_WRAPPER_PACKAGES_ENV, OwnedEnvironment, OwnedVariable},
+    quote,
 };
 const RESERVED_WRAPPER_NAMES: &[&str] = &["moat", "moat-ctl"];
 
 /// Publishes runtime command wrappers under `<project root>/.nix-moat/`.
-pub(super) fn publish(project_root: &Path) -> Result<(), Failure> {
-    let packages = command_wrapper_packages()?;
+pub(super) fn publish(project_root: &Path, environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let packages = command_wrapper_packages(environment)?;
     let runtime_dir = runtime_wrapper_dir(project_root);
     reset_runtime_dir(&runtime_dir)?;
     for package in &packages {
@@ -126,13 +127,11 @@ fn write_wrapper(path: &Path, name: &str) -> Result<(), Failure> {
         .map_err(|error| runtime_wrapper_failure("prepare", path, error))
 }
 
-fn command_wrapper_packages() -> Result<Vec<PathBuf>, Failure> {
-    let Some(value) = env::var_os(COMMAND_WRAPPER_PACKAGES_ENV) else {
+fn command_wrapper_packages(environment: &OwnedEnvironment) -> Result<Vec<PathBuf>, Failure> {
+    let Some(value) = environment.unset_or_empty_as_absent(OwnedVariable::CommandWrapperPackages)
+    else {
         return Ok(Vec::new());
     };
-    if value.is_empty() {
-        return Ok(Vec::new());
-    }
     let entries: Vec<String> = serde_json::from_slice(value.as_bytes()).map_err(|error| {
         invalid_packages_env(format!(
             "value must be a JSON array of absolute package paths: {error}"
