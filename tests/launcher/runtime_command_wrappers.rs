@@ -10,7 +10,7 @@ use crate::harness::{
     MOAT_DEV_SHELL_FINGERPRINT, Workspace, assert_failure, assert_mode, assert_success,
 };
 
-const PACKAGES_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
+const PACKAGES_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
 const RUNTIME_DIR_NAME: &str = "command-wrapper-binaries";
 
 fn runtime_dir(workspace: &Workspace) -> PathBuf {
@@ -405,7 +405,7 @@ fn ambient_internal_publish_marker_does_not_hijack_normal_startup() {
 
     let output = workspace
         .launcher()
-        .env("NIX_MOAT_INTERNAL_PUBLISH_RUNTIME_WRAPPERS", "1")
+        .env("__NIX_MOAT_INTERNAL_PUBLISH_RUNTIME_WRAPPERS", "1")
         .env("FAKE_NIX_ENV_EXTRA", export_packages_env(&[&package]))
         .run("moat-launcher should run");
 

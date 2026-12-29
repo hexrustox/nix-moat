@@ -14,12 +14,12 @@ fn missing_ctl_config_fails_for_shell_hook_without_invoking_tools() {
 
     assert_failure(
         &output,
-        "missing NIX_MOAT_CTL_CONFIG must fail for shell-hook",
+        "missing __NIX_MOAT_CTL_CONFIG must fail for shell-hook",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         concat!(
-            "moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: value is not set\n",
+            "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: value is not set\n",
             "moat-ctl: hint: enter the host devshell\n",
         ),
         "missing configuration error must name the environment variable and include the host-devshell hint"
@@ -44,13 +44,13 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
         let output = workspace
             .base_command(&project)
             .arg("shell-hook")
-            .env("NIX_MOAT_CTL_CONFIG", &value)
+            .env("__NIX_MOAT_CTL_CONFIG", &value)
             .run("moat-ctl should run");
 
         assert_failure(&output, &format!("{label} must fail startup"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.starts_with("moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: ")
+            stderr.starts_with("moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
                 && stderr.contains(expected_detail),
             "{label} error must start with the parsed configuration diagnostic and include the violated contract ({expected_detail:?}); actual: {stderr:?}"
         );
@@ -86,13 +86,13 @@ fn invalid_ctl_config_preserves_existing_cache() {
     let output = workspace
         .base_command(&project)
         .arg("shell-hook")
-        .env("NIX_MOAT_CTL_CONFIG", "{")
+        .env("__NIX_MOAT_CTL_CONFIG", "{")
         .run("moat-ctl should run");
 
     assert_failure(&output, "malformed configuration must fail setup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.starts_with("moat-ctl: invalid environment variable NIX_MOAT_CTL_CONFIG: ")
+        stderr.starts_with("moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
             && stderr.contains("moat-ctl: hint: enter the host devshell"),
         "malformed configuration error must start with the parsed configuration diagnostic and include the host-devshell hint; actual: {stderr:?}"
     );
@@ -177,7 +177,7 @@ fn ctl_config_serializes_special_characters_safely() {
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
         ],
-        "JSON-special values in NIX_MOAT_CTL_CONFIG should be accepted safely",
+        "JSON-special values in __NIX_MOAT_CTL_CONFIG should be accepted safely",
     );
     assert_eq!(
         workspace.nix_store_calls(),
@@ -215,7 +215,7 @@ fn ctl_config_serializes_special_characters_safely() {
         "special-character options must fingerprint normally"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json(
             Some(&expected_moat_dev_shell_fingerprint),
             &watch_files

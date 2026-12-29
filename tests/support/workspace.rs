@@ -190,7 +190,7 @@ impl Workspace {
     ///
     /// Later registrations for the same variable replace earlier values.
     /// Prepared commands apply these overrides after removing inherited
-    /// `NIX_MOAT_*` variables, and callers can still override or remove them
+    /// `__NIX_MOAT_*` variables, and callers can still override or remove them
     /// explicitly with [`PreparedCommand::env`] or
     /// [`PreparedCommand::env_remove`]. Logged-tool handles use this to inject
     /// their call-log path into prepared commands.
@@ -210,7 +210,7 @@ impl Workspace {
 
     /// Starts a prepared command for `program` in `working_directory`.
     ///
-    /// Prepared commands remove inherited `NIX_MOAT_*` variables, inject
+    /// Prepared commands remove inherited `__NIX_MOAT_*` variables, inject
     /// workspace-registered environment variables, assemble `PATH` with
     /// workspace-installed tools first, and execute through the shared process
     /// runner with command, working-directory, and environment diagnostics.
@@ -309,7 +309,7 @@ impl PreparedCommand<'_> {
     /// Sets or overrides one environment variable for the prepared command.
     ///
     /// Caller overrides win over workspace-registered variables and the
-    /// default workspace `PATH`; inherited `NIX_MOAT_*` values were already
+    /// default workspace `PATH`; inherited `__NIX_MOAT_*` values were already
     /// removed, so suite adapters set variables under test here.
     pub(crate) fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
         self.env_changes.push(EnvChange::Set(
@@ -346,7 +346,7 @@ impl PreparedCommand<'_> {
         command.current_dir(&self.working_directory);
 
         for (key, _) in env::vars_os() {
-            if key.as_os_str().as_bytes().starts_with(b"NIX_MOAT_") {
+            if key.as_os_str().as_bytes().starts_with(b"__NIX_MOAT_") {
                 command.env_remove(key);
             }
         }

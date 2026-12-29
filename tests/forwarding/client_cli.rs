@@ -80,7 +80,7 @@ fn client_help_describes_the_client_and_exits_zero() {
 
     let output = run_command(
         client(&workspace, &root)
-            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .env_remove("__NIX_MOAT_PROJECT_ROOT")
             .arg("--help"),
         "moat client should run",
     );
@@ -121,7 +121,7 @@ fn client_version_reports_client_version_and_exits_zero() {
 
     let output = run_command(
         client(&workspace, &root)
-            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .env_remove("__NIX_MOAT_PROJECT_ROOT")
             .arg("--version"),
         "moat client should run",
     );
@@ -148,18 +148,18 @@ fn client_without_project_root_reports_invalid_environment_variable_and_exits_on
 
     let output = run_command(
         client(&workspace, &root)
-            .env_remove("NIX_MOAT_PROJECT_ROOT")
+            .env_remove("__NIX_MOAT_PROJECT_ROOT")
             .arg("anything"),
         "moat client should run",
     );
 
-    let context = "input: missing NIX_MOAT_PROJECT_ROOT";
+    let context = "input: missing __NIX_MOAT_PROJECT_ROOT";
     assert_exit_code(&output, 1, context);
     assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
         concat!(
-            "moat: invalid environment variable NIX_MOAT_PROJECT_ROOT: value is not set\n",
+            "moat: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is not set\n",
             "moat: hint: enter the host devshell\n",
         )
         .as_bytes(),
@@ -175,22 +175,51 @@ fn client_with_empty_project_root_reports_invalid_environment_variable_and_exits
 
     let output = run_command(
         client(&workspace, &root)
-            .env("NIX_MOAT_PROJECT_ROOT", "")
+            .env("__NIX_MOAT_PROJECT_ROOT", "")
             .arg("anything"),
         "moat client should run",
     );
 
-    let context = "input: empty NIX_MOAT_PROJECT_ROOT";
+    let context = "input: empty __NIX_MOAT_PROJECT_ROOT";
     assert_exit_code(&output, 1, context);
     assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
         concat!(
-            "moat: invalid environment variable NIX_MOAT_PROJECT_ROOT: value is empty\n",
+            "moat: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is empty\n",
             "moat: hint: enter the host devshell\n",
         )
         .as_bytes(),
         "{context}; expected: structured diagnostic with host devshell hint; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_ignores_legacy_namespace_variables() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+
+    let output = run_command(
+        client(&workspace, &root)
+            .env_remove("__NIX_MOAT_PROJECT_ROOT")
+            .env("NIX_MOAT_PROJECT_ROOT", &root)
+            .env("NIX_MOAT_CLIENT_CONFIG", "{not-json")
+            .arg("anything"),
+        "moat client should run",
+    );
+
+    let context = "input: only legacy project root and malformed legacy client config";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_eq!(
+        output.stderr,
+        concat!(
+            "moat: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is not set\n",
+            "moat: hint: enter the host devshell\n",
+        )
+        .as_bytes(),
+        "{context}; expected legacy names ignored and missing private project root reported; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -282,32 +311,35 @@ fn client_help_and_version_ignore_missing_empty_malformed_and_non_utf8_owned_val
         (
             "missing",
             vec![
-                ("NIX_MOAT_PROJECT_ROOT", None),
-                ("NIX_MOAT_CLIENT_CONFIG", None),
+                ("__NIX_MOAT_PROJECT_ROOT", None),
+                ("__NIX_MOAT_CLIENT_CONFIG", None),
             ],
         ),
         (
             "empty",
             vec![
-                ("NIX_MOAT_PROJECT_ROOT", Some(OsString::new())),
-                ("NIX_MOAT_CLIENT_CONFIG", Some(OsString::new())),
+                ("__NIX_MOAT_PROJECT_ROOT", Some(OsString::new())),
+                ("__NIX_MOAT_CLIENT_CONFIG", Some(OsString::new())),
             ],
         ),
         (
             "malformed",
             vec![
                 (
-                    "NIX_MOAT_PROJECT_ROOT",
+                    "__NIX_MOAT_PROJECT_ROOT",
                     Some(OsString::from("relative-root")),
                 ),
-                ("NIX_MOAT_CLIENT_CONFIG", Some(OsString::from("{not-json"))),
+                (
+                    "__NIX_MOAT_CLIENT_CONFIG",
+                    Some(OsString::from("{not-json")),
+                ),
             ],
         ),
         (
             "non-UTF-8",
             vec![
-                ("NIX_MOAT_PROJECT_ROOT", Some(raw_root)),
-                ("NIX_MOAT_CLIENT_CONFIG", Some(raw_config)),
+                ("__NIX_MOAT_PROJECT_ROOT", Some(raw_root)),
+                ("__NIX_MOAT_CLIENT_CONFIG", Some(raw_config)),
             ],
         ),
     ];
@@ -364,17 +396,17 @@ fn client_rejects_zero_byte_client_config_with_empty_value_cause_before_running_
     let output = run_command(
         client(&workspace, &root)
             .current_dir(&root)
-            .env("NIX_MOAT_CLIENT_CONFIG", "")
+            .env("__NIX_MOAT_CLIENT_CONFIG", "")
             .arg(&script),
         "moat client should run",
     );
 
-    let context = "input: zero-byte NIX_MOAT_CLIENT_CONFIG";
+    let context = "input: zero-byte __NIX_MOAT_CLIENT_CONFIG";
     assert_exit_code(&output, 1, context);
     assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
-        b"moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: value is empty\n",
+        b"moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is empty\n",
         "{context}; expected uniform empty-value cause naming the shared variable; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -394,17 +426,17 @@ fn client_reports_non_utf8_config_with_schema_cause_not_presence_failure() {
     let output = run_command(
         client(&workspace, &root)
             .current_dir(&root)
-            .env("NIX_MOAT_CLIENT_CONFIG", &raw_config)
+            .env("__NIX_MOAT_CLIENT_CONFIG", &raw_config)
             .arg("/bin/true"),
         "moat client should run",
     );
 
-    let context = "input: non-UTF-8 NIX_MOAT_CLIENT_CONFIG";
+    let context = "input: non-UTF-8 __NIX_MOAT_CLIENT_CONFIG";
     assert_exit_code(&output, 1, context);
     assert_empty_stdout(&output, context);
     assert_eq!(
         output.stderr,
-        b"moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: value is not valid UTF-8\n",
+        b"moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: value is not valid UTF-8\n",
         "{context}; expected schema cause for raw non-UTF-8 configuration; actual: {:?}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -420,7 +452,7 @@ fn client_accepts_non_utf8_project_root_as_path_and_attempts_to_connect() {
 
     let output = run_command(
         client(&workspace, &root)
-            .env("NIX_MOAT_PROJECT_ROOT", raw_root_path.as_os_str())
+            .env("__NIX_MOAT_PROJECT_ROOT", raw_root_path.as_os_str())
             .arg("/bin/true"),
         "moat client should run",
     );

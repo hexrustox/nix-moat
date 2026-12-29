@@ -145,7 +145,7 @@ fn invalid_root_selector_fails_before_tooling_or_cache_actions() {
     let output = workspace
         .launcher_without_config()
         .env(
-            "NIX_MOAT_LAUNCHER_CONFIG",
+            "__NIX_MOAT_LAUNCHER_CONFIG",
             r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"./#"}"#,
         )
         .run("moat-launcher should run");
@@ -153,8 +153,8 @@ fn invalid_root_selector_fails_before_tooling_or_cache_actions() {
     assert_failure(&output, "empty root selector name must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("NIX_MOAT_LAUNCHER_CONFIG"),
-        "invalid selector error must name NIX_MOAT_LAUNCHER_CONFIG; actual: {stderr:?}"
+        stderr.contains("__NIX_MOAT_LAUNCHER_CONFIG"),
+        "invalid selector error must name __NIX_MOAT_LAUNCHER_CONFIG; actual: {stderr:?}"
     );
     assert_selector_error_describes_accepted_forms(&stderr, "invalid selector error");
     assert!(
