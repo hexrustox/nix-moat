@@ -323,10 +323,17 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
         "export NIX_MOAT_CTL_CONFIG=",
         "export NIX_MOAT_CLIENT_CONFIG=",
         "moat-ctl shell-hook",
+        "__nix_moat_ctl_new_entries=(\"$NIX_MOAT_COMMAND_WRAPPER_DIR\")",
     ] {
         assert!(
             host_hook.contains(marker),
             "hostDevShell.shellHook should contain nix-moat's managed host setup marker {marker:?}; actual hook: {host_hook:?}"
+        );
+    }
+    for obsolete in ["__nix_moat_ctl_builtin_bins", "__nix_moat_ctl_insert"] {
+        assert!(
+            !host_hook.contains(obsolete),
+            "hostDevShell.shellHook should remove conditional built-in insertion logic {obsolete:?}; actual hook: {host_hook:?}"
         );
     }
     let moat_hook = string_field(&fragments, "moatDevShellShellHook");
@@ -388,6 +395,78 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
     );
 }
 
+pub(super) fn verify_managed_host_hook_prepends_runtime_wrapper_dir(project: &Path) {
+    let _phase = Phase::new("verify_managed_host_hook_prepends_runtime_wrapper_dir");
+    let output = run_nix(
+        project,
+        &[
+            "eval",
+            "--raw",
+            ".#moatFragments.x86_64-linux.hostDevShellShellHook",
+        ],
+    );
+    assert_success(
+        &output,
+        "fixture managed host shell hook should be evaluable",
+    );
+    let hook = output_text(&output.stdout);
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "nix-moat-managed-host-hook-{}-{unique}",
+        std::process::id()
+    ));
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap_or_else(|error| {
+        panic!("fake managed host hook bin directory should be creatable: {error}")
+    });
+    let fake_moat_ctl = bin.join("moat-ctl");
+    let wrapper_dir = "/fake/project/.nix-moat/command-wrapper-binaries";
+    fs::write(
+        &fake_moat_ctl,
+        format!(
+            "#!/bin/sh\nprintf \"export NIX_MOAT_PROJECT_ROOT='/fake/project'\\nexport NIX_MOAT_CONTAINER='fake-container'\\nexport NIX_MOAT_COMMAND_WRAPPER_DIR='{wrapper_dir}'\\n\"\n"
+        ),
+    )
+    .unwrap_or_else(|error| panic!("fake moat-ctl should be writable: {error}"));
+    fs::set_permissions(
+        &fake_moat_ctl,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap_or_else(|error| panic!("fake moat-ctl should be executable: {error}"));
+
+    let initial_path = format!(
+        "{}:{wrapper_dir}:/fake/other:/bin:{wrapper_dir}:/fake/tail",
+        bin.display()
+    );
+    let expected_path = format!(
+        "{wrapper_dir}:{}:/fake/other:/bin:/fake/tail",
+        bin.display()
+    );
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            "set -eu\neval \"$HOST_HOOK\"\nprintf '%s\\n' \"$PATH\"\neval \"$HOST_HOOK\"\nprintf '%s\\n' \"$PATH\"\n",
+        ])
+        .env("HOST_HOOK", &hook)
+        .env("PATH", &initial_path)
+        .output()
+        .unwrap_or_else(|error| panic!("managed host hook shell should run: {error}"));
+    let _ = fs::remove_dir_all(&root);
+    assert_success(
+        &output,
+        "managed host hook should prepend the runtime wrapper directory idempotently",
+    );
+    let stdout = output_text(&output.stdout);
+    let paths: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        paths,
+        vec![expected_path.as_str(), expected_path.as_str()],
+        "managed host hook must unconditionally prepend the runtime wrapper directory, remove earlier duplicates, and remain idempotent across repeated evaluation; actual stdout: {stdout:?}"
+    );
+}
+
 pub(super) fn verify_invalid_moat_arguments_fail_evaluation(project: &Path) {
     let _phase = Phase::new("verify_invalid_moat_arguments_fail_evaluation");
     let cases = [
@@ -425,10 +504,7 @@ pub(super) fn verify_invalid_moat_arguments_fail_evaluation(project: &Path) {
     }
 }
 
-pub(super) fn verify_command_wrapper_configs(
-    project: &Path,
-    fixture_moat_package_paths: &[String],
-) {
+pub(super) fn verify_command_wrapper_configs(project: &Path) {
     let _phase = Phase::new("verify_command_wrapper_configs");
     let output = run_nix(
         project,
@@ -450,96 +526,32 @@ pub(super) fn verify_command_wrapper_configs(
         );
     };
 
-    let mut default_fingerprint_inputs = configs
+    let default_fingerprint_inputs = configs
         .get("default")
         .and_then(Value::as_object)
         .unwrap_or_else(|| {
             panic!("default wrapper config should be an object; actual configs: {configs:?}")
         })
         .clone();
-    default_fingerprint_inputs.remove("commandWrappers");
+    assert!(
+        !default_fingerprint_inputs.contains_key("commandWrappers")
+            && !default_fingerprint_inputs.contains_key("moatClientPath"),
+        "mkMoat lifecycle configuration must no longer emit command wrapper declarations or the moat client path; actual config: {default_fingerprint_inputs:?}"
+    );
     for (name, config) in &configs {
         let Value::Object(config) = config else {
             panic!("wrapper config '{name}' should be a JSON object; actual: {config:?}");
         };
-        let mut fingerprint_inputs = config.clone();
-        fingerprint_inputs.remove("commandWrappers");
         assert_eq!(
-            fingerprint_inputs, default_fingerprint_inputs,
-            "commandWrappers configuration '{name}' must not alter lifecycle fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs:?}; actual: {fingerprint_inputs:?}"
+            config, &default_fingerprint_inputs,
+            "commandWrappers configuration '{name}' must not alter lifecycle fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs:?}; actual: {config:?}"
         );
     }
 
-    let default = wrapper_config(&configs, "default");
-    let client_path = default
-        .get("moatClientPath")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| {
-            panic!(
-                "default command wrapper lifecycle configuration should include a string moatClientPath; actual config: {default:?}"
-            )
-        });
-    assert!(
-        client_path.starts_with("/nix/store/") && client_path.ends_with("/bin/moat"),
-        "default command wrapper lifecycle configuration should carry the absolute built moat client path; expected prefix '/nix/store/' and suffix '/bin/moat'; actual moatClientPath: {client_path:?}"
-    );
-    assert_eq!(
-        default.get("commandWrappers"),
-        Some(&Value::Array(Vec::new())),
-        "default commandWrappers should normalize to an empty JSON array; actual config: {default:?}"
-    );
-
-    let explicit = wrapper_config(&configs, "explicit");
-    assert_eq!(
-        explicit.get("moatClientPath"),
-        default.get("moatClientPath"),
-        "explicit command wrapper configuration should carry the same moat client path"
-    );
-    assert_eq!(
-        explicit.get("commandWrappers"),
-        Some(&serde_json::json!([{
-            "kind": "spec",
-            "name": "cargo",
-            "command": ["cargo"],
-            "options": []
-        }])),
-        "a single-string explicit command should normalize to a tagged spec with basename name, single-token command array, and default empty options"
-    );
-
-    let absolute = wrapper_config(&configs, "absoluteCommand");
-    assert_eq!(
-        absolute.get("commandWrappers"),
-        Some(&serde_json::json!([{
-            "kind": "spec",
-            "name": "cargo",
-            "command": ["/usr/bin/cargo"],
-            "options": []
-        }])),
-        "an explicit absolute command path should keep its command token verbatim and default its name from the basename"
-    );
-    let expected_package_path = fixture_moat_package_paths
-        .first()
-        .unwrap_or_else(|| panic!("fixture moat package paths should contain the fixture package"));
-    verify_extended_spec_configs(&configs, expected_package_path);
-
-    let package = wrapper_config(&configs, "package");
-    assert_eq!(
-        package.get("commandWrappers"),
-        Some(&serde_json::json!([{
-            "kind": "package",
-            "storePath": expected_package_path
-        }])),
-        "a derivation commandWrappers entry should normalize to a tagged package entry carrying its plain bin output store path; expected package path: {expected_package_path:?}"
-    );
-
-    verify_command_wrapper_package_paths(project, &configs, expected_package_path);
+    verify_command_wrapper_package_paths(project);
 }
 
-fn verify_command_wrapper_package_paths(
-    project: &Path,
-    configs: &serde_json::Map<String, Value>,
-    expected_package_path: &str,
-) {
+fn verify_command_wrapper_package_paths(project: &Path) {
     let paths_output = run_nix(
         project,
         &[
@@ -570,23 +582,8 @@ fn verify_command_wrapper_package_paths(
         split_out, split_bin,
         "fixture split package should have distinct out and bin outputs; input: fixture split package; expected: different output paths; actual out: {split_out:?}, bin: {split_bin:?}"
     );
-    let split_package = wrapper_config(configs, "splitPackage");
-    assert_eq!(
-        split_package.get("commandWrappers"),
-        Some(&serde_json::json!([{
-            "kind": "package",
-            "storePath": split_bin
-        }])),
-        "a derivation with split outputs should resolve its bin output through nixpkgs bin-output lookup; expected bin output: {split_bin:?}; actual config: {split_package:?}"
-    );
 
     let package_requisites = nix_store_requisites(project, &package_host_drv);
-    assert!(
-        !package_requisites
-            .lines()
-            .any(|line| line == expected_package_path),
-        "a commandWrappers package output must not be added to the host devshell closure; unexpected package output: {expected_package_path:?}; host devshell drv: {package_host_drv:?}; requisites: {package_requisites:?}"
-    );
     for package_drv in string_list_field(&paths, "packageWrapperPackageDrvs") {
         assert!(
             !package_requisites.lines().any(|line| line == package_drv),
@@ -875,135 +872,6 @@ fn nix_store_requisites(project: &Path, path: &str) -> String {
         ),
     );
     output_text(&output.stdout)
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "table-like assertions for each fixture wrapper configuration shape keep expected JSON together"
-)]
-fn verify_extended_spec_configs(
-    configs: &serde_json::Map<String, Value>,
-    expected_package_path: &str,
-) {
-    let list_command = wrapper_config(configs, "listCommand");
-    assert_eq!(
-        list_command.get("commandWrappers"),
-        Some(&serde_json::json!([{
-            "kind": "spec",
-            "name": "python3",
-            "command": ["/usr/bin/python3", "-m", "pytest"],
-            "options": []
-        }])),
-        "a command token list should normalize to a token array, preserve token order, and derive its name from the first token basename"
-    );
-
-    let explicit_name_and_options = wrapper_config(configs, "explicitNameAndOptions");
-    assert_eq!(
-        explicit_name_and_options.get("commandWrappers"),
-        Some(&serde_json::json!([{
-            "kind": "spec",
-            "name": "pytest",
-            "command": ["python -m pytest"],
-            "options": ["--cwd", "/work dir", "-e", "X=it's"]
-        }])),
-        "an explicit name should override the invalid command-derived name and options should preserve their exact token order"
-    );
-
-    let multiple_specs = wrapper_config(configs, "multipleSpecs");
-    assert_eq!(
-        multiple_specs.get("commandWrappers"),
-        Some(&serde_json::json!([
-            {
-                "kind": "spec",
-                "name": "first",
-                "command": ["first"],
-                "options": ["--cwd", "."]
-            },
-            {
-                "kind": "spec",
-                "name": "second",
-                "command": ["second", "--flag"],
-                "options": []
-            }
-        ])),
-        "multiple explicit specs should normalize in declaration order with default empty options"
-    );
-
-    let mixed = wrapper_config(configs, "mixed");
-    assert_eq!(
-        mixed.get("commandWrappers"),
-        Some(&serde_json::json!([
-            {
-                "kind": "spec",
-                "name": "before",
-                "command": ["before"],
-                "options": ["--cwd", "."]
-            },
-            {
-                "kind": "package",
-                "storePath": expected_package_path
-            },
-            {
-                "kind": "spec",
-                "name": "after",
-                "command": ["python", "-m", "pytest"],
-                "options": []
-            }
-        ])),
-        "mixed explicit and package entries should preserve declaration order; expected package path: {expected_package_path:?}"
-    );
-
-    let duplicates = wrapper_config(configs, "duplicates");
-    assert_eq!(
-        duplicates.get("commandWrappers"),
-        Some(&serde_json::json!([
-            {
-                "kind": "spec",
-                "name": "shared",
-                "command": ["first"],
-                "options": []
-            },
-            {
-                "kind": "spec",
-                "name": "shared",
-                "command": ["second", "--flag"],
-                "options": ["--cwd", "/"]
-            }
-        ])),
-        "duplicate explicit wrapper names should remain in declaration order for runtime first-wins resolution"
-    );
-
-    let reserved = wrapper_config(configs, "reserved");
-    assert_eq!(
-        reserved.get("commandWrappers"),
-        Some(&serde_json::json!([
-            {
-                "kind": "spec",
-                "name": "moat",
-                "command": ["moat"],
-                "options": []
-            },
-            {
-                "kind": "spec",
-                "name": "moat-ctl",
-                "command": ["moat-ctl"],
-                "options": []
-            }
-        ])),
-        "reserved wrapper names should be accepted and normalized without filtering"
-    );
-}
-
-fn wrapper_config<'a>(
-    configs: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> &'a serde_json::Map<String, Value> {
-    match configs.get(key) {
-        Some(Value::Object(config)) => config,
-        other => panic!(
-            "fixture command wrapper configuration '{key}' should be a JSON object; actual: {other:?}"
-        ),
-    }
 }
 
 #[expect(
