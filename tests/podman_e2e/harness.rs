@@ -232,13 +232,31 @@ pub(crate) fn check_prerequisites(requirement: &str) {
     );
 }
 
+pub(crate) fn resolve_fuse_host_support(context: &str) -> Result<PathBuf, String> {
+    let fuse_overlayfs = find_executable_on_path("fuse-overlayfs").ok_or_else(|| {
+        format!(
+            "{context}; cannot find 'fuse-overlayfs' on PATH; install fuse-overlayfs as a host prerequisite; there is no automatic copy fallback"
+        )
+    })?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .map_err(|error| {
+            format!(
+                "{context}; cannot open '/dev/fuse' read-write: {error}; host-side FUSE composition requires a usable '/dev/fuse' device with no automatic copy fallback"
+            )
+        })?;
+    Ok(fuse_overlayfs)
+}
+
 pub(crate) fn check_fuse_prerequisites(requirement: &str) {
     let _phase = Phase::new("check_fuse_prerequisites");
-    let fuse_overlayfs = find_executable_on_path("fuse-overlayfs").unwrap_or_else(|| {
-        panic!(
-            "{requirement} requires 'fuse-overlayfs' on PATH as a host prerequisite; install fuse-overlayfs on the host; unsupported host-side FUSE composition is an explicit prerequisite failure with no copy fallback"
-        )
-    });
+    let context = format!(
+        "{requirement} requires host-side FUSE composition with 'fuse-overlayfs' on PATH and a usable '/dev/fuse' host device"
+    );
+    let fuse_overlayfs =
+        resolve_fuse_host_support(&context).unwrap_or_else(|error| panic!("{error}"));
     let output = Command::new(&fuse_overlayfs)
         .arg("--version")
         .stdin(Stdio::null())
@@ -256,13 +274,6 @@ pub(crate) fn check_fuse_prerequisites(requirement: &str) {
             fuse_overlayfs.display()
         ),
     );
-    let fuse_device = Path::new("/dev/fuse");
-    match OpenOptions::new().read(true).write(true).open(fuse_device) {
-        Ok(_) => {}
-        Err(error) => panic!(
-            "{requirement} requires a usable '/dev/fuse' host device for host-side FUSE composition; failed to open '/dev/fuse' read-write: {error}; unsupported host-side FUSE composition is an explicit prerequisite failure with no copy fallback"
-        ),
-    }
 }
 
 pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: &str) -> Output {
@@ -273,12 +284,129 @@ pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: 
     output
 }
 
-pub(crate) fn force_remove_temp_volume(workspace: &TestWorkspace, volume: &str) -> Output {
-    let output = workspace.podman(&["volume", "rm", "--force", volume]);
-    if !workspace.volume_exists(volume) {
-        workspace.untrack_temp_volume(volume);
+/// Owns a temporary Podman volume and removes it on explicit cleanup or drop.
+pub(crate) struct TempVolume<'a> {
+    workspace: &'a TestWorkspace,
+    name: String,
+    description: String,
+    armed: bool,
+}
+
+impl<'a> TempVolume<'a> {
+    pub(crate) fn new(
+        workspace: &'a TestWorkspace,
+        name: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        let name = name.into();
+        workspace.track_temp_volume(&name);
+        Self {
+            workspace,
+            name,
+            description: description.into(),
+            armed: true,
+        }
     }
-    output
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn cleanup(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        if !self.workspace.volume_exists(&self.name) {
+            self.workspace.untrack_temp_volume(&self.name);
+            self.armed = false;
+            return Ok(());
+        }
+        let output = self
+            .workspace
+            .podman(&["volume", "rm", "--force", &self.name]);
+        if self.workspace.volume_exists(&self.name) {
+            return Err(format!(
+                "cannot remove temporary {} volume '{}'; podman volume rm status: {:?}, stderr: {:?}",
+                self.description,
+                self.name,
+                output.status,
+                output_text(&output.stderr)
+            ));
+        }
+        self.workspace.untrack_temp_volume(&self.name);
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Stops owning the tracked volume name without removing the volume, for
+    /// example after its name has been adopted or renamed into place.
+    pub(crate) fn disarm(&mut self) {
+        self.workspace.untrack_temp_volume(&self.name);
+        self.armed = false;
+    }
+}
+
+impl Drop for TempVolume<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = self.cleanup()
+        {
+            eprintln!("nix-moat e2e temporary volume cleanup failed: {error}");
+        }
+    }
+}
+
+/// Owns a temporary Podman container and removes it on explicit cleanup or drop.
+pub(crate) struct TempContainer<'a> {
+    workspace: &'a TestWorkspace,
+    name: String,
+    description: String,
+    armed: bool,
+}
+
+impl<'a> TempContainer<'a> {
+    pub(crate) fn new(
+        workspace: &'a TestWorkspace,
+        name: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        let name = name.into();
+        workspace.track_temp_container(&name);
+        Self {
+            workspace,
+            name,
+            description: description.into(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn cleanup(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        let remove = force_remove_temp_container(self.workspace, &self.name);
+        if self.workspace.container_exists(&self.name) {
+            return Err(format!(
+                "cannot remove temporary {} container '{}'; podman rm status: {:?}, stderr: {:?}",
+                self.description,
+                self.name,
+                remove.status,
+                output_text(&remove.stderr)
+            ));
+        }
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempContainer<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = self.cleanup()
+        {
+            eprintln!("nix-moat e2e temporary container cleanup failed: {error}");
+        }
+    }
 }
 
 fn require_command(name: &str, version_args: &[&str], requirement: &str) {

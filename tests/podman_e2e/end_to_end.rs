@@ -3,7 +3,6 @@
 //! container reuse, restart, manual teardown, cache restoration, and fixture
 //! moat package forwarding.
 
-use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -86,8 +85,7 @@ pub(crate) fn run() {
 
     let dependency_paths = required_layer_store_paths(&fixture, DEPENDENCIES_LAYER_INDEX);
     let binaries_paths = required_layer_store_paths(&fixture, BINARIES_LAYER_INDEX);
-    let fuse_mountpoint = composition.mountpoint().to_path_buf();
-    let fuse_process_id = composition.process_id();
+    let fuse_cleanup = FuseCleanupSnapshot::capture(&composition);
     composition.cleanup().unwrap_or_else(|error| {
         panic!(
             "per-run FUSE composition should clean up before tracked volumes are removed: {error}"
@@ -96,9 +94,7 @@ pub(crate) fn run() {
     drop(composition);
     assert_persistent_fuse_cleanup(
         &workspace,
-        &run_volume,
-        &fuse_mountpoint,
-        fuse_process_id,
+        &fuse_cleanup,
         "end-to-end success should clean up the per-run FUSE mount, process, and upper/work volume before tracked volumes are removed",
     );
     verify_persistent_fuse_cleanup_on_failure(&workspace);
@@ -131,14 +127,35 @@ pub(crate) fn run() {
     // Cleanup owns the per-run FUSE upper/work volume and moat container
     // through TestWorkspace tracking; drop the workspace explicitly so the
     // success path verifies removal while both base volumes remain.
-    verify_cleanup_after_success(
-        workspace,
-        &run_volume,
-        &container,
-        &fuse_mountpoint,
-        fuse_process_id,
-        [LAYERS[DEPENDENCIES_LAYER_INDEX].volume, binaries_volume],
-    );
+    let resources = EndToEndResources {
+        container: &container,
+        base_volumes: [LAYERS[DEPENDENCIES_LAYER_INDEX].volume, binaries_volume],
+        fuse: fuse_cleanup,
+    };
+    verify_cleanup_after_success(workspace, &resources);
+}
+
+#[derive(Clone)]
+struct FuseCleanupSnapshot {
+    run_volume: String,
+    mountpoint: PathBuf,
+    process_id: Option<u32>,
+}
+
+impl FuseCleanupSnapshot {
+    fn capture(composition: &PersistentFuseComposition<'_>) -> Self {
+        Self {
+            run_volume: composition.run_volume().to_owned(),
+            mountpoint: composition.mountpoint().to_path_buf(),
+            process_id: composition.process_id(),
+        }
+    }
+}
+
+struct EndToEndResources<'a> {
+    container: &'a str,
+    base_volumes: [&'a str; 2],
+    fuse: FuseCleanupSnapshot,
 }
 
 struct BaseVolumeCheck<'a> {
@@ -372,17 +389,11 @@ fn exercise_lifecycle_scenarios(
     );
 }
 
-fn verify_cleanup_after_success(
-    workspace: TestWorkspace,
-    run_volume: &str,
-    container: &str,
-    fuse_mountpoint: &Path,
-    fuse_process_id: Option<u32>,
-    base_volumes: [&str; 2],
-) {
+fn verify_cleanup_after_success(workspace: TestWorkspace, resources: &EndToEndResources<'_>) {
     let real_podman = workspace.real_podman().to_path_buf();
     let workspace_root = workspace.root.clone();
     drop(workspace);
+    let fuse = &resources.fuse;
 
     assert!(
         !workspace_root.exists(),
@@ -393,7 +404,7 @@ fn verify_cleanup_after_success(
     assert!(
         mounted.is_empty(),
         "per-run FUSE mountpoint '{}' should be unmounted after end-to-end success; actual mounted paths: {mounted:?}",
-        fuse_mountpoint.display()
+        fuse.mountpoint.display()
     );
     let processes = fuse_overlayfs_processes_under(&workspace_root);
     assert!(
@@ -401,17 +412,18 @@ fn verify_cleanup_after_success(
         "per-run 'fuse-overlayfs' processes for workspace '{}' should be gone after end-to-end success; actual processes: {processes:?}",
         workspace_root.display()
     );
-    if let Some(pid) = fuse_process_id {
+    if let Some(pid) = fuse.process_id {
         assert!(
             !Path::new("/proc").join(pid.to_string()).exists(),
             "per-run 'fuse-overlayfs' process {pid} should be gone after end-to-end success"
         );
     }
     assert!(
-        !fuse_mountpoint.exists(),
+        !fuse.mountpoint.exists(),
         "per-run FUSE mountpoint '{}' should be removed after end-to-end success",
-        fuse_mountpoint.display()
+        fuse.mountpoint.display()
     );
+    let container = resources.container;
     let container_status = run_quiet_podman(&real_podman, &["container", "exists", container]);
     assert!(
         container_status
@@ -419,14 +431,15 @@ fn verify_cleanup_after_success(
             .is_some_and(|status| !status.success()),
         "per-run moat container '{container}' should be removed after end-to-end success; expected: absent; actual podman status: {container_status:?}"
     );
-    let run_volume_status = run_quiet_podman(&real_podman, &["volume", "exists", run_volume]);
+    let run_volume_status = run_quiet_podman(&real_podman, &["volume", "exists", &fuse.run_volume]);
     assert!(
         run_volume_status
             .as_ref()
             .is_some_and(|status| !status.success()),
-        "per-run FUSE upper/work volume '{run_volume}' should be removed after end-to-end success; expected: absent; actual podman status: {run_volume_status:?}"
+        "per-run FUSE upper/work volume '{}' should be removed after end-to-end success; expected: absent; actual podman status: {run_volume_status:?}",
+        fuse.run_volume
     );
-    for volume in base_volumes {
+    for volume in resources.base_volumes {
         let base_status = run_quiet_podman(&real_podman, &["volume", "exists", volume]);
         assert!(
             base_status
@@ -528,9 +541,7 @@ fn prepare_fuse_prerequisite_and_base_volumes(
 
 fn assert_persistent_fuse_cleanup(
     workspace: &TestWorkspace,
-    run_volume: &str,
-    mountpoint: &Path,
-    process_id: Option<u32>,
+    fuse: &FuseCleanupSnapshot,
     context: &str,
 ) {
     let _phase = Phase::new("assert_fuse_cleanup");
@@ -546,7 +557,7 @@ fn assert_persistent_fuse_cleanup(
         "{context}; expected no running 'fuse-overlayfs' processes under '{}'; actual processes: {processes:?}",
         workspace.root.display()
     );
-    let pid = process_id.unwrap_or_else(|| {
+    let pid = fuse.process_id.unwrap_or_else(|| {
         panic!("{context}; per-run FUSE composition should record its fuse-overlayfs process ID")
     });
     assert!(
@@ -554,13 +565,14 @@ fn assert_persistent_fuse_cleanup(
         "{context}; 'fuse-overlayfs' process {pid} should be gone after cleanup"
     );
     assert!(
-        !mountpoint.exists(),
+        !fuse.mountpoint.exists(),
         "{context}; per-run FUSE mountpoint '{}' should be removed after cleanup",
-        mountpoint.display()
+        fuse.mountpoint.display()
     );
     assert!(
-        !workspace.volume_exists(run_volume),
-        "{context}; per-run FUSE upper/work volume '{run_volume}' should be removed after cleanup"
+        !workspace.volume_exists(&fuse.run_volume),
+        "{context}; per-run FUSE upper/work volume '{}' should be removed after cleanup",
+        fuse.run_volume
     );
     for spec in LAYERS {
         assert!(
@@ -591,8 +603,7 @@ fn verify_persistent_fuse_cleanup_on_failure(workspace: &TestWorkspace) {
     let mountpoint = workspace
         .root
         .join(unique_name("nix-moat-e2e-failure-mount"));
-    let observed_pid = Cell::new(None);
-    let result: Result<(), &'static str> = {
+    let (fuse_cleanup, result): (FuseCleanupSnapshot, Result<(), &'static str>) = {
         let composition = PersistentFuseComposition::mount_base_store(
             workspace,
             &binaries.mountpoint,
@@ -603,24 +614,24 @@ fn verify_persistent_fuse_cleanup_on_failure(workspace: &TestWorkspace) {
         )
         .unwrap_or_else(|error| panic!("{error}"));
         composition.assert_persistent("simulated end-to-end failure precondition");
-        observed_pid.set(composition.process_id());
-        Err("simulated end-to-end failure after establishing persistent FUSE composition")
+        let snapshot = FuseCleanupSnapshot::capture(&composition);
+        (
+            snapshot,
+            Err("simulated end-to-end failure after establishing persistent FUSE composition"),
+        )
     };
     assert_eq!(
         result,
         Err("simulated end-to-end failure after establishing persistent FUSE composition"),
         "simulated end-to-end failure should return through the persistent FUSE cleanup guard"
     );
-    let pid = observed_pid.get().unwrap_or_else(|| {
-        panic!(
-            "simulated end-to-end failure should establish a persistent FUSE composition before returning"
-        )
-    });
+    assert!(
+        fuse_cleanup.process_id.is_some(),
+        "simulated end-to-end failure should establish a persistent FUSE composition before returning"
+    );
     assert_persistent_fuse_cleanup(
         workspace,
-        &run_volume,
-        &mountpoint,
-        Some(pid),
+        &fuse_cleanup,
         "persistent FUSE cleanup guard should clean up the per-run FUSE mount, process, and upper/work volume on a failure path while both base volumes remain",
     );
 }

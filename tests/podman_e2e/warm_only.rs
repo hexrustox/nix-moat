@@ -909,15 +909,15 @@ fn assert_failed_binaries_rebuild_preserved_base(
                 .any(|volume| volume.contains("-work-")),
         "failed binaries rebuild should create temporary upper and work volumes for the short-lived FUSE composition; created volumes: {created_volumes:?}; podman log: {podman_log:?}"
     );
+    let processes = crate::fuse::fuse_overlayfs_processes_under(&workspace.root);
     assert!(
-        crate::fuse::fuse_overlayfs_processes_under(&workspace.root).is_empty(),
-        "failed binaries rebuild should leave no running 'fuse-overlayfs' process for its temporary warm mount; processes: {:?}",
-        crate::fuse::fuse_overlayfs_processes_under(&workspace.root)
+        processes.is_empty(),
+        "failed binaries rebuild should leave no running 'fuse-overlayfs' process for its temporary warm mount; processes: {processes:?}"
     );
+    let mounts = crate::fuse::mounted_paths_under(&workspace.root);
     assert!(
-        crate::fuse::mounted_paths_under(&workspace.root).is_empty(),
-        "failed binaries rebuild should leave no FUSE mount under the test workspace; mounts: {:?}",
-        crate::fuse::mounted_paths_under(&workspace.root)
+        mounts.is_empty(),
+        "failed binaries rebuild should leave no FUSE mount under the test workspace; mounts: {mounts:?}"
     );
 
     let binaries_after_failure = existing_volume(
@@ -1030,18 +1030,18 @@ fn verify_composed_binaries_validity_db_shadowing(
         LAYERS[DEPENDENCIES_LAYER_INDEX].volume,
         "composed clean binaries delta validation",
     );
-    let run_volume = unique_name("nix-moat-e2e-shadow-run");
-    workspace.track_temp_volume(&run_volume);
-    let (_run_info, upper_dir, work_dir) =
-        crate::fuse::create_upper_work_volume(workspace, &run_volume, context);
+    let run_volume_name = unique_name("nix-moat-e2e-shadow-run");
+    let mut upper_work =
+        crate::fuse::FuseUpperWorkVolume::create(workspace, &run_volume_name, context)
+            .unwrap_or_else(|reason| panic!("{reason}"));
     let mountpoint = workspace
         .root
         .join(unique_name("nix-moat-e2e-shadow-mount"));
     let mut composition = crate::fuse::FuseComposition::mount_base_store(
         &binaries.mountpoint,
         &dependency.mountpoint,
-        &upper_dir,
-        &work_dir,
+        &upper_work.upper_dir,
+        &upper_work.work_dir,
         &mountpoint,
         context,
     )
@@ -1068,7 +1068,7 @@ fn verify_composed_binaries_validity_db_shadowing(
             registered.len()
         );
     }
-    let binaries_target = fixture.layer(BINARIES_LAYER_INDEX).target.as_str();
+    let binaries_target = fixture.layer_target(BINARIES_LAYER_INDEX);
     assert!(
         registered.contains(binaries_target),
         "{context}; composed view should expose the binaries validity database registration for binaries target '{binaries_target}' instead of being shadowed by the dependency database"
@@ -1077,18 +1077,18 @@ fn verify_composed_binaries_validity_db_shadowing(
     composition
         .cleanup()
         .unwrap_or_else(|reason| panic!("{context}; {reason}"));
-    fs::remove_dir(&mountpoint).unwrap_or_else(|error| {
-        panic!(
-            "{context}; failed to remove composed validation mountpoint '{}': {error}",
-            mountpoint.display()
-        )
-    });
-    let _ = workspace.podman(&["volume", "rm", "--force", &run_volume]);
     assert!(
-        !workspace.volume_exists(&run_volume),
-        "{context}; temporary composition upper/work volume '{run_volume}' should be removed after validation"
+        !mountpoint.exists(),
+        "{context}; composed validation mountpoint '{}' should be removed by composition cleanup",
+        mountpoint.display()
     );
-    workspace.untrack_temp_volume(&run_volume);
+    upper_work
+        .cleanup()
+        .unwrap_or_else(|reason| panic!("{context}; {reason}"));
+    assert!(
+        !workspace.volume_exists(&run_volume_name),
+        "{context}; temporary composition upper/work volume '{run_volume_name}' should be removed after validation"
+    );
 }
 
 fn verify_host_store_probe_fallback_paths(workspace: &TestWorkspace, fixture: &EvaluatedFixture) {
