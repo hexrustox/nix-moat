@@ -7,9 +7,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use nix_moat::{Detail, Failure, command_wrappers::runtime_wrapper_dir, quote};
-
-const COMMAND_WRAPPER_PACKAGES_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
+use nix_moat::{
+    Detail, Failure, command_wrappers::runtime_wrapper_dir,
+    owned_environment::COMMAND_WRAPPER_PACKAGES_ENV, quote,
+};
 const RESERVED_WRAPPER_NAMES: &[&str] = &["moat", "moat-ctl"];
 
 /// Publishes runtime command wrappers under `<project root>/.nix-moat/`.

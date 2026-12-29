@@ -140,6 +140,7 @@ pub mod fingerprint;
 pub mod forwarding;
 pub mod launcher_config;
 pub mod moat_dev_shell_fingerprint;
+pub mod owned_environment;
 pub mod podman;
 pub mod project_identity;
 pub mod protocol;
