@@ -1,5 +1,5 @@
 //! Explicit rootless Podman checks for the shared base store volumes, fresh
-//! host devshell entry over a disposable overlay upper, container reuse,
+//! host devshell entry over a per-run FUSE composition, container reuse,
 //! restart, cache restoration after manual teardown, and the optional base
 //! image.
 //!
@@ -7,9 +7,9 @@
 //! working rootless Podman installation, and network or substituter access
 //! when a shared base store volume is cold. `warm_only` and `end_to_end` also
 //! require host `fuse-overlayfs` on `PATH` and a usable `/dev/fuse` device.
-//! The `end_to_end` check additionally requires rootless Podman overlay volume
-//! support with explicit `upperdir` and `workdir` paths; `warm_only` uses
-//! default Podman volume options. Run both checks explicitly with:
+//! `end_to_end` additionally runs the multi-lower FUSE prerequisite canary and
+//! binds the composed host directory into the moat container at `/nix`. Run
+//! both checks explicitly with:
 //!
 //! ```sh
 //! cargo nextest run --test podman_e2e --run-ignored only --no-capture
@@ -43,7 +43,7 @@ fn warm_only_bootstraps_and_invalidates_layered_store_volumes() {
 }
 
 #[test]
-#[ignore = "requires Nix, Git, fuse-overlayfs, usable /dev/fuse, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
+#[ignore = "requires Nix, Git, fuse-overlayfs, usable /dev/fuse, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
 fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     end_to_end::run();
 }
