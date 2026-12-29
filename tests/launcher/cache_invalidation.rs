@@ -1,4 +1,4 @@
-//! Moat devshell cache invalidation by watch files, moat devshell fingerprints, and moat devshell names.
+//! Moat devshell cache invalidation by watch files and moat devshell fingerprints.
 
 use std::fs;
 
@@ -132,7 +132,7 @@ fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
     let original_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_watch_files_and_store_paths(
             &original_fingerprint,
@@ -147,7 +147,7 @@ fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
     fs::write(workspace.project.join("flake.lock"), "version-2")
         .expect("watch file should be writable");
     let changed_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-2"))]);
     let second = workspace
         .launcher_with_watch_files_and_store_paths(
             &changed_fingerprint,
@@ -179,24 +179,17 @@ fn changed_moat_dev_shell_fingerprint_regenerates_cache() {
 }
 
 #[test]
-fn changing_only_moat_devshell_name_misses_cache_and_regenerates_selected_output() {
+fn changing_only_moat_devshell_name_reuses_cache_entry() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let original_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
-    let renamed_fingerprint =
-        expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
-    assert_ne!(
-        original_fingerprint, renamed_fingerprint,
-        "changing only the moat devshell name must change the fingerprint"
-    );
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     let first = workspace
         .launcher_with_name_watch_files_and_store_paths(
             "moat",
-            &original_fingerprint,
+            &fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
@@ -223,15 +216,15 @@ fn changing_only_moat_devshell_name_misses_cache_and_regenerates_selected_output
     let first_metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
         .expect("cache metadata should be readable");
     assert!(
-        first_metadata.contains(&format!("moat-devshell-fingerprint={original_fingerprint}")),
-        "first cache metadata must record the original-name fingerprint; actual: {first_metadata:?}"
+        first_metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
+        "first cache metadata must record the watch-file fingerprint; actual: {first_metadata:?}"
     );
     workspace.clear_logs();
 
     let second = workspace
         .launcher_with_name_watch_files_and_store_paths(
             "my-moat",
-            &renamed_fingerprint,
+            &fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
@@ -239,34 +232,104 @@ fn changing_only_moat_devshell_name_misses_cache_and_regenerates_selected_output
         .run("moat-launcher should run");
     assert_success(
         &second,
-        "changing only the moat devshell name should miss the cache and regenerate",
+        "changing only the moat devshell name should reuse the valid cache",
     );
-    let second_prints = workspace.print_dev_env_calls();
-    assert_eq!(
-        second_prints.len(),
-        1,
-        "name-changed cache miss must evaluate the selected moat devshell once; actual calls: {:?}",
-        workspace.nix.calls()
-    );
-    let second_installable = second_prints[0]
-        .get(3)
-        .expect("print-dev-env must pass an installable");
     assert!(
-        second_installable.ends_with("#my-moat"),
-        "regenerated cache must evaluate the newly selected #my-moat output; actual: {second_installable:?}"
+        workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
+        "name-only change must restore the cache without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
+        workspace.nix.calls(),
+        workspace.nix_store.calls()
     );
     let second_metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
-        .expect("regenerated metadata should be readable");
+        .expect("cache metadata should be readable");
     assert!(
-        second_metadata.contains(&format!("moat-devshell-fingerprint={renamed_fingerprint}"))
-            && !second_metadata
-                .contains(&format!("moat-devshell-fingerprint={original_fingerprint}")),
-        "regenerated metadata must record only the renamed fingerprint; actual: {second_metadata:?}"
+        second_metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
+        "reused cache metadata must keep the watch-file fingerprint; actual: {second_metadata:?}"
     );
     assert_eq!(
         workspace.server_log(),
         "started\n",
-        "regenerated named cache must start moat-server"
+        "reused cache with a changed moat devshell name must start moat-server"
+    );
+}
+
+#[test]
+fn name_inclusive_fingerprint_metadata_misses_once_and_refreshes_naturally() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let metadata = fs::read_to_string(&metadata_path).expect("metadata should be readable");
+    let old_name_inclusive_fingerprint =
+        "6b99ad9d68ad54c65fc70ac6e2c85fd29160be79dd6842c3735a7b8632d8fcf4";
+    assert_ne!(
+        old_name_inclusive_fingerprint, MOAT_DEV_SHELL_FINGERPRINT,
+        "the watch-file fingerprint must differ from the old name-inclusive fingerprint"
+    );
+    let current_line = format!("moat-devshell-fingerprint={MOAT_DEV_SHELL_FINGERPRINT}");
+    assert!(
+        metadata.contains(&current_line),
+        "primed metadata must record the watch-file fingerprint; actual: {metadata:?}"
+    );
+    fs::write(
+        &metadata_path,
+        metadata.replace(
+            &current_line,
+            &format!("moat-devshell-fingerprint={old_name_inclusive_fingerprint}"),
+        ),
+    )
+    .expect("old name-inclusive metadata should be writable");
+    workspace.clear_logs();
+
+    let refreshed = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            MOAT_DEV_SHELL_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .run("moat-launcher should run");
+
+    assert_success(
+        &refreshed,
+        "name-inclusive cache metadata must miss once and regenerate",
+    );
+    assert_eq!(
+        workspace.print_dev_env_calls().len(),
+        1,
+        "name-inclusive metadata must invoke nix print-dev-env exactly once; actual calls: {:?}",
+        workspace.nix.calls()
+    );
+    let regenerated =
+        fs::read_to_string(&metadata_path).expect("regenerated metadata should be readable");
+    assert!(
+        regenerated.contains(&current_line)
+            && !regenerated.contains(old_name_inclusive_fingerprint),
+        "regenerated metadata must record the watch-file fingerprint; actual: {regenerated:?}"
+    );
+    workspace.clear_logs();
+
+    let reused = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            MOAT_DEV_SHELL_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .run("moat-launcher should run");
+
+    assert_success(
+        &reused,
+        "refresh must happen naturally once and then reuse the cache",
+    );
+    assert!(
+        workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
+        "refreshed cache must be reused without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
+        workspace.nix.calls(),
+        workspace.nix_store.calls()
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "refreshed cache hit must start moat-server"
     );
 }
 
@@ -276,8 +339,7 @@ fn unchanged_moat_devshell_name_and_watch_files_reuse_cache_entry() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let first = workspace
         .launcher_with_name_watch_files_and_store_paths(
             "my-moat",

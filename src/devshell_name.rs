@@ -57,8 +57,8 @@ fn normalize_relative_path(path: &str) -> Result<Vec<String>, Detail> {
 /// Bare names and selectors resolving to the project root normalize to
 /// canonical bare-name form. Nested path selectors normalize to `./<path>`,
 /// optionally followed by `#<name>` when a non-default named devshell is
-/// selected. The canonical value is used for fingerprints, launcher
-/// configuration, and installable construction.
+/// selected. The canonical value is used for launcher configuration and
+/// installable construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoatDevShellSelector {
     canonical: String,

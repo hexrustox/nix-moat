@@ -20,7 +20,7 @@ pub(crate) const CLOSURE_PATH: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 pub(crate) const WATCH_FILES: &[&str] = &["flake.nix"];
 pub(crate) const FLAKE_NIX_CONTENT: &str = "{}\n";
 pub(crate) const MOAT_DEV_SHELL_FINGERPRINT: &str =
-    "6b99ad9d68ad54c65fc70ac6e2c85fd29160be79dd6842c3735a7b8632d8fcf4";
+    "879793a43d1cfda86e701ce4d578dc07f2ad1196cc7356f691d9da9517a9ca0d";
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(crate) struct Workspace {
@@ -133,10 +133,8 @@ impl Workspace {
         &self,
         moat_dev_shell_name: &str,
     ) -> PreparedCommand<'_> {
-        let fingerprint = expected_moat_dev_shell_fingerprint(
-            moat_dev_shell_name,
-            &[("flake.nix", Some(FLAKE_NIX_CONTENT))],
-        );
+        let fingerprint =
+            expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
         self.launcher_with_optional_fingerprint_and_name(
             moat_dev_shell_name,
             Some(&fingerprint),

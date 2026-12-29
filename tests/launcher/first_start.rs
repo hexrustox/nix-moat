@@ -272,8 +272,7 @@ fn launcher_ignores_command_line_arguments() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let command = workspace
         .launcher_with_watch_files_and_store_paths(
             &fingerprint,
@@ -376,8 +375,7 @@ fn launcher_config_watch_files_support_json_special_characters() {
     )
     .expect("nested watch file directory should be creatable");
     fs::write(&watch_path, "special-content").expect("special watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[(watch_file, Some("special-content"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[(watch_file, Some("special-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(

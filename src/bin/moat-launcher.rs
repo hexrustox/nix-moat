@@ -123,7 +123,6 @@ fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let snapshot = EvaluationSnapshot::create(
         &root,
         &watch_files,
-        config.moat_dev_shell_name.as_str(),
         &config.moat_dev_shell_fingerprint,
         staged.scratch_dir(),
         &NixSnapshotStore,
