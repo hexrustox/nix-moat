@@ -17,22 +17,22 @@ use clap::{Args, Parser, Subcommand};
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
     command_wrappers::{render_shell_export, runtime_wrapper_dir},
-    ctl_config::{CTL_CONFIG_ENV, CtlConfig},
+    ctl_config::CtlConfig,
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     fingerprint::Fingerprint,
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
+    owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure},
     podman,
     project_identity::{
-        CONTAINER_ENV, ContainerName, ManagementTarget, PROJECT_ROOT_ENV, ProjectIdentity,
-        RootRequirement, resolve_management, resolve_management_identity, resolve_shell_hook,
+        ContainerName, ManagementTarget, ProjectIdentity, RootRequirement, resolve_management,
+        resolve_management_identity, resolve_shell_hook,
     },
     quote, server_start_wait, spawn_failure,
     startup_handshake::{
         STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
     },
-    take_env_var,
     watch_files::WatchFiles,
 };
 
@@ -100,46 +100,20 @@ impl Config {
     }
 }
 
-/// Raw environment values consumed once at process startup.
-///
-/// The snapshot reads and removes every consumed environment variable before
-/// dispatch or validation so child processes never inherit them. Values stay
-/// unvalidated until configuration parsing or identity resolution.
-#[derive(Debug)]
-struct InvocationEnv {
-    ctl_config: Option<OsString>,
-    project_root: Option<OsString>,
-    container: Option<OsString>,
-}
-
-impl InvocationEnv {
-    fn capture() -> Self {
-        Self {
-            ctl_config: take_env_var(CTL_CONFIG_ENV),
-            project_root: take_env_var(PROJECT_ROOT_ENV),
-            container: take_env_var(CONTAINER_ENV),
-        }
-    }
-}
-
 fn main() -> ExitCode {
-    // Capture and discharge all consumed environment variables once at entry,
-    // before CLI parsing, any subcommand work, configuration validation, or
-    // child process, so no child inherits them. Validation happens later
-    // during configuration parsing and identity resolution.
-    let invocation_env = InvocationEnv::capture();
+    let environment = OwnedEnvironment::capture(Owner::MoatCtl);
     let cli = Cli::parse();
     match cli.command {
-        CliCommand::ShellHook => finish_command(run_host_devshell(invocation_env)),
-        CliCommand::Start => finish_command(run_start(&invocation_env)),
-        CliCommand::Status => finish_command(run_status(&invocation_env)),
-        CliCommand::Stop => finish_command(run_stop(&invocation_env)),
-        CliCommand::Restart => finish_command(run_restart(&invocation_env)),
-        CliCommand::Log(args) => match run_log(&invocation_env, &args) {
+        CliCommand::ShellHook => finish_command(run_host_devshell(&environment)),
+        CliCommand::Start => finish_command(run_start(&environment)),
+        CliCommand::Status => finish_command(run_status(&environment)),
+        CliCommand::Stop => finish_command(run_stop(&environment)),
+        CliCommand::Restart => finish_command(run_restart(&environment)),
+        CliCommand::Log(args) => match run_log(&environment, &args) {
             Ok(status) => exit_code_from_status(status),
             Err(failure) => render_failure(&failure),
         },
-        CliCommand::Teardown => finish_command(run_teardown(&invocation_env)),
+        CliCommand::Teardown => finish_command(run_teardown(&environment)),
     }
 }
 
@@ -169,13 +143,8 @@ fn print_message(tool: &str, phrase: &str) {
     let _ = io::stderr().lock().write_all(rendered.as_bytes());
 }
 
-fn resolve_management_target(invocation_env: &InvocationEnv) -> Result<ManagementTarget, Failure> {
-    resolve_management(
-        invocation_env.project_root.as_deref(),
-        invocation_env.container.as_deref(),
-        RootRequirement::NotRequired,
-        env::current_dir,
-    )
+fn resolve_management_target(environment: &OwnedEnvironment) -> Result<ManagementTarget, Failure> {
+    resolve_management(environment, RootRequirement::NotRequired, env::current_dir)
 }
 
 #[derive(Clone, Copy)]
@@ -195,8 +164,8 @@ impl ManagementContainerState {
     }
 }
 
-fn run_log(invocation_env: &InvocationEnv, args: &LogArgs) -> Result<ExitStatus, Failure> {
-    let target = resolve_management_target(invocation_env)?;
+fn run_log(environment: &OwnedEnvironment, args: &LogArgs) -> Result<ExitStatus, Failure> {
+    let target = resolve_management_target(environment)?;
     podman::logs(
         target.container().as_str(),
         &podman::LogsOptions {
@@ -227,16 +196,16 @@ fn inspect_management_container(
     })
 }
 
-fn run_stop(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let target = resolve_management_target(invocation_env)?;
+fn run_stop(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let target = resolve_management_target(environment)?;
     match inspect_management_container(target.container())? {
         ManagementContainerState::Absent | ManagementContainerState::Stopped => Ok(()),
         ManagementContainerState::Running => stop_management_container(target.container()),
     }
 }
 
-fn run_teardown(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let target = resolve_management_target(invocation_env)?;
+fn run_teardown(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let target = resolve_management_target(environment)?;
     match inspect_management_container(target.container())? {
         ManagementContainerState::Absent => Ok(()),
         ManagementContainerState::Stopped => remove_management_container(target.container()),
@@ -282,38 +251,27 @@ fn remove_container(container: &ContainerName, kind: ContainerKind) -> Result<()
         .map_err(|error| error.into_failure("remove", kind.describe(container)))
 }
 
-fn run_host_devshell(invocation_env: InvocationEnv) -> Result<(), Failure> {
-    // Host-devshell resolution ignores inherited identity overrides; the
-    // startup snapshot discharged them so child processes never inherit them.
-    let InvocationEnv {
-        ctl_config,
-        project_root: _inherited_project_root,
-        container: _inherited_container,
-    } = invocation_env;
-    let config = load_lifecycle_config(ctl_config.as_deref())?;
+fn run_host_devshell(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let config = load_lifecycle_config(environment)?;
     let identity = resolve_shell_hook(env::current_dir)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())?;
     let wrapper_dir = runtime_wrapper_dir(identity.project_root());
     print_assignments(&identity, &wrapper_dir)
 }
 
-fn resolve_required_identity(invocation_env: &InvocationEnv) -> Result<ProjectIdentity, Failure> {
-    resolve_management_identity(
-        invocation_env.project_root.as_deref(),
-        invocation_env.container.as_deref(),
-        env::current_dir,
-    )
+fn resolve_required_identity(environment: &OwnedEnvironment) -> Result<ProjectIdentity, Failure> {
+    resolve_management_identity(environment, env::current_dir)
 }
 
-fn run_start(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
-    let identity = resolve_required_identity(invocation_env)?;
+fn run_start(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let config = load_lifecycle_config(environment)?;
+    let identity = resolve_required_identity(environment)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())
 }
 
-fn run_restart(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
-    let identity = resolve_required_identity(invocation_env)?;
+fn run_restart(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let config = load_lifecycle_config(environment)?;
+    let identity = resolve_required_identity(environment)?;
     let prepared = prepare_container(&config, identity.project_root())?;
     restart_container(
         &config,
@@ -323,9 +281,9 @@ fn run_restart(invocation_env: &InvocationEnv) -> Result<(), Failure> {
     )
 }
 
-fn run_status(invocation_env: &InvocationEnv) -> Result<(), Failure> {
-    let config = load_lifecycle_config(invocation_env.ctl_config.as_deref())?;
-    let identity = resolve_required_identity(invocation_env)?;
+fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let config = load_lifecycle_config(environment)?;
+    let identity = resolve_required_identity(environment)?;
     let fingerprints = compute_fingerprints(&config, identity.project_root())?;
     let container = identity.container();
     let state = inspect_management_container(container)?;
@@ -357,8 +315,8 @@ fn run_status(invocation_env: &InvocationEnv) -> Result<(), Failure> {
         .map_err(|error| Failure::cannot("write", "status output").cause(error))
 }
 
-fn load_lifecycle_config(ctl_config: Option<&OsStr>) -> Result<Config, Failure> {
-    let config = parse_config(ctl_config)?;
+fn load_lifecycle_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
+    let config = parse_config(environment)?;
     validate_podman_create_options(&config.podman_create_options)?;
     Ok(config)
 }
@@ -422,12 +380,10 @@ fn build_launcher_config(
     )
 }
 
-fn parse_config(value: Option<&OsStr>) -> Result<Config, Failure> {
-    let value = value.ok_or_else(|| {
-        Failure::invalid(format!("environment variable {CTL_CONFIG_ENV}"))
-            .cause(Detail::new("value is not set"))
-            .hint("enter the host devshell")
-    })?;
+fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
+    let value = environment
+        .required(OwnedVariable::CtlConfig)
+        .map_err(presence_failure)?;
     let config = CtlConfig::parse(value.as_bytes())
         .map_err(|failure| failure.hint("enter the host devshell"))?;
 
@@ -443,6 +399,12 @@ fn parse_config(value: Option<&OsStr>) -> Result<Config, Failure> {
             .map(OsString::from)
             .collect(),
     })
+}
+
+fn presence_failure(failure: PresenceFailure) -> Failure {
+    Failure::invalid(format!("environment variable {}", failure.variable_name()))
+        .cause(failure)
+        .hint("enter the host devshell")
 }
 
 fn validate_podman_create_options(options: &[OsString]) -> Result<(), Failure> {

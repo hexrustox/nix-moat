@@ -362,20 +362,19 @@ fn stop_rejects_empty_container_override_before_invoking_tools() {
 }
 
 #[test]
-fn stop_rejects_empty_project_root_before_invoking_tools() {
+fn stop_rejects_empty_project_root_when_container_override_is_absent() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
     let output = workspace
         .base_command(&project)
         .arg("stop")
-        .env("NIX_MOAT_CONTAINER", "valid-container")
         .env("NIX_MOAT_PROJECT_ROOT", OsStr::new(""))
         .run("moat-ctl should run");
 
     assert_failure(
         &output,
-        "empty NIX_MOAT_PROJECT_ROOT must fail even with NIX_MOAT_CONTAINER set",
+        "empty NIX_MOAT_PROJECT_ROOT must fail when project identity is needed",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
