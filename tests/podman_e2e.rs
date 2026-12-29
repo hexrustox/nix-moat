@@ -31,24 +31,10 @@
 mod base_image;
 #[path = "podman_e2e/end_to_end.rs"]
 mod end_to_end;
-#[expect(
-    dead_code,
-    reason = "ticket #210 deletes the remaining layer test scaffolding"
-)]
 #[path = "podman_e2e/fixture.rs"]
 mod fixture;
-#[expect(
-    dead_code,
-    reason = "ticket #210 deletes the remaining layer test scaffolding"
-)]
 #[path = "podman_e2e/harness.rs"]
 mod harness;
-#[expect(
-    dead_code,
-    reason = "ticket #210 deletes the remaining layer test scaffolding"
-)]
-#[path = "podman_e2e/layers.rs"]
-mod layers;
 #[path = "podman_e2e/lifecycle.rs"]
 mod lifecycle;
 
