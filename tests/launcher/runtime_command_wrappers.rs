@@ -192,6 +192,9 @@ fn package_binaries_publish_executable_runtime_wrappers_in_package_order() {
         "started\n",
         "runtime wrapper publication must happen before moat-server starts"
     );
+    workspace.assert_children_did_not_inherit_launcher_environment(
+        "package list injected into internal runtime wrapper publication",
+    );
 }
 
 #[test]
