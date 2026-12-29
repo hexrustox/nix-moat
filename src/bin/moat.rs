@@ -22,7 +22,7 @@ use clap::{CommandFactory, Parser};
 use nix_moat::client_config::ClientConfig;
 use nix_moat::env_spec::EnvSpec;
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
-use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner};
+use nix_moat::owned_environment::{HOST_DEVSHELL_HINT, OwnedEnvironment, OwnedVariable, Owner};
 use nix_moat::project_identity::resolve_project_root;
 use nix_moat::protocol::{
     self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ExitStatusFrame, FrameKind,
@@ -71,8 +71,6 @@ struct Cli {
     )]
     command: Vec<OsString>,
 }
-
-const HOST_DEVSHELL_HINT: &str = "enter the host devshell";
 
 fn main() -> ExitCode {
     let environment = OwnedEnvironment::capture(Owner::MoatClient);

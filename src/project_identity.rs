@@ -18,11 +18,10 @@ use sha2::{Digest, Sha256};
 use crate::failure::{Detail, Failure, quote};
 use crate::hex_encode;
 use crate::owned_environment::{
-    CONTAINER_ENV, OwnedEnvironment, OwnedVariable, PROJECT_ROOT_ENV, environment_variable_failure,
+    CONTAINER_ENV, HOST_DEVSHELL_HINT, OwnedEnvironment, OwnedVariable, PROJECT_ROOT_ENV,
+    environment_variable_failure,
 };
 use crate::shell_quote;
-
-const HOST_DEVSHELL_HINT: &str = "enter the host devshell";
 
 /// A validated moat container name.
 ///

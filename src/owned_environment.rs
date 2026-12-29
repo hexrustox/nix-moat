@@ -102,6 +102,10 @@ pub const COMMAND_WRAPPER_DIR_ENV: &str = OwnedVariable::CommandWrapperDir.name(
 /// Environment variable carrying the moat server liveness probe timeout.
 pub const PROBE_TIMEOUT_ENV: &str = OwnedVariable::ProbeTimeout.name();
 
+/// Remedy hint for failures caused by missing or malformed host-provided
+/// configuration or identity.
+pub const HOST_DEVSHELL_HINT: &str = "enter the host devshell";
+
 /// An owner of nix-moat-owned environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owner {
