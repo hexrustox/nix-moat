@@ -332,7 +332,7 @@ fn restart_recreates_stale_stopped_container_without_stop_and_waits() {
 }
 
 #[test]
-fn restart_requires_lifecycle_config_and_validates_before_identity_or_tools() {
+fn restart_requires_control_config_and_validates_before_identity_or_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 

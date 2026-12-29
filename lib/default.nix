@@ -66,7 +66,7 @@ in
         wrapper: "${pkgs.lib.getBin wrapper}/bin"
       ) commandWrapperCompilation.wrappers;
       configuredManagedHostBinPaths = builtInBinPaths ++ explicitCommandWrapperBinPaths;
-      lifecycleConfig = builtins.toJSON {
+      controlConfig = builtins.toJSON {
         inherit
           imageRef
           imagePath
@@ -79,7 +79,7 @@ in
       };
 
       managedHostShellHook = ''
-        export __NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
+        export __NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg controlConfig}
         export __NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
         if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
           exit 1
