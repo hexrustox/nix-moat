@@ -13,10 +13,9 @@ use std::sync::{Condvar, Mutex};
 
 use crate::fixture::{materialize_fixture, nix_eval_raw};
 use crate::harness::{
-    BoundedTasks, Phase, StoreLayersLock, TestWorkspace, check_prerequisites, lock_ignoring_poison,
-    unique_name,
+    BoundedTasks, Phase, StoreLayersLock, TestWorkspace, build_package_image, check_prerequisites,
+    load_image_package_untraced, lock_ignoring_poison, unique_name,
 };
-use crate::layers::{build_package_image, load_image_package_untraced};
 
 const BASE_IMAGE_MARKER: &str = "nix-moat-e2e-base-file";
 const ALTERNATE_BASE_IMAGE_MARKER: &str = "nix-moat-e2e-alternate-base-file";
