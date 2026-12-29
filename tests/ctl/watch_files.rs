@@ -28,11 +28,11 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
     assert!(
-        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
+        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
         "create must pass the configured moat devshell name in launcher configuration; actual create args: {create:?}"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(expected_config),
         "created container environment must record the configured moat devshell name"
     );
@@ -77,7 +77,7 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
         &["flake.lock"],
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(expected_config.clone()),
         "created container environment must pass the configured name, combined fingerprint, and watch files"
     );
@@ -87,7 +87,7 @@ fn fresh_entry_combines_moat_devshell_name_with_watch_files_fingerprint() {
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
     assert!(
-        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
+        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
         "create must pass the configured name and combined fingerprint to the launcher; actual create args: {create:?}"
     );
 }
@@ -299,7 +299,7 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
         "empty watch files must omit the fingerprint label regardless of the configured name"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(launcher_config_json_with_devshell_name(
             "my-moat",
             None,
@@ -349,7 +349,7 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
     );
     let expected_config = launcher_config_json(Some(&expected), &["b.lock", "a.lock", "a.lock"]);
     assert!(
-        create.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
+        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
         "launcher configuration must receive the authoritative fingerprint and every configured watch file in configured order; actual: {create:?}"
     );
     assert_eq!(
@@ -358,7 +358,7 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         "container label must record the normalized fingerprint"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(expected_config),
         "container environment must preserve configured watch-file order"
     );
@@ -408,11 +408,11 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
         workspace
             .podman_lifecycle_calls()
             .iter()
-            .any(|call| call.contains(&format!("NIX_MOAT_LAUNCHER_CONFIG={expected_config}"))),
+            .any(|call| call.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}"))),
         "create must pass a valid JSON environment value with escaped special characters"
     );
     assert_eq!(
-        workspace.container_env(&container, "NIX_MOAT_LAUNCHER_CONFIG"),
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
         Some(expected_config),
         "container environment must store the exact JSON launcher configuration"
     );

@@ -154,9 +154,12 @@ fn teardown_does_not_require_or_parse_ctl_config_and_prefers_container_override(
     let output = workspace
         .base_command(workspace.root())
         .arg("teardown")
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", override_container)
+        .env(
+            "__NIX_MOAT_CTL_CONFIG",
+            "{not valid lifecycle configuration",
+        )
+        .env("__NIX_MOAT_PROJECT_ROOT", &project)
+        .env("__NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
@@ -165,7 +168,7 @@ fn teardown_does_not_require_or_parse_ctl_config_and_prefers_container_override(
             &format!("stopping moat container '{override_container}'"),
             &format!("removing moat container '{override_container}'"),
         ],
-        "teardown must ignore malformed NIX_MOAT_CTL_CONFIG and use the container override",
+        "teardown must ignore malformed __NIX_MOAT_CTL_CONFIG and use the container override",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -180,16 +183,16 @@ fn teardown_does_not_require_or_parse_ctl_config_and_prefers_container_override(
             string_args(&["stop", override_container]),
             string_args(&["rm", override_container]),
         ],
-        "teardown must target only the NIX_MOAT_CONTAINER override"
+        "teardown must target only the __NIX_MOAT_CONTAINER override"
     );
     assert!(
         !workspace.container_exists(override_container),
-        "NIX_MOAT_CONTAINER override must be removed"
+        "__NIX_MOAT_CONTAINER override must be removed"
     );
     assert!(
         workspace.container_exists(&derived_container)
             && workspace.container_running(&derived_container),
-        "derived project container must remain when NIX_MOAT_CONTAINER is set"
+        "derived project container must remain when __NIX_MOAT_CONTAINER is set"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -209,7 +212,7 @@ fn teardown_with_container_override_skips_project_root_discovery_outside_project
     let output = workspace
         .base_command(workspace.root())
         .arg("teardown")
-        .env("NIX_MOAT_CONTAINER", override_container)
+        .env("__NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
@@ -218,7 +221,7 @@ fn teardown_with_container_override_skips_project_root_discovery_outside_project
             &format!("stopping moat container '{override_container}'"),
             &format!("removing moat container '{override_container}'"),
         ],
-        "teardown with NIX_MOAT_CONTAINER must skip project-root discovery",
+        "teardown with __NIX_MOAT_CONTAINER must skip project-root discovery",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),

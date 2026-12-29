@@ -11,9 +11,9 @@ use std::process::Output;
 use crate::harness::{LAUNCHER_BIN, Workspace, assert_failure, assert_mode, assert_success};
 use crate::support::process::run_command;
 
-const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
-const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
-const PACKAGES_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
+const LAUNCHER_CONFIG_ENV: &str = "__NIX_MOAT_LAUNCHER_CONFIG";
+const SERVER_PATH_ENV: &str = "__NIX_MOAT_SERVER_PATH";
+const PACKAGES_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
 const RUNTIME_DIR_NAME: &str = "command-wrapper-binaries";
 const INTERNAL_PUBLISH_FD: RawFd = 9;
 const INTERNAL_PUBLISH_TOKEN: &[u8] = b"nix-moat-internal-publish-runtime-wrappers\n";
@@ -112,6 +112,37 @@ fn run_internal_publication(workspace: &Workspace, environment: &[(&str, &str)])
 }
 
 #[test]
+fn launcher_ignores_legacy_namespace_configuration() {
+    let workspace = Workspace::new();
+    let legacy_config = r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat"}"#;
+    let output = workspace
+        .launcher_without_config()
+        .env("NIX_MOAT_LAUNCHER_CONFIG", legacy_config)
+        .env("NIX_MOAT_SERVER_PATH", "/legacy/moat-server")
+        .env("NIX_MOAT_COMMAND_WRAPPER_PACKAGES", "[]")
+        .run("moat-launcher should ignore legacy namespace configuration");
+
+    let context =
+        "input: missing __NIX_MOAT_LAUNCHER_CONFIG with valid legacy launcher configuration";
+    assert_failure(&output, context);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        concat!(
+            "moat-launcher: invalid environment variable __NIX_MOAT_LAUNCHER_CONFIG: value is not set\n",
+            "moat-launcher: hint: enter the host devshell\n",
+        ),
+        "{context}; expected legacy configuration ignored and missing private configuration reported"
+    );
+    assert!(
+        workspace.nix.calls().is_empty()
+            && workspace.nix_store.calls().is_empty()
+            && workspace.server_log().is_empty()
+            && workspace.hook_log().is_empty(),
+        "{context}; expected no tools invoked or server started"
+    );
+}
+
+#[test]
 fn normal_startup_ignores_and_removes_ambient_package_list() {
     let workspace = Workspace::new();
     let output = workspace
@@ -121,7 +152,7 @@ fn normal_startup_ignores_and_removes_ambient_package_list() {
 
     assert_success(
         &output,
-        "input: ambient malformed NIX_MOAT_COMMAND_WRAPPER_PACKAGES; expected: normal startup succeeds",
+        "input: ambient malformed __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; expected: normal startup succeeds",
     );
     assert_eq!(
         workspace.server_log(),
@@ -142,8 +173,7 @@ fn unset_server_path_defaults_to_bin_moat_server() {
         .env_remove(SERVER_PATH_ENV)
         .run("moat-launcher should default an unset server path");
 
-    let context =
-        "input: unset NIX_MOAT_SERVER_PATH; expected: attempt to execute default /bin/moat-server";
+    let context = "input: unset __NIX_MOAT_SERVER_PATH; expected: attempt to execute default /bin/moat-server";
     assert_eq!(
         output.status.code(),
         Some(127),
@@ -175,26 +205,26 @@ fn empty_launcher_config_fails_with_uniform_empty_cause_and_host_devshell_hint()
 
     assert_failure(
         &output,
-        "input: zero-byte NIX_MOAT_LAUNCHER_CONFIG; expected: startup failure",
+        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: startup failure",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         concat!(
-            "moat-launcher: invalid environment variable NIX_MOAT_LAUNCHER_CONFIG: value is empty\n",
+            "moat-launcher: invalid environment variable __NIX_MOAT_LAUNCHER_CONFIG: value is empty\n",
             "moat-launcher: hint: enter the host devshell\n",
         ),
-        "input: zero-byte NIX_MOAT_LAUNCHER_CONFIG; expected: uniform empty cause and host-devshell hint"
+        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: uniform empty cause and host-devshell hint"
     );
     assert!(
         workspace.nix.calls().is_empty()
             && workspace.nix_store.calls().is_empty()
             && workspace.server_log().is_empty()
             && workspace.hook_log().is_empty(),
-        "input: zero-byte NIX_MOAT_LAUNCHER_CONFIG; expected: no tools invoked or server started"
+        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: no tools invoked or server started"
     );
     assert!(
         !workspace.project.join(".nix-moat").exists(),
-        "input: zero-byte NIX_MOAT_LAUNCHER_CONFIG; expected: .nix-moat not created"
+        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: .nix-moat not created"
     );
 }
 
@@ -208,23 +238,23 @@ fn empty_server_path_fails_with_uniform_empty_cause_before_invoking_tools() {
 
     assert_failure(
         &output,
-        "input: zero-byte NIX_MOAT_SERVER_PATH; expected: startup failure",
+        "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: startup failure",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "moat-launcher: invalid environment variable NIX_MOAT_SERVER_PATH: value is empty\n",
-        "input: zero-byte NIX_MOAT_SERVER_PATH; expected: uniform empty cause naming the variable"
+        "moat-launcher: invalid environment variable __NIX_MOAT_SERVER_PATH: value is empty\n",
+        "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: uniform empty cause naming the variable"
     );
     assert!(
         workspace.nix.calls().is_empty()
             && workspace.nix_store.calls().is_empty()
             && workspace.server_log().is_empty()
             && workspace.hook_log().is_empty(),
-        "input: zero-byte NIX_MOAT_SERVER_PATH; expected: no tools invoked or server started"
+        "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: no tools invoked or server started"
     );
     assert!(
         !workspace.project.join(".nix-moat").exists(),
-        "input: zero-byte NIX_MOAT_SERVER_PATH; expected: .nix-moat not created"
+        "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: .nix-moat not created"
     );
 }
 
@@ -233,17 +263,17 @@ fn internal_publication_ignores_launcher_config_and_empty_server_path() {
     let valid_config = r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat"}"#;
     let cases = [
         (
-            "malformed NIX_MOAT_LAUNCHER_CONFIG with configured server path",
+            "malformed __NIX_MOAT_LAUNCHER_CONFIG with configured server path",
             "{",
             "/unused/moat-server",
         ),
         (
-            "empty NIX_MOAT_LAUNCHER_CONFIG with configured server path",
+            "empty __NIX_MOAT_LAUNCHER_CONFIG with configured server path",
             "",
             "/unused/moat-server",
         ),
         (
-            "empty NIX_MOAT_SERVER_PATH with valid launcher config",
+            "empty __NIX_MOAT_SERVER_PATH with valid launcher config",
             valid_config,
             "",
         ),

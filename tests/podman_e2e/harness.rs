@@ -30,7 +30,7 @@ pub(crate) const FIXTURE_FORWARDED_ENV: &str =
     r#"forwarded 'single' "double" $dollar \backslash space"#;
 pub(crate) const SERVER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-pub(crate) const PHASE_TIMINGS_ENV: &str = "NIX_MOAT_E2E_PHASE_TIMINGS";
+pub(crate) const PHASE_TIMINGS_ENV: &str = "__NIX_MOAT_E2E_PHASE_TIMINGS";
 pub(crate) const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
 pub(crate) const SHARED_STORE_VOLUME: &str = "nix-moat-e2e-test-store";
 

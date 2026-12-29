@@ -578,7 +578,7 @@ fn client_applies_configured_forward_env_assignment() {
         client(&workspace, &root)
             .current_dir(&root)
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["MOAT_180_CONFIGURED=from-config"]}"#,
             )
             .arg(&script),
@@ -658,7 +658,7 @@ fn client_applies_configured_copy_and_prefix_forward_env() {
         client(&workspace, &root)
             .current_dir(&root)
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["MOAT_180_COPY_SET","MOAT_180_COPY_UNSET","MOAT_180_PREFIX_*"]}"#,
             )
             .env("MOAT_180_COPY_SET", "host-copy-set")
@@ -700,7 +700,7 @@ fn client_applies_configured_bare_star_forward_env() {
     let output = run_command(
         client(&workspace, &root)
             .current_dir(&root)
-            .env("NIX_MOAT_CLIENT_CONFIG", r#"{"forwardEnv":["*"]}"#)
+            .env("__NIX_MOAT_CLIENT_CONFIG", r#"{"forwardEnv":["*"]}"#)
             .env("MOAT_180_STAR", "host-star")
             .arg(&script),
         "moat client should run",
@@ -737,7 +737,7 @@ fn client_preserves_configured_ordering_and_later_duplicate_keys() {
         client(&workspace, &root)
             .current_dir(&root)
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["MOAT_180_REPEAT=first","MOAT_180_REPEAT=second","MOAT_180_PAIR*","MOAT_180_PAIR=last"]}"#,
             )
             .env("MOAT_180_PAIR_ONE", "host-pair-one")
@@ -771,7 +771,7 @@ fn client_prepends_configured_env_before_command_line_overrides() {
         client(&workspace, &root)
             .current_dir(&root)
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["MOAT_180_KEY=configured","MOAT_180_CONFLICT=configured","MOAT_180_COPY=configured-copy"]}"#,
             )
             .env("MOAT_180_COPY", "host-copy")
@@ -812,7 +812,7 @@ fn client_treats_unset_and_empty_forward_env_configuration_as_empty() {
             .arg(&script),
         "moat client should run",
     );
-    let unset_context = "input: unset NIX_MOAT_CLIENT_CONFIG";
+    let unset_context = "input: unset __NIX_MOAT_CLIENT_CONFIG";
     assert_success(&unset_output, unset_context);
     assert_eq!(
         unset_output.stdout,
@@ -824,7 +824,7 @@ fn client_treats_unset_and_empty_forward_env_configuration_as_empty() {
     let empty_output = run_command(
         client(&workspace, &root)
             .current_dir(&root)
-            .env("NIX_MOAT_CLIENT_CONFIG", r#"{"forwardEnv":[]}"#)
+            .env("__NIX_MOAT_CLIENT_CONFIG", r#"{"forwardEnv":[]}"#)
             .env("MOAT_180_HOST_ONLY", "host-not-forwarded")
             .arg(&script),
         "moat client should run",
@@ -895,7 +895,7 @@ fn client_rejects_malformed_client_config_before_connecting_or_running_command()
         let output = run_command(
             client(&workspace, &root)
                 .current_dir(&root)
-                .env("NIX_MOAT_CLIENT_CONFIG", config)
+                .env("__NIX_MOAT_CLIENT_CONFIG", config)
                 .arg(&script),
             "moat client should run",
         );
@@ -903,10 +903,10 @@ fn client_rejects_malformed_client_config_before_connecting_or_running_command()
         assert_exit_code(&output, 1, &context);
         assert_empty_stdout(&output, &context);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let expected_prefix = "moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: ";
+        let expected_prefix = "moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: ";
         assert!(
             stderr.starts_with(expected_prefix),
-            "{context}; expected structured failure naming NIX_MOAT_CLIENT_CONFIG; expected prefix: {expected_prefix:?}; actual stderr: {stderr:?}"
+            "{context}; expected structured failure naming __NIX_MOAT_CLIENT_CONFIG; expected prefix: {expected_prefix:?}; actual stderr: {stderr:?}"
         );
         assert!(
             stderr.contains(expected_cause_fragment),
@@ -959,7 +959,7 @@ fn client_rejects_invalid_configured_env_entry_before_connecting_or_running_comm
         let output = run_command(
             client(&workspace, &root)
                 .current_dir(&root)
-                .env("NIX_MOAT_CLIENT_CONFIG", config)
+                .env("__NIX_MOAT_CLIENT_CONFIG", config)
                 .arg(&script),
             "moat client should run",
         );
@@ -968,12 +968,12 @@ fn client_rejects_invalid_configured_env_entry_before_connecting_or_running_comm
         assert_empty_stdout(&output, &context);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let expected_prefix = concat!(
-            "moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: ",
+            "moat: invalid environment variable __NIX_MOAT_CLIENT_CONFIG: ",
             "invalid forwardEnv entry ",
         );
         assert!(
             stderr.starts_with(expected_prefix),
-            "{context}; expected structured failure naming NIX_MOAT_CLIENT_CONFIG; expected prefix: {expected_prefix:?}; actual stderr: {stderr:?}"
+            "{context}; expected structured failure naming __NIX_MOAT_CLIENT_CONFIG; expected prefix: {expected_prefix:?}; actual stderr: {stderr:?}"
         );
         assert_contains(
             &output.stderr,
@@ -1009,9 +1009,9 @@ fn client_does_not_forward_owned_values_through_copy_prefix_or_wildcard_specs() 
         "show-owned-env",
         &host_shell(),
         concat!(
-            "printf 'config=%s\\n' \"${NIX_MOAT_CLIENT_CONFIG-unset}\"\n",
-            "printf 'root=%s\\n' \"${NIX_MOAT_PROJECT_ROOT-unset}\"\n",
-            "printf 'unowned=%s\\n' \"${NIX_MOAT_UNOWNED-unset}\"\n",
+            "printf 'config=%s\\n' \"${__NIX_MOAT_CLIENT_CONFIG-unset}\"\n",
+            "printf 'root=%s\\n' \"${__NIX_MOAT_PROJECT_ROOT-unset}\"\n",
+            "printf 'unowned=%s\\n' \"${__NIX_MOAT_UNOWNED-unset}\"\n",
         ),
     );
     let _server = Server::start(&workspace, &root);
@@ -1019,13 +1019,13 @@ fn client_does_not_forward_owned_values_through_copy_prefix_or_wildcard_specs() 
     let cases: [(&str, Option<&str>, &[&str], &str); 6] = [
         (
             "configured copy of owned names",
-            Some(r#"{"forwardEnv":["NIX_MOAT_CLIENT_CONFIG","NIX_MOAT_PROJECT_ROOT"]}"#),
+            Some(r#"{"forwardEnv":["__NIX_MOAT_CLIENT_CONFIG","__NIX_MOAT_PROJECT_ROOT"]}"#),
             &[],
             "config=unset\nroot=unset\nunowned=unset\n",
         ),
         (
-            "configured prefix NIX_MOAT_*",
-            Some(r#"{"forwardEnv":["NIX_MOAT_*"]}"#),
+            "configured prefix __NIX_MOAT_*",
+            Some(r#"{"forwardEnv":["__NIX_MOAT_*"]}"#),
             &[],
             "config=unset\nroot=unset\nunowned=host-unowned\n",
         ),
@@ -1040,16 +1040,16 @@ fn client_does_not_forward_owned_values_through_copy_prefix_or_wildcard_specs() 
             None,
             &[
                 "--env",
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 "--env",
-                "NIX_MOAT_PROJECT_ROOT",
+                "__NIX_MOAT_PROJECT_ROOT",
             ],
             "config=unset\nroot=unset\nunowned=unset\n",
         ),
         (
-            "command-line prefix NIX_MOAT_*",
+            "command-line prefix __NIX_MOAT_*",
             None,
-            &["--env", "NIX_MOAT_*"],
+            &["--env", "__NIX_MOAT_*"],
             "config=unset\nroot=unset\nunowned=host-unowned\n",
         ),
         (
@@ -1064,11 +1064,11 @@ fn client_does_not_forward_owned_values_through_copy_prefix_or_wildcard_specs() 
         let mut command = client(&workspace, &root);
         command
             .current_dir(&root)
-            .env("NIX_MOAT_UNOWNED", "host-unowned")
+            .env("__NIX_MOAT_UNOWNED", "host-unowned")
             .args(args)
             .arg(&script);
         if let Some(config) = config {
-            command.env("NIX_MOAT_CLIENT_CONFIG", config);
+            command.env("__NIX_MOAT_CLIENT_CONFIG", config);
         }
         let output = run_command(&mut command, "moat client should run");
         let context = format!("input: {label}");
@@ -1095,12 +1095,12 @@ fn client_help_and_version_succeed_with_malformed_client_config() {
 
     let help = run_command(
         client(&workspace, &root)
-            .env_remove("NIX_MOAT_PROJECT_ROOT")
-            .env("NIX_MOAT_CLIENT_CONFIG", "{not-json")
+            .env_remove("__NIX_MOAT_PROJECT_ROOT")
+            .env("__NIX_MOAT_CLIENT_CONFIG", "{not-json")
             .arg("--help"),
         "moat client should run",
     );
-    let help_context = "input: --help with malformed NIX_MOAT_CLIENT_CONFIG";
+    let help_context = "input: --help with malformed __NIX_MOAT_CLIENT_CONFIG";
     assert_success(&help, help_context);
     assert!(
         help.stderr.is_empty(),
@@ -1115,12 +1115,12 @@ fn client_help_and_version_succeed_with_malformed_client_config() {
 
     let version = run_command(
         client(&workspace, &root)
-            .env_remove("NIX_MOAT_PROJECT_ROOT")
-            .env("NIX_MOAT_CLIENT_CONFIG", "{not-json")
+            .env_remove("__NIX_MOAT_PROJECT_ROOT")
+            .env("__NIX_MOAT_CLIENT_CONFIG", "{not-json")
             .arg("--version"),
         "moat client should run",
     );
-    let version_context = "input: --version with malformed NIX_MOAT_CLIENT_CONFIG";
+    let version_context = "input: --version with malformed __NIX_MOAT_CLIENT_CONFIG";
     assert_success(&version, version_context);
     assert!(
         version.stderr.is_empty(),
@@ -1158,7 +1158,7 @@ fn client_tty_term_rule_accounts_for_configured_and_command_line_entries() {
             .current_dir(&root)
             .env("TERM", "MOAT-180-HOST-TERM")
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["MOAT_180_OTHER=configured"]}"#,
             )
             .arg("-t")
@@ -1179,7 +1179,7 @@ fn client_tty_term_rule_accounts_for_configured_and_command_line_entries() {
             .current_dir(&root)
             .env("TERM", "MOAT-180-HOST-TERM")
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["TERM=MOAT-180-CONFIGURED-TERM"]}"#,
             )
             .arg("-t")
@@ -1200,7 +1200,7 @@ fn client_tty_term_rule_accounts_for_configured_and_command_line_entries() {
             .current_dir(&root)
             .env("TERM", "MOAT-180-HOST-TERM")
             .env(
-                "NIX_MOAT_CLIENT_CONFIG",
+                "__NIX_MOAT_CLIENT_CONFIG",
                 r#"{"forwardEnv":["TERM=MOAT-180-CONFIGURED-TERM"]}"#,
             )
             .arg("-t")

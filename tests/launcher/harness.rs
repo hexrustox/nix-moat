@@ -102,7 +102,7 @@ impl Workspace {
             .env("FAKE_NIX_STORE_ENV_LOG", &self.nix_store_env_log)
             .env("FAKE_BASH_ENV_LOG", &self.bash_env_log)
             .env("FAKE_SERVER_ENV_LOG", &self.server_env_log)
-            .env("NIX_MOAT_SERVER_PATH", &self.server_path)
+            .env("__NIX_MOAT_SERVER_PATH", &self.server_path)
     }
 
     pub(crate) fn launcher(&self) -> PreparedCommand<'_> {
@@ -168,7 +168,7 @@ impl Workspace {
         watch_files: &[&str],
     ) -> PreparedCommand<'_> {
         self.base_command().env(
-            "NIX_MOAT_LAUNCHER_CONFIG",
+            "__NIX_MOAT_LAUNCHER_CONFIG",
             launcher_config_json_with_devshell_name(moat_dev_shell_name, fingerprint, watch_files),
         )
     }
@@ -294,17 +294,17 @@ impl Workspace {
                 if let Some(value) = line.strip_prefix("launcher-config=") {
                     assert_eq!(
                         value, "<unset>",
-                        "{context}: {process} must not inherit NIX_MOAT_LAUNCHER_CONFIG; actual log: {contents:?}"
+                        "{context}: {process} must not inherit __NIX_MOAT_LAUNCHER_CONFIG; actual log: {contents:?}"
                     );
                 } else if let Some(value) = line.strip_prefix("server-path=") {
                     assert_eq!(
                         value, "<unset>",
-                        "{context}: {process} must not inherit NIX_MOAT_SERVER_PATH; actual log: {contents:?}"
+                        "{context}: {process} must not inherit __NIX_MOAT_SERVER_PATH; actual log: {contents:?}"
                     );
                 } else if let Some(value) = line.strip_prefix("package-list=") {
                     assert_eq!(
                         value, "<unset>",
-                        "{context}: {process} must not inherit NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual log: {contents:?}"
+                        "{context}: {process} must not inherit __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual log: {contents:?}"
                     );
                 } else {
                     panic!(
@@ -375,9 +375,9 @@ fn bash_path() -> PathBuf {
 const FAKE_NIX_SCRIPT: &str = r##"
 set -u
 if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
-  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_ENV_LOG"
-  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_ENV_LOG"
-  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_NIX_ENV_LOG"
+  printf 'launcher-config=%s\n' "${__NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_ENV_LOG"
+  printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_ENV_LOG"
+  printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_NIX_ENV_LOG"
 fi
 printf '%s\n' "$PWD" >> "$FAKE_NIX_CWD_LOG"
 
@@ -526,9 +526,9 @@ fi
 cat <<'ENV'
 unset shellHook
 if [ -n "${FAKE_BASH_ENV_LOG:-}" ]; then
-  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_BASH_ENV_LOG"
-  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_BASH_ENV_LOG"
-  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_BASH_ENV_LOG"
+  printf 'launcher-config=%s\n' "${__NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_BASH_ENV_LOG"
+  printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_BASH_ENV_LOG"
+  printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_BASH_ENV_LOG"
 fi
 export PATH
 FAKE_DEVSHELL_VARIABLE=from-devshell
@@ -549,9 +549,9 @@ fi
 const FAKE_NIX_STORE_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
-  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
-  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
-  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+  printf 'launcher-config=%s\n' "${__NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+  printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+  printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
 fi
 
 fail() {
@@ -644,9 +644,9 @@ esac
 const FAKE_MOAT_SERVER_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
-  printf 'launcher-config=%s\n' "${NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
-  printf 'server-path=%s\n' "${NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
-  printf 'package-list=%s\n' "${NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'launcher-config=%s\n' "${__NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
 fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
 if [ "${FAKE_SERVER_WAIT_FOR_RELEASE:-0}" = "1" ]; then

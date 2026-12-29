@@ -321,10 +321,10 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
 
     let host_hook = string_field(&fragments, "hostDevShellShellHook");
     for marker in [
-        "export NIX_MOAT_CTL_CONFIG=",
-        "export NIX_MOAT_CLIENT_CONFIG=",
+        "export __NIX_MOAT_CTL_CONFIG=",
+        "export __NIX_MOAT_CLIENT_CONFIG=",
         "moat-ctl shell-hook",
-        "NIX_MOAT_COMMAND_WRAPPER_DIR",
+        "__NIX_MOAT_COMMAND_WRAPPER_DIR",
     ] {
         assert!(
             host_hook.contains(marker),
@@ -333,9 +333,9 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
     }
     let moat_hook = string_field(&fragments, "moatDevShellShellHook");
     assert_eq!(
-        shell_json_array_export(&moat_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&moat_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         Vec::<String>::new(),
-        "moatDevShell.shellHook should export an empty NIX_MOAT_COMMAND_WRAPPER_PACKAGES JSON array even when no packages are contributed; actual hook: {moat_hook:?}"
+        "moatDevShell.shellHook should export an empty __NIX_MOAT_COMMAND_WRAPPER_PACKAGES JSON array even when no packages are contributed; actual hook: {moat_hook:?}"
     );
 
     let extra_host_packages = string_list_field(&fragments, "extraHostPackagePaths");
@@ -421,7 +421,7 @@ pub(super) fn verify_managed_host_hook_prepends_runtime_wrapper_dir(project: &Pa
     fs::write(
         &fake_moat_ctl,
         format!(
-            "#!/bin/sh\nprintf \"export NIX_MOAT_PROJECT_ROOT='/fake/project'\\nexport NIX_MOAT_CONTAINER='fake-container'\\nexport NIX_MOAT_COMMAND_WRAPPER_DIR='{wrapper_dir}'\\n\"\n"
+            "#!/bin/sh\nprintf \"export __NIX_MOAT_PROJECT_ROOT='/fake/project'\\nexport __NIX_MOAT_CONTAINER='fake-container'\\nexport __NIX_MOAT_COMMAND_WRAPPER_DIR='{wrapper_dir}'\\n\"\n"
         ),
     )
     .unwrap_or_else(|error| panic!("fake moat-ctl should be writable: {error}"));
@@ -676,7 +676,7 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     let default_hook = string_field(&compilation, "defaultMoatShellHook");
     assert_eq!(
-        shell_json_array_export(&default_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&default_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         Vec::<String>::new(),
         "default moatDevShell.shellHook should export [] for its package contract; actual hook: {default_hook:?}"
     );
@@ -702,7 +702,7 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     let package_only_hook = string_field(&compilation, "packageOnlyMoatShellHook");
     assert_eq!(
-        shell_json_array_export(&package_only_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&package_only_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         package_only_expected,
         "moatDevShell.shellHook should export contributed package bin outputs as a JSON array; actual hook: {package_only_hook:?}"
     );
@@ -715,9 +715,9 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     let composed_moat_hook = string_field(&compilation, "composedMoatShellHook");
     assert_eq!(
-        shell_json_array_export(&composed_moat_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&composed_moat_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         package_only_expected,
-        "composed moat devshell should retain the fragment's NIX_MOAT_COMMAND_WRAPPER_PACKAGES contract; actual hook: {composed_moat_hook:?}"
+        "composed moat devshell should retain the fragment's __NIX_MOAT_COMMAND_WRAPPER_PACKAGES contract; actual hook: {composed_moat_hook:?}"
     );
     let composed_moat_drv = string_field(&compilation, "composedMoatDevShellDrv");
     let composed_requisites = nix_store_requisites(project, &composed_moat_drv);
@@ -744,9 +744,9 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     let split_hook = string_field(&compilation, "splitMoatShellHook");
     assert_eq!(
-        shell_json_array_export(&split_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&split_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         vec![fixture_split_bin.clone()],
-        "split-output package contribution should be exported through NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual hook: {split_hook:?}"
+        "split-output package contribution should be exported through __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual hook: {split_hook:?}"
     );
 
     let compiled_expected = vec![
@@ -763,7 +763,7 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     let compiled_hook = string_field(&compilation, "compiledMoatShellHook");
     assert_eq!(
-        shell_json_array_export(&compiled_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&compiled_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         compiled_expected,
         "moatDevShell.shellHook should export the deduplicated contributed package bin paths in declaration order; actual hook: {compiled_hook:?}"
     );
@@ -841,9 +841,9 @@ pub(super) fn verify_command_wrapper_compilation(project: &Path) {
     );
     let changed_hook = string_field(&compilation, "changedMoatShellHook");
     assert_eq!(
-        shell_json_array_export(&changed_hook, "NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        shell_json_array_export(&changed_hook, "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
         changed_expected,
-        "changed declaration order should be reflected in NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual hook: {changed_hook:?}"
+        "changed declaration order should be reflected in __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual hook: {changed_hook:?}"
     );
     assert_eq!(
         string_list_field(&compilation, "changedHostWrapperNames"),

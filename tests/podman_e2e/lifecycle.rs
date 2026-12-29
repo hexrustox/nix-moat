@@ -529,7 +529,7 @@ fn assert_fixed_wrapper_dir(workspace: &TestWorkspace, wrapper_dir: &Path, conte
     let expected = fixed_runtime_wrapper_dir(workspace);
     assert_eq!(
         wrapper_dir, expected,
-        "{context}; NIX_MOAT_COMMAND_WRAPPER_DIR should always point at the fixed project-local runtime wrapper directory"
+        "{context}; __NIX_MOAT_COMMAND_WRAPPER_DIR should always point at the fixed project-local runtime wrapper directory"
     );
 }
 
@@ -582,14 +582,14 @@ count_wrapper_entries() {
   old_ifs=$IFS
   IFS=:
   for entry in $PATH; do
-    if [ "$entry" = "$NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
+    if [ "$entry" = "$__NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
       count=$((count + 1))
     fi
   done
   IFS=$old_ifs
   printf '%s' "$count"
 }
-printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'first_path=%s\n' "${PATH%%:*}"
 printf 'wrapper_path_count_before=%s\n' "$(count_wrapper_entries)"
 printf 'moat_path=%s\n' "$(command -v moat)"
@@ -653,7 +653,7 @@ exit 0
     assert_eq!(
         value_for("first_path"),
         wrapper_dir_text,
-        "the managed host hook must unconditionally prepend NIX_MOAT_COMMAND_WRAPPER_DIR to PATH"
+        "the managed host hook must unconditionally prepend __NIX_MOAT_COMMAND_WRAPPER_DIR to PATH"
     );
     for key in ["wrapper_path_count_before", "wrapper_path_count_after"] {
         assert_eq!(
@@ -874,7 +874,7 @@ pub(crate) fn verify_mixed_command_wrapper_host_devshell(
     let _phase = Phase::new("verify_mixed_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
-printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'args_tool_path=%s\n' "$(command -v moat-e2e-args-tool)"
 moat-e2e-moat-tool "mixed one"
@@ -960,7 +960,7 @@ pub(crate) fn verify_package_command_wrapper_host_devshell(
     let _phase = Phase::new("verify_package_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
-printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'first_path=%s\n' "${PATH%%:*}"
 printf 'moat_path=%s\n' "$(command -v moat)"
 printf 'moat_ctl_path=%s\n' "$(command -v moat-ctl)"
@@ -1161,7 +1161,7 @@ pub(crate) fn verify_contributed_command_wrapper_change_uses_existing_cache(
     let wrapper_dir_before = fixed_runtime_wrapper_dir(workspace);
     let wrappers_before = directory_entry_names(&wrapper_dir_before);
     let script = r#"
-printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'changed_wrapper_path=%s\n' "$(command -v moat-e2e-changed-options-wrapper)"
 if command -v moat-e2e-split-tool >/dev/null 2>&1; then
@@ -1273,7 +1273,7 @@ pub(crate) fn verify_command_wrapper_regenerates_after_moat_devshell_change(
     let _phase = Phase::new("verify_command_wrapper_regenerates_after_moat_devshell_change");
     let old_container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
-printf 'wrapper_dir=%s\n' "$NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'alt_tool_path=%s\n' "$(command -v moat-e2e-alt-tool)"
 printf 'options_wrapper_path=%s\n' "$(command -v moat-e2e-options-wrapper)"
@@ -1314,7 +1314,7 @@ exit 0
         "new moat container must be running",
     );
     let launcher_config = workspace
-        .container_env(container, "NIX_MOAT_LAUNCHER_CONFIG")
+        .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
         .unwrap_or_else(|| panic!("recreated moat container should record launcher configuration"));
     assert!(
         launcher_config.contains(r#""moatDevShellName":"moat-alt""#),

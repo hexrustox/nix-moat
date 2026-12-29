@@ -33,7 +33,7 @@ pub(crate) const MOAT_CTL_BIN: &str = env!("CARGO_BIN_EXE_moat-ctl");
 pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
 pub(crate) const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
 pub(crate) const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
-pub(crate) const COMMAND_WRAPPER_DIR_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_DIR";
+pub(crate) const COMMAND_WRAPPER_DIR_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_DIR";
 pub(crate) const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
 pub(crate) const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
 pub(crate) const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
@@ -149,7 +149,7 @@ impl Workspace {
     ) -> PreparedCommand<'_> {
         self.base_command(cwd)
             .arg(subcommand)
-            .env("NIX_MOAT_CTL_CONFIG", config)
+            .env("__NIX_MOAT_CTL_CONFIG", config)
     }
 
     pub(crate) fn command_with_moat_devshell_name(
@@ -645,9 +645,9 @@ const FAKE_PODMAN_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
   printf 'ctl-config=%s project-root=%s container=%s\n' \
-    "${NIX_MOAT_CTL_CONFIG-<unset>}" \
-    "${NIX_MOAT_PROJECT_ROOT-<unset>}" \
-    "${NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
+    "${__NIX_MOAT_CTL_CONFIG-<unset>}" \
+    "${__NIX_MOAT_PROJECT_ROOT-<unset>}" \
+    "${__NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_PODMAN_ENV_LOG"
 fi
 
 fail() {
@@ -867,9 +867,9 @@ fn fake_nix_store_script() -> &'static str {
 set -u
 if [ -n "${FAKE_NIX_STORE_ENV_LOG:-}" ]; then
   printf 'ctl-config=%s project-root=%s container=%s\n' \
-    "${NIX_MOAT_CTL_CONFIG-<unset>}" \
-    "${NIX_MOAT_PROJECT_ROOT-<unset>}" \
-    "${NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
+    "${__NIX_MOAT_CTL_CONFIG-<unset>}" \
+    "${__NIX_MOAT_PROJECT_ROOT-<unset>}" \
+    "${__NIX_MOAT_CONTAINER-<unset>}" >> "$FAKE_NIX_STORE_ENV_LOG"
 fi
 
 if [ "${FAKE_NIX_STORE_FAIL:-0}" = "1" ]; then
@@ -1029,7 +1029,7 @@ pub(crate) fn expected_command_wrapper_dir(project: &Path) -> PathBuf {
 
 pub(crate) fn expected_stdout(project: &Path, container: &str) -> String {
     format!(
-        "export NIX_MOAT_PROJECT_ROOT='{}'\nexport NIX_MOAT_CONTAINER='{container}'\nexport {COMMAND_WRAPPER_DIR_ENV}={}\n",
+        "export __NIX_MOAT_PROJECT_ROOT='{}'\nexport __NIX_MOAT_CONTAINER='{container}'\nexport {COMMAND_WRAPPER_DIR_ENV}={}\n",
         project.display(),
         shell_quote(&expected_command_wrapper_dir(project).to_string_lossy()),
     )
@@ -1091,7 +1091,7 @@ pub(crate) fn expected_create_call_with_name_and_watch_files(
     let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
     let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
     let launcher_config = format!(
-        "NIX_MOAT_LAUNCHER_CONFIG={}",
+        "__NIX_MOAT_LAUNCHER_CONFIG={}",
         launcher_config_json_with_devshell_name(
             moat_dev_shell_name,
             moat_dev_shell_fingerprint,
@@ -1237,16 +1237,16 @@ pub(crate) fn base_ctl_config_value() -> serde_json::Value {
 
 pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
     let cases = vec![
-        ("malformed JSON", OsString::from("{"), "NIX_MOAT_CTL_CONFIG"),
+        ("malformed JSON", OsString::from("{"), "__NIX_MOAT_CTL_CONFIG"),
         (
             "non-JSON",
             OsString::from("not json"),
-            "NIX_MOAT_CTL_CONFIG",
+            "__NIX_MOAT_CTL_CONFIG",
         ),
         (
             "non-object JSON",
             OsString::from("[]"),
-            "NIX_MOAT_CTL_CONFIG",
+            "__NIX_MOAT_CTL_CONFIG",
         ),
         (
             "duplicate imageRef field",

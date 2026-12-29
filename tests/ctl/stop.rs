@@ -141,15 +141,18 @@ fn stop_does_not_require_or_parse_ctl_config_and_hides_consumed_environment_from
     let output = workspace
         .base_command(&project)
         .arg("stop")
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", &container)
+        .env(
+            "__NIX_MOAT_CTL_CONFIG",
+            "{not valid lifecycle configuration",
+        )
+        .env("__NIX_MOAT_PROJECT_ROOT", &project)
+        .env("__NIX_MOAT_CONTAINER", &container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
         &output,
         &[&format!("stopping moat container '{container}'")],
-        "stop must ignore malformed NIX_MOAT_CTL_CONFIG and stop a running container",
+        "stop must ignore malformed __NIX_MOAT_CTL_CONFIG and stop a running container",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -180,14 +183,14 @@ fn stop_prefers_container_override_over_project_root_derived_container() {
     let output = workspace
         .base_command(workspace.root())
         .arg("stop")
-        .env("NIX_MOAT_PROJECT_ROOT", &project)
-        .env("NIX_MOAT_CONTAINER", override_container)
+        .env("__NIX_MOAT_PROJECT_ROOT", &project)
+        .env("__NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
         &output,
         &[&format!("stopping moat container '{override_container}'")],
-        "NIX_MOAT_CONTAINER override must take precedence over the project root name",
+        "__NIX_MOAT_CONTAINER override must take precedence over the project root name",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -201,15 +204,15 @@ fn stop_prefers_container_override_over_project_root_derived_container() {
             ]),
             string_args(&["stop", override_container]),
         ],
-        "stop must target only the NIX_MOAT_CONTAINER override"
+        "stop must target only the __NIX_MOAT_CONTAINER override"
     );
     assert!(
         !workspace.container_running(override_container),
-        "NIX_MOAT_CONTAINER override must be stopped"
+        "__NIX_MOAT_CONTAINER override must be stopped"
     );
     assert!(
         workspace.container_running(&derived_container),
-        "derived project container must remain running when NIX_MOAT_CONTAINER is set"
+        "derived project container must remain running when __NIX_MOAT_CONTAINER is set"
     );
 }
 
@@ -222,13 +225,13 @@ fn stop_with_container_override_skips_project_root_discovery_outside_project() {
     let output = workspace
         .base_command(workspace.root())
         .arg("stop")
-        .env("NIX_MOAT_CONTAINER", override_container)
+        .env("__NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");
 
     assert_success_with_states(
         &output,
         &[&format!("stopping moat container '{override_container}'")],
-        "stop with NIX_MOAT_CONTAINER must skip project-root discovery",
+        "stop with __NIX_MOAT_CONTAINER must skip project-root discovery",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -265,13 +268,13 @@ fn stop_uses_canonicalized_nix_moat_project_root_environment_value() {
     let output = workspace
         .base_command(&other_project)
         .arg("stop")
-        .env("NIX_MOAT_PROJECT_ROOT", &link)
+        .env("__NIX_MOAT_PROJECT_ROOT", &link)
         .run("moat-ctl should run");
 
     assert_success_with_states(
         &output,
         &[&format!("stopping moat container '{canonical_container}'")],
-        "NIX_MOAT_PROJECT_ROOT must be canonicalized before deriving the container name",
+        "__NIX_MOAT_PROJECT_ROOT must be canonicalized before deriving the container name",
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -337,17 +340,17 @@ fn stop_rejects_empty_container_override_before_invoking_tools() {
     let output = workspace
         .base_command(&project)
         .arg("stop")
-        .env("NIX_MOAT_CONTAINER", OsStr::new(""))
+        .env("__NIX_MOAT_CONTAINER", OsStr::new(""))
         .run("moat-ctl should run");
 
     assert_failure(
         &output,
-        "empty NIX_MOAT_CONTAINER must fail as an invalid environment value",
+        "empty __NIX_MOAT_CONTAINER must fail as an invalid environment value",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "moat-ctl: invalid environment variable NIX_MOAT_CONTAINER: value is empty\nmoat-ctl: hint: enter the host devshell\n",
-        "empty NIX_MOAT_CONTAINER must include the host devshell hint"
+        "moat-ctl: invalid environment variable __NIX_MOAT_CONTAINER: value is empty\nmoat-ctl: hint: enter the host devshell\n",
+        "empty __NIX_MOAT_CONTAINER must include the host devshell hint"
     );
     assert!(
         workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
@@ -369,17 +372,17 @@ fn stop_rejects_empty_project_root_when_container_override_is_absent() {
     let output = workspace
         .base_command(&project)
         .arg("stop")
-        .env("NIX_MOAT_PROJECT_ROOT", OsStr::new(""))
+        .env("__NIX_MOAT_PROJECT_ROOT", OsStr::new(""))
         .run("moat-ctl should run");
 
     assert_failure(
         &output,
-        "empty NIX_MOAT_PROJECT_ROOT must fail when project identity is needed",
+        "empty __NIX_MOAT_PROJECT_ROOT must fail when project identity is needed",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "moat-ctl: invalid environment variable NIX_MOAT_PROJECT_ROOT: value is empty\nmoat-ctl: hint: enter the host devshell\n",
-        "empty NIX_MOAT_PROJECT_ROOT must include the host devshell hint"
+        "moat-ctl: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is empty\nmoat-ctl: hint: enter the host devshell\n",
+        "empty __NIX_MOAT_PROJECT_ROOT must include the host devshell hint"
     );
     assert!(
         workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
@@ -419,19 +422,19 @@ fn stop_rejects_malformed_container_override_before_invoking_tools() {
         let output = workspace
             .base_command(&project)
             .arg("stop")
-            .env("NIX_MOAT_CONTAINER", &value)
+            .env("__NIX_MOAT_CONTAINER", &value)
             .run("moat-ctl should run");
 
         assert_failure(
             &output,
-            &format!("{case} NIX_MOAT_CONTAINER must fail as an invalid environment value"),
+            &format!("{case} __NIX_MOAT_CONTAINER must fail as an invalid environment value"),
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!(
-                "moat-ctl: invalid environment variable NIX_MOAT_CONTAINER: {detail}\nmoat-ctl: hint: enter the host devshell\n"
+                "moat-ctl: invalid environment variable __NIX_MOAT_CONTAINER: {detail}\nmoat-ctl: hint: enter the host devshell\n"
             ),
-            "{case} NIX_MOAT_CONTAINER must report validation detail and host devshell hint"
+            "{case} __NIX_MOAT_CONTAINER must report validation detail and host devshell hint"
         );
         assert!(
             workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
@@ -463,19 +466,19 @@ fn stop_rejects_invalid_project_root_before_invoking_tools() {
         let output = workspace
             .base_command(&project)
             .arg("stop")
-            .env("NIX_MOAT_PROJECT_ROOT", &value)
+            .env("__NIX_MOAT_PROJECT_ROOT", &value)
             .run("moat-ctl should run");
 
         assert_failure(
             &output,
-            "invalid NIX_MOAT_PROJECT_ROOT must fail as an invalid environment value",
+            "invalid __NIX_MOAT_PROJECT_ROOT must fail as an invalid environment value",
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
             format!(
-                "moat-ctl: invalid environment variable NIX_MOAT_PROJECT_ROOT: {detail}\nmoat-ctl: hint: enter the host devshell\n"
+                "moat-ctl: invalid environment variable __NIX_MOAT_PROJECT_ROOT: {detail}\nmoat-ctl: hint: enter the host devshell\n"
             ),
-            "invalid NIX_MOAT_PROJECT_ROOT {value:?} must report validation detail and host devshell hint"
+            "invalid __NIX_MOAT_PROJECT_ROOT {value:?} must report validation detail and host devshell hint"
         );
     }
 
