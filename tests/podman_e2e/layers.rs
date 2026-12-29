@@ -350,11 +350,6 @@ fn assert_volume_baseline_preserved(
     }
 }
 
-pub(crate) struct BaseVolumeBaselines {
-    pub(crate) dependency: VolumeBaseline,
-    pub(crate) binaries: VolumeBaseline,
-}
-
 fn validity_db_path(volume: &VolumeInfo) -> PathBuf {
     volume.mountpoint.join("var/nix/db/db.sqlite")
 }
@@ -580,20 +575,6 @@ pub(crate) enum VerificationPolicy {
     Fresh,
 }
 
-pub(crate) fn all_layer_store_paths(fixture: &EvaluatedFixture) -> Vec<&str> {
-    required_layer_store_paths(fixture, BINARIES_LAYER_INDEX)
-}
-
-pub(crate) fn store_path_basename(path: &str) -> &str {
-    path.strip_prefix("/nix/store/")
-        .unwrap_or_else(|| panic!("expected Nix store path under /nix/store/; actual: {path:?}"))
-}
-
-pub(crate) fn store_entry_package_name(entry_name: &str) -> Option<&str> {
-    let name = entry_name.strip_suffix(".drv").unwrap_or(entry_name);
-    name.split_once('-').map(|(_, package_name)| package_name)
-}
-
 fn assert_store_paths_in_volume(
     volume: &VolumeInfo,
     volume_name: &str,
@@ -792,48 +773,6 @@ pub(crate) fn assert_layer_volume_contents(
         VerificationPolicy::Memoized,
     );
     existing
-}
-
-pub(crate) fn warm_base_volume_baselines(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-    context: &str,
-) -> Option<BaseVolumeBaselines> {
-    let _phase = Phase::new("warm_base_preflight");
-    let mut volumes = Vec::with_capacity(LAYERS.len());
-    for (index, spec) in LAYERS.iter().enumerate() {
-        let Some(volume) = inspect_volume_untraced(workspace, spec.volume) else {
-            report_warm_preflight_fallback(&format!(
-                "{context}; {} base volume '{}' is missing",
-                spec.name, spec.volume
-            ));
-            return None;
-        };
-        if let Err(reason) =
-            validate_layer_volume_structure(&volume, fixture, index, context, "base")
-        {
-            report_warm_preflight_fallback(&reason);
-            return None;
-        }
-        volumes.push(volume);
-    }
-    let mut volumes = volumes.into_iter();
-    let dependency = VolumeBaseline::capture(volumes.next().unwrap_or_else(|| {
-        panic!("{context}; warm preflight should have inspected the dependency base volume")
-    }));
-    let binaries = VolumeBaseline::capture(volumes.next().unwrap_or_else(|| {
-        panic!("{context}; warm preflight should have inspected the binaries base volume")
-    }));
-    Some(BaseVolumeBaselines {
-        dependency,
-        binaries,
-    })
-}
-
-fn report_warm_preflight_fallback(reason: &str) {
-    eprintln!(
-        "nix-moat e2e warm preflight unavailable; falling back to full bootstrap validation: {reason}"
-    );
 }
 
 pub(crate) fn bootstrap_layers_with_validation(
