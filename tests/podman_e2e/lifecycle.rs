@@ -1361,14 +1361,72 @@ exit 0
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one later host devshell entry checks automatic container recreation, runtime wrapper replacement, fixed runtime directory, and updated command behavior"
+    reason = "one later host devshell entry checks name-only reuse, manual teardown and cache deletion, and runtime wrapper replacement"
 )]
-pub(crate) fn verify_command_wrapper_regenerates_after_moat_devshell_change(
+pub(crate) fn verify_moat_devshell_name_change_requires_manual_refresh(
     workspace: &TestWorkspace,
     container: &str,
 ) {
-    let _phase = Phase::new("verify_command_wrapper_regenerates_after_moat_devshell_change");
+    let _phase = Phase::new("verify_moat_devshell_name_change_requires_manual_refresh");
     let old_container_id = workspace.inspect_container(container, "{{.Id}}");
+    let name_only_context = "changing only the moat devshell name";
+    let preserved_cache = snapshot_moat_devshell_cache(&workspace.project, name_only_context);
+
+    workspace.reset_tool_logs();
+    let mut name_only_command = nix_develop(
+        workspace,
+        &workspace.project,
+        "host-wrappers-alt",
+        &["true"],
+    );
+    let _ = run_ok(
+        &mut name_only_command,
+        "host-wrappers-alt devshell should enter when only the moat devshell name changes",
+    );
+    assert_lifecycle_work(workspace, name_only_context, LifecycleWork::NONE);
+    assert_container_id(
+        workspace,
+        container,
+        &old_container_id,
+        &format!("{name_only_context}; container must remain current"),
+    );
+    assert_container_running(
+        workspace,
+        container,
+        name_only_context,
+        "existing moat container must remain running after a name-only change",
+    );
+    assert_moat_devshell_cache_restored(
+        &workspace.project,
+        &preserved_cache,
+        &format!("{name_only_context}; existing moat devshell cache must remain valid"),
+    );
+    let reused_launcher_config = workspace
+        .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
+        .unwrap_or_else(|| panic!("reused moat container should record launcher configuration"));
+    assert!(
+        reused_launcher_config.contains(r#""moatDevShellName":"moat""#),
+        "reused moat container must keep its previous moat devshell selector; actual launcher configuration: {reused_launcher_config:?}"
+    );
+
+    workspace.podman_ok(
+        &["rm", "--force", container],
+        "manual teardown for a moat devshell name change should remove the moat container",
+    );
+    assert!(
+        !workspace.container_exists(container),
+        "manual teardown must remove the moat container before a moat devshell name change; actual: container still exists"
+    );
+    let moat_dir = workspace.project.join(".nix-moat");
+    for artifact in CACHE_ARTIFACTS {
+        fs::remove_file(moat_dir.join(artifact)).unwrap_or_else(|error| {
+            panic!("deleting the moat devshell cache artifact {artifact:?} should succeed: {error}")
+        });
+    }
+    fs::remove_file(moat_dir.join(CACHE_PROFILE_LINK)).unwrap_or_else(|error| {
+        panic!("deleting the moat devshell cache profile link should succeed: {error}")
+    });
+
     let script = r#"
 printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
@@ -1392,22 +1450,22 @@ exit 0
     );
     let output = run_ok(
         &mut command,
-        "host-wrappers-alt devshell should enter after a moat devshell change and republish runtime wrappers",
+        "host-wrappers-alt devshell should enter after manual teardown and cache deletion and republish runtime wrappers",
     );
     assert_lifecycle_work(
         workspace,
-        "host-wrappers-alt devshell entry after moat devshell change",
+        "host-wrappers-alt devshell entry after manual teardown and cache deletion",
         LifecycleWork::CREATE_FROM_IMAGE,
     );
     let new_container_id = workspace.inspect_container(container, "{{.Id}}");
     assert_ne!(
         new_container_id, old_container_id,
-        "changing the moat devshell name should automatically recreate the moat container without manual teardown; expected a new container id different from {old_container_id}; actual: {new_container_id}"
+        "manual teardown plus cache deletion should recreate the moat container for the changed moat devshell name; expected a new container id different from {old_container_id}; actual: {new_container_id}"
     );
     assert_container_running(
         workspace,
         container,
-        "host-wrappers-alt devshell entry after moat devshell change",
+        "host-wrappers-alt devshell entry after manual teardown and cache deletion",
         "new moat container must be running",
     );
     let launcher_config = workspace
