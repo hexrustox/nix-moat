@@ -535,6 +535,21 @@ pub(super) fn verify_managed_host_hook_orders_path(project: &Path) {
         ],
         "compiled host devshell packages should start with built-in moat and moat-ctl; actual: {compiled_packages:?}"
     );
+    let compiled_config = shell_export_json(&compiled_hook, "__NIX_MOAT_CTL_CONFIG");
+    let compiled_managed_bin_paths = string_list_field(
+        compiled_config.as_object().unwrap_or_else(|| {
+            panic!("lifecycle configuration should be a JSON object; actual: {compiled_config:?}")
+        }),
+        "managedHostBinPaths",
+    );
+    let expected_compiled_managed_bin_paths: Vec<String> = compiled_packages
+        .iter()
+        .map(|package| package_bin_dir(package))
+        .collect();
+    assert_eq!(
+        compiled_managed_bin_paths, expected_compiled_managed_bin_paths,
+        "control configuration should carry the exact built-in package bin directories followed by explicit command wrapper package bin directories in declaration order; actual hook: {compiled_hook:?}"
+    );
     let mut known_bin_dirs = builtin_bin_dirs;
     known_bin_dirs.extend(
         compiled_packages[2..]
@@ -666,19 +681,59 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             panic!("default wrapper config should be an object; actual configs: {configs:?}")
         })
         .clone();
+    let default_managed_bin_paths = default_fingerprint_inputs
+        .get("managedHostBinPaths")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| {
+            panic!(
+                "default lifecycle configuration should include managedHostBinPaths array; actual config: {default_fingerprint_inputs:?}"
+            )
+        })
+        .clone();
+    assert_eq!(
+        default_managed_bin_paths.len(),
+        2,
+        "default lifecycle configuration managedHostBinPaths should contain built-in moat and moat-ctl bin directories; actual: {default_managed_bin_paths:?}"
+    );
     assert!(
         !default_fingerprint_inputs.contains_key("commandWrappers")
             && !default_fingerprint_inputs.contains_key("moatClientPath"),
         "mkMoat lifecycle configuration must no longer emit command wrapper declarations or the moat client path; actual config: {default_fingerprint_inputs:?}"
     );
+    let mut default_fingerprint_inputs_without_bins = default_fingerprint_inputs;
+    default_fingerprint_inputs_without_bins.remove("managedHostBinPaths");
     for (name, config) in &configs {
         let Value::Object(config) = config else {
             panic!("wrapper config '{name}' should be a JSON object; actual: {config:?}");
         };
+        let mut fingerprint_inputs = config.clone();
+        let managed_bin_paths = fingerprint_inputs
+            .remove("managedHostBinPaths")
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_else(|| {
+                panic!(
+                    "wrapper config '{name}' should include managedHostBinPaths array; actual config: {config:?}"
+                )
+            });
         assert_eq!(
-            config, &default_fingerprint_inputs,
-            "commandWrappers configuration '{name}' must not alter lifecycle fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs:?}; actual: {config:?}"
+            fingerprint_inputs, default_fingerprint_inputs_without_bins,
+            "commandWrappers configuration '{name}' must not alter lifecycle fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs_without_bins:?}; actual: {fingerprint_inputs:?}"
         );
+        assert!(
+            managed_bin_paths.starts_with(default_managed_bin_paths.as_slice()),
+            "commandWrappers configuration '{name}' should place built-in package bin directories before explicit wrapper package bin directories; actual: {managed_bin_paths:?}"
+        );
+        if matches!(name.as_str(), "package" | "splitPackage") {
+            assert_eq!(
+                managed_bin_paths, default_managed_bin_paths,
+                "bare package commandWrappers configuration '{name}' should not add explicit wrapper bin directories; actual: {managed_bin_paths:?}"
+            );
+        } else {
+            assert!(
+                managed_bin_paths.len() > default_managed_bin_paths.len(),
+                "explicit commandWrappers configuration '{name}' should append explicit wrapper bin directories; actual: {managed_bin_paths:?}"
+            );
+        }
     }
 
     verify_command_wrapper_package_paths(project);
@@ -737,7 +792,7 @@ fn verify_command_wrapper_package_paths(project: &Path) {
     }
 }
 
-fn shell_json_array_export(hook: &str, variable: &str) -> Vec<String> {
+fn shell_export_json(hook: &str, variable: &str) -> Value {
     let prefix = format!("export {variable}=");
     let line = hook
         .lines()
@@ -756,9 +811,29 @@ fn shell_json_array_export(hook: &str, variable: &str) -> Vec<String> {
     let unescaped = inner.replace("'\\''", "'");
     serde_json::from_str(&unescaped).unwrap_or_else(|error| {
         panic!(
-            "shell export for {variable} should be a JSON string array; actual value: {unescaped:?}; error: {error}"
+            "shell export for {variable} should be a JSON value; actual value: {unescaped:?}; error: {error}"
         )
     })
+}
+
+fn shell_json_array_export(hook: &str, variable: &str) -> Vec<String> {
+    let value = shell_export_json(hook, variable);
+    let Value::Array(values) = value else {
+        panic!(
+            "shell export for {variable} should be a JSON string array; actual value: {value:?}"
+        );
+    };
+    values
+        .into_iter()
+        .map(|value| match value {
+            Value::String(text) => text,
+            other => {
+                panic!(
+                    "shell export for {variable} should be a JSON string array; actual entry: {other:?}"
+                )
+            }
+        })
+        .collect()
 }
 
 #[expect(

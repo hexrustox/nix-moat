@@ -1253,6 +1253,7 @@ pub(crate) fn ctl_config_json_with_name(
         "imageDrv": image_drv,
         "watchFiles": watch_files,
         "moatDevShellName": moat_dev_shell_name,
+        "managedHostBinPaths": [],
         "podmanCreateOptions": podman_create_options,
     })
     .to_string()
@@ -1267,6 +1268,7 @@ pub(crate) fn base_ctl_config_value() -> serde_json::Value {
         "imageDrv": IMAGE_DRV,
         "watchFiles": [],
         "moatDevShellName": "moat",
+        "managedHostBinPaths": [],
         "podmanCreateOptions": [],
     })
 }
@@ -1287,28 +1289,28 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
         (
             "duplicate imageRef field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "imageRef",
         ),
         (
             "duplicate watchFiles field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "watchFiles",
         ),
         (
             "duplicate moatDevShellName field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "moatDevShellName",
         ),
         (
             "unknown field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[],"extra":true}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[],"extra":true}}"#
             )),
             "extra",
         ),
@@ -1330,7 +1332,7 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
             OsString::from_vec(format!(
                 r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":""#
             ).into_bytes().into_iter().chain([0xff]).chain(
-                r#"","podmanCreateOptions":[]}}"#.bytes()
+                r#"","managedHostBinPaths":[],"podmanCreateOptions":[]}}"#.bytes()
             ).collect()),
             "UTF-8",
         ),
@@ -1341,7 +1343,44 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
 pub(crate) fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = invalid_ctl_config_missing_field_cases();
     cases.extend(invalid_ctl_config_field_cases());
+    cases.extend(invalid_ctl_config_managed_host_bin_paths_cases());
     cases.extend(invalid_ctl_config_moat_devshell_name_cases());
+    cases
+}
+
+pub(crate) fn invalid_ctl_config_managed_host_bin_paths_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = Vec::new();
+    for (label, invalid_value, expected_detail) in [
+        (
+            "non-array managedHostBinPaths",
+            serde_json::json!("/nix/store/a/bin"),
+            "expected a sequence",
+        ),
+        (
+            "wrong managedHostBinPaths entry type",
+            serde_json::json!([1]),
+            "expected a string",
+        ),
+        (
+            "empty managedHostBinPaths entry",
+            serde_json::json!([""]),
+            "managedHostBinPaths",
+        ),
+        (
+            "relative managedHostBinPaths entry",
+            serde_json::json!(["relative/bin"]),
+            "managedHostBinPaths",
+        ),
+        (
+            "colon managedHostBinPaths entry",
+            serde_json::json!(["/nix/store/a:b"]),
+            "managedHostBinPaths",
+        ),
+    ] {
+        let mut value = base_ctl_config_value();
+        value["managedHostBinPaths"] = invalid_value;
+        cases.push((label, OsString::from(value.to_string()), expected_detail));
+    }
     cases
 }
 
@@ -1353,6 +1392,7 @@ pub(crate) fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCa
         "imageDrv",
         "watchFiles",
         "moatDevShellName",
+        "managedHostBinPaths",
         "podmanCreateOptions",
     ] {
         let mut value = base_ctl_config_value();

@@ -54,16 +54,6 @@ in
         "export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
         + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
         + "\n";
-      lifecycleConfig = builtins.toJSON {
-        inherit
-          imageRef
-          imagePath
-          imageDrv
-          watchFiles
-          moatDevShellName
-          ;
-        podmanCreateOptions = podmanOptions;
-      };
       clientConfig = builtins.toJSON {
         inherit forwardEnv;
       };
@@ -93,7 +83,19 @@ in
       explicitCommandWrapperBinPaths = map (
         wrapper: "${pkgs.lib.getBin wrapper}/bin"
       ) commandWrapperCompilation.wrappers;
-      managedHostBinPaths = dedupePaths (builtInBinPaths ++ explicitCommandWrapperBinPaths);
+      configuredManagedHostBinPaths = builtInBinPaths ++ explicitCommandWrapperBinPaths;
+      managedHostBinPaths = dedupePaths configuredManagedHostBinPaths;
+      lifecycleConfig = builtins.toJSON {
+        inherit
+          imageRef
+          imagePath
+          imageDrv
+          watchFiles
+          moatDevShellName
+          ;
+        managedHostBinPaths = map builtins.unsafeDiscardStringContext configuredManagedHostBinPaths;
+        podmanCreateOptions = podmanOptions;
+      };
       shellArray =
         values:
         "( " + builtins.concatStringsSep " " (map (value: pkgs.lib.escapeShellArg value) values) + " )";

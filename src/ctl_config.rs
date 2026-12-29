@@ -16,6 +16,7 @@ pub struct CtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: MoatDevShellSelector,
+    managed_host_bin_paths: Vec<String>,
     podman_create_options: Vec<String>,
 }
 
@@ -24,7 +25,8 @@ impl CtlConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error when any required string field or list entry is empty
+    /// Returns an error when any required string field or list entry is empty,
+    /// when a managed host `bin` path is not an absolute path or contains `:`,
     /// or when the moat devshell selector is invalid.
     pub fn new(
         image_ref: String,
@@ -32,6 +34,7 @@ impl CtlConfig {
         image_drv: String,
         watch_files: Vec<String>,
         moat_dev_shell_name: String,
+        managed_host_bin_paths: Vec<String>,
         podman_create_options: Vec<String>,
     ) -> Result<Self, Failure> {
         Self::from_fields(
@@ -40,6 +43,7 @@ impl CtlConfig {
             image_drv,
             watch_files,
             moat_dev_shell_name,
+            managed_host_bin_paths,
             podman_create_options,
         )
         .map_err(|detail| Failure::invalid("control configuration").cause(detail))
@@ -51,6 +55,7 @@ impl CtlConfig {
         image_drv: String,
         watch_files: Vec<String>,
         moat_dev_shell_name: String,
+        managed_host_bin_paths: Vec<String>,
         podman_create_options: Vec<String>,
     ) -> Result<Self, Detail> {
         ensure_non_empty("imageRef", &image_ref)?;
@@ -58,6 +63,7 @@ impl CtlConfig {
         ensure_non_empty("imageDrv", &image_drv)?;
         ensure_non_empty_entries("watchFiles", &watch_files)?;
         let moat_dev_shell_name = MoatDevShellSelector::parse(moat_dev_shell_name)?;
+        ensure_managed_host_bin_paths(&managed_host_bin_paths)?;
         ensure_non_empty_entries("podmanCreateOptions", &podman_create_options)?;
         Ok(Self {
             image_ref,
@@ -65,6 +71,7 @@ impl CtlConfig {
             image_drv,
             watch_files,
             moat_dev_shell_name,
+            managed_host_bin_paths,
             podman_create_options,
         })
     }
@@ -97,6 +104,12 @@ impl CtlConfig {
     #[must_use]
     pub fn moat_dev_shell_name(&self) -> &str {
         self.moat_dev_shell_name.as_str()
+    }
+
+    /// Returns the configured managed host `bin` paths in their original order.
+    #[must_use]
+    pub fn managed_host_bin_paths(&self) -> &[String] {
+        &self.managed_host_bin_paths
     }
 
     /// Returns the configured Podman creation options in their original order.
@@ -135,6 +148,27 @@ fn ensure_non_empty_entries(field: &str, values: &[String]) -> Result<(), Detail
     }
 }
 
+fn ensure_managed_host_bin_paths(values: &[String]) -> Result<(), Detail> {
+    for value in values {
+        if value.is_empty() {
+            return Err(Detail::new(
+                "managedHostBinPaths entries must be non-empty strings",
+            ));
+        }
+        if !value.starts_with('/') {
+            return Err(Detail::new(
+                "managedHostBinPaths entries must be absolute paths",
+            ));
+        }
+        if value.contains(':') {
+            return Err(Detail::new(
+                "managedHostBinPaths entries must not contain ':'",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawCtlConfig {
@@ -143,6 +177,7 @@ struct RawCtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: String,
+    managed_host_bin_paths: Vec<String>,
     podman_create_options: Vec<String>,
 }
 
@@ -156,6 +191,7 @@ impl TryFrom<RawCtlConfig> for CtlConfig {
             raw.image_drv,
             raw.watch_files,
             raw.moat_dev_shell_name,
+            raw.managed_host_bin_paths,
             raw.podman_create_options,
         )
     }
@@ -170,12 +206,12 @@ mod tests {
         NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
     };
 
-    const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}"#;
+    const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#;
 
     #[test]
     fn parse_reports_one_environment_summary_and_validation_cause() {
         let error = CtlConfig::parse(
-            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","podmanCreateOptions":[]}"#,
+            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#,
         )
         .expect_err("empty imageRef must be rejected");
 
@@ -195,41 +231,126 @@ mod tests {
     }
 
     #[test]
+    fn parse_accepts_empty_and_preserves_duplicate_managed_host_bin_paths_in_order() {
+        let empty = CtlConfig::parse(VALID_CONFIG_JSON.as_bytes())
+            .expect("empty managedHostBinPaths must be accepted");
+        assert!(
+            empty.managed_host_bin_paths().is_empty(),
+            "input: managedHostBinPaths []; expected: no managed host bin paths; actual: {:?}",
+            empty.managed_host_bin_paths()
+        );
+
+        let duplicated = VALID_CONFIG_JSON.replace(
+            r#""managedHostBinPaths":[]"#,
+            r#""managedHostBinPaths":["/nix/store/second/bin","/nix/store/first/bin","/nix/store/second/bin"]"#,
+        );
+        let config = CtlConfig::parse(duplicated.as_bytes())
+            .expect("duplicate managedHostBinPaths entries must be accepted");
+        assert_eq!(
+            config.managed_host_bin_paths(),
+            [
+                "/nix/store/second/bin",
+                "/nix/store/first/bin",
+                "/nix/store/second/bin"
+            ],
+            "input: duplicate managedHostBinPaths entries; expected: original declaration order preserved; actual: {:?}",
+            config.managed_host_bin_paths()
+        );
+    }
+
+    #[test]
+    fn parse_rejects_missing_or_invalid_managed_host_bin_paths() {
+        let missing = VALID_CONFIG_JSON.replace(r#""managedHostBinPaths":[],"#, "");
+        let missing_error = CtlConfig::parse(missing.as_bytes())
+            .expect_err("missing managedHostBinPaths must fail");
+        assert!(
+            missing_error
+                .to_string()
+                .starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
+                && missing_error
+                    .to_string()
+                    .contains("missing field `managedHostBinPaths`"),
+            "input: missing managedHostBinPaths; expected: structured configuration failure naming the field; actual: {missing_error:?}"
+        );
+
+        for (label, replacement, expected_detail) in [
+            (
+                "empty entry",
+                r#""managedHostBinPaths":[""]"#,
+                "managedHostBinPaths",
+            ),
+            (
+                "relative entry",
+                r#""managedHostBinPaths":["relative/bin"]"#,
+                "managedHostBinPaths",
+            ),
+            (
+                "colon entry",
+                r#""managedHostBinPaths":["/nix/store/a:b"]"#,
+                "managedHostBinPaths",
+            ),
+            (
+                "non-string entry",
+                r#""managedHostBinPaths":[1]"#,
+                "expected a string",
+            ),
+            (
+                "non-array value",
+                r#""managedHostBinPaths":"/nix/store/a/bin""#,
+                "expected a sequence",
+            ),
+        ] {
+            let invalid = VALID_CONFIG_JSON.replace(r#""managedHostBinPaths":[]"#, replacement);
+            let error = CtlConfig::parse(invalid.as_bytes())
+                .expect_err(&format!("input: {label}; expected: rejection"));
+            let message = error.to_string();
+            assert!(
+                message.starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: "),
+                "input: {label}; expected: structured failure naming __NIX_MOAT_CTL_CONFIG; actual: {message:?}"
+            );
+            assert!(
+                message.contains(expected_detail),
+                "input: {label}; expected: cause containing {expected_detail:?}; actual: {message:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_rejects_invalid_moat_devshell_name_values() {
         let invalid_cases = [
             (
                 "empty name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "dotted name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my.moat","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my.moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "whitespace name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my moat","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "hash name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat#shell","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat#shell","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "quoted name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\"shell","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\"shell","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "control-character name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\nshell","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\nshell","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "leading digit name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"1moat","podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"1moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
         ];
@@ -327,6 +448,7 @@ mod tests {
             vec![String::new()],
             "moat".to_owned(),
             Vec::new(),
+            Vec::new(),
         )
         .expect_err("empty watch file entry must be rejected");
 
@@ -345,6 +467,7 @@ mod tests {
             "/nix/store/image.drv".to_owned(),
             Vec::new(),
             "my.moat".to_owned(),
+            Vec::new(),
             Vec::new(),
         )
         .expect_err("invalid moat devshell name must be rejected");
