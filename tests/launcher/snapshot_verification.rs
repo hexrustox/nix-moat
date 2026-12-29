@@ -12,8 +12,7 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "live-lock")
         .expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("live-lock"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("live-lock"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -82,7 +81,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
     let first_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_watch_files_and_store_paths(
             &first_fingerprint,
@@ -103,7 +102,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
     fs::write(workspace.project.join("flake.lock"), "version-2")
         .expect("watch file should be writable");
     let second_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-2"))]);
     let second = workspace
         .launcher_with_watch_files_and_store_paths(
             &second_fingerprint,
@@ -168,17 +167,17 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
 }
 
 #[test]
-fn snapshot_fingerprint_verification_includes_moat_devshell_name_and_preserves_cache() {
+fn snapshot_fingerprint_verification_is_watch_file_only_and_name_changes_reuse_cache() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
-    let published_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
+    let first_fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_name_watch_files_and_store_paths(
             "moat",
-            &published_fingerprint,
+            &first_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
@@ -186,67 +185,83 @@ fn snapshot_fingerprint_verification_includes_moat_devshell_name_and_preserves_c
         .run("moat-launcher should run");
     assert_success(&first, "first watched start should publish the cache");
     workspace.clear_logs();
+
+    fs::write(workspace.project.join("flake.lock"), "version-2")
+        .expect("updated watch file should be writable");
+    let second_fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-2"))]);
+    let second = workspace
+        .launcher_with_name_watch_files_and_store_paths(
+            "my-moat",
+            &second_fingerprint,
+            &["flake.lock"],
+            &profile_target,
+            &closure_path,
+        )
+        .run("moat-launcher should run");
+    assert_success(
+        &second,
+        "snapshot verification must accept a changed moat devshell name when watch files match",
+    );
+    let print_calls = workspace.print_dev_env_calls();
+    assert_eq!(
+        print_calls.len(),
+        1,
+        "changed watch file with a new name must evaluate the selected devshell once; actual calls: {:?}",
+        workspace.nix.calls()
+    );
+    let installable = print_calls[0]
+        .get(3)
+        .expect("print-dev-env must pass an installable");
+    assert!(
+        installable.ends_with("#my-moat"),
+        "verified snapshot must evaluate the newly selected #my-moat output; actual: {installable:?}"
+    );
     let moat_dir = workspace.project.join(".nix-moat");
+    let metadata = fs::read_to_string(moat_dir.join("metadata"))
+        .expect("published metadata should be readable");
+    assert!(
+        metadata.contains(&format!("moat-devshell-fingerprint={second_fingerprint}")),
+        "published metadata must record the watch-file fingerprint; actual: {metadata:?}"
+    );
+    workspace.clear_logs();
     let published_files = ["metadata", "env.sh", "closure-paths", "profile.export"];
     let before: Vec<Vec<u8>> = published_files
         .iter()
         .map(|file| fs::read(moat_dir.join(file)).expect("published cache file should be readable"))
         .collect();
 
-    fs::write(workspace.project.join("flake.lock"), "version-2")
-        .expect("updated watch file should be writable");
-    let mismatched_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-2"))]);
-    let snapshot_fingerprint =
-        expected_moat_dev_shell_fingerprint("my-moat", &[("flake.lock", Some("version-2"))]);
-    assert_ne!(
-        mismatched_fingerprint, snapshot_fingerprint,
-        "snapshot verification must distinguish fingerprints computed with different names"
-    );
-    let second = workspace
+    let third = workspace
         .launcher_with_name_watch_files_and_store_paths(
-            "my-moat",
-            &mismatched_fingerprint,
+            "moat",
+            &second_fingerprint,
             &["flake.lock"],
             &profile_target,
             &closure_path,
         )
         .run("moat-launcher should run");
-
-    assert_failure(
-        &second,
-        "snapshot fingerprint computed with another moat devshell name must fail closed",
-    );
-    let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(
-        stderr.contains("moat devshell fingerprint mismatch")
-            && stderr.contains("'moat-server' was not started"),
-        "name-specific mismatch diagnostic must identify the mismatch and lack of a started server; actual: {stderr:?}"
+    assert_success(
+        &third,
+        "changing only the moat devshell name back must reuse the valid cache",
     );
     assert!(
-        workspace.print_dev_env_calls().is_empty(),
-        "name-specific snapshot mismatch must not evaluate the dev environment; actual calls: {:?}",
-        workspace.nix.calls()
-    );
-    assert!(
-        workspace.server_log().is_empty() && workspace.hook_log().is_empty(),
-        "name-specific snapshot mismatch must not run devshell shellHook or start moat-server"
+        workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
+        "name-only change must restore the cache without invoking nix or nix-store; actual nix: {:?}, nix-store: {:?}",
+        workspace.nix.calls(),
+        workspace.nix_store.calls()
     );
     for (file, expected) in published_files.iter().zip(&before) {
         let actual =
             fs::read(moat_dir.join(file)).expect("published cache file should remain readable");
         assert_eq!(
             actual, *expected,
-            "name-specific snapshot mismatch must preserve published cache file {file}"
+            "name-only change must preserve published cache file {file}"
         );
     }
-    let metadata = fs::read_to_string(moat_dir.join("metadata"))
-        .expect("published metadata should remain readable");
-    assert!(
-        metadata.contains(&format!(
-            "moat-devshell-fingerprint={published_fingerprint}"
-        )),
-        "preserved metadata must still record the previously published fingerprint; actual: {metadata:?}"
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "name-only cache hit must start moat-server"
     );
 }
 
@@ -256,8 +271,7 @@ fn cache_hit_restores_without_snapshot_or_fingerprint_verification() {
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "version-1")
         .expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("version-1"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("version-1"))]);
     let first = workspace
         .launcher_with_watch_files_and_store_paths(
             &fingerprint,
@@ -312,8 +326,7 @@ fn snapshot_matching_watch_files_is_evaluated_and_published_with_verified_finger
     let (profile_target, closure_path) = workspace.create_store_paths();
     fs::write(workspace.project.join("flake.lock"), "locked")
         .expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let command = workspace.launcher_with_watch_files_and_store_paths(
         &fingerprint,
         &["flake.lock"],
@@ -381,8 +394,7 @@ fn missing_or_stale_lock_file_fails_closed_without_updating_snapshot_or_project_
             fs::write(workspace.project.join("flake.lock"), contents)
                 .expect("stale lock file should be writable");
         }
-        let fingerprint =
-            expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", initial_lock)]);
+        let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", initial_lock)]);
 
         let output = workspace
             .launcher_with_watch_files_and_store_paths(
@@ -443,7 +455,7 @@ fn ignored_watch_file_omitted_from_flake_source_is_copied_into_snapshot() {
     fs::write(workspace.project.join("ignored.lock"), "ignored-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("ignored-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -484,7 +496,7 @@ fn snapshot_watch_file_contents_are_fingerprinted_instead_of_project_root_conten
     fs::write(workspace.project.join("ignored.lock"), "live-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("live-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("live-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -532,7 +544,7 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
     fs::write(workspace.project.join("ignored.lock"), "changed-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("original-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("original-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -574,7 +586,7 @@ fn changed_ignored_watch_file_is_rejected_after_copying_into_snapshot() {
 fn missing_watch_file_remains_absent_in_snapshot_and_fingerprints_as_missing() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();
-    let fingerprint = expected_moat_dev_shell_fingerprint("moat", &[("missing.lock", None)]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("missing.lock", None)]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -618,10 +630,8 @@ fn nested_ignored_watch_file_is_copied_with_missing_parent_directories() {
         "nested-content",
     )
     .expect("nested ignored watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(
-        "moat",
-        &[("nested/ignored.lock", Some("nested-content"))],
-    );
+    let fingerprint =
+        expected_moat_dev_shell_fingerprint(&[("nested/ignored.lock", Some("nested-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(
@@ -662,7 +672,7 @@ fn read_only_flake_source_is_copied_and_reimported_with_ignored_watch_file() {
     fs::write(workspace.project.join("ignored.lock"), "ignored-content")
         .expect("ignored watch file should be writable");
     let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("ignored.lock", Some("ignored-content"))]);
+        expected_moat_dev_shell_fingerprint(&[("ignored.lock", Some("ignored-content"))]);
 
     let output = workspace
         .launcher_with_watch_files_and_store_paths(

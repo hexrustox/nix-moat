@@ -6,14 +6,13 @@ use crate::common::{
 };
 
 #[test]
-fn root_selector_spellings_canonicalize_in_fingerprint_and_launcher_config() {
+fn root_selector_spellings_canonicalize_in_launcher_config() {
     for &(configured, canonical) in ROOT_SELECTOR_CANONICALIZATION_CASES {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
         let container = expected_container_name("project", &project);
         fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-        let fingerprint =
-            expected_moat_dev_shell_fingerprint(canonical, &[("flake.lock", Some("locked"))]);
+        let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
         workspace.arm_ready_once(&project);
         let output = workspace
@@ -31,7 +30,7 @@ fn root_selector_spellings_canonicalize_in_fingerprint_and_launcher_config() {
         assert_eq!(
             workspace.container_label(&container),
             Some(fingerprint.clone()),
-            "root selector {configured:?} must fingerprint as canonical {canonical:?}"
+            "root selector {configured:?} must record the watch-file fingerprint"
         );
         let expected_config =
             launcher_config_json_with_devshell_name(canonical, Some(&fingerprint), &["flake.lock"]);
@@ -44,15 +43,12 @@ fn root_selector_spellings_canonicalize_in_fingerprint_and_launcher_config() {
 }
 
 #[test]
-fn equivalent_root_selector_spellings_reuse_container_and_changed_target_recreates() {
+fn equivalent_root_selector_spellings_and_changed_name_reuse_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let moat_fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
-    let default_fingerprint =
-        expected_moat_dev_shell_fingerprint("default", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
 
     workspace.arm_ready_once(&project);
     let first = workspace
@@ -68,81 +64,41 @@ fn equivalent_root_selector_spellings_reuse_container_and_changed_target_recreat
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(moat_fingerprint.clone()),
-        "bare-name container must record the canonical moat fingerprint"
+        Some(fingerprint.clone()),
+        "bare-name container must record the watch-file fingerprint"
     );
     workspace.clear_logs();
 
-    let second = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "./#moat", &["flake.lock"])
-        .run("moat-ctl should run");
-    assert_success_with_states(
-        &second,
-        &[],
-        "equivalent root selector spelling must reuse the running container",
-    );
-    assert!(
-        workspace.nix_store_calls().is_empty(),
-        "equivalent root selector spelling must not realize the image; actual: {:?}",
-        workspace.nix_store_calls()
-    );
-    assert!(
-        workspace
-            .podman_lifecycle_calls()
-            .iter()
-            .all(|call| call.first().map(String::as_str) != Some("create")),
-        "equivalent root selector spelling must not recreate the container; actual: {:?}",
-        workspace.podman_lifecycle_calls()
-    );
-    workspace.clear_logs();
-
-    workspace.arm_ready_once(&project);
-    let third = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "./", &["flake.lock"])
-        .run("moat-ctl should run");
-    assert_success_with_states(
-        &third,
-        &[
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "changing the selector target from #moat to default must recreate the container",
-    );
+    for configured in ["./#moat", "./", "./#default"] {
+        let output = workspace
+            .command_with_moat_devshell_name_and_watch_files(&project, configured, &["flake.lock"])
+            .run("moat-ctl should run");
+        assert_success_with_states(
+            &output,
+            &[],
+            &format!(
+                "root selector {configured:?} with unchanged watch files must reuse the running container"
+            ),
+        );
+        assert!(
+            workspace.nix_store_calls().is_empty(),
+            "root selector {configured:?} must not realize the image; actual: {:?}",
+            workspace.nix_store_calls()
+        );
+        assert!(
+            workspace
+                .podman_lifecycle_calls()
+                .iter()
+                .all(|call| call.first().map(String::as_str) != Some("create")),
+            "root selector {configured:?} must not recreate the container; actual: {:?}",
+            workspace.podman_lifecycle_calls()
+        );
+        workspace.clear_logs();
+    }
     assert_eq!(
         workspace.container_label(&container),
-        Some(default_fingerprint.clone()),
-        "default root selector must record the canonical default fingerprint"
-    );
-    assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(launcher_config_json_with_devshell_name(
-            "default",
-            Some(&default_fingerprint),
-            &["flake.lock"],
-        )),
-        "recreated default-selector container must pass canonical default to the launcher"
-    );
-    assert_ne!(
-        moat_fingerprint, default_fingerprint,
-        "changing the selected devshell target must change the fingerprint"
-    );
-    workspace.clear_logs();
-
-    let fourth = workspace
-        .command_with_moat_devshell_name_and_watch_files(&project, "./#default", &["flake.lock"])
-        .run("moat-ctl should run");
-    assert_success_with_states(
-        &fourth,
-        &[],
-        "explicit default root selector must reuse a default-selector container",
-    );
-    assert!(
-        workspace
-            .podman_lifecycle_calls()
-            .iter()
-            .all(|call| call.first().map(String::as_str) != Some("create")),
-        "equivalent default selector spellings must not recreate the container; actual: {:?}",
-        workspace.podman_lifecycle_calls()
+        Some(fingerprint),
+        "reused container must keep its watch-file fingerprint label"
     );
 }
 
