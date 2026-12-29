@@ -5,6 +5,7 @@ use serde::Deserialize;
 use crate::config_json;
 use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure};
+use crate::host_path::ManagedHostBinPath;
 use crate::owned_environment::CTL_CONFIG_ENV;
 
 /// Validated control configuration exported by the host devshell.
@@ -16,7 +17,7 @@ pub struct CtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: MoatDevShellSelector,
-    managed_host_bin_paths: Vec<String>,
+    managed_host_bin_paths: Vec<ManagedHostBinPath>,
     podman_create_options: Vec<String>,
 }
 
@@ -63,7 +64,10 @@ impl CtlConfig {
         ensure_non_empty("imageDrv", &image_drv)?;
         ensure_non_empty_entries("watchFiles", &watch_files)?;
         let moat_dev_shell_name = MoatDevShellSelector::parse(moat_dev_shell_name)?;
-        ensure_managed_host_bin_paths(&managed_host_bin_paths)?;
+        let managed_host_bin_paths = managed_host_bin_paths
+            .into_iter()
+            .map(ManagedHostBinPath::parse)
+            .collect::<Result<Vec<_>, _>>()?;
         ensure_non_empty_entries("podmanCreateOptions", &podman_create_options)?;
         Ok(Self {
             image_ref,
@@ -108,7 +112,7 @@ impl CtlConfig {
 
     /// Returns the configured managed host `bin` paths in their original order.
     #[must_use]
-    pub fn managed_host_bin_paths(&self) -> &[String] {
+    pub fn managed_host_bin_paths(&self) -> &[ManagedHostBinPath] {
         &self.managed_host_bin_paths
     }
 
@@ -148,27 +152,6 @@ fn ensure_non_empty_entries(field: &str, values: &[String]) -> Result<(), Detail
     }
 }
 
-fn ensure_managed_host_bin_paths(values: &[String]) -> Result<(), Detail> {
-    for value in values {
-        if value.is_empty() {
-            return Err(Detail::new(
-                "managedHostBinPaths entries must be non-empty strings",
-            ));
-        }
-        if !value.starts_with('/') {
-            return Err(Detail::new(
-                "managedHostBinPaths entries must be absolute paths",
-            ));
-        }
-        if value.contains(':') {
-            return Err(Detail::new(
-                "managedHostBinPaths entries must not contain ':'",
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawCtlConfig {
@@ -202,6 +185,7 @@ mod tests {
     use std::error::Error;
 
     use super::CtlConfig;
+    use crate::host_path::ManagedHostBinPath;
     use crate::test_support::{
         NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
     };
@@ -246,8 +230,13 @@ mod tests {
         );
         let config = CtlConfig::parse(duplicated.as_bytes())
             .expect("duplicate managedHostBinPaths entries must be accepted");
+        let paths: Vec<&str> = config
+            .managed_host_bin_paths()
+            .iter()
+            .map(ManagedHostBinPath::as_str)
+            .collect();
         assert_eq!(
-            config.managed_host_bin_paths(),
+            paths,
             [
                 "/nix/store/second/bin",
                 "/nix/store/first/bin",
