@@ -1,22 +1,31 @@
-//! Explicit rootless Podman checks for the shared base store volumes, fresh
-//! host devshell entry over a disposable overlay upper, container reuse,
-//! restart, cache restoration after manual teardown, and the optional base
-//! image.
+//! Explicit rootless Podman checks for `end_to_end` and `base_image`.
+//!
+//! `end_to_end` exercises the host devshell lifecycle, container reuse and
+//! restart, manual teardown, moat devshell cache restoration, command wrappers,
+//! forwarded environment, fixture package forwarding, and cleanup.
+//! `base_image` exercises the optional base image and resulting moat image
+//! contract, environment and filesystem isolation, archive validation,
+//! deterministic builds, and base-backed container lifecycle.
+//!
+//! Both checks use one shared persistent Podman volume,
+//! `nix-moat-e2e-test-store`, mounted read-write at `/nix`. It is created on
+//! demand when absent and never removed by the checks. Reset it manually with:
+//!
+//! ```sh
+//! podman volume rm nix-moat-e2e-test-store
+//! ```
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
-//! when a shared base store volume is cold. The `end_to_end` check additionally
-//! requires rootless Podman overlay volume support with explicit `upperdir`
-//! and `workdir` paths; `warm_only` uses default Podman volume options. Run
-//! both checks explicitly with:
+//! when the shared volume is cold. Run checks explicitly with:
 //!
 //! ```sh
-//! cargo nextest run --test podman_e2e --run-ignored only --no-capture
+//! cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture
 //! ```
 //!
-//! Run only the warm-only check with the filter `warm_only`, the end-to-end
-//! check with the filter `end_to_end`, or the base image check with the filter
-//! `base_image`.
+//! Run only the end-to-end check with the filter `end_to_end`, or the base
+//! image check with the filter `base_image`. Set
+//! `NIX_MOAT_E2E_PHASE_TIMINGS=1` to print phase timings on stderr.
 
 #[path = "podman_e2e/base_image.rs"]
 mod base_image;
@@ -26,27 +35,17 @@ mod end_to_end;
 mod fixture;
 #[path = "podman_e2e/harness.rs"]
 mod harness;
-#[path = "podman_e2e/layers.rs"]
-mod layers;
 #[path = "podman_e2e/lifecycle.rs"]
 mod lifecycle;
-#[path = "podman_e2e/warm_only.rs"]
-mod warm_only;
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
-fn warm_only_bootstraps_and_invalidates_layered_store_volumes() {
-    warm_only::run();
-}
-
-#[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and network or substituters when the shared volume is cold; run with `cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture`"]
 fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     end_to_end::run();
 }
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and network or substituters when the shared volume is cold; run with `cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture`"]
 fn base_image_satisfies_moat_image_contract() {
     base_image::run();
 }

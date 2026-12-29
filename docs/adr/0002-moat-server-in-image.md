@@ -4,7 +4,7 @@ The **moat server** is supplied by the **moat image**, not by the **moat devshel
 
 The project owns the complete **moat devshell** definition and exposes it as `devShells.<system>.<moat devshell name>`. `mkMoat` no longer constructs that shell or accepts `moatPackages` and `moatShellHook`; those concerns belong to the project's own devshell. It still takes the configured **moat devshell name** so the **moat launcher** evaluates the matching output.
 
-The **moat server** remains in the **binaries layer** alongside the other nix-moat binaries. Existing **moat devshell cache** entries remain format version 3: environment scripts that still place a devshell-provided `moat-server` on `PATH` remain valid because the launcher ignores that entry and executes the image-owned server.
+The **moat server** remains in the **moat image** alongside the other nix-moat binaries. Existing **moat devshell cache** entries remain format version 3: environment scripts that still place a devshell-provided `moat-server` on `PATH` remain valid because the launcher ignores that entry and executes the image-owned server.
 
 ## Considered Options
 
