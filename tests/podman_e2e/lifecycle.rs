@@ -16,12 +16,12 @@ use crate::harness::{
     FIXTURE_FORWARDED_ENV, FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase,
     SERVER_READY_TIMEOUT, TestWorkspace, VolumeInfo, assert_has_line,
     assert_nix_store_invocation_count, assert_podman_subcommand_count, inspect_volume,
-    log_line_count, output_text, output_value, overlay_volume_spec, path_text, run_interactive_pty,
-    run_ok, sha256_hex, shell_quote,
+    log_line_count, output_text, output_value, overlay_volume_spec, path_text, podman_image_exists,
+    run_interactive_pty, run_ok, sha256_hex, shell_quote,
 };
 use crate::layers::{
-    BINARIES_LAYER_INDEX, all_layer_store_paths, podman_image_exists, store_entry_package_name,
-    store_path_basename, store_path_in_volume,
+    BINARIES_LAYER_INDEX, all_layer_store_paths, store_entry_package_name, store_path_basename,
+    store_path_in_volume,
 };
 
 const CACHE_ARTIFACTS: [&str; 4] = ["metadata", "env.sh", "closure-paths", "profile.export"];
