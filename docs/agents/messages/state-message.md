@@ -21,9 +21,8 @@ Write exactly one line to stderr:
 
 Write one **State message** immediately before entering a phase that can block noticeably or change durable state.
 
-- Announce the phase that is actually happening. Determine a **moat devshell cache** miss before announcing generation.
-- The **moat launcher** sends `generating moat devshell cache` once after determining a **moat devshell cache** miss and before creating the **evaluation snapshot**. A cache hit stays silent.
-- Stay silent for parsing, validation, inspection, quick checks, and no-ops.
+- Announce the phase that is actually happening. Determine that the phase will occur before announcing it.
+- Work that only parses, validates, inspects, or changes nothing does not enter a qualifying phase and stays silent.
 - Do not write a completion or success message when a phase ends. The next **State message**, an error message, or the program's exit ends the phase.
 - Announce a retry or polling loop once, before entering it, not on every iteration.
 - Omit periodic updates, spinners, elapsed times, percentages, and expected durations.
@@ -32,11 +31,11 @@ Write one **State message** immediately before entering a phase that can block n
 
 ### Scope and delivery
 
-- Write **State messages** from `moat-ctl` and the **moat launcher**.
-- Write `moat-ctl` **State messages** to the **host devshell**'s stderr.
-- Relay each **State message** that `moat-ctl` receives from the **moat launcher** over the **startup handshake socket** to the **host devshell**'s stderr with the `moat-launcher:` prefix.
-- Send the **moat launcher**'s **State message** over the **startup handshake socket** instead of writing it to the **moat launcher**'s stderr. Keep the **moat container**'s stderr owned by the **moat server**, and keep **moat launcher** error messages in the **moat container** logs.
-- Treat delivery as best-effort. A missing listener or a failed connect or write must not fail the **moat launcher** or prevent the **moat server** from starting.
+- Write **State messages** only from programs that own a phase and have a path to the user's stderr.
+- Deliver a **State message** to the **host devshell**'s stderr, keeping the **moat container**'s stderr owned by the **moat server**.
+- When a process relays another process's **State message**, preserve the sending program's `<tool>` prefix.
+- A process whose **State message** is relayed hands it to the relay instead of writing it to its own stderr or container log.
+- Treat delivery as best-effort. A missing listener or a failed connect or write must not fail the sending program or prevent later startup work.
 
 ## Content and Values
 
