@@ -851,8 +851,7 @@ fn client_rejects_malformed_client_config_before_connecting_or_running_command()
         &host_shell(),
         &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
     );
-    let cases: [(&str, &str, &str); 10] = [
-        ("empty configuration", "", "EOF while parsing"),
+    let cases: [(&str, &str, &str); 9] = [
         ("invalid JSON", "{", "EOF while parsing"),
         (
             "non-object array configuration",
@@ -999,6 +998,94 @@ fn client_rejects_invalid_configured_env_entry_before_connecting_or_running_comm
         b"accepted",
         "invalid configured environment must fail before any command is accepted by the server",
     );
+}
+
+#[test]
+fn client_does_not_forward_owned_values_through_copy_prefix_or_wildcard_specs() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "show-owned-env",
+        &host_shell(),
+        concat!(
+            "printf 'config=%s\\n' \"${NIX_MOAT_CLIENT_CONFIG-unset}\"\n",
+            "printf 'root=%s\\n' \"${NIX_MOAT_PROJECT_ROOT-unset}\"\n",
+            "printf 'unowned=%s\\n' \"${NIX_MOAT_UNOWNED-unset}\"\n",
+        ),
+    );
+    let _server = Server::start(&workspace, &root);
+
+    let cases: [(&str, Option<&str>, &[&str], &str); 6] = [
+        (
+            "configured copy of owned names",
+            Some(r#"{"forwardEnv":["NIX_MOAT_CLIENT_CONFIG","NIX_MOAT_PROJECT_ROOT"]}"#),
+            &[],
+            "config=unset\nroot=unset\nunowned=unset\n",
+        ),
+        (
+            "configured prefix NIX_MOAT_*",
+            Some(r#"{"forwardEnv":["NIX_MOAT_*"]}"#),
+            &[],
+            "config=unset\nroot=unset\nunowned=host-unowned\n",
+        ),
+        (
+            "configured wildcard *",
+            Some(r#"{"forwardEnv":["*"]}"#),
+            &[],
+            "config=unset\nroot=unset\nunowned=host-unowned\n",
+        ),
+        (
+            "command-line copy of owned names",
+            None,
+            &[
+                "--env",
+                "NIX_MOAT_CLIENT_CONFIG",
+                "--env",
+                "NIX_MOAT_PROJECT_ROOT",
+            ],
+            "config=unset\nroot=unset\nunowned=unset\n",
+        ),
+        (
+            "command-line prefix NIX_MOAT_*",
+            None,
+            &["--env", "NIX_MOAT_*"],
+            "config=unset\nroot=unset\nunowned=host-unowned\n",
+        ),
+        (
+            "command-line wildcard *",
+            None,
+            &["--env", "*"],
+            "config=unset\nroot=unset\nunowned=host-unowned\n",
+        ),
+    ];
+
+    for (label, config, args, expected) in cases {
+        let mut command = client(&workspace, &root);
+        command
+            .current_dir(&root)
+            .env("NIX_MOAT_UNOWNED", "host-unowned")
+            .args(args)
+            .arg(&script);
+        if let Some(config) = config {
+            command.env("NIX_MOAT_CLIENT_CONFIG", config);
+        }
+        let output = run_command(&mut command, "moat client should run");
+        let context = format!("input: {label}");
+        assert_success(&output, &context);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{context}; expected owned values removed before forwarding resolution and unowned values handled normally; actual stdout: {:?}, stderr: {:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{context}; expected empty stderr; actual: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]

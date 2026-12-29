@@ -1,10 +1,12 @@
 //! `client_cli` forwarding integration tests.
 
 use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use crate::harness::{
     assert_contains, assert_empty_stdout, assert_exit_code, assert_not_contains, assert_success,
-    client,
+    client, host_shell,
 };
 use crate::support::process::run_command;
 use crate::support::workspace::Workspace;
@@ -265,5 +267,183 @@ fn client_rejects_command_frame_over_one_mebibyte_before_connecting() {
         &output.stderr,
         "moat: cannot encode command frame: oversized frame",
         &format!("{context}; expected structured command frame limit diagnostic"),
+    );
+}
+
+#[test]
+fn client_help_and_version_ignore_missing_empty_malformed_and_non_utf8_owned_values() {
+    type EnvChanges<'a> = Vec<(&'a str, Option<OsString>)>;
+
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let raw_root = OsString::from_vec(b"/tmp/\xffroot".to_vec());
+    let raw_config = OsString::from_vec(vec![b'{', 0xff, b'}']);
+    let cases: Vec<(&str, EnvChanges<'_>)> = vec![
+        (
+            "missing",
+            vec![
+                ("NIX_MOAT_PROJECT_ROOT", None),
+                ("NIX_MOAT_CLIENT_CONFIG", None),
+            ],
+        ),
+        (
+            "empty",
+            vec![
+                ("NIX_MOAT_PROJECT_ROOT", Some(OsString::new())),
+                ("NIX_MOAT_CLIENT_CONFIG", Some(OsString::new())),
+            ],
+        ),
+        (
+            "malformed",
+            vec![
+                (
+                    "NIX_MOAT_PROJECT_ROOT",
+                    Some(OsString::from("relative-root")),
+                ),
+                ("NIX_MOAT_CLIENT_CONFIG", Some(OsString::from("{not-json"))),
+            ],
+        ),
+        (
+            "non-UTF-8",
+            vec![
+                ("NIX_MOAT_PROJECT_ROOT", Some(raw_root)),
+                ("NIX_MOAT_CLIENT_CONFIG", Some(raw_config)),
+            ],
+        ),
+    ];
+
+    for (label, changes) in cases {
+        for flag in ["--help", "--version"] {
+            let mut command = client(&workspace, &root);
+            command.arg(flag);
+            for (key, value) in &changes {
+                match value {
+                    Some(value) => {
+                        command.env(key, value);
+                    }
+                    None => {
+                        command.env_remove(key);
+                    }
+                }
+            }
+            let context = format!("input: {flag} with {label} owned values");
+            let output = run_command(&mut command, &context);
+            assert_success(&output, &context);
+            assert!(
+                output.stderr.is_empty(),
+                "{context}; expected empty stderr; actual: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected_fragment = if flag == "--help" {
+                "Usage: moat".to_owned()
+            } else {
+                format!("moat {}", env!("CARGO_PKG_VERSION"))
+            };
+            assert_contains(
+                &output.stdout,
+                &expected_fragment,
+                &format!("{context}; expected {expected_fragment:?} on stdout"),
+            );
+        }
+    }
+}
+
+#[test]
+fn client_rejects_zero_byte_client_config_with_empty_value_cause_before_running_command() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let marker = root.join("empty-config-marker");
+    let marker_value = marker.to_string_lossy().into_owned();
+    let script = workspace.install_script_in(
+        &root,
+        "must-not-run-empty-config",
+        &host_shell(),
+        &format!(": > '{}'", marker_value.replace('\'', "'\\''")),
+    );
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .env("NIX_MOAT_CLIENT_CONFIG", "")
+            .arg(&script),
+        "moat client should run",
+    );
+
+    let context = "input: zero-byte NIX_MOAT_CLIENT_CONFIG";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_eq!(
+        output.stderr,
+        b"moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: value is empty\n",
+        "{context}; expected uniform empty-value cause naming the shared variable; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let marker_exists = marker.exists();
+    assert!(
+        !marker_exists,
+        "{context}; expected marker {marker:?} absent before running command; actual marker_exists: {marker_exists}"
+    );
+}
+
+#[test]
+fn client_reports_non_utf8_config_with_schema_cause_not_presence_failure() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let raw_config = OsString::from_vec(vec![b'{', 0xff, b'}']);
+
+    let output = run_command(
+        client(&workspace, &root)
+            .current_dir(&root)
+            .env("NIX_MOAT_CLIENT_CONFIG", &raw_config)
+            .arg("/bin/true"),
+        "moat client should run",
+    );
+
+    let context = "input: non-UTF-8 NIX_MOAT_CLIENT_CONFIG";
+    assert_exit_code(&output, 1, context);
+    assert_empty_stdout(&output, context);
+    assert_eq!(
+        output.stderr,
+        b"moat: invalid environment variable NIX_MOAT_CLIENT_CONFIG: value is not valid UTF-8\n",
+        "{context}; expected schema cause for raw non-UTF-8 configuration; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn client_accepts_non_utf8_project_root_as_path_and_attempts_to_connect() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let raw_root = OsString::from_vec(b"raw-\xff-project".to_vec());
+    let raw_root_path = workspace.root().join(&raw_root);
+    fs::create_dir(&raw_root_path).expect("raw non-UTF-8 project directory should be creatable");
+
+    let output = run_command(
+        client(&workspace, &root)
+            .env("NIX_MOAT_PROJECT_ROOT", raw_root_path.as_os_str())
+            .arg("/bin/true"),
+        "moat client should run",
+    );
+
+    let context = format!(
+        "input: non-UTF-8 project root {:?}",
+        raw_root_path.as_os_str().as_bytes()
+    );
+    assert_exit_code(&output, 1, &context);
+    assert_empty_stdout(&output, &context);
+    assert_not_contains(
+        &output.stderr,
+        b"invalid environment variable",
+        &format!("{context}; expected raw path to pass presence and path validation"),
+    );
+    assert_not_contains(
+        &output.stderr,
+        b"value is not set",
+        &format!("{context}; expected non-UTF-8 path not reported as missing"),
+    );
+    assert_contains(
+        &output.stderr,
+        "moat: cannot connect to socket '.nix-moat/server.sock'",
+        &format!("{context}; expected path accepted and socket connection attempted"),
     );
 }
