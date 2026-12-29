@@ -1,14 +1,12 @@
 {
   src,
   rustOverlay,
-  rustOverlaySrc,
 }:
 let
   buildPlan = import ./build-plan.nix {
     inherit
       src
       rustOverlay
-      rustOverlaySrc
       ;
   };
   inherit (buildPlan)
@@ -17,11 +15,9 @@ let
     ;
 
   mkPackages = pkgs: (buildPlan.mkBuildPlan pkgs { }).packages;
-
-  layers = pkgs: (buildPlan.mkBuildPlan pkgs { }).layers;
 in
 {
-  inherit mkPackages rustVersion layers;
+  inherit mkPackages rustVersion;
 
   mkMoat =
     {

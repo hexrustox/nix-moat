@@ -9,11 +9,9 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      layers = nix-moat.lib.nixMoat.layers pkgs;
       nixMoatLibrary = import ./nix-moat/lib {
         src = ./nix-moat;
         rustOverlay = nix-moat.inputs.rust-overlay.overlays.default;
-        rustOverlaySrc = nix-moat.inputs.rust-overlay.outPath;
       };
       mkMoatArgs = {
         inherit pkgs;
@@ -353,18 +351,6 @@
         printf '{"config":{}}\n' > root/config.json
         printf '[{"Config":"config.json","RepoTags":[],"Layers":["missing-layer/layer.tar"]}]\n' > root/manifest.json
       '';
-      mapLayerPaths =
-        roots: pinnedSources:
-        map (root: builtins.unsafeDiscardStringContext root.outPath) roots
-        ++ map (source: builtins.unsafeDiscardStringContext source) pinnedSources;
-      layerStorePaths = layer: mapLayerPaths layer.roots layer.pinnedSources;
-      withPathContext =
-        source:
-        builtins.appendContext source {
-          ${source} = {
-            path = true;
-          };
-        };
       lib = pkgs.lib;
       lifecycleConfigFromMoat =
         fixtureMoat:
@@ -379,10 +365,6 @@
           unescaped = lib.concatStringsSep "'" (lib.splitString "'\\''" inner);
         in
         builtins.fromJSON (builtins.unsafeDiscardStringContext unescaped);
-      dependencyLayerPaths = mapLayerPaths layers.deps.roots layers.deps.pinnedSources;
-      dependencyLayerTarget = pkgs.runCommand "nix-moat-e2e-layer-dependencies" {
-        paths = layers.deps.roots ++ map withPathContext layers.deps.pinnedSources;
-      } "mkdir -p $out";
     in
     {
       packages.${system} = {
@@ -402,8 +384,6 @@
         invalid-base-missing-config = moatWithMissingConfigBase.image;
         invalid-base-multi-image = moatWithMultiImageBase.image;
         invalid-base-missing-layer = moatWithMissingLayerBase.image;
-        layer-dependencies = dependencyLayerTarget;
-        layer-binaries = layers.binaries.target;
       };
       devShells.${system} = {
         host = moat.hostDevShell;
@@ -434,13 +414,6 @@
             fixtureOptionsPackage
           ];
         };
-      };
-      layerKeys.${system} = {
-        binaries = layers.binaries.key;
-      };
-      layerPaths.${system} = {
-        dependencies = dependencyLayerPaths;
-        binaries = layerStorePaths layers.binaries;
       };
       fixtureMoatPackagePaths.${system} = [
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
