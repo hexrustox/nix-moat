@@ -1,5 +1,8 @@
 //! `moat-launcher` reuses or generates the moat devshell cache and starts `moat-server`.
 
+#[path = "moat-launcher/runtime_command_wrappers.rs"]
+mod runtime_command_wrappers;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -26,6 +29,7 @@ use nix_moat::{
 const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
 const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
 const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
+const INTERNAL_PUBLISH_ENV: &str = "NIX_MOAT_INTERNAL_PUBLISH_RUNTIME_WRAPPERS";
 
 struct Config {
     moat_dev_shell_fingerprint: MoatDevShellFingerprint,
@@ -34,7 +38,12 @@ struct Config {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let result = if env::var_os(INTERNAL_PUBLISH_ENV).is_some_and(|value| value == "1") {
+        publish_runtime_wrappers()
+    } else {
+        run()
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
@@ -42,6 +51,14 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
+}
+
+fn publish_runtime_wrappers() -> Result<(), Failure> {
+    let project_root = env::args_os().nth(1).map(PathBuf::from).ok_or_else(|| {
+        Failure::cannot("publish", "runtime command wrappers")
+            .cause(Detail::new("missing project root argument"))
+    })?;
+    runtime_command_wrappers::publish(&project_root)
 }
 
 fn run() -> Result<(), Failure> {
@@ -60,7 +77,7 @@ fn run() -> Result<(), Failure> {
     let cache = DevshellCache::new(&moat_dir);
     let store = NixDevshellStore::new(&root);
     if let Some(usable) = cache.restore(&config.moat_dev_shell_fingerprint, &store) {
-        return exec_server(usable.env_script_path(), &server_path);
+        return exec_server(usable.env_script_path(), &server_path, &root);
     }
 
     notify_launcher_state(GENERATING_CACHE_STATE);
@@ -81,7 +98,7 @@ fn run() -> Result<(), Failure> {
         &profile_target,
         &store,
     )?;
-    exec_server(usable.env_script_path(), &server_path)
+    exec_server(usable.env_script_path(), &server_path, &root)
 }
 
 fn configured_server_path() -> OsString {
@@ -224,9 +241,13 @@ fn export_profile_target(
     Ok(())
 }
 
-fn exec_server(env_script: &Path, server_path: &OsStr) -> Result<(), Failure> {
+fn exec_server(env_script: &Path, server_path: &OsStr, project_root: &Path) -> Result<(), Failure> {
+    let launcher_path = env::current_exe()
+        .map_err(|error| Failure::cannot("locate", "moat-launcher executable").cause(error))?;
     let script = r#"
 __nix_moat_server_path=$2
+__nix_moat_project_root=$3
+__nix_moat_launcher_path=$4
 set -a
 if source "$1"; then
   :
@@ -240,6 +261,11 @@ else
   exit "$status"
 fi
 set +a
+NIX_MOAT_INTERNAL_PUBLISH_RUNTIME_WRAPPERS=1 "$__nix_moat_launcher_path" "$__nix_moat_project_root"
+__nix_moat_publish_status=$?
+if [ "$__nix_moat_publish_status" -ne 0 ]; then
+  exit "$__nix_moat_publish_status"
+fi
 while IFS= read -r line; do
   export -f "${line##* }" || exit $?
 done < <(declare -F)
@@ -251,6 +277,8 @@ exec "$__nix_moat_server_path"
         .arg("moat-launcher")
         .arg(env_script)
         .arg(server_path)
+        .arg(project_root)
+        .arg(launcher_path)
         .exec();
     Err(spawn_failure("bash", error))
 }

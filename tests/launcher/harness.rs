@@ -534,6 +534,9 @@ shellHook='printf "hook\n" >> "$FAKE_HOOK_LOG"'
 export shellHook
 eval "${shellHook:-}"
 ENV
+if [ -n "${FAKE_NIX_ENV_EXTRA:-}" ]; then
+  printf '%s\n' "$FAKE_NIX_ENV_EXTRA"
+fi
 "##;
 
 const FAKE_NIX_STORE_SCRIPT: &str = r#"
