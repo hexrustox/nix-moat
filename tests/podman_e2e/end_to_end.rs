@@ -154,7 +154,7 @@ fn prepare_fixture_and_pinned_image(workspace: &TestWorkspace) -> EvaluatedFixtu
                 EvaluatedFixture::evaluate_with_image_ref(fixture_project, &fixture_image_ref)
             })
         });
-        let _loaded_image_ref = load_image_package(workspace, &image_ref, &image_path);
+        load_image_package(workspace, &image_ref, &image_path);
         join_scoped(fixture_handle)
     })
 }
