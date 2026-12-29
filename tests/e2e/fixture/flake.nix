@@ -773,10 +773,10 @@
         moatDevShellKeys = builtins.attrNames moat.moatDevShell;
         hostDevShellPackagePaths = packagePaths moat.hostDevShell.packages;
         moatDevShellPackagePaths = packagePaths moat.moatDevShell.packages;
-        hostDevShellShellHook = moat.hostDevShell.shellHook;
-        compiledHostDevShellShellHook = moatWithCompiledCommandWrappers.hostDevShell.shellHook;
+        hostShellHook = moat.hostDevShell.shellHook;
+        compiledHostShellHook = moatWithCompiledCommandWrappers.hostDevShell.shellHook;
         compiledHostDevShellPackagePaths = packagePaths moatWithCompiledCommandWrappers.hostDevShell.packages;
-        moatDevShellShellHook = moat.moatDevShell.shellHook;
+        moatShellHook = moat.moatDevShell.shellHook;
         builtInPackagePaths = {
           moat = packagePath (nixMoatLibrary.mkPackages pkgs).moat;
           moat-ctl = packagePath (nixMoatLibrary.mkPackages pkgs).moat-ctl;
@@ -784,7 +784,7 @@
         extraHostPackagePaths = packagePaths [ fixtureHostPackage ];
         extraHostShellHook = extraHostShellHook;
         composedHostDevShellPackagePaths = map packagePath composedHostShell.nativeBuildInputs;
-        composedHostDevShellShellHook = composedHostShell.shellHook;
+        composedHostShellHook = composedHostShell.shellHook;
         composedHostDevShellDrv = builtins.unsafeDiscardStringContext composedHostShell.drvPath;
         imagePath = builtins.unsafeDiscardStringContext moat.image.outPath;
         imageDrvPath = builtins.unsafeDiscardStringContext moat.image.drvPath;

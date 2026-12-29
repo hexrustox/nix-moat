@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::config_json;
 use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure};
-use crate::host_path::ManagedHostBinPath;
+use crate::host_path::HostBinPath;
 use crate::owned_environment::CTL_CONFIG_ENV;
 
 /// Validated control configuration exported by the host devshell.
@@ -17,7 +17,7 @@ pub struct CtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: MoatDevShellSelector,
-    managed_host_bin_paths: Vec<ManagedHostBinPath>,
+    host_bin_paths: Vec<HostBinPath>,
     podman_create_options: Vec<String>,
 }
 
@@ -27,7 +27,7 @@ impl CtlConfig {
     /// # Errors
     ///
     /// Returns an error when any required string field or list entry is empty,
-    /// when a managed host `bin` path is not an absolute path or contains `:`,
+    /// when a host `bin` path is not an absolute path or contains `:`,
     /// or when the moat devshell selector is invalid.
     pub fn new(
         image_ref: String,
@@ -35,7 +35,7 @@ impl CtlConfig {
         image_drv: String,
         watch_files: Vec<String>,
         moat_dev_shell_name: String,
-        managed_host_bin_paths: Vec<String>,
+        host_bin_paths: Vec<String>,
         podman_create_options: Vec<String>,
     ) -> Result<Self, Failure> {
         Self::from_fields(
@@ -44,7 +44,7 @@ impl CtlConfig {
             image_drv,
             watch_files,
             moat_dev_shell_name,
-            managed_host_bin_paths,
+            host_bin_paths,
             podman_create_options,
         )
         .map_err(|detail| Failure::invalid("control configuration").cause(detail))
@@ -56,7 +56,7 @@ impl CtlConfig {
         image_drv: String,
         watch_files: Vec<String>,
         moat_dev_shell_name: String,
-        managed_host_bin_paths: Vec<String>,
+        host_bin_paths: Vec<String>,
         podman_create_options: Vec<String>,
     ) -> Result<Self, Detail> {
         ensure_non_empty("imageRef", &image_ref)?;
@@ -64,9 +64,9 @@ impl CtlConfig {
         ensure_non_empty("imageDrv", &image_drv)?;
         ensure_non_empty_entries("watchFiles", &watch_files)?;
         let moat_dev_shell_name = MoatDevShellSelector::parse(moat_dev_shell_name)?;
-        let managed_host_bin_paths = managed_host_bin_paths
+        let host_bin_paths = host_bin_paths
             .into_iter()
-            .map(ManagedHostBinPath::parse)
+            .map(HostBinPath::parse)
             .collect::<Result<Vec<_>, _>>()?;
         ensure_non_empty_entries("podmanCreateOptions", &podman_create_options)?;
         Ok(Self {
@@ -75,7 +75,7 @@ impl CtlConfig {
             image_drv,
             watch_files,
             moat_dev_shell_name,
-            managed_host_bin_paths,
+            host_bin_paths,
             podman_create_options,
         })
     }
@@ -110,10 +110,10 @@ impl CtlConfig {
         self.moat_dev_shell_name.as_str()
     }
 
-    /// Returns the configured managed host `bin` paths in their original order.
+    /// Returns the configured host `bin` paths in their original order.
     #[must_use]
-    pub fn managed_host_bin_paths(&self) -> &[ManagedHostBinPath] {
-        &self.managed_host_bin_paths
+    pub fn host_bin_paths(&self) -> &[HostBinPath] {
+        &self.host_bin_paths
     }
 
     /// Returns the configured Podman creation options in their original order.
@@ -160,7 +160,7 @@ struct RawCtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: String,
-    managed_host_bin_paths: Vec<String>,
+    host_bin_paths: Vec<String>,
     podman_create_options: Vec<String>,
 }
 
@@ -174,7 +174,7 @@ impl TryFrom<RawCtlConfig> for CtlConfig {
             raw.image_drv,
             raw.watch_files,
             raw.moat_dev_shell_name,
-            raw.managed_host_bin_paths,
+            raw.host_bin_paths,
             raw.podman_create_options,
         )
     }
@@ -185,17 +185,17 @@ mod tests {
     use std::error::Error;
 
     use super::CtlConfig;
-    use crate::host_path::ManagedHostBinPath;
+    use crate::host_path::HostBinPath;
     use crate::test_support::{
         NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
     };
 
-    const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#;
+    const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}"#;
 
     #[test]
     fn parse_reports_one_environment_summary_and_validation_cause() {
         let error = CtlConfig::parse(
-            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#,
+            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}"#,
         )
         .expect_err("empty imageRef must be rejected");
 
@@ -215,25 +215,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_empty_and_preserves_duplicate_managed_host_bin_paths_in_order() {
+    fn parse_accepts_empty_and_preserves_duplicate_host_bin_paths_in_order() {
         let empty = CtlConfig::parse(VALID_CONFIG_JSON.as_bytes())
-            .expect("empty managedHostBinPaths must be accepted");
+            .expect("empty hostBinPaths must be accepted");
         assert!(
-            empty.managed_host_bin_paths().is_empty(),
-            "input: managedHostBinPaths []; expected: no managed host bin paths; actual: {:?}",
-            empty.managed_host_bin_paths()
+            empty.host_bin_paths().is_empty(),
+            "input: hostBinPaths []; expected: no host bin paths; actual: {:?}",
+            empty.host_bin_paths()
         );
 
         let duplicated = VALID_CONFIG_JSON.replace(
-            r#""managedHostBinPaths":[]"#,
-            r#""managedHostBinPaths":["/nix/store/second/bin","/nix/store/first/bin","/nix/store/second/bin"]"#,
+            r#""hostBinPaths":[]"#,
+            r#""hostBinPaths":["/nix/store/second/bin","/nix/store/first/bin","/nix/store/second/bin"]"#,
         );
         let config = CtlConfig::parse(duplicated.as_bytes())
-            .expect("duplicate managedHostBinPaths entries must be accepted");
+            .expect("duplicate hostBinPaths entries must be accepted");
         let paths: Vec<&str> = config
-            .managed_host_bin_paths()
+            .host_bin_paths()
             .iter()
-            .map(ManagedHostBinPath::as_str)
+            .map(HostBinPath::as_str)
             .collect();
         assert_eq!(
             paths,
@@ -242,54 +242,50 @@ mod tests {
                 "/nix/store/first/bin",
                 "/nix/store/second/bin"
             ],
-            "input: duplicate managedHostBinPaths entries; expected: original declaration order preserved; actual: {:?}",
-            config.managed_host_bin_paths()
+            "input: duplicate hostBinPaths entries; expected: original declaration order preserved; actual: {:?}",
+            config.host_bin_paths()
         );
     }
 
     #[test]
-    fn parse_rejects_missing_or_invalid_managed_host_bin_paths() {
-        let missing = VALID_CONFIG_JSON.replace(r#""managedHostBinPaths":[],"#, "");
-        let missing_error = CtlConfig::parse(missing.as_bytes())
-            .expect_err("missing managedHostBinPaths must fail");
+    fn parse_rejects_missing_or_invalid_host_bin_paths() {
+        let missing = VALID_CONFIG_JSON.replace(r#""hostBinPaths":[],"#, "");
+        let missing_error =
+            CtlConfig::parse(missing.as_bytes()).expect_err("missing hostBinPaths must fail");
         assert!(
             missing_error
                 .to_string()
                 .starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
                 && missing_error
                     .to_string()
-                    .contains("missing field `managedHostBinPaths`"),
-            "input: missing managedHostBinPaths; expected: structured configuration failure naming the field; actual: {missing_error:?}"
+                    .contains("missing field `hostBinPaths`"),
+            "input: missing hostBinPaths; expected: structured configuration failure naming the field; actual: {missing_error:?}"
         );
 
         for (label, replacement, expected_detail) in [
-            (
-                "empty entry",
-                r#""managedHostBinPaths":[""]"#,
-                "managedHostBinPaths",
-            ),
+            ("empty entry", r#""hostBinPaths":[""]"#, "hostBinPaths"),
             (
                 "relative entry",
-                r#""managedHostBinPaths":["relative/bin"]"#,
-                "managedHostBinPaths",
+                r#""hostBinPaths":["relative/bin"]"#,
+                "hostBinPaths",
             ),
             (
                 "colon entry",
-                r#""managedHostBinPaths":["/nix/store/a:b"]"#,
-                "managedHostBinPaths",
+                r#""hostBinPaths":["/nix/store/a:b"]"#,
+                "hostBinPaths",
             ),
             (
                 "non-string entry",
-                r#""managedHostBinPaths":[1]"#,
+                r#""hostBinPaths":[1]"#,
                 "expected a string",
             ),
             (
                 "non-array value",
-                r#""managedHostBinPaths":"/nix/store/a/bin""#,
+                r#""hostBinPaths":"/nix/store/a/bin""#,
                 "expected a sequence",
             ),
         ] {
-            let invalid = VALID_CONFIG_JSON.replace(r#""managedHostBinPaths":[]"#, replacement);
+            let invalid = VALID_CONFIG_JSON.replace(r#""hostBinPaths":[]"#, replacement);
             let error = CtlConfig::parse(invalid.as_bytes())
                 .expect_err(&format!("input: {label}; expected: rejection"));
             let message = error.to_string();
@@ -309,37 +305,37 @@ mod tests {
         let invalid_cases = [
             (
                 "empty name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "dotted name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my.moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my.moat","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "whitespace name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my moat","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "hash name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat#shell","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat#shell","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "quoted name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\"shell","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\"shell","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "control-character name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\nshell","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\nshell","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "leading digit name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"1moat","managedHostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"1moat","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
         ];

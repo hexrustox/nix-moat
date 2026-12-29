@@ -23,10 +23,10 @@ fn seed_current_running_project(workspace: &Workspace, name: &str) -> (PathBuf, 
     (project, container)
 }
 
-fn shell_hook_config(managed_host_bin_paths: &[&str]) -> String {
+fn shell_hook_config(host_bin_paths: &[&str]) -> String {
     let mut config = base_ctl_config_value();
     config["watchFiles"] = serde_json::json!(["flake.lock"]);
-    config["managedHostBinPaths"] = serde_json::json!(managed_host_bin_paths);
+    config["hostBinPaths"] = serde_json::json!(host_bin_paths);
     config.to_string()
 }
 
@@ -262,10 +262,10 @@ fn run_shell_hook_with_unset_path(
 }
 
 #[test]
-fn shell_hook_orders_managed_paths_dedup_runtime_and_remaining_entries() {
+fn shell_hook_orders_host_bin_paths_dedup_runtime_and_remaining_entries() {
     let workspace = Workspace::new();
     let (project, container) = seed_current_running_project(&workspace, "project");
-    let managed = [
+    let host_bin_paths = [
         "/nix/store/second/bin",
         "/nix/store/first/bin",
         "/nix/store/second/bin",
@@ -281,7 +281,7 @@ fn shell_hook_orders_managed_paths_dedup_runtime_and_remaining_entries() {
     let process_path = OsString::from_vec(raw_path);
 
     let output = workspace
-        .command_with_config_json("shell-hook", &project, shell_hook_config(&managed))
+        .command_with_config_json("shell-hook", &project, shell_hook_config(&host_bin_paths))
         .env("PATH", &process_path)
         .run("moat-ctl should run");
 
@@ -298,19 +298,19 @@ fn shell_hook_orders_managed_paths_dedup_runtime_and_remaining_entries() {
     let expected = expected_host_output_bytes(&project, &container, &expected_path);
     assert_eq!(
         output.stdout, expected,
-        "shell-hook must deduplicate managed paths, prepend them and the runtime directory, remove earlier managed/runtime entries, and preserve remaining entries including empty entries"
+        "shell-hook must deduplicate host bin paths, prepend them and the runtime directory, remove earlier host bin/runtime entries, and preserve remaining entries including empty entries"
     );
 }
 
 #[test]
-fn shell_hook_deduplicates_runtime_dir_from_managed_paths() {
+fn shell_hook_deduplicates_runtime_dir_from_host_bin_paths() {
     let workspace = Workspace::new();
     let (project, container) = seed_current_running_project(&workspace, "project");
     let runtime_dir = expected_command_wrapper_dir(&project);
     let runtime_dir = runtime_dir
         .to_str()
         .expect("workspace project path should be UTF-8");
-    let managed = [
+    let host_bin_paths = [
         "/nix/store/second/bin",
         runtime_dir,
         "/nix/store/first/bin",
@@ -319,13 +319,13 @@ fn shell_hook_deduplicates_runtime_dir_from_managed_paths() {
     let default_path = workspace.default_path();
 
     let output = workspace
-        .command_with_config_json("shell-hook", &project, shell_hook_config(&managed))
+        .command_with_config_json("shell-hook", &project, shell_hook_config(&host_bin_paths))
         .run("moat-ctl should run");
 
     assert_success_with_stderr(
         &output,
         "",
-        "shell-hook should accept a runtime wrapper directory among managed host bin paths",
+        "shell-hook should accept a runtime wrapper directory among host bin paths",
     );
     let mut expected_path = b"/nix/store/second/bin:/nix/store/first/bin:".to_vec();
     expected_path.extend_from_slice(runtime_dir.as_bytes());
@@ -334,7 +334,7 @@ fn shell_hook_deduplicates_runtime_dir_from_managed_paths() {
     let expected = expected_host_output_bytes(&project, &container, &expected_path);
     assert_eq!(
         output.stdout, expected,
-        "the runtime directory must appear exactly once after the deduplicated managed directories"
+        "the runtime directory must appear exactly once after the deduplicated host bin directories"
     );
 }
 
@@ -342,14 +342,14 @@ fn shell_hook_deduplicates_runtime_dir_from_managed_paths() {
 fn shell_hook_preserves_raw_path_bytes_and_shell_quotes_specials() {
     let workspace = Workspace::new();
     let (project, container) = seed_current_running_project(&workspace, "project");
-    let managed = ["/managed/bin"];
+    let host_bin_paths = ["/host/bin"];
     let default_path = workspace.default_path();
     let mut raw_path = default_path.as_bytes().to_vec();
     raw_path.extend_from_slice(b":/weird/it's\n\"$(touch pwned)\"\xff:/tail");
     let process_path = OsString::from_vec(raw_path.clone());
 
     let output = workspace
-        .command_with_config_json("shell-hook", &project, shell_hook_config(&managed))
+        .command_with_config_json("shell-hook", &project, shell_hook_config(&host_bin_paths))
         .env("PATH", &process_path)
         .run("moat-ctl should run");
 
@@ -359,7 +359,7 @@ fn shell_hook_preserves_raw_path_bytes_and_shell_quotes_specials() {
         "shell-hook should handle raw non-UTF-8 PATH bytes and shell-sensitive entries",
     );
     let runtime_dir = expected_command_wrapper_dir(&project);
-    let mut expected_path = b"/managed/bin:".to_vec();
+    let mut expected_path = b"/host/bin:".to_vec();
     expected_path.extend_from_slice(runtime_dir.as_os_str().as_bytes());
     expected_path.push(b':');
     expected_path.extend_from_slice(&raw_path);
@@ -391,15 +391,15 @@ fn shell_hook_preserves_raw_path_bytes_and_shell_quotes_specials() {
 }
 
 #[test]
-fn shell_hook_includes_managed_and_runtime_directories_with_empty_path() {
+fn shell_hook_includes_host_bin_and_runtime_directories_with_empty_path() {
     let workspace = Workspace::new();
     let (project, container) = seed_current_running_project(&workspace, "project");
-    let managed = ["/managed/bin"];
+    let host_bin_paths = ["/host/bin"];
     symlink(workspace.tool_path("podman"), project.join("podman"))
         .expect("project-local podman symlink should be creatable");
 
     let output = workspace
-        .command_with_config_json("shell-hook", &project, shell_hook_config(&managed))
+        .command_with_config_json("shell-hook", &project, shell_hook_config(&host_bin_paths))
         .env("PATH", "")
         .run("moat-ctl should run");
 
@@ -409,22 +409,23 @@ fn shell_hook_includes_managed_and_runtime_directories_with_empty_path() {
         "shell-hook should succeed with an empty PATH when project-local tools resolve child commands",
     );
     let runtime_dir = expected_command_wrapper_dir(&project);
-    let mut expected_path = b"/managed/bin:".to_vec();
+    let mut expected_path = b"/host/bin:".to_vec();
     expected_path.extend_from_slice(runtime_dir.as_os_str().as_bytes());
     let expected = expected_host_output_bytes(&project, &container, &expected_path);
     assert_eq!(
         output.stdout, expected,
-        "an empty PATH must still emit managed directories followed by the runtime wrapper directory"
+        "an empty PATH must still emit host bin directories followed by the runtime wrapper directory"
     );
 }
 
 #[test]
-fn shell_hook_includes_managed_and_runtime_directories_with_unset_path() {
+fn shell_hook_includes_host_bin_and_runtime_directories_with_unset_path() {
     let workspace = Workspace::new();
     let (project, container) = seed_current_running_project(&workspace, "project");
-    let managed = ["/managed/bin"];
+    let host_bin_paths = ["/host/bin"];
 
-    let output = run_shell_hook_with_unset_path(&workspace, &project, &shell_hook_config(&managed));
+    let output =
+        run_shell_hook_with_unset_path(&workspace, &project, &shell_hook_config(&host_bin_paths));
 
     assert_success_with_stderr(
         &output,
@@ -432,12 +433,12 @@ fn shell_hook_includes_managed_and_runtime_directories_with_unset_path() {
         "shell-hook should succeed with PATH unset when the default exec search path resolves child commands",
     );
     let runtime_dir = expected_command_wrapper_dir(&project);
-    let mut expected_path = b"/managed/bin:".to_vec();
+    let mut expected_path = b"/host/bin:".to_vec();
     expected_path.extend_from_slice(runtime_dir.as_os_str().as_bytes());
     let expected = expected_host_output_bytes(&project, &container, &expected_path);
     assert_eq!(
         output.stdout, expected,
-        "an unset PATH must emit managed directories followed by the runtime wrapper directory"
+        "an unset PATH must emit host bin directories followed by the runtime wrapper directory"
     );
 }
 
@@ -450,11 +451,11 @@ fn shell_hook_quotes_shell_sensitive_project_root_assignments() {
     let container = expected_container_name("pro-ject-s---touch-pwned-", &project);
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
-    let managed = ["/managed/bin"];
+    let host_bin_paths = ["/host/bin"];
     let default_path = workspace.default_path();
 
     let output = workspace
-        .command_with_config_json("shell-hook", &project, shell_hook_config(&managed))
+        .command_with_config_json("shell-hook", &project, shell_hook_config(&host_bin_paths))
         .run("moat-ctl should run");
 
     assert_success_with_stderr(
@@ -463,7 +464,7 @@ fn shell_hook_quotes_shell_sensitive_project_root_assignments() {
         "shell-hook should succeed for a project root containing shell-sensitive characters",
     );
     let runtime_dir = expected_command_wrapper_dir(&project);
-    let mut expected_path = b"/managed/bin:".to_vec();
+    let mut expected_path = b"/host/bin:".to_vec();
     expected_path.extend_from_slice(runtime_dir.as_os_str().as_bytes());
     expected_path.push(b':');
     expected_path.extend_from_slice(default_path.as_bytes());
@@ -498,11 +499,11 @@ fn shell_hook_quotes_shell_sensitive_project_root_assignments() {
 fn shell_hook_path_is_idempotent_across_repeated_evaluation() {
     let workspace = Workspace::new();
     let (project, _container) = seed_current_running_project(&workspace, "project");
-    let managed = ["/managed/one", "/managed/two", "/managed/one"];
-    let config = shell_hook_config(&managed);
+    let host_bin_paths = ["/host/one", "/host/two", "/host/one"];
+    let config = shell_hook_config(&host_bin_paths);
     let default_path = workspace.default_path();
     let mut initial_path = default_path.as_bytes().to_vec();
-    initial_path.extend_from_slice(b":/managed/two:/base/bin:/managed/one:/tail");
+    initial_path.extend_from_slice(b":/host/two:/base/bin:/host/one:/tail");
     let initial_path = OsString::from_vec(initial_path);
 
     let first = workspace

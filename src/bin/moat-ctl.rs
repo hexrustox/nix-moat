@@ -20,7 +20,7 @@ use nix_moat::{
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     fingerprint::Fingerprint,
-    host_path::{ManagedHostBinPath, compute_host_path, render_path_export},
+    host_path::{HostBinPath, compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     owned_environment::{
@@ -88,7 +88,7 @@ struct Config {
     derivation: OsString,
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
-    managed_host_bin_paths: Vec<ManagedHostBinPath>,
+    host_bin_paths: Vec<HostBinPath>,
     podman_create_options: Vec<OsString>,
 }
 
@@ -391,7 +391,7 @@ fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
         derivation: OsString::from(config.image_drv()),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
-        managed_host_bin_paths: config.managed_host_bin_paths().to_vec(),
+        host_bin_paths: config.host_bin_paths().to_vec(),
         podman_create_options: config
             .podman_create_options()
             .iter()
@@ -907,7 +907,7 @@ fn run_tool(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
 fn print_assignments(identity: &ProjectIdentity, config: &Config) -> Result<(), Failure> {
     let process_path = env::var_os("PATH");
     let host_path = compute_host_path(
-        &config.managed_host_bin_paths,
+        &config.host_bin_paths,
         identity.project_root(),
         process_path.as_deref(),
     );

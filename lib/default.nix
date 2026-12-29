@@ -50,7 +50,7 @@ in
       commandWrapperPackagePaths = map (
         package: builtins.unsafeDiscardStringContext "${package}"
       ) commandWrapperCompilation.packages;
-      moatDevShellShellHook =
+      moatShellHook =
         "export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
         + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
         + "\n";
@@ -65,7 +65,7 @@ in
       explicitCommandWrapperBinPaths = map (
         wrapper: "${pkgs.lib.getBin wrapper}/bin"
       ) commandWrapperCompilation.wrappers;
-      configuredManagedHostBinPaths = builtInBinPaths ++ explicitCommandWrapperBinPaths;
+      configuredHostBinPaths = builtInBinPaths ++ explicitCommandWrapperBinPaths;
       controlConfig = builtins.toJSON {
         inherit
           imageRef
@@ -74,11 +74,11 @@ in
           watchFiles
           moatDevShellName
           ;
-        managedHostBinPaths = map builtins.unsafeDiscardStringContext configuredManagedHostBinPaths;
+        hostBinPaths = map builtins.unsafeDiscardStringContext configuredHostBinPaths;
         podmanCreateOptions = podmanOptions;
       };
 
-      managedHostShellHook = ''
+      hostShellHook = ''
         export __NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg controlConfig}
         export __NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
         if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
@@ -96,11 +96,11 @@ in
           builtPackages.moat-ctl
         ]
         ++ commandWrapperCompilation.wrappers;
-        shellHook = managedHostShellHook;
+        shellHook = hostShellHook;
       };
       moatDevShell = {
         packages = commandWrapperCompilation.packages;
-        shellHook = moatDevShellShellHook;
+        shellHook = moatShellHook;
       };
     };
 }

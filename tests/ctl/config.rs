@@ -79,13 +79,13 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
 }
 
 #[test]
-fn malformed_managed_host_bin_paths_fails_config_consuming_commands_before_work() {
+fn malformed_host_bin_paths_fails_config_consuming_commands_before_work() {
     for command_name in ["shell-hook", "start", "status", "restart"] {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
         let mut config = base_ctl_config_value();
-        config["managedHostBinPaths"] = serde_json::json!(["relative/bin"]);
-        let context = format!("input: moat-ctl {command_name} with malformed managedHostBinPaths");
+        config["hostBinPaths"] = serde_json::json!(["relative/bin"]);
+        let context = format!("input: moat-ctl {command_name} with malformed hostBinPaths");
 
         let output = workspace
             .base_command(&project)
@@ -98,9 +98,9 @@ fn malformed_managed_host_bin_paths_fails_config_consuming_commands_before_work(
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             stderr.starts_with("moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
-                && stderr.contains("managedHostBinPaths")
+                && stderr.contains("hostBinPaths")
                 && stderr.contains("moat-ctl: hint: enter the host devshell"),
-            "{context}; expected structured configuration failure naming managedHostBinPaths and the host-devshell hint; actual: {stderr:?}"
+            "{context}; expected structured configuration failure naming hostBinPaths and the host-devshell hint; actual: {stderr:?}"
         );
         assert!(
             !stderr.contains(REMOVED_WRAPPER_DIR_ENV),
