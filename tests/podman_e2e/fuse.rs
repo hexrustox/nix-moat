@@ -118,6 +118,10 @@ impl FuseComposition {
         self.child.as_ref().map(Child::id)
     }
 
+    pub(crate) fn is_mounted(&self) -> bool {
+        is_path_mounted(&self.mountpoint)
+    }
+
     /// Unmounts the composed filesystem and waits for or terminates the
     /// `fuse-overlayfs` process.
     pub(crate) fn cleanup(&mut self) -> Result<(), String> {
@@ -238,6 +242,205 @@ impl Drop for FuseComposition {
             eprintln!("nix-moat e2e FUSE composition cleanup failed: {error}");
         }
     }
+}
+
+/// A persistent per-run FUSE composition with its disposable upper/work
+/// volume, mountpoint, and RAII cleanup guard.
+///
+/// Dropping the guard removes tracked containers that bind the composition,
+/// unmounts the composed filesystem, reaps `fuse-overlayfs`, and removes its
+/// upper/work volume and mountpoint before the workspace removes tracked
+/// volumes.
+pub(crate) struct PersistentFuseComposition<'a> {
+    workspace: &'a TestWorkspace,
+    composition: Option<FuseComposition>,
+    mountpoint: PathBuf,
+    run_volume: String,
+    process_id: Option<u32>,
+    context: String,
+    armed: bool,
+}
+
+impl<'a> PersistentFuseComposition<'a> {
+    /// Establishes one base-store FUSE composition for the whole run with the
+    /// fixed binaries-first lower order and a disposable per-run upper/work
+    /// volume.
+    pub(crate) fn mount_base_store(
+        workspace: &'a TestWorkspace,
+        binaries_lower: &Path,
+        dependencies_lower: &Path,
+        run_volume: &str,
+        mountpoint: &Path,
+        context: &str,
+    ) -> Result<Self, String> {
+        if workspace.volume_exists(run_volume) {
+            return Err(format!(
+                "{context}; disposable per-run FUSE upper/work volume '{run_volume}' should not already exist"
+            ));
+        }
+        workspace.track_temp_volume(run_volume);
+        let (_volume, upper_dir, work_dir) =
+            create_upper_work_volume(workspace, run_volume, context);
+        let composition = match FuseComposition::mount_base_store(
+            binaries_lower,
+            dependencies_lower,
+            &upper_dir,
+            &work_dir,
+            mountpoint,
+            context,
+        ) {
+            Ok(composition) => composition,
+            Err(error) => {
+                let cleanup = cleanup_persistent_mount_resources(workspace, run_volume, mountpoint);
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup_error) => format!("{error}; {cleanup_error}"),
+                });
+            }
+        };
+        let mountpoint = composition.mountpoint().to_path_buf();
+        let process_id = composition.process_id();
+        Ok(Self {
+            workspace,
+            composition: Some(composition),
+            mountpoint,
+            run_volume: run_volume.to_owned(),
+            process_id,
+            context: context.to_owned(),
+            armed: true,
+        })
+    }
+
+    pub(crate) fn mountpoint(&self) -> &Path {
+        &self.mountpoint
+    }
+
+    pub(crate) fn run_volume(&self) -> &str {
+        &self.run_volume
+    }
+
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        self.process_id
+    }
+
+    /// Asserts the same FUSE mount and `fuse-overlayfs` process remain alive.
+    pub(crate) fn assert_persistent(&self, context: &str) {
+        let composition = self.composition.as_ref().unwrap_or_else(|| {
+            panic!(
+                "{context}; persistent FUSE composition for '{}' is no longer active",
+                self.mountpoint.display()
+            )
+        });
+        assert!(
+            composition.is_mounted(),
+            "{context}; persistent FUSE mount '{}' should remain mounted",
+            self.mountpoint.display()
+        );
+        let pid = self.process_id.unwrap_or_else(|| {
+            panic!(
+                "{context}; persistent FUSE composition for '{}' should have a fuse-overlayfs process ID",
+                self.mountpoint.display()
+            )
+        });
+        assert!(
+            process_is_fuse_overlayfs_for(pid, &self.mountpoint),
+            "{context}; persistent 'fuse-overlayfs' process {pid} for mountpoint '{}' should still be running",
+            self.mountpoint.display()
+        );
+    }
+
+    /// Removes tracked containers that bind the mount, unmounts the composition
+    /// and reaps its process, then removes its upper/work volume and mountpoint.
+    pub(crate) fn cleanup(&mut self) -> Result<(), String> {
+        if !self.armed {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        self.workspace.cleanup_tracked_containers();
+        if let Some(mut composition) = self.composition.take()
+            && let Err(error) = composition.cleanup()
+        {
+            failures.push(error);
+        }
+        if let Err(error) =
+            cleanup_persistent_mount_resources(self.workspace, &self.run_volume, &self.mountpoint)
+        {
+            failures.push(error);
+        }
+        if failures.is_empty() {
+            self.armed = false;
+            Ok(())
+        } else {
+            Err(format!(
+                "{}; per-run FUSE cleanup failed: {}",
+                self.context,
+                failures.join("; ")
+            ))
+        }
+    }
+}
+
+impl Drop for PersistentFuseComposition<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = self.cleanup()
+        {
+            eprintln!("nix-moat e2e persistent FUSE composition cleanup failed: {error}");
+        }
+    }
+}
+
+fn cleanup_persistent_mount_resources(
+    workspace: &TestWorkspace,
+    run_volume: &str,
+    mountpoint: &Path,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
+    if workspace.volume_exists(run_volume) {
+        let output = workspace.podman(&["volume", "rm", "--force", run_volume]);
+        if workspace.volume_exists(run_volume) {
+            failures.push(format!(
+                "per-run FUSE upper/work volume '{run_volume}' remains after cleanup; podman rm status: {:?}, stderr: {:?}",
+                output.status,
+                output_text(&output.stderr)
+            ));
+        }
+    }
+    if !workspace.volume_exists(run_volume) {
+        workspace.untrack_temp_volume(run_volume);
+    }
+    match fs::remove_dir(mountpoint) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => failures.push(format!(
+            "cannot remove per-run FUSE mountpoint '{}' after cleanup: {error}",
+            mountpoint.display()
+        )),
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn process_is_fuse_overlayfs_for(pid: u32, mountpoint: &Path) -> bool {
+    let Ok(cmdline) = fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")) else {
+        return false;
+    };
+    let arguments: Vec<String> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .map(|argument| String::from_utf8_lossy(argument).into_owned())
+        .collect();
+    let is_fuse_overlayfs = arguments
+        .first()
+        .is_some_and(|program| program.contains("fuse-overlayfs"));
+    let mountpoint_text = mountpoint.to_string_lossy();
+    is_fuse_overlayfs
+        && arguments
+            .iter()
+            .any(|argument| argument.contains(mountpoint_text.as_ref()))
 }
 
 /// Creates a Podman volume holding sibling upper and work directories on the

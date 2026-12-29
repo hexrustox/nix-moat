@@ -587,6 +587,14 @@ pub(crate) fn validity_db_registered_paths_at_mount(
         .unwrap_or_else(|error| panic!("{context}; cannot parse validity database dump: {error}"))
 }
 
+pub(crate) fn validity_db_registered_paths_from_dump(
+    dump: &[u8],
+    context: &str,
+) -> BTreeSet<String> {
+    parse_validity_db_dump_paths(dump)
+        .unwrap_or_else(|error| panic!("{context}; cannot parse validity database dump: {error}"))
+}
+
 pub(crate) fn assert_store_entries_preserved(
     before: &BTreeMap<String, StoreEntryState>,
     after: &BTreeMap<String, StoreEntryState>,
