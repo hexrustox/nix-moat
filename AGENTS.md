@@ -26,10 +26,10 @@ When writing Rust code, load the `rust-best-practices` skill.
 
 ## Messages
 
-- When adding or changing a user-facing error message, follow `docs/agents/error-message.md`.
-- When adding or changing a **State message**, follow `docs/agents/state-message.md`.
-- When adding or changing a **moat server** log message, follow `docs/agents/log-message.md`.
-- When quoting a literal value in a message, follow `docs/agents/quoting-in-messages.md`.
+- When adding or changing a user-facing error message, follow `docs/agents/messages/error-message.md`.
+- When adding or changing a **State message**, follow `docs/agents/messages/state-message.md`.
+- When adding or changing a **moat server** log message, follow `docs/agents/messages/log-message.md`.
+- When quoting a literal value in a message, follow `docs/agents/messages/quoting-in-messages.md`.
 
 ## Nix
 

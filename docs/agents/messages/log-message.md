@@ -17,8 +17,8 @@ Write each event as one line in one of these forms:
 - Write the level as `ERROR`, `WARNING`, or `INFO`.
 - Write the event in lowercase, naming what happened and its relevant values. End the line after the event. Do not add a trailing period, decoration, thread name, or stack trace.
 - Assign a command ID once when the **forwarded command** is accepted. Keep the ID unique within that **moat server** process and include it on every later line for that command until cleanup finishes.
-- Write one complete UTF-8 line ending in a newline through the shared log sink.
-- Take the timestamp under the same lock that serializes writes so line order and timestamps agree.
+- Write one complete UTF-8 line ending in a newline.
+- Keep line order and timestamps consistent with each other.
 
 ## Emission
 
@@ -26,34 +26,23 @@ Do not use the level as a filter or configuration setting. Emit every line with 
 
 ### Levels
 
-- `ERROR`: the **moat server** failed at work it owns, or cleanup is incomplete. Examples include startup failure, a lost child reaper, a failed socket removal, and a failed process-group signal.
-- `WARNING`: the **moat server** handled an unexpected external or **moat client** condition, or forced cleanup. Examples include rejected or incompatible connections, invalid client traffic, liveness timeouts, and `SIGKILL` escalation after a process group ignored `SIGTERM`.
-- `INFO`: expected **moat server** and command lifecycle events. This includes readiness, shutdown signals, accepted commands, command outcomes, and start failures caused by the requested working directory or executable.
+- `ERROR`: the **moat server** failed at work it owns, or cleanup is incomplete.
+- `WARNING`: the **moat server** handled an unexpected external or **moat client** condition, or forced cleanup.
+- `INFO`: expected **moat server** and command lifecycle events, including start failures caused by the requested working directory or executable.
 - Select the level by who or what caused the condition, not only by severity. Log a user's missing working directory as an `INFO` command outcome even though the command failed. Log malformed **moat client** traffic as a `WARNING` even when the **moat server** rejects it cleanly.
 
-### Required events
+### Events
 
-- **Server lifecycle:** log once when the **moat server** is ready to accept commands, and once when shutdown starts, with the received signal. Log a failure that prevents startup once at the top level.
-- **Command acceptance:** log once for every accepted **forwarded command**, after its frame is decoded and it receives an ID. Include the working directory and every argument.
-- **Command outcome:** log once for every accepted **forwarded command**, after its outcome is known and server-side cleanup has finished. Record the exit status, terminating signal, start failure, disconnect, liveness timeout, or shutdown termination. Emit this line even when the **moat client** also receives the result.
-- **Rejected connections:** log once when a connection is rejected before a command is accepted, with the reason. Keep a clean EOF or probe before any frame silent.
-- **Cleanup intervention:** log only when ordinary cleanup does not suffice or fails. Log escalation, a process group that remains after `SIGKILL`, escaped descendants that require server cleanup, and a stopped child reaper.
-- **Internal failures:** log once where handling is decided, such as failing to start a thread the **moat server** needs.
+An event earns a log line when it is a **server-owned boundary, change, or handled failure**: the **moat server** starts or ends work it owns, changes that work, or handles an unexpected condition. Log it once, at the point the server decides the outcome—not where the condition is observed, propagated, or repeated.
 
-### Omitted events
-
-- Do not log successful connection setup, clean disconnects before a command, probes and pongs, credit updates, or normal signal delivery.
-- Record normal process exit and signal termination only in the command outcome line.
-- Do not log successful cleanup, expected `ESRCH` when signaling, or each step of a cleanup sequence.
-- Do not log an error again at an outer layer. Log the condition where the **moat server** decides how to handle it, not where it is returned or propagated.
-- Combine one condition and its consequence into one line. For example, log a failed write to a vanished **moat client** as the command's disconnect outcome, not as a separate write-failure line followed by a termination line. Log a later, independent cleanup escalation on its own line.
+- A condition and its consequence are one event; log them on one line. Log a later, independent escalation on its own line.
+- Another line that already implies the condition replaces a log line for it. Successful internal steps and intermediate steps of one recovery therefore stay silent.
+- Do not repeat an error at an outer layer.
 
 ### Delivery
 
 - Treat logging as best-effort. A log write failure must not fail a command, alter a protocol response, or stop the **moat server**.
-- Render the event and its values before acquiring the log lock. Add the timestamp and write the complete line while holding that lock.
 - Ignore log write errors.
-- Do not log from a signal handler or while holding a lock needed to make progress.
 - Do not rely on logs as the only handling for a condition.
 
 ## Content and Values
