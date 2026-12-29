@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use nix_moat::{
     Detail, Failure,
     command_wrappers::runtime_wrapper_dir,
-    owned_environment::{COMMAND_WRAPPER_PACKAGES_ENV, OwnedEnvironment, OwnedVariable},
+    owned_environment::{
+        COMMAND_WRAPPER_PACKAGES_ENV, OwnedEnvironment, OwnedVariable, environment_variable_failure,
+    },
     quote,
 };
 const RESERVED_WRAPPER_NAMES: &[&str] = &["moat", "moat-ctl"];
@@ -152,10 +154,7 @@ fn command_wrapper_packages(environment: &OwnedEnvironment) -> Result<Vec<PathBu
 }
 
 fn invalid_packages_env(cause: String) -> Failure {
-    Failure::invalid(format!(
-        "environment variable {COMMAND_WRAPPER_PACKAGES_ENV}"
-    ))
-    .cause(Detail::new(cause))
+    environment_variable_failure(COMMAND_WRAPPER_PACKAGES_ENV, Detail::new(cause))
 }
 
 fn reset_runtime_dir(runtime_dir: &Path) -> Result<(), Failure> {

@@ -5,8 +5,7 @@ use serde::{Deserialize, Deserializer};
 use crate::config_json;
 use crate::env_spec::EnvSpec;
 use crate::failure::{Failure, quote};
-
-pub use crate::owned_environment::CLIENT_CONFIG_ENV;
+use crate::owned_environment::CLIENT_CONFIG_ENV;
 
 /// Validated client configuration exported by the **host devshell**.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

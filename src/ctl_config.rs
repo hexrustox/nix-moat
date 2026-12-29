@@ -5,8 +5,7 @@ use serde::Deserialize;
 use crate::config_json;
 use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure};
-
-pub use crate::owned_environment::CTL_CONFIG_ENV;
+use crate::owned_environment::CTL_CONFIG_ENV;
 
 /// Validated lifecycle configuration exported by the host devshell.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

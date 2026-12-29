@@ -119,12 +119,8 @@ fn client_config(environment: &OwnedEnvironment) -> Result<ClientConfig, Failure
             OwnedVariable::ClientConfig,
             OsStr::new(DEFAULT_CLIENT_CONFIG_JSON),
         )
-        .map_err(environment_presence_failure)?;
+        .map_err(PresenceFailure::into_failure)?;
     ClientConfig::parse(value.as_bytes())
-}
-
-fn environment_presence_failure(failure: PresenceFailure) -> Failure {
-    Failure::invalid(format!("environment variable {}", failure.variable_name())).cause(failure)
 }
 
 fn finish_with_failure(failure: &Failure) -> ExitCode {
@@ -406,5 +402,5 @@ fn project_root(environment: &OwnedEnvironment) -> Result<PathBuf, Failure> {
     environment
         .required(OwnedVariable::ProjectRoot)
         .map(|value| PathBuf::from(value.to_os_string()))
-        .map_err(|failure| environment_presence_failure(failure).hint("enter the host devshell"))
+        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))
 }

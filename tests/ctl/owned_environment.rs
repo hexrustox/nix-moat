@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn help_ignores_missing_empty_and_malformed_owned_values() {
+fn help_and_version_ignore_missing_empty_and_malformed_owned_values() {
     let cases: Vec<(&str, Vec<(&str, OsString)>)> = vec![
         ("missing", Vec::new()),
         (
@@ -27,101 +27,51 @@ fn help_ignores_missing_empty_and_malformed_owned_values() {
         ),
     ];
 
-    for (case, envs) in cases {
-        let workspace = Workspace::new();
-        let project = workspace.create_project("project");
-        let mut command = workspace.base_command(&project).arg("--help");
-        for (name, value) in envs {
-            command = command.env(name, value);
+    for flag in ["--help", "--version"] {
+        for (case, envs) in &cases {
+            let workspace = Workspace::new();
+            let project = workspace.create_project("project");
+            let mut command = workspace.base_command(&project).arg(flag);
+            for &(name, ref value) in envs {
+                command = command.env(name, value);
+            }
+            let output = command.run(&format!("{case} owned values: moat-ctl should run"));
+
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "input: {case} owned environment values with {flag}; expected: exit 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "input: {case} owned environment values with {flag}; expected: empty stderr; actual: {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if flag == "--help" {
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("Usage: moat-ctl"),
+                    "input: {case} owned environment values with {flag}; expected: clap usage on stdout; actual: {:?}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            } else {
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    format!("moat-ctl {}\n", env!("CARGO_PKG_VERSION")),
+                    "input: {case} owned environment values with {flag}; expected: version line; actual: {:?}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
+            assert!(
+                workspace.podman_lifecycle_calls().is_empty()
+                    && workspace.nix_store_calls().is_empty(),
+                "input: {case} owned environment values with {flag}; expected: no tool calls; actual podman: {:?}, nix-store: {:?}",
+                workspace.podman_lifecycle_calls(),
+                workspace.nix_store_calls()
+            );
         }
-        let output = command.run(&format!("{case} owned values: moat-ctl should run"));
-
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "input: {case} owned environment values with --help; expected: exit 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            output.stderr.is_empty(),
-            "input: {case} owned environment values with --help; expected: empty stderr; actual: {:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Usage: moat-ctl"),
-            "input: {case} owned environment values with --help; expected: clap usage on stdout; actual: {:?}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        assert!(
-            workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
-            "input: {case} owned environment values with --help; expected: no tool calls; actual podman: {:?}, nix-store: {:?}",
-            workspace.podman_lifecycle_calls(),
-            workspace.nix_store_calls()
-        );
-    }
-}
-
-#[test]
-fn version_ignores_missing_empty_and_malformed_owned_values() {
-    let cases: Vec<(&str, Vec<(&str, OsString)>)> = vec![
-        ("missing", Vec::new()),
-        (
-            "empty",
-            vec![
-                ("NIX_MOAT_CTL_CONFIG", OsString::from("")),
-                ("NIX_MOAT_PROJECT_ROOT", OsString::from("")),
-                ("NIX_MOAT_CONTAINER", OsString::from("")),
-            ],
-        ),
-        (
-            "malformed",
-            vec![
-                ("NIX_MOAT_CTL_CONFIG", OsString::from("{not valid")),
-                (
-                    "NIX_MOAT_PROJECT_ROOT",
-                    OsString::from("relative-project-root"),
-                ),
-                ("NIX_MOAT_CONTAINER", OsString::from("-invalid/container")),
-            ],
-        ),
-    ];
-
-    for (case, envs) in cases {
-        let workspace = Workspace::new();
-        let project = workspace.create_project("project");
-        let mut command = workspace.base_command(&project).arg("--version");
-        for (name, value) in envs {
-            command = command.env(name, value);
-        }
-        let output = command.run(&format!("{case} owned values: moat-ctl should run"));
-
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "input: {case} owned environment values with --version; expected: exit 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            output.stderr.is_empty(),
-            "input: {case} owned environment values with --version; expected: empty stderr; actual: {:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("moat-ctl {}\n", env!("CARGO_PKG_VERSION")),
-            "input: {case} owned environment values with --version; expected: version line; actual: {:?}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        assert!(
-            workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
-            "input: {case} owned environment values with --version; expected: no tool calls; actual podman: {:?}, nix-store: {:?}",
-            workspace.podman_lifecycle_calls(),
-            workspace.nix_store_calls()
-        );
     }
 }
 

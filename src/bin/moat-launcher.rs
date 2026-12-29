@@ -21,10 +21,7 @@ use nix_moat::{
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    owned_environment::{
-        COMMAND_WRAPPER_PACKAGES_ENV, LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner,
-        PresenceFailure, SERVER_PATH_ENV,
-    },
+    owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure},
     quote, spawn_failure,
     startup_handshake::notify_launcher_state,
     watch_files::WatchFiles,
@@ -145,13 +142,13 @@ fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
 fn configured_server_path(environment: &OwnedEnvironment) -> Result<OsString, Failure> {
     environment
         .default_when_unset(OwnedVariable::ServerPath, OsStr::new(DEFAULT_SERVER_PATH))
-        .map_err(environment_presence_failure)
+        .map_err(PresenceFailure::into_failure)
 }
 
 fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
     let value = environment
         .required(OwnedVariable::LauncherConfig)
-        .map_err(|failure| environment_presence_failure(failure).hint("enter the host devshell"))?;
+        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))?;
     let config = LauncherConfig::parse(value.as_bytes())
         .map_err(|failure| failure.hint("enter the host devshell"))?;
 
@@ -160,10 +157,6 @@ fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_selector().clone(),
     })
-}
-
-fn environment_presence_failure(failure: PresenceFailure) -> Failure {
-    Failure::invalid(format!("environment variable {}", failure.variable_name())).cause(failure)
 }
 
 fn generate_cache(
@@ -344,12 +337,11 @@ if [ "$__nix_moat_publish_status" -ne 0 ]; then
 fi
 "#,
     );
-    script.push_str("unset ");
-    script.push_str(COMMAND_WRAPPER_PACKAGES_ENV);
-    script.push(' ');
-    script.push_str(LAUNCHER_CONFIG_ENV);
-    script.push(' ');
-    script.push_str(SERVER_PATH_ENV);
+    script.push_str("unset");
+    for variable in Owner::MoatLauncher.owned_variables() {
+        script.push(' ');
+        script.push_str(variable.name());
+    }
     script.push('\n');
     script.push_str("exec ");
     script.push_str(&INTERNAL_PUBLISH_FD.to_string());
