@@ -13,10 +13,10 @@ use std::sync::{Condvar, Mutex};
 
 use crate::fixture::{materialize_fixture, nix_eval_raw};
 use crate::harness::{
-    BoundedTasks, Phase, StoreLayersLock, TestWorkspace, check_prerequisites, lock_ignoring_poison,
-    unique_name,
+    BoundedTasks, Phase, TestWorkspace, build_package_image, check_prerequisites,
+    ensure_shared_store_volume, load_image_package_untraced, lock_ignoring_poison,
+    shared_store_podman_options,
 };
-use crate::layers::{build_package_image, load_image_package_untraced};
 
 const BASE_IMAGE_MARKER: &str = "nix-moat-e2e-base-file";
 const ALTERNATE_BASE_IMAGE_MARKER: &str = "nix-moat-e2e-alternate-base-file";
@@ -119,15 +119,9 @@ pub(crate) fn run() {
     // manual-teardown lifecycle after a base image change.
     let _root_phase = Phase::new("base_image");
     check_prerequisites("rootless Podman base image check");
-    let _lock = StoreLayersLock::acquire();
     let workspace = TestWorkspace::new();
-    let nix_volume = unique_name("nix-moat-e2e-base-image-nix");
-    workspace.track_temp_volume(&nix_volume);
-    workspace.podman_ok(
-        &["volume", "create", &nix_volume],
-        "base-image moat container persistent Nix volume should be creatable",
-    );
-    let podman_options = vec!["--volume".to_owned(), format!("{nix_volume}:/nix:rw")];
+    ensure_shared_store_volume(&workspace);
+    let podman_options = shared_store_podman_options();
     materialize_fixture(&workspace.project, &podman_options);
 
     let evaluation = evaluation::evaluate_base_image_values(&workspace.project);
@@ -158,7 +152,6 @@ pub(crate) fn run() {
     let path_base_image_path = packages.base_image.as_str();
 
     let workspace = &workspace;
-    let nix_volume = nix_volume.as_str();
     let base_image_ref = base_image_ref.as_str();
     let alternate_image_ref = alternate_image_ref.as_str();
     let load_gate = LoadGate::new();
@@ -194,7 +187,6 @@ pub(crate) fn run() {
             base_image_ref,
             base_tag,
             alternate_image_ref,
-            nix_volume,
             load_gate,
         );
     });
@@ -275,7 +267,6 @@ fn verify_lifecycle_scenario(
     base_image_ref: &str,
     base_tag: &str,
     alternate_image_ref: &str,
-    nix_volume: &str,
     load_gate: &LoadGate,
 ) {
     load_gate.wait_for_base_and_alternate();
@@ -284,7 +275,6 @@ fn verify_lifecycle_scenario(
         workspace,
         base_image_ref,
         alternate_image_ref,
-        nix_volume,
     );
 }
 

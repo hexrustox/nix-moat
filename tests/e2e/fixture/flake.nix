@@ -9,11 +9,9 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      layers = nix-moat.lib.nixMoat.layers pkgs;
       nixMoatLibrary = import ./nix-moat/lib {
         src = ./nix-moat;
         rustOverlay = nix-moat.inputs.rust-overlay.overlays.default;
-        rustOverlaySrc = nix-moat.inputs.rust-overlay.outPath;
       };
       mkMoatArgs = {
         inherit pkgs;
@@ -353,18 +351,6 @@
         printf '{"config":{}}\n' > root/config.json
         printf '[{"Config":"config.json","RepoTags":[],"Layers":["missing-layer/layer.tar"]}]\n' > root/manifest.json
       '';
-      mapLayerPaths =
-        roots: pinnedSources:
-        map (root: builtins.unsafeDiscardStringContext root.outPath) roots
-        ++ map (source: builtins.unsafeDiscardStringContext source) pinnedSources;
-      layerStorePaths = layer: mapLayerPaths layer.roots layer.pinnedSources;
-      withPathContext =
-        source:
-        builtins.appendContext source {
-          ${source} = {
-            path = true;
-          };
-        };
       lib = pkgs.lib;
       lifecycleConfigFromMoat =
         fixtureMoat:
@@ -379,26 +365,6 @@
           unescaped = lib.concatStringsSep "'" (lib.splitString "'\\''" inner);
         in
         builtins.fromJSON (builtins.unsafeDiscardStringContext unescaped);
-      extraDependencyEnabled = builtins.pathExists ./extra-dependency;
-      dependencyWarmingFailureEnabled = builtins.pathExists ./fail-dependency-warming;
-      controlledDependency = pkgs.writeText "nix-moat-e2e-controlled-dependency" (
-        builtins.readFile ./controlled-dependency.txt
-      );
-      dependencyRoots =
-        layers.deps.roots ++ pkgs.lib.optionals extraDependencyEnabled [ controlledDependency ];
-      dependencyPinnedSources = layers.deps.pinnedSources;
-      dependencyLayerPaths = mapLayerPaths dependencyRoots dependencyPinnedSources;
-      dependencyLayerTarget =
-        pkgs.runCommand "nix-moat-e2e-layer-dependencies"
-          {
-            paths = dependencyRoots ++ map withPathContext dependencyPinnedSources;
-          }
-          (
-            if dependencyWarmingFailureEnabled then
-              "echo 'intentional dependency warming failure' >&2\nexit 1"
-            else
-              "mkdir -p $out"
-          );
     in
     {
       packages.${system} = {
@@ -418,8 +384,6 @@
         invalid-base-missing-config = moatWithMissingConfigBase.image;
         invalid-base-multi-image = moatWithMultiImageBase.image;
         invalid-base-missing-layer = moatWithMissingLayerBase.image;
-        layer-dependencies = dependencyLayerTarget;
-        layer-binaries = layers.binaries.target;
       };
       devShells.${system} = {
         host = moat.hostDevShell;
@@ -451,16 +415,6 @@
           ];
         };
       };
-      layerKeys.${system} = {
-        binaries = layers.binaries.key;
-      };
-      layerPaths.${system} = {
-        dependencies = dependencyLayerPaths;
-        binaries = layerStorePaths layers.binaries;
-      };
-      controlledDependencyPaths.${system} = [
-        (builtins.unsafeDiscardStringContext controlledDependency.outPath)
-      ];
       fixtureMoatPackagePaths.${system} = [
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
       ];
