@@ -46,8 +46,7 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
     let cache = seed_devshell_cache(&project, &fingerprint);
     let startup_socket = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
@@ -166,8 +165,7 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
 
 #[test]
 fn status_reports_stale_when_either_fingerprint_label_is_mismatched_or_missing() {
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let wrong_moat = "0".repeat(64);
     let wrong_options = "1".repeat(64);
     let cases: [(&str, Option<&str>, Option<&str>); 4] = [
@@ -328,8 +326,7 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let override_container = "management-target";
     workspace.set_current_container(override_container, true, &fingerprint);
 
@@ -371,8 +368,7 @@ fn status_discovers_project_root_from_nested_current_directory() {
     fs::create_dir_all(&nested).expect("nested project directory should be creatable");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_current_container(&container, true, &fingerprint);
 
     let output = workspace
@@ -555,8 +551,7 @@ fn status_compares_configured_podman_create_options_fingerprint() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint("moat", &[("flake.lock", Some("locked"))]);
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     let options = ["--read-only"];
     workspace.set_running_with_labels(
         &container,

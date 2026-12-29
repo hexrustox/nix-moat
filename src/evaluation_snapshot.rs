@@ -155,7 +155,6 @@ impl EvaluationSnapshot {
     pub fn create(
         project_root: &Path,
         watch_files: &WatchFiles,
-        moat_dev_shell_name: &str,
         expected_fingerprint: &MoatDevShellFingerprint,
         scratch_dir: &Path,
         store: &impl SnapshotStore,
@@ -174,12 +173,7 @@ impl EvaluationSnapshot {
             archived
         };
         if let MoatDevShellFingerprint::Active(expected_fingerprint) = expected_fingerprint {
-            verify_snapshot_fingerprint(
-                &snapshot_path,
-                moat_dev_shell_name,
-                expected_fingerprint,
-                watch_files,
-            )?;
+            verify_snapshot_fingerprint(&snapshot_path, expected_fingerprint, watch_files)?;
         }
         Ok(Self {
             store_path: snapshot_path,
@@ -189,16 +183,12 @@ impl EvaluationSnapshot {
 
 fn verify_snapshot_fingerprint(
     snapshot: &Path,
-    moat_dev_shell_name: &str,
     expected_fingerprint: &str,
     watch_files: &WatchFiles,
 ) -> Result<(), Failure> {
-    let fingerprint = match watch_files
-        .fingerprint(snapshot, moat_dev_shell_name)
-        .map_err(|failure| {
-            Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display()))
-                .cause(failure)
-        })? {
+    let fingerprint = match watch_files.fingerprint(snapshot).map_err(|failure| {
+        Failure::cannot("fingerprint evaluation snapshot", quote(snapshot.display())).cause(failure)
+    })? {
         MoatDevShellFingerprint::Active(fingerprint) => fingerprint,
         MoatDevShellFingerprint::Empty => {
             return Err(Failure::invalid(format!(
@@ -430,7 +420,6 @@ mod tests {
         let result = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock", "stale.lock"]),
-            "moat",
             &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
@@ -493,9 +482,9 @@ mod tests {
     }
 
     const KNOWN_LOCKED_FINGERPRINT: &str =
-        "e172c48e72df5e0c6a63eda971d50450d0300200b06add1972b16aa0fcac8af1";
+        "7c5a6a99ab2ae221834e4acc3b189657dc6de783251a3b893f14cac66f1b6810";
     const DIFFERENT_LOCKED_FINGERPRINT: &str =
-        "4ce6bb3781af8d7bef6a1f4967e030edafb936ecf437c3170209c03ee12d6ea8";
+        "6a8e8964a3a8189d4d21a3a02142e7f8c6bb271073626ccd8e5a1ed4461ebb29";
 
     fn active(value: &str) -> MoatDevShellFingerprint {
         MoatDevShellFingerprint::active(value.to_owned()).expect("test fingerprint should be valid")
@@ -521,7 +510,6 @@ mod tests {
         let result = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock"]),
-            "moat",
             &active(KNOWN_LOCKED_FINGERPRINT),
             &scratch.path,
             &store,
@@ -557,7 +545,6 @@ mod tests {
         let result = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock"]),
-            "moat",
             &active(KNOWN_LOCKED_FINGERPRINT),
             &scratch.path,
             &store,
@@ -588,7 +575,6 @@ mod tests {
         let error = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&[]),
-            "moat",
             &active("expected-fingerprint"),
             &scratch.path,
             &store,
@@ -623,7 +609,6 @@ mod tests {
         let result = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock"]),
-            "moat",
             &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
@@ -652,7 +637,6 @@ mod tests {
         let error = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock"]),
-            "moat",
             &active("expected"),
             &scratch.path,
             &store,
@@ -690,7 +674,6 @@ mod tests {
         let result = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock"]),
-            "moat",
             &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
@@ -735,7 +718,6 @@ mod tests {
         let result = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["watched-dir"]),
-            "moat",
             &active("expected"),
             &scratch.path,
             &store,
@@ -766,7 +748,6 @@ mod tests {
         let snapshot = EvaluationSnapshot::create(
             &project.path,
             &watch_files(&["flake.lock"]),
-            "moat",
             &MoatDevShellFingerprint::Empty,
             &scratch.path,
             &store,
