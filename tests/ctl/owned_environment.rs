@@ -203,7 +203,7 @@ fn shell_hook_derives_identity_and_removes_malformed_inherited_identity_from_chi
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.default_path()),
         "{context}; expected identity derived from the current directory; actual stdout: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );
@@ -236,7 +236,7 @@ fn shell_hook_ignores_legacy_namespace_configuration_and_identity() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.default_path()),
         "{context}; expected legacy names ignored and identity derived from the current directory; actual stdout: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );

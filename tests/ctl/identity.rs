@@ -38,7 +38,7 @@ fn git_repository_root_wins_over_nested_flake_without_root_flake() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&root, &container),
+        expected_stdout(&root, &container, &workspace.default_path()),
         "{context}; expected identity derived from the git repository root; actual stdout: {:?}",
         String::from_utf8_lossy(&output.stdout)
     );
@@ -96,7 +96,7 @@ fn git_repository_root_is_canonicalized_after_symlink_resolution() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&actual_root, &container),
+        expected_stdout(&actual_root, &container, &workspace.default_path()),
         "{context}; expected the canonical resolved git root in exported identity"
     );
     assert!(
@@ -130,7 +130,7 @@ fn git_nonzero_exit_falls_back_to_nearest_ancestor_flake() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.default_path()),
         "{context}; expected fallback to the nearest ancestor flake.nix root"
     );
     assert!(
@@ -164,7 +164,7 @@ fn git_spawn_failure_falls_back_to_nearest_ancestor_flake() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&project, &container),
+        expected_stdout(&project, &container, &workspace.isolated_path()),
         "{context}; expected fallback to the nearest ancestor flake.nix root"
     );
     assert!(
@@ -201,7 +201,7 @@ fn project_root_is_nearest_ancestor_flake_after_canonicalizing_symlinks() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        expected_stdout(&canonical_inner, &container),
+        expected_stdout(&canonical_inner, &container, &workspace.default_path()),
         "project root must be the canonical nearest ancestor containing flake.nix"
     );
     let create = workspace
@@ -246,7 +246,7 @@ fn container_basename_is_sanitized_deterministically() {
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            expected_stdout(&project, &container),
+            expected_stdout(&project, &container, &workspace.default_path()),
             "project directory name {directory_name:?} must produce sanitized container name"
         );
         assert!(

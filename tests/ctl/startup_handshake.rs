@@ -272,7 +272,7 @@ fn readiness_terminates_and_reaps_blocked_wait_process_and_completes_open_peer_h
         "input: ready frame with peer left open; expected success states",
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let expected_stdout_text = expected_stdout(&project, &container);
+    let expected_stdout_text = expected_stdout(&project, &container, &workspace.default_path());
     assert_eq!(
         stdout, expected_stdout_text,
         "input: open-peer readiness frame; expected stdout: {expected_stdout_text:?}; actual: {stdout:?}"
@@ -383,7 +383,7 @@ fn ctl_waits_for_server_ready_frame_and_ignores_empty_probe_connections() {
         "input: probe then ready frame; expected success states",
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let expected_stdout_text = expected_stdout(&project, &container);
+    let expected_stdout_text = expected_stdout(&project, &container, &workspace.default_path());
     assert_eq!(
         stdout, expected_stdout_text,
         "input: probe then ready frame; expected stdout: {expected_stdout_text:?}; actual: {stdout:?}"
@@ -416,7 +416,7 @@ fn ctl_processes_queued_probe_and_readiness_reactions_in_order() {
         "input: queued probe, silent hold, then ready reaction; expected: success states",
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let expected_stdout_text = expected_stdout(&project, &container);
+    let expected_stdout_text = expected_stdout(&project, &container, &workspace.default_path());
     assert_eq!(
         stdout, expected_stdout_text,
         "input: probe, silent hold, then ready reaction; expected stdout: {expected_stdout_text:?}; actual: {stdout:?}"
@@ -948,7 +948,7 @@ fn ctl_accepts_valid_launcher_state_frame_and_keeps_waiting() {
     let stdout_after_ready = fs::read_to_string(&stdout_path).unwrap_or_else(|error| {
         panic!("state then ready: expected captured stdout readable; actual error: {error}")
     });
-    let expected_stdout_text = expected_stdout(&project, &container);
+    let expected_stdout_text = expected_stdout(&project, &container, &workspace.default_path());
     assert_eq!(
         stdout_after_ready, expected_stdout_text,
         "input: ready frame after launcher states; expected stdout: {expected_stdout_text:?}; actual: {stdout_after_ready:?}"
