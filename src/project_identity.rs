@@ -18,11 +18,7 @@ use crate::failure::{Detail, Failure, quote};
 use crate::hex_encode;
 use crate::shell_quote;
 
-/// Environment variable carrying the project root exported by the host devshell.
-pub const PROJECT_ROOT_ENV: &str = "NIX_MOAT_PROJECT_ROOT";
-
-/// Environment variable carrying the moat container name exported by the host devshell.
-pub const CONTAINER_ENV: &str = "NIX_MOAT_CONTAINER";
+pub use crate::owned_environment::{CONTAINER_ENV, PROJECT_ROOT_ENV};
 
 const HOST_DEVSHELL_HINT: &str = "enter the host devshell";
 

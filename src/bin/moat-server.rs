@@ -4,7 +4,6 @@
 mod child_io;
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs::{self, Permissions};
@@ -35,10 +34,10 @@ const OUTPUT_POLL_TIMEOUT: libc::c_int = 25;
 const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const PROBE_TIMEOUT_ENV: &str = "NIX_MOAT_PROBE_TIMEOUT";
-const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_PROBE_TIMEOUT_SECONDS: &str = "10";
 
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
+use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
 use nix_moat::protocol::{
     self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameKind,
     FrameReadError, ProtocolError, ServerFrame, ServerFrameWriter,
@@ -51,17 +50,35 @@ use nix_moat::{
 static SHUTDOWN_SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RECEIVED_SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+enum StartupCause {
+    Io(io::Error),
+    Presence(PresenceFailure),
+}
+
+impl fmt::Display for StartupCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(formatter),
+            Self::Presence(failure) => failure.fmt(formatter),
+        }
+    }
+}
+
 struct StartupFailure {
     operation: &'static str,
-    cause: io::Error,
+    cause: StartupCause,
 }
 
 fn startup<T>(result: io::Result<T>, operation: &'static str) -> Result<T, StartupFailure> {
-    result.map_err(|cause| StartupFailure { operation, cause })
+    result.map_err(|cause| StartupFailure {
+        operation,
+        cause: StartupCause::Io(cause),
+    })
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let environment = OwnedEnvironment::capture(Owner::MoatServer);
+    match run(&environment) {
         Ok(code) => code,
         Err(error) => {
             log(
@@ -78,8 +95,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode, StartupFailure> {
-    let probe_timeout = startup(probe_timeout_from_env(), "read probe timeout configuration")?;
+fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
+    let probe_timeout = probe_timeout_from_configuration(environment)?;
     startup(become_child_subreaper(), "become child subreaper")?;
     let reaper = Arc::new(startup(ProcessReaper::start(), "start child reaper")?);
     let mut signals = startup(
@@ -104,7 +121,7 @@ fn run() -> Result<ExitCode, StartupFailure> {
         Err(cause) => {
             return Err(StartupFailure {
                 operation: "remove stale command socket '.nix-moat/server.sock'",
-                cause,
+                cause: StartupCause::Io(cause),
             });
         }
     }
@@ -147,10 +164,26 @@ fn run() -> Result<ExitCode, StartupFailure> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn probe_timeout_from_env() -> io::Result<Option<Duration>> {
-    let Some(value) = env::var_os(PROBE_TIMEOUT_ENV) else {
-        return Ok(Some(DEFAULT_PROBE_TIMEOUT));
-    };
+fn probe_timeout_from_configuration(
+    environment: &OwnedEnvironment,
+) -> Result<Option<Duration>, StartupFailure> {
+    let operation = "read probe timeout configuration";
+    let value = environment
+        .default_when_unset(
+            OwnedVariable::ProbeTimeout,
+            OsStr::new(DEFAULT_PROBE_TIMEOUT_SECONDS),
+        )
+        .map_err(|failure| StartupFailure {
+            operation,
+            cause: StartupCause::Presence(failure),
+        })?;
+    parse_probe_timeout(value.as_os_str()).map_err(|cause| StartupFailure {
+        operation,
+        cause: StartupCause::Io(cause),
+    })
+}
+
+fn parse_probe_timeout(value: &OsStr) -> io::Result<Option<Duration>> {
     let bytes = value.as_bytes();
     let parse_error = || {
         io::Error::new(

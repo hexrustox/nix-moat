@@ -21,13 +21,13 @@ use nix_moat::{
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
+    owned_environment::SERVER_PATH_ENV,
     quote, spawn_failure,
     startup_handshake::notify_launcher_state,
     take_env_var,
     watch_files::WatchFiles,
 };
 
-const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
 const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
 const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
 const INTERNAL_PUBLISH_FD: i32 = 9;

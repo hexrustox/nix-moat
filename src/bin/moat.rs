@@ -22,6 +22,7 @@ use clap::{CommandFactory, Parser};
 use nix_moat::client_config::{CLIENT_CONFIG_ENV, ClientConfig};
 use nix_moat::env_spec::EnvSpec;
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
+use nix_moat::owned_environment::PROJECT_ROOT_ENV;
 use nix_moat::protocol::{
     self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ExitStatusFrame, FrameKind,
     FrameReadError, ProtocolError, ServerFrame,
@@ -387,13 +388,13 @@ fn finish_with_broken_pipe() -> ExitCode {
 }
 
 fn project_root() -> Result<PathBuf, Failure> {
-    let cause = match env::var_os("NIX_MOAT_PROJECT_ROOT") {
+    let cause = match env::var_os(PROJECT_ROOT_ENV) {
         Some(root) if !root.is_empty() => return Ok(PathBuf::from(root)),
         Some(_) => "value is empty",
         None => "value is not set",
     };
     Err(
-        Failure::invalid("environment variable NIX_MOAT_PROJECT_ROOT")
+        Failure::invalid(format!("environment variable {PROJECT_ROOT_ENV}"))
             .cause(Detail::new(cause))
             .hint("enter the host devshell"),
     )
