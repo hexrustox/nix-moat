@@ -5,32 +5,74 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::command_wrappers::runtime_wrapper_dir;
+use crate::failure::Detail;
 use crate::shell_quote;
+
+/// A validated managed host `bin` directory from control configuration.
+///
+/// Managed host `bin` directories are non-empty absolute paths without `:` so
+/// each entry is one `PATH` component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedHostBinPath(String);
+
+impl ManagedHostBinPath {
+    /// Validates a configured managed host `bin` directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns a detail naming `managedHostBinPaths` when `value` is empty, is
+    /// not an absolute path, or contains `:`.
+    pub fn parse(value: String) -> Result<Self, Detail> {
+        if value.is_empty() {
+            return Err(Detail::new(
+                "managedHostBinPaths entries must be non-empty strings",
+            ));
+        }
+        if !value.starts_with('/') {
+            return Err(Detail::new(
+                "managedHostBinPaths entries must be absolute paths",
+            ));
+        }
+        if value.contains(':') {
+            return Err(Detail::new(
+                "managedHostBinPaths entries must not contain ':'",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the validated path as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Computes the managed host `PATH` value.
 ///
-/// Deduplicates `managed_bin_paths` in first-occurrence order, prepends those
-/// directories followed by the fixed runtime command wrapper directory derived
-/// from `project_root`, then appends entries from `process_path` in their
-/// original order after removing every exact match of a prepended directory.
-/// An unset or empty `process_path` contributes no remaining entries; otherwise
-/// empty entries, including leading, middle, and trailing ones, are preserved.
+/// Deduplicates `managed_bin_paths` in first-occurrence order, excluding the
+/// fixed runtime command wrapper directory derived from `project_root`, then
+/// prepends those directories followed by that runtime directory once. Entries
+/// from `process_path` follow in their original order after removing every
+/// exact match of a prepended directory. An unset or empty `process_path`
+/// contributes no remaining entries; otherwise empty entries, including
+/// leading, middle, and trailing ones, are preserved.
 #[must_use]
 pub fn compute_host_path(
-    managed_bin_paths: &[String],
+    managed_bin_paths: &[ManagedHostBinPath],
     project_root: &Path,
     process_path: Option<&OsStr>,
 ) -> Vec<u8> {
+    let runtime_dir = runtime_wrapper_dir(project_root);
+    let runtime_bytes = runtime_dir.as_os_str().as_bytes();
+
     let mut managed: Vec<&[u8]> = Vec::with_capacity(managed_bin_paths.len());
     for path in managed_bin_paths {
-        let bytes = path.as_bytes();
-        if !managed.contains(&bytes) {
+        let bytes = path.0.as_bytes();
+        if bytes != runtime_bytes && !managed.contains(&bytes) {
             managed.push(bytes);
         }
     }
-
-    let runtime_dir = runtime_wrapper_dir(project_root);
-    let runtime_bytes = runtime_dir.as_os_str().as_bytes();
 
     let mut entries: Vec<&[u8]> = managed;
     entries.push(runtime_bytes);
@@ -73,19 +115,29 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::{compute_host_path, render_path_export};
+    use super::{ManagedHostBinPath, compute_host_path, render_path_export};
 
     fn bytes(value: &[u8]) -> String {
         String::from_utf8_lossy(value).into_owned()
     }
 
+    fn managed(values: &[&str]) -> Vec<ManagedHostBinPath> {
+        values
+            .iter()
+            .map(|value| {
+                ManagedHostBinPath::parse((*value).to_owned())
+                    .expect("test managed host bin path should be valid")
+            })
+            .collect()
+    }
+
     #[test]
     fn compute_host_path_deduplicates_managed_entries_then_prepends_runtime_dir() {
-        let managed = [
-            "/nix/store/second/bin".to_owned(),
-            "/nix/store/first/bin".to_owned(),
-            "/nix/store/second/bin".to_owned(),
-        ];
+        let managed = managed(&[
+            "/nix/store/second/bin",
+            "/nix/store/first/bin",
+            "/nix/store/second/bin",
+        ]);
         let path = compute_host_path(
             &managed,
             Path::new("/work/project"),
@@ -99,8 +151,24 @@ mod tests {
     }
 
     #[test]
+    fn compute_host_path_includes_runtime_dir_once_after_deduplicated_managed_entries() {
+        let managed = managed(&[
+            "/nix/store/second/bin",
+            "/project/.nix-moat/command-wrapper-binaries",
+            "/nix/store/first/bin",
+            "/project/.nix-moat/command-wrapper-binaries",
+        ]);
+        let path = compute_host_path(&managed, Path::new("/project"), None);
+        assert_eq!(
+            bytes(&path),
+            "/nix/store/second/bin:/nix/store/first/bin:/project/.nix-moat/command-wrapper-binaries",
+            "the runtime directory must appear exactly once after the other deduplicated managed directories"
+        );
+    }
+
+    #[test]
     fn compute_host_path_preserves_empty_entries_and_raw_non_utf8_bytes() {
-        let managed = ["/managed/bin".to_owned()];
+        let managed = managed(&["/managed/bin"]);
         let path = compute_host_path(
             &managed,
             Path::new("/project"),
@@ -115,12 +183,9 @@ mod tests {
 
     #[test]
     fn compute_host_path_treats_unset_and_empty_process_path_as_no_entries() {
+        let managed = managed(&["/managed/bin"]);
         for process_path in [None, Some(OsStr::new(""))] {
-            let path = compute_host_path(
-                &["/managed/bin".to_owned()],
-                Path::new("/project"),
-                process_path,
-            );
+            let path = compute_host_path(&managed, Path::new("/project"), process_path);
             assert_eq!(
                 bytes(&path),
                 "/managed/bin:/project/.nix-moat/command-wrapper-binaries",

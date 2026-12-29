@@ -78,7 +78,7 @@ use ctl_support::{
     assert_success_with_stderr, base_ctl_config_value, connect_startup_socket, ctl_config_json,
     expected_command_wrapper_dir, expected_container_name, expected_create_call,
     expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
-    expected_host_output_bytes, expected_host_path, expected_options_fingerprint, expected_stdout,
+    expected_host_output_bytes, expected_options_fingerprint, expected_stdout,
     invalid_ctl_config_cases, launcher_config_json, project_id, seed_devshell_cache, shell_quote,
     string_args, wait_for_process_exit, wait_for_startup_socket,
 };
