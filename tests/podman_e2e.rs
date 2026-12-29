@@ -1,15 +1,17 @@
-//! Explicit rootless Podman checks for the shared base store volumes, fresh
-//! host devshell entry over a per-run FUSE composition, container reuse,
-//! restart, cache restoration after manual teardown, and the optional base
-//! image.
+//! Explicit rootless Podman checks for the two independent base store volumes
+//! (the dependency volume and the binaries delta), fresh host devshell entry
+//! over a per-run FUSE composition, container reuse, restart, cache restoration
+//! after manual teardown, and the optional base image.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
-//! when a shared base store volume is cold. `warm_only` and `end_to_end` also
-//! require host `fuse-overlayfs` on `PATH` and a usable `/dev/fuse` device.
-//! `end_to_end` additionally runs the multi-lower FUSE prerequisite canary and
-//! binds the composed host directory into the moat container at `/nix`. Run
-//! both checks explicitly with:
+//! when a base store volume is cold. `warm_only` and `end_to_end` also require
+//! host `fuse-overlayfs` on `PATH` and a usable `/dev/fuse` device.
+//! `warm_only` verifies clean FUSE delta warming of the binaries volume over
+//! the dependency volume. `end_to_end` additionally runs the multi-lower FUSE
+//! prerequisite canary, composes both base volumes, and binds the composed host
+//! directory into the moat container at `/nix`. Run both checks explicitly
+//! with:
 //!
 //! ```sh
 //! cargo nextest run --test podman_e2e --run-ignored only --no-capture

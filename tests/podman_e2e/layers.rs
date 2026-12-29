@@ -1,5 +1,6 @@
 //! Shared base Nix store volume descriptors, bootstrapping, additive
-//! convergence, copy checks, and Nix store/validity-database verification.
+//! convergence, clean FUSE delta materialization, and Nix store/validity-database
+//! verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -1520,12 +1521,9 @@ pub(crate) fn reuse_layers_without_work_without_snapshots_or_verification(
     assert_layer_collection_lengths(&expected, &states, context);
     let mut layers: Vec<LayerEvidence> = Vec::with_capacity(LAYERS.len());
     for index in 0..LAYERS.len() {
-        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
+        bootstrap_layer(workspace, fixture, index, expected[index], context);
         let volume = inspect_validated_layer_volume(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, &states, &expected, context);
-        if let Some(marker) = marker {
-            marker.assert_not_copied_to(&volume, LAYERS[index].name, context);
-        }
         assert_reused_volume_identity(index, &volume, &states, &expected, context);
         layers.push(LayerEvidence {
             volume,
@@ -1560,21 +1558,9 @@ fn bootstrap_layer(
     fixture: &EvaluatedFixture,
     index: usize,
     expected_outcome: BootstrapOutcome,
-    completed_layers: &[LayerEvidence],
     context: &str,
-) -> Option<CopyMarker> {
+) {
     let spec = &LAYERS[index];
-    let marker =
-        if expected_outcome == BootstrapOutcome::Rebuilt && spec.kind == LayerKind::Binaries {
-            let source_volume = &completed_layers[DEPENDENCIES_LAYER_INDEX].volume;
-            Some(CopyMarker::write(
-                source_volume,
-                LAYERS[DEPENDENCIES_LAYER_INDEX].name,
-            ))
-        } else {
-            None
-        };
-
     workspace.reset_podman_log();
     let outcome = match spec.kind {
         LayerKind::Dependencies => bootstrap_dependency(workspace, fixture),
@@ -1589,13 +1575,12 @@ fn bootstrap_layer(
         assert_reuse_without_layer_work(
             workspace,
             &format!(
-                "{context}; reusing {} layer must not recreate, copy, or rewarm its volume",
+                "{context}; reusing {} layer must not recreate, replace, or rewarm its volume",
                 spec.name
             ),
         );
     }
     assert_binaries_rebuild_avoids_export(workspace, spec, expected_outcome, context);
-    marker
 }
 
 pub(crate) fn bootstrap_and_check_layers(
@@ -1612,12 +1597,9 @@ pub(crate) fn bootstrap_and_check_layers(
 
     for index in 0..layer_count {
         let spec = &LAYERS[index];
-        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
+        bootstrap_layer(workspace, fixture, index, expected[index], context);
         let volume = assert_layer_volume_contents(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, initial_volumes, expected, context);
-        if let Some(marker) = marker {
-            marker.assert_not_copied_to(&volume, spec.name, context);
-        }
         let after_snapshot = assert_layer_outcome_preserved(
             index,
             &volume,
@@ -1655,7 +1637,7 @@ fn assert_binaries_rebuild_avoids_export(
     for forbidden in ["volume export ", "volume import "] {
         assert!(
             !podman_log.lines().any(|line| line.starts_with(forbidden)),
-            "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
+            "{context}; rebuilding {} layer should materialize its clean delta directly from temporary FUSE warming volumes instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
             spec.name
         );
     }
@@ -3207,351 +3189,6 @@ fn assert_host_store_state_unchanged(
     );
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CopyMechanism {
-    Reflink,
-    Normal,
-}
-
-impl CopyMechanism {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Reflink => "reflink",
-            Self::Normal => "normal-copy",
-        }
-    }
-
-    fn cp_flag(self) -> &'static str {
-        match self {
-            Self::Reflink => "--reflink=always",
-            Self::Normal => "--reflink=never",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CopyOutcome {
-    pub(crate) mechanism: CopyMechanism,
-    pub(crate) probe_supported: bool,
-}
-
-struct ReflinkProbe {
-    supported: bool,
-    diagnostics: String,
-}
-
-fn probe_reflink_support(destination_mountpoint: &Path, context: &str) -> ReflinkProbe {
-    let probe_name = unique_name(".nix-moat-e2e-reflink-probe");
-    let probe_source = destination_mountpoint.join(format!("{probe_name}-source"));
-    let probe_target = destination_mountpoint.join(format!("{probe_name}-target"));
-    let _source_guard = RemoveFileOnDrop::new(probe_source.clone());
-    let _target_guard = RemoveFileOnDrop::new(probe_target.clone());
-    fs::write(&probe_source, b"reflink probe\n").unwrap_or_else(|error| {
-        panic!(
-            "{context}; cannot write reflink probe file '{}' in destination volume mountpoint '{}': {error}",
-            probe_source.display(),
-            destination_mountpoint.display()
-        )
-    });
-    let output = Command::new("cp")
-        .args(["--reflink=always", "--"])
-        .arg(&probe_source)
-        .arg(&probe_target)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "{context}; cannot run `cp --reflink=always` to probe destination volume mountpoint '{}': {error}",
-                destination_mountpoint.display()
-            )
-        });
-    let diagnostics = format!(
-        "reflink probe: `cp --reflink=always -- '{}' '{}'`; probe status: {:?}; probe stdout: {:?}; probe stderr: {:?}",
-        probe_source.display(),
-        probe_target.display(),
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr),
-    );
-    ReflinkProbe {
-        supported: output.status.success(),
-        diagnostics,
-    }
-}
-
-fn volume_filesystem_device(volume: &VolumeInfo, role: &str, context: &str) -> u64 {
-    fs::metadata(&volume.mountpoint)
-        .unwrap_or_else(|error| {
-            panic!(
-                "{context}; cannot inspect {role} volume '{}' mountpoint '{}': {error}",
-                volume.name,
-                volume.mountpoint.display()
-            )
-        })
-        .dev()
-}
-
-pub(crate) fn copy_volume(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-) -> CopyOutcome {
-    copy_volume_impl(workspace, source, destination, false)
-}
-
-pub(crate) fn copy_volume_with_injected_reflink_failure(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-) -> CopyOutcome {
-    copy_volume_impl(workspace, source, destination, true)
-}
-
-struct CopyPlan {
-    source: String,
-    destination: String,
-    destination_mountpoint: PathBuf,
-    source_root: PathBuf,
-    destination_root: PathBuf,
-    mechanism: CopyMechanism,
-    probe_supported: bool,
-    probe_diagnostics: String,
-    context: String,
-}
-
-impl CopyPlan {
-    fn outcome(&self, mechanism: CopyMechanism) -> CopyOutcome {
-        report_copy_mechanism(&self.source, &self.destination, mechanism);
-        CopyOutcome {
-            mechanism,
-            probe_supported: self.probe_supported,
-        }
-    }
-}
-
-fn copy_volume_impl(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-    inject_reflink_failure: bool,
-) -> CopyOutcome {
-    let _phase = Phase::new(format!("copy_volume/{source}->{destination}"));
-    let plan = inspect_copy_plan(workspace, source, destination);
-    if inject_reflink_failure && plan.mechanism == CopyMechanism::Reflink {
-        let partial_path = plan
-            .destination_root
-            .join(".nix-moat-e2e-injected-partial-copy");
-        fs::write(&partial_path, b"partial reflink copy\n").unwrap_or_else(|error| {
-            panic!(
-                "{}; failed to write injected partial copy file '{}': {error}",
-                plan.context,
-                partial_path.display()
-            )
-        });
-        return fallback_to_normal_copy(
-            &plan,
-            &plan.context,
-            &format!(
-                "injected copy-time reflink failure after probe success; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; diagnostic: {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.probe_diagnostics,
-            ),
-        );
-    }
-    match run_copy_command(&plan, plan.mechanism) {
-        Ok(output) if output.status.success() => plan.outcome(plan.mechanism),
-        Ok(output) => {
-            let failure = format!(
-                "direct copy failed; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; status: {:?}; stdout: {:?}; stderr: {:?}; {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                output.status,
-                output_text(&output.stdout),
-                output_text(&output.stderr),
-                plan.probe_diagnostics,
-            );
-            handle_copy_failure(&plan, &failure)
-        }
-        Err(error) => {
-            let failure = format!(
-                "failed to start direct copy; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; error: {error}; {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.probe_diagnostics,
-            );
-            handle_copy_failure(&plan, &failure)
-        }
-    }
-}
-
-fn inspect_copy_plan(workspace: &TestWorkspace, source: &str, destination: &str) -> CopyPlan {
-    let context = format!(
-        "cannot copy Podman volume '{source}' to '{destination}' with a direct reflink-aware copy"
-    );
-    let source_volume = inspect_volume(workspace, source).unwrap_or_else(|| {
-        panic!("{context}; source volume '{source}' should exist before copying")
-    });
-    let destination_volume = inspect_volume(workspace, destination).unwrap_or_else(|| {
-        panic!("{context}; destination volume '{destination}' should exist before copying")
-    });
-    let source_device = volume_filesystem_device(&source_volume, "source", &context);
-    let destination_device = volume_filesystem_device(&destination_volume, "destination", &context);
-    let (mechanism, probe_supported, probe_diagnostics) = if source_device == destination_device {
-        let probe = probe_reflink_support(&destination_volume.mountpoint, &context);
-        let mechanism = if probe.supported {
-            CopyMechanism::Reflink
-        } else {
-            CopyMechanism::Normal
-        };
-        (mechanism, probe.supported, probe.diagnostics)
-    } else {
-        (
-            CopyMechanism::Normal,
-            false,
-            format!(
-                "reflink probe skipped because source and destination volume mountpoints are on different filesystems; source device: {source_device}; destination device: {destination_device}"
-            ),
-        )
-    };
-    CopyPlan {
-        source: source.to_owned(),
-        destination: destination.to_owned(),
-        destination_mountpoint: destination_volume.mountpoint.clone(),
-        source_root: source_volume.mountpoint.join("."),
-        destination_root: destination_volume.mountpoint.join("."),
-        mechanism,
-        probe_supported,
-        probe_diagnostics,
-        context,
-    }
-}
-
-fn run_copy_command(
-    plan: &CopyPlan,
-    mechanism: CopyMechanism,
-) -> std::io::Result<std::process::Output> {
-    Command::new("cp")
-        .args(["-a", mechanism.cp_flag(), "--"])
-        .arg(&plan.source_root)
-        .arg(&plan.destination_root)
-        .stdin(Stdio::null())
-        .output()
-}
-
-fn handle_copy_failure(plan: &CopyPlan, failure: &str) -> CopyOutcome {
-    if plan.mechanism == CopyMechanism::Reflink {
-        fallback_to_normal_copy(plan, &plan.context, failure)
-    } else {
-        best_effort_clean_mountpoint(&plan.destination_mountpoint);
-        panic!(
-            "{}; {failure}; destination volume '{}' was cleaned after the failed copy",
-            plan.context, plan.destination
-        );
-    }
-}
-
-fn fallback_to_normal_copy(plan: &CopyPlan, context: &str, reflink_failure: &str) -> CopyOutcome {
-    eprintln!(
-        "nix-moat e2e copy: reflink copy from volume '{}' to '{}' failed; cleaning destination and retrying a normal copy: {reflink_failure}",
-        plan.source, plan.destination
-    );
-    clean_mountpoint(&plan.destination_mountpoint, context);
-    let normal = CopyMechanism::Normal;
-    match run_copy_command(plan, normal) {
-        Ok(output) if output.status.success() => plan.outcome(normal),
-        Ok(output) => {
-            let failure = format!(
-                "normal-copy fallback failed; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; status: {:?}; stdout: {:?}; stderr: {:?}",
-                normal.name(),
-                normal.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                output.status,
-                output_text(&output.stdout),
-                output_text(&output.stderr),
-            );
-            best_effort_clean_mountpoint(&plan.destination_mountpoint);
-            panic!(
-                "{context}; reflink copy failed ({reflink_failure}); {failure}; destination volume '{}' was cleaned after the failed fallback",
-                plan.destination
-            );
-        }
-        Err(error) => {
-            best_effort_clean_mountpoint(&plan.destination_mountpoint);
-            panic!(
-                "{context}; reflink copy failed ({reflink_failure}); failed to start normal-copy fallback; command: `cp -a {} -- '{}' '{}'`; error: {error}; destination volume '{}' was cleaned after the failed fallback",
-                normal.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.destination
-            );
-        }
-    }
-}
-
-fn report_copy_mechanism(source: &str, destination: &str, mechanism: CopyMechanism) {
-    eprintln!(
-        "nix-moat e2e copy: copied volume '{source}' to '{destination}' using {}",
-        mechanism.name()
-    );
-}
-
-fn clean_mountpoint(mountpoint: &Path, context: &str) {
-    let entries = fs::read_dir(mountpoint).unwrap_or_else(|error| {
-        panic!(
-            "{context}; failed to read destination volume mountpoint '{}' for cleanup: {error}",
-            mountpoint.display()
-        )
-    });
-    for entry in entries {
-        let entry = entry.unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to read destination volume mountpoint '{}' entry for cleanup: {error}",
-                mountpoint.display()
-            )
-        });
-        let path = entry.path();
-        let file_type = entry.file_type().unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to inspect destination cleanup entry '{}': {error}",
-                path.display()
-            )
-        });
-        let result = if file_type.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        result.unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to remove destination cleanup entry '{}': {error}",
-                path.display()
-            )
-        });
-    }
-}
-
-fn best_effort_clean_mountpoint(mountpoint: &Path) {
-    if let Ok(entries) = fs::read_dir(mountpoint) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_dir() {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-}
 pub(crate) fn remove_volume(workspace: &TestWorkspace, volume: &str, context: &str) {
     workspace.podman_ok(&["volume", "rm", volume], context);
 }
@@ -3611,72 +3248,6 @@ pub(crate) fn create_matching_labeled_volume(
         &label,
         "missing-required-paths scenario",
     )
-}
-
-struct CopyMarker {
-    source_path: PathBuf,
-    file_name: String,
-    content: String,
-}
-
-impl CopyMarker {
-    fn write(source_volume: &VolumeInfo, source_name: &str) -> Self {
-        let file_name = format!("e2e-copy-{source_name}-sentinel");
-        let content = format!("{source_name} untouched\n");
-        let source_path = source_volume.mountpoint.join(&file_name);
-        fs::write(&source_path, &content).unwrap_or_else(|error| {
-            panic!("failed to mark {source_name} volume before copying at {source_path:?}: {error}")
-        });
-        Self {
-            source_path,
-            file_name,
-            content,
-        }
-    }
-
-    fn assert_not_copied_to(&self, target_volume: &VolumeInfo, target_layer: &str, context: &str) {
-        let target_path = target_volume.mountpoint.join(&self.file_name);
-        let source_contents = fs::read_to_string(&self.source_path).unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to read dependency layer marker '{}': {error}",
-                self.source_path.display()
-            )
-        });
-        assert_eq!(
-            source_contents,
-            self.content,
-            "{context}; rebuilding {target_layer} must not remove or change files in the dependency source volume; marker '{}'",
-            self.source_path.display()
-        );
-        assert!(
-            !target_path.exists(),
-            "{context}; {target_layer} delta volume must not copy unrelated dependency volume file '{}' into clean staging; unexpected path: {}",
-            self.source_path.display(),
-            target_path.display()
-        );
-    }
-}
-
-impl Drop for CopyMarker {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.source_path);
-    }
-}
-
-struct RemoveFileOnDrop {
-    path: PathBuf,
-}
-
-impl RemoveFileOnDrop {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for RemoveFileOnDrop {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 #[cfg(test)]
