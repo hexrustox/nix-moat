@@ -45,8 +45,6 @@ let
         rustPlatform.buildRustPackage {
           pname = name;
           inherit version;
-          # Exclude the host devshell's clang/mold linker configuration from the
-          # Nix build, which uses the standard Nix toolchain instead.
           src = projectSource;
           inherit cargoDeps;
           cargoBuildFlags = [
