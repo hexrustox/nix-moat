@@ -6,9 +6,7 @@ use crate::config_json;
 use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure, quote};
 use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
-
-/// Environment variable carrying the moat launcher configuration.
-pub const LAUNCHER_CONFIG_ENV: &str = "NIX_MOAT_LAUNCHER_CONFIG";
+use crate::owned_environment::LAUNCHER_CONFIG_ENV;
 
 /// Validated launcher configuration shared by `moat-ctl` and `moat-launcher`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,8 +174,9 @@ impl<T> RequiredValue<T> {
 mod tests {
     use std::error::Error;
 
-    use super::{LAUNCHER_CONFIG_ENV, LauncherConfig};
+    use super::LauncherConfig;
     use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
+    use crate::owned_environment::LAUNCHER_CONFIG_ENV;
     use crate::test_support::{
         NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
     };
