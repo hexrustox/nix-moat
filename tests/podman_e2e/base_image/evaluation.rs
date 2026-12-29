@@ -11,7 +11,8 @@ use crate::fixture::{
     nix_attribute_expression, parse_fixture_batch_fields, run_git, run_nix,
 };
 use crate::harness::{
-    BoundedTasks, Phase, assert_success, build_package_images, output_text, sha256_hex,
+    BoundedTasks, Phase, assert_success, build_package_images, find_executable_on_path,
+    output_text, sha256_hex,
 };
 
 use super::eval_raw;
@@ -444,7 +445,9 @@ pub(super) fn verify_managed_host_hook_prepends_runtime_wrapper_dir(project: &Pa
         "{wrapper_dir}:{}:/fake/other:/bin:/fake/tail",
         bin.display()
     );
-    let output = Command::new("bash")
+    let bash = find_executable_on_path("bash")
+        .unwrap_or_else(|| panic!("bash should be available on PATH to run the managed host hook"));
+    let output = Command::new(bash)
         .args([
             "-c",
             "set -eu\neval \"$HOST_HOOK\"\nprintf '%s\\n' \"$PATH\"\neval \"$HOST_HOOK\"\nprintf '%s\\n' \"$PATH\"\n",

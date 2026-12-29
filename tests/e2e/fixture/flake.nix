@@ -744,8 +744,8 @@
         hostShellHook = (mkFixtureMoat { shellHook = "printf 'fixture-hook\\n'"; }).hostDevShell.shellHook;
       };
       invalidCommandWrappers.${system} = {
-        nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).hostDevShell.shellHook;
-        nonSpecEntry = (mkFixtureMoat { commandWrappers = [ 42 ]; }).hostDevShell.shellHook;
+        nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).moatDevShell.shellHook;
+        nonSpecEntry = (mkFixtureMoat { commandWrappers = [ 42 ]; }).moatDevShell.shellHook;
         unknownField =
           (mkFixtureMoat {
             commandWrappers = [
@@ -754,7 +754,7 @@
                 extra = true;
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         unknownFieldWithSingleQuote =
           (mkFixtureMoat {
             commandWrappers = [
@@ -763,11 +763,11 @@
                 "it's" = true;
               }
             ];
-          }).hostDevShell.shellHook;
-        missingCommand = (mkFixtureMoat { commandWrappers = [ { } ]; }).hostDevShell.shellHook;
-        emptyCommand = (mkFixtureMoat { commandWrappers = [ { command = ""; } ]; }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
+        missingCommand = (mkFixtureMoat { commandWrappers = [ { } ]; }).moatDevShell.shellHook;
+        emptyCommand = (mkFixtureMoat { commandWrappers = [ { command = ""; } ]; }).moatDevShell.shellHook;
         emptyListCommand =
-          (mkFixtureMoat { commandWrappers = [ { command = [ ]; } ]; }).hostDevShell.shellHook;
+          (mkFixtureMoat { commandWrappers = [ { command = [ ]; } ]; }).moatDevShell.shellHook;
         emptyListCommandToken =
           (mkFixtureMoat {
             commandWrappers = [
@@ -778,18 +778,18 @@
                 ];
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         wrongCommandType =
-          (mkFixtureMoat { commandWrappers = [ { command = 42; } ]; }).hostDevShell.shellHook;
+          (mkFixtureMoat { commandWrappers = [ { command = 42; } ]; }).moatDevShell.shellHook;
         wrongCommandListTokenType =
-          (mkFixtureMoat { commandWrappers = [ { command = [ 42 ]; } ]; }).hostDevShell.shellHook;
+          (mkFixtureMoat { commandWrappers = [ { command = [ 42 ]; } ]; }).moatDevShell.shellHook;
         invalidDerivedName =
-          (mkFixtureMoat { commandWrappers = [ { command = "not a command"; } ]; }).hostDevShell.shellHook;
+          (mkFixtureMoat { commandWrappers = [ { command = "not a command"; } ]; }).moatDevShell.shellHook;
         invalidDerivedListName =
           (mkFixtureMoat { commandWrappers = [ { command = [ "not a command" ]; } ]; })
-          .hostDevShell.shellHook;
+          .moatDevShell.shellHook;
         contextCommand =
-          (mkFixtureMoat { commandWrappers = [ { command = "${pkgs.hello}"; } ]; }).hostDevShell.shellHook;
+          (mkFixtureMoat { commandWrappers = [ { command = "${pkgs.hello}"; } ]; }).moatDevShell.shellHook;
         contextListCommand =
           (mkFixtureMoat {
             commandWrappers = [
@@ -800,7 +800,7 @@
                 ];
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         emptyOption =
           (mkFixtureMoat {
             commandWrappers = [
@@ -809,7 +809,7 @@
                 options = [ "" ];
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         wrongOptionsType =
           (mkFixtureMoat {
             commandWrappers = [
@@ -818,7 +818,7 @@
                 options = "--cwd";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         wrongOptionTokenType =
           (mkFixtureMoat {
             commandWrappers = [
@@ -827,7 +827,7 @@
                 options = [ 42 ];
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         contextOption =
           (mkFixtureMoat {
             commandWrappers = [
@@ -836,7 +836,7 @@
                 options = [ "${pkgs.hello}" ];
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         wrongNameType =
           (mkFixtureMoat {
             commandWrappers = [
@@ -845,7 +845,7 @@
                 name = 42;
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         emptyName =
           (mkFixtureMoat {
             commandWrappers = [
@@ -854,7 +854,7 @@
                 name = "";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         invalidExplicitName =
           (mkFixtureMoat {
             commandWrappers = [
@@ -863,7 +863,7 @@
                 name = "bad/name";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         invalidExplicitNameWithSingleQuote =
           (mkFixtureMoat {
             commandWrappers = [
@@ -872,7 +872,7 @@
                 name = "bad'name";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         contextName =
           (mkFixtureMoat {
             commandWrappers = [
@@ -881,7 +881,7 @@
                 name = "${pkgs.hello}/bin/cargo";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         explicitPackageNull =
           (mkFixtureMoat {
             commandWrappers = [
@@ -890,7 +890,7 @@
                 package = null;
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         explicitPackageString =
           (mkFixtureMoat {
             commandWrappers = [
@@ -899,7 +899,7 @@
                 package = "cargo";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         explicitPackageAttrset =
           (mkFixtureMoat {
             commandWrappers = [
@@ -908,7 +908,7 @@
                 package = { };
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         missingDefaultPackage =
           (mkFixtureMoat {
             commandWrappers = [
@@ -916,7 +916,7 @@
                 command = "nix-moat-e2e-missing-package";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
         nonDerivationDefaultPackage =
           (mkFixtureMoat {
             commandWrappers = [
@@ -924,7 +924,7 @@
                 command = "lib";
               }
             ];
-          }).hostDevShell.shellHook;
+          }).moatDevShell.shellHook;
       };
     };
 }
