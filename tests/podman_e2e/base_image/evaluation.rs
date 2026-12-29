@@ -10,7 +10,9 @@ use crate::fixture::{
     EvaluatedFixture, fixture_batch_expression_fields, flake_evaluation_expression,
     nix_attribute_expression, parse_fixture_batch_fields, run_git, run_nix,
 };
-use crate::harness::{BoundedTasks, Phase, assert_success, output_text, sha256_hex};
+use crate::harness::{
+    BoundedTasks, Phase, assert_success, build_package_images, output_text, sha256_hex,
+};
 
 use super::eval_raw;
 
@@ -80,7 +82,7 @@ pub(super) fn build_base_image_packages(project: &Path) -> BaseImagePackages {
         image_with_base_empty_env_values,
         image_with_base_literal_path,
         base_image,
-    ] = crate::layers::build_package_images(project, BASE_IMAGE_PACKAGE_ATTRIBUTES);
+    ] = build_package_images(project, BASE_IMAGE_PACKAGE_ATTRIBUTES);
     BaseImagePackages {
         image,
         image_with_base,

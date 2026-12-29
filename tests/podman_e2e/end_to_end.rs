@@ -8,15 +8,16 @@ use std::thread;
 
 use crate::fixture::{EvaluatedFixture, evaluate_image_ref, materialize_fixture};
 use crate::harness::{
-    Phase, StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, container_name,
-    create_overlay_upper_work_volume, inspect_volume, lock_ignoring_poison, overlay_volume_spec,
-    run_quiet_podman, unique_name, verify_rootless_overlay_prerequisite,
+    IMAGE_PACKAGE_ATTR, Phase, StoreLayersLock, TestWorkspace, VolumeInfo, build_package_image,
+    check_prerequisites, container_name, create_overlay_upper_work_volume, inspect_volume,
+    load_image_package, lock_ignoring_poison, overlay_volume_spec, run_quiet_podman, unique_name,
+    verify_rootless_overlay_prerequisite,
 };
 use crate::layers::{
-    BINARIES_LAYER_INDEX, BaseVolumeBaselines, DEPENDENCIES_LAYER_INDEX, IMAGE_PACKAGE_ATTR,
-    LAYERS, VolumeBaseline, assert_volume_store_contents_fresh, bootstrap_layers_with_validation,
-    build_package_image, load_image_package, required_layer_store_paths,
-    snapshot_volume_for_mutation, verification_container_runs, warm_base_volume_baselines,
+    BINARIES_LAYER_INDEX, BaseVolumeBaselines, DEPENDENCIES_LAYER_INDEX, LAYERS, VolumeBaseline,
+    assert_volume_store_contents_fresh, bootstrap_layers_with_validation,
+    required_layer_store_paths, snapshot_volume_for_mutation, verification_container_runs,
+    warm_base_volume_baselines,
 };
 use crate::lifecycle::{
     verify_command_wrapper_host_devshell,
