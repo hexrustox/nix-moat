@@ -6,35 +6,33 @@ Implementer subagents follow `docs/agents/ticket-implementer.md`. Merger subagen
 
 ## Worktrees
 
-Each spec or ticket has one branch and one worktree. Worktrees default to `.worktree/spec-<number>-<slug>` or `.worktree/ticket-<number>-<slug>` under the repository root; set `NIX_MOAT_WORKTREE_DIR` to use another base. The helper prints the worktree path and branch.
+Each spec or ticket has one branch and one worktree. Worktrees live under the main checkout root at `.worktree/spec-<number>-<slug>` or `.worktree/ticket-<number>-<slug>`. Resolve the main checkout root with `main_root="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"`; this works from inside a worktree too.
 
 A spec has branch `spec/<number>-<slug>` and is created from `main`:
 
 ```sh
-scripts/worktree.sh create-spec <number> <slug> [base]
+git worktree add -b spec/<number>-<slug> "$main_root/.worktree/spec-<number>-<slug>" main
 ```
 
-When run from `main`, omit `[base]`; otherwise pass the base branch as the last argument. Remove the spec worktree after the spec merges:
+After the spec merges, remove its worktree, then delete its branch from the main checkout:
 
 ```sh
-scripts/worktree.sh remove-spec <number> <slug>
+git worktree remove "$main_root/.worktree/spec-<number>-<slug>"
+git -C "$main_root" branch -d spec/<number>-<slug>
 ```
-
-Add `--delete-branch` to delete the merged spec branch as well.
 
 A ticket has branch `ticket/<number>-<slug>` and is created from the integration branch:
 
 ```sh
-scripts/worktree.sh create <number> <slug> [base]
+git worktree add -b ticket/<number>-<slug> "$main_root/.worktree/ticket-<number>-<slug>" <integration-branch>
 ```
 
-When run from the integration branch, omit `[base]`; otherwise pass the base branch as the last argument. Remove the ticket worktree after its merge:
+After the ticket merges, remove its worktree, then delete its branch from the integration worktree:
 
 ```sh
-scripts/worktree.sh remove <number> <slug>
+git worktree remove "$main_root/.worktree/ticket-<number>-<slug>"
+git -C <integration-worktree> branch -d ticket/<number>-<slug>
 ```
-
-Add `--delete-branch` to delete the merged ticket branch as well.
 
 ## Final check
 
