@@ -298,10 +298,7 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
     let output = workspace
         .base_command(workspace.root())
         .arg("log")
-        .env(
-            "__NIX_MOAT_CTL_CONFIG",
-            "{not valid lifecycle configuration",
-        )
+        .env("__NIX_MOAT_CTL_CONFIG", "{not valid control configuration")
         .env("__NIX_MOAT_PROJECT_ROOT", "relative-project-root")
         .env("__NIX_MOAT_CONTAINER", override_container)
         .env("FAKE_PODMAN_LOGS_STDOUT", "override logs\n")
@@ -310,7 +307,7 @@ fn log_prefers_container_override_and_skips_config_and_project_root_resolution()
     assert_eq!(
         output.status.code(),
         Some(0),
-        "log with __NIX_MOAT_CONTAINER must succeed outside any project without lifecycle configuration; stdout: {:?}, stderr: {:?}",
+        "log with __NIX_MOAT_CONTAINER must succeed outside any project without control configuration; stdout: {:?}, stderr: {:?}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

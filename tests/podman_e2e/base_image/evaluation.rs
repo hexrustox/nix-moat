@@ -647,17 +647,17 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
     );
     assert_success(
         &output,
-        "fixture command wrapper lifecycle configurations should be evaluable",
+        "fixture command wrapper control configurations should be evaluable",
     );
     let text = output_text(&output.stdout);
     let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
         panic!(
-            "fixture command wrapper lifecycle configurations should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+            "fixture command wrapper control configurations should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
         )
     });
     let Value::Object(configs) = value else {
         panic!(
-            "fixture command wrapper lifecycle configurations should be a JSON object; actual: {value:?}"
+            "fixture command wrapper control configurations should be a JSON object; actual: {value:?}"
         );
     };
 
@@ -673,19 +673,19 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
         .and_then(Value::as_array)
         .unwrap_or_else(|| {
             panic!(
-                "default lifecycle configuration should include managedHostBinPaths array; actual config: {default_fingerprint_inputs:?}"
+                "default control configuration should include managedHostBinPaths array; actual config: {default_fingerprint_inputs:?}"
             )
         })
         .clone();
     assert_eq!(
         default_managed_bin_paths.len(),
         2,
-        "default lifecycle configuration managedHostBinPaths should contain built-in moat and moat-ctl bin directories; actual: {default_managed_bin_paths:?}"
+        "default control configuration managedHostBinPaths should contain built-in moat and moat-ctl bin directories; actual: {default_managed_bin_paths:?}"
     );
     assert!(
         !default_fingerprint_inputs.contains_key("commandWrappers")
             && !default_fingerprint_inputs.contains_key("moatClientPath"),
-        "mkMoat lifecycle configuration must no longer emit command wrapper declarations or the moat client path; actual config: {default_fingerprint_inputs:?}"
+        "mkMoat control configuration must no longer emit command wrapper declarations or the moat client path; actual config: {default_fingerprint_inputs:?}"
     );
     let mut default_fingerprint_inputs_without_bins = default_fingerprint_inputs;
     default_fingerprint_inputs_without_bins.remove("managedHostBinPaths");
@@ -704,7 +704,7 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             });
         assert_eq!(
             fingerprint_inputs, default_fingerprint_inputs_without_bins,
-            "commandWrappers configuration '{name}' must not alter lifecycle fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs_without_bins:?}; actual: {fingerprint_inputs:?}"
+            "commandWrappers configuration '{name}' must not alter control configuration fields used for fingerprints, labels, launcher configuration, or cache keys; expected unchanged inputs: {default_fingerprint_inputs_without_bins:?}; actual: {fingerprint_inputs:?}"
         );
         assert!(
             managed_bin_paths.starts_with(default_managed_bin_paths.as_slice()),

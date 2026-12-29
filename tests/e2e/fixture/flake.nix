@@ -488,7 +488,7 @@
       };
       packagePath = package: builtins.unsafeDiscardStringContext "${package}";
       packagePaths = map packagePath;
-      lifecycleConfigFromMoat =
+      controlConfigFromMoat =
         fixtureMoat:
         let
           hook = fixtureMoat.hostDevShell.shellHook;
@@ -569,14 +569,14 @@
         attrset = (mkFixtureMoat { image = { }; }).image.imageTag;
       };
       commandWrapperConfigs.${system} = {
-        default = lifecycleConfigFromMoat moat;
-        explicit = lifecycleConfigFromMoat (mkFixtureMoat {
+        default = controlConfigFromMoat moat;
+        explicit = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ { command = "cargo"; } ];
         });
-        absoluteCommand = lifecycleConfigFromMoat (mkFixtureMoat {
+        absoluteCommand = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ { command = "/usr/bin/cargo"; } ];
         });
-        listCommand = lifecycleConfigFromMoat (mkFixtureMoat {
+        listCommand = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               command = [
@@ -587,7 +587,7 @@
             }
           ];
         });
-        explicitNameAndOptions = lifecycleConfigFromMoat (mkFixtureMoat {
+        explicitNameAndOptions = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               command = "python -m pytest";
@@ -602,7 +602,7 @@
             }
           ];
         });
-        multipleSpecs = lifecycleConfigFromMoat (mkFixtureMoat {
+        multipleSpecs = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               command = "first";
@@ -621,13 +621,13 @@
             }
           ];
         });
-        package = lifecycleConfigFromMoat (mkFixtureMoat {
+        package = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ fixtureMoatPackage ];
         });
-        splitPackage = lifecycleConfigFromMoat (mkFixtureMoat {
+        splitPackage = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [ fixtureSplitPackage ];
         });
-        mixed = lifecycleConfigFromMoat (mkFixtureMoat {
+        mixed = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               command = "before";
@@ -649,7 +649,7 @@
             }
           ];
         });
-        duplicates = lifecycleConfigFromMoat (mkFixtureMoat {
+        duplicates = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               name = "shared";
@@ -670,7 +670,7 @@
             }
           ];
         });
-        identicalWrappers = lifecycleConfigFromMoat (mkFixtureMoat {
+        identicalWrappers = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               name = "repeated";
@@ -684,7 +684,7 @@
             }
           ];
         });
-        reserved = lifecycleConfigFromMoat (mkFixtureMoat {
+        reserved = controlConfigFromMoat (mkFixtureMoat {
           commandWrappers = [
             {
               command = "moat";

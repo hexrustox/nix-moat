@@ -239,7 +239,7 @@ fn status_reports_stale_when_either_fingerprint_label_is_mismatched_or_missing()
 }
 
 #[test]
-fn status_requires_lifecycle_config_and_validates_before_identity_or_tools() {
+fn status_requires_control_config_and_validates_before_identity_or_tools() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 

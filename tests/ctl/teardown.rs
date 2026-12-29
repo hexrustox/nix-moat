@@ -157,10 +157,7 @@ fn teardown_does_not_require_or_parse_ctl_config_and_prefers_container_override(
     let output = workspace
         .base_command(workspace.root())
         .arg("teardown")
-        .env(
-            "__NIX_MOAT_CTL_CONFIG",
-            "{not valid lifecycle configuration",
-        )
+        .env("__NIX_MOAT_CTL_CONFIG", "{not valid control configuration")
         .env("__NIX_MOAT_PROJECT_ROOT", &project)
         .env("__NIX_MOAT_CONTAINER", override_container)
         .run("moat-ctl should run");

@@ -1,4 +1,4 @@
-//! Strict JSON lifecycle configuration consumed by `moat-ctl`.
+//! Strict JSON control configuration consumed by `moat-ctl`.
 
 use serde::Deserialize;
 
@@ -7,7 +7,7 @@ use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure};
 use crate::owned_environment::CTL_CONFIG_ENV;
 
-/// Validated lifecycle configuration exported by the host devshell.
+/// Validated control configuration exported by the host devshell.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawCtlConfig")]
 pub struct CtlConfig {
@@ -21,7 +21,7 @@ pub struct CtlConfig {
 }
 
 impl CtlConfig {
-    /// Creates a validated lifecycle configuration.
+    /// Creates a validated control configuration.
     ///
     /// # Errors
     ///
@@ -118,7 +118,7 @@ impl CtlConfig {
         &self.podman_create_options
     }
 
-    /// Strictly parses lifecycle configuration JSON bytes.
+    /// Strictly parses control configuration JSON bytes.
     ///
     /// # Errors
     ///
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_removed_wrapper_lifecycle_fields() {
+    fn parse_rejects_removed_wrapper_config_fields() {
         for (field, value) in [
             ("moatClientPath", r#""/nix/store/moat/bin/moat""#),
             ("commandWrappers", "[]"),
@@ -429,7 +429,7 @@ mod tests {
                 serde_json::from_str(VALID_CONFIG_JSON).expect("valid config should parse");
             config[field] = serde_json::from_str(value).expect("field value should parse");
             let error = CtlConfig::parse(config.to_string().as_bytes())
-                .expect_err("removed wrapper lifecycle fields must be rejected");
+                .expect_err("removed wrapper config fields must be rejected");
             assert!(
                 error
                     .to_string()
