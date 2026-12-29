@@ -228,10 +228,10 @@ pub fn resolve_management_identity(
     resolve_identity(project_root, container_override, current_dir)
 }
 
-fn supplied<'a>(
-    environment: &'a OwnedEnvironment,
+fn supplied(
+    environment: &OwnedEnvironment,
     variable: OwnedVariable,
-) -> Result<Option<&'a OsStr>, Failure> {
+) -> Result<Option<&OsStr>, Failure> {
     environment
         .supplied(variable)
         .map_err(presence_environment_failure)
