@@ -45,9 +45,17 @@ in
       imagePath = builtins.unsafeDiscardStringContext "${builtPackages.image}";
       imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
       moatClientPath = builtins.unsafeDiscardStringContext "${builtPackages.moat}/bin/moat";
-      normalizedCommandWrappers =
-        (import ./command-wrappers.nix { inherit (pkgs) lib; }).normalize
+      commandWrapperCompilation =
+        (import ./command-wrappers.nix { inherit pkgs; }).compile
           commandWrappers;
+      normalizedCommandWrappers = commandWrapperCompilation.lifecycle;
+      commandWrapperPackagePaths = map (
+        package: builtins.unsafeDiscardStringContext "${package}"
+      ) commandWrapperCompilation.packages;
+      moatDevShellShellHook =
+        "export NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
+        + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
+        + "\n";
       lifecycleConfig = builtins.toJSON {
         inherit
           imageRef
@@ -136,12 +144,13 @@ in
         packages = [
           builtPackages.moat
           builtPackages.moat-ctl
-        ];
+        ]
+        ++ commandWrapperCompilation.wrappers;
         shellHook = managedHostShellHook;
       };
       moatDevShell = {
-        packages = [ ];
-        shellHook = "";
+        packages = commandWrapperCompilation.packages;
+        shellHook = moatDevShellShellHook;
       };
     };
 }

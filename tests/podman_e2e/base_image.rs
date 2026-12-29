@@ -129,6 +129,7 @@ pub(crate) fn run() {
 
     evaluation::verify_default_image_unchanged(&evaluation);
     evaluation::verify_moat_devshell_fragments(&workspace.project);
+    evaluation::verify_command_wrapper_compilation(&workspace.project);
     evaluation::verify_invalid_moat_arguments_fail_evaluation(&workspace.project);
     evaluation::verify_command_wrapper_configs(
         &workspace.project,
