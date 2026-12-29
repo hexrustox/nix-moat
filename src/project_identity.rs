@@ -159,7 +159,7 @@ pub fn resolve_management_identity(
 /// Resolves only the exported **moat container** name for a container-targeted
 /// management command.
 ///
-/// Lifecycle configuration and project root values are ignored; no
+/// Control configuration and project root values are ignored; no
 /// current-directory discovery or container derivation is attempted.
 ///
 /// # Errors

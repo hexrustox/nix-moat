@@ -74,7 +74,7 @@ impl Display for OwnedVariable {
 /// Environment variable carrying the host client configuration.
 pub const CLIENT_CONFIG_ENV: &str = OwnedVariable::ClientConfig.name();
 
-/// Environment variable carrying the host lifecycle-manager configuration.
+/// Environment variable carrying the host control configuration.
 pub const CTL_CONFIG_ENV: &str = OwnedVariable::CtlConfig.name();
 
 /// Environment variable carrying the moat launcher configuration.

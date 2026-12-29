@@ -102,10 +102,7 @@ fn container_targeted_commands_accept_missing_empty_relative_and_non_utf8_projec
         let mut command = workspace
             .base_command(&project)
             .arg(command_name)
-            .env(
-                "__NIX_MOAT_CTL_CONFIG",
-                "{not valid lifecycle configuration",
-            )
+            .env("__NIX_MOAT_CTL_CONFIG", "{not valid control configuration")
             .env("__NIX_MOAT_CONTAINER", container)
             .env("FAKE_PODMAN_LOGS_STDOUT", "override logs\n");
         if let Some(root_value) = root_value {
@@ -219,7 +216,7 @@ fn shell_hook_ignores_legacy_namespace_configuration_and_identity() {
     workspace.arm_ready_once(&project);
     let output = workspace
         .command(&project)
-        .env("NIX_MOAT_CTL_CONFIG", "{not valid lifecycle configuration")
+        .env("NIX_MOAT_CTL_CONFIG", "{not valid control configuration")
         .env("NIX_MOAT_PROJECT_ROOT", "relative-project-root")
         .env("NIX_MOAT_CONTAINER", "-invalid/container")
         .run("moat-ctl should run");
