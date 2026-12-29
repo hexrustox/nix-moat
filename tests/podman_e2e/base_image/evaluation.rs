@@ -241,6 +241,189 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
     );
 }
 
+fn borrowed_object<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a serde_json::Map<String, Value> {
+    match object.get(key) {
+        Some(Value::Object(value)) => value,
+        other => panic!(
+            "fixture moat devshell fragment evaluation should include object '{key}'; actual: {other:?}"
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "fragment shape, host composition, and unchanged image assertions stay together in one evaluation check"
+)]
+pub(super) fn verify_moat_devshell_fragments(project: &Path) {
+    let _phase = Phase::new("verify_moat_devshell_fragments");
+    let output = run_nix(project, &["eval", "--json", ".#moatFragments.x86_64-linux"]);
+    assert_success(
+        &output,
+        "fixture moat devshell fragment values should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture moat devshell fragment values should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(fragments) = value else {
+        panic!("fixture moat devshell fragment values should be a JSON object; actual: {value:?}");
+    };
+
+    let expected_return_keys = vec![
+        "hostDevShell".to_owned(),
+        "image".to_owned(),
+        "moatDevShell".to_owned(),
+    ];
+    let return_keys = string_list_field(&fragments, "returnKeys");
+    assert_eq!(
+        return_keys, expected_return_keys,
+        "mkMoat should return image, hostDevShell, and moatDevShell; expected keys: {expected_return_keys:?}; actual keys: {return_keys:?}"
+    );
+    let expected_fragment_keys = vec!["packages".to_owned(), "shellHook".to_owned()];
+    for key in ["hostDevShellKeys", "moatDevShellKeys"] {
+        let keys = string_list_field(&fragments, key);
+        assert_eq!(
+            keys, expected_fragment_keys,
+            "devshell fragments should be plain attrsets shaped {{ packages; shellHook; }}; input: {key}; expected keys: {expected_fragment_keys:?}; actual keys: {keys:?}"
+        );
+    }
+
+    let built_ins = borrowed_object(&fragments, "builtInPackagePaths");
+    let moat_package = string_field(built_ins, "moat");
+    let moat_ctl_package = string_field(built_ins, "moat-ctl");
+    for (label, path) in [
+        ("moat", moat_package.as_str()),
+        ("moat-ctl", moat_ctl_package.as_str()),
+    ] {
+        assert!(
+            path.starts_with("/nix/store/"),
+            "built-in {label} package should be a Nix store path; actual: {path:?}"
+        );
+    }
+    let host_package_paths = string_list_field(&fragments, "hostDevShellPackagePaths");
+    assert_eq!(
+        host_package_paths,
+        vec![moat_package.clone(), moat_ctl_package.clone()],
+        "hostDevShell.packages should contain built-in moat and moat-ctl in order; expected: {:?}; actual: {host_package_paths:?}",
+        vec![moat_package, moat_ctl_package]
+    );
+    let moat_package_paths = string_list_field(&fragments, "moatDevShellPackagePaths");
+    assert!(
+        moat_package_paths.is_empty(),
+        "moatDevShell.packages should be empty for this slice; expected: []; actual: {moat_package_paths:?}"
+    );
+
+    let host_hook = string_field(&fragments, "hostDevShellShellHook");
+    for marker in [
+        "export NIX_MOAT_CTL_CONFIG=",
+        "export NIX_MOAT_CLIENT_CONFIG=",
+        "moat-ctl shell-hook",
+    ] {
+        assert!(
+            host_hook.contains(marker),
+            "hostDevShell.shellHook should contain nix-moat's managed host setup marker {marker:?}; actual hook: {host_hook:?}"
+        );
+    }
+    let moat_hook = string_field(&fragments, "moatDevShellShellHook");
+    assert!(
+        moat_hook.is_empty(),
+        "moatDevShell.shellHook should be empty for this slice; expected: \"\"; actual: {moat_hook:?}"
+    );
+
+    let extra_host_packages = string_list_field(&fragments, "extraHostPackagePaths");
+    let composed_packages = string_list_field(&fragments, "composedHostDevShellPackagePaths");
+    let mut expected_composed_packages = host_package_paths;
+    expected_composed_packages.extend(extra_host_packages);
+    assert_eq!(
+        composed_packages, expected_composed_packages,
+        "composed host devshell should include hostDevShell fragment packages followed by project host packages; expected: {expected_composed_packages:?}; actual: {composed_packages:?}"
+    );
+    let extra_hook = string_field(&fragments, "extraHostShellHook");
+    let composed_hook = string_field(&fragments, "composedHostDevShellShellHook");
+    let expected_composed_hook = format!("{host_hook}\n{extra_hook}");
+    assert_eq!(
+        composed_hook, expected_composed_hook,
+        "composed host devshell shellHook should append the project hook after the managed host hook; expected: {expected_composed_hook:?}; actual: {composed_hook:?}"
+    );
+    assert!(
+        !host_hook.contains(&extra_hook),
+        "hostDevShell.shellHook should contain only managed host setup, not project hook {extra_hook:?}; actual hook: {host_hook:?}"
+    );
+    let composed_drv = string_field(&fragments, "composedHostDevShellDrv");
+    assert!(
+        composed_drv.starts_with("/nix/store/")
+            && Path::new(&composed_drv)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("drv")),
+        "composed host devshell should be a Nix derivation; actual drvPath: {composed_drv:?}"
+    );
+
+    let image_path = string_field(&fragments, "imagePath");
+    let image_drv = string_field(&fragments, "imageDrvPath");
+    let mk_packages_image_path = string_field(&fragments, "mkPackagesImagePath");
+    let mk_packages_image_drv = string_field(&fragments, "mkPackagesImageDrvPath");
+    assert_eq!(
+        image_path, mk_packages_image_path,
+        "mkMoat.image should remain identical to mkPackages' default image; expected: {mk_packages_image_path:?}; actual: {image_path:?}"
+    );
+    assert_eq!(
+        image_drv, mk_packages_image_drv,
+        "mkMoat.image derivation should remain identical to mkPackages' default image derivation; expected: {mk_packages_image_drv:?}; actual: {image_drv:?}"
+    );
+    let command_wrappers_image_path = string_field(&fragments, "commandWrappersImagePath");
+    let command_wrappers_image_drv = string_field(&fragments, "commandWrappersImageDrvPath");
+    assert_eq!(
+        command_wrappers_image_path, mk_packages_image_path,
+        "commandWrappers configuration must not alter mkMoat.image; expected: {mk_packages_image_path:?}; actual: {command_wrappers_image_path:?}"
+    );
+    assert_eq!(
+        command_wrappers_image_drv, mk_packages_image_drv,
+        "commandWrappers configuration must not alter mkMoat.image derivation; expected: {mk_packages_image_drv:?}; actual: {command_wrappers_image_drv:?}"
+    );
+}
+
+pub(super) fn verify_invalid_moat_arguments_fail_evaluation(project: &Path) {
+    let _phase = Phase::new("verify_invalid_moat_arguments_fail_evaluation");
+    let cases = [
+        (
+            "host packages",
+            ".#invalidMkMoatArguments.x86_64-linux.hostPackages",
+            "packages",
+        ),
+        (
+            "host shellHook",
+            ".#invalidMkMoatArguments.x86_64-linux.hostShellHook",
+            "shellHook",
+        ),
+    ];
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute, _argument) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_mk_moat_argument/{label}"));
+            run_nix(project, &["eval", "--raw", attribute])
+        });
+    }
+    for (&(label, _attribute, argument), output) in cases.iter().zip(tasks.run()) {
+        assert!(
+            !output.status.success(),
+            "removed mkMoat argument ({label}) should fail evaluation; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        let stderr = output_text(&output.stderr);
+        assert!(
+            stderr.contains("unexpected argument") && stderr.contains(argument),
+            "removed mkMoat argument ({label}) should fail with an unexpected argument error naming {argument:?}; actual stderr: {stderr:?}"
+        );
+    }
+}
+
 pub(super) fn verify_command_wrapper_configs(
     project: &Path,
     fixture_moat_package_paths: &[String],
