@@ -79,6 +79,42 @@ fn invalid_ctl_config_fails_before_tool_cache_or_container_actions() {
 }
 
 #[test]
+fn malformed_managed_host_bin_paths_fails_config_consuming_commands_before_work() {
+    for command_name in ["shell-hook", "start", "status", "restart"] {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let mut config = base_ctl_config_value();
+        config["managedHostBinPaths"] = serde_json::json!(["relative/bin"]);
+        let context = format!("input: moat-ctl {command_name} with malformed managedHostBinPaths");
+
+        let output = workspace
+            .base_command(&project)
+            .arg(command_name)
+            .env("__NIX_MOAT_CTL_CONFIG", config.to_string())
+            .run(&format!("{context}: moat-ctl should run"));
+
+        assert_failure(&output, &format!("{context}: expected startup failure"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
+                && stderr.contains("managedHostBinPaths")
+                && stderr.contains("moat-ctl: hint: enter the host devshell"),
+            "{context}; expected structured configuration failure naming managedHostBinPaths and the host-devshell hint; actual: {stderr:?}"
+        );
+        assert!(
+            workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+            "{context}; expected failure before tool calls; actual podman: {:?}, nix-store: {:?}",
+            workspace.podman_lifecycle_calls(),
+            workspace.nix_store_calls()
+        );
+        assert!(
+            !project.join(".nix-moat").exists(),
+            "{context}; expected failure before filesystem work"
+        );
+    }
+}
+
+#[test]
 fn invalid_ctl_config_preserves_existing_cache() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
