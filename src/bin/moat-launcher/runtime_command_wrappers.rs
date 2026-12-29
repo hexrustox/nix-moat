@@ -10,7 +10,8 @@ use nix_moat::{
     Detail, Failure,
     command_wrappers::runtime_wrapper_dir,
     owned_environment::{
-        COMMAND_WRAPPER_PACKAGES_ENV, OwnedEnvironment, OwnedVariable, environment_variable_failure,
+        COMMAND_WRAPPER_PACKAGES_ENV, OwnedEnvironment, OwnedVariable, PresenceFailure,
+        environment_variable_failure,
     },
     quote,
 };
@@ -130,10 +131,9 @@ fn write_wrapper(path: &Path, name: &str) -> Result<(), Failure> {
 }
 
 fn command_wrapper_packages(environment: &OwnedEnvironment) -> Result<Vec<PathBuf>, Failure> {
-    let Some(value) = environment.unset_or_empty_as_absent(OwnedVariable::CommandWrapperPackages)
-    else {
-        return Ok(Vec::new());
-    };
+    let value = environment
+        .required(OwnedVariable::CommandWrapperPackages)
+        .map_err(PresenceFailure::into_failure)?;
     let entries: Vec<String> = serde_json::from_slice(value.as_bytes()).map_err(|error| {
         invalid_packages_env(format!(
             "value must be a JSON array of absolute package paths: {error}"
