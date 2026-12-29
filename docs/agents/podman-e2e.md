@@ -1,16 +1,15 @@
 # Rootless Podman checks
 
-These ignored checks drive real Nix and rootless Podman and are slow, especially cold runs that build and boot real containers. Run only the check whose area your change touches: `warm_only` exercises the shared dependency and binaries store volumes; `end_to_end` exercises the host devshell over an immutable binaries volume; `base_image` exercises the optional base image and resulting moat image. Run more than one only when the change spans those areas.
+These ignored checks drive real Nix and rootless Podman and are slow, especially cold runs that build and boot real containers. `end_to_end` exercises the host devshell lifecycle (fresh entry, container reuse and restart, manual teardown, moat devshell cache restoration, command wrappers, forwarded environment, fixture package forwarding, and cleanup). `base_image` exercises the optional base image and resulting moat image (image contract, environment and filesystem isolation, archive validation, deterministic builds, and base-backed container lifecycle). Run only the check whose area your change touches, and run both only when the change spans those areas.
 
 ## Prerequisites
 
-- Nix with flakes enabled, Git, and a working rootless Podman installation (`podman info --format '{{.Host.Security.Rootless}}'` prints `true`).
-- Network access or configured substituters when a volume is cold. Warming can also use the host Nix store read-only as a local substituter when the host and pinned image support it; otherwise it falls back to the configured substituters. Set `NIX_MOAT_E2E_DISABLE_HOST_STORE=1` to force that fallback.
-- `end_to_end` additionally requires rootless overlay volume support with explicit `upperdir` and `workdir` paths. Its canary probe fails the run before the lifecycle checks when that support is unavailable; there is no fallback. `warm_only` uses default Podman volume options and does not require overlay support.
+- Nix (`nix` and `nix-store`) with flakes enabled, Git, and a working rootless Podman installation (`podman info --format '{{.Host.Security.Rootless}}'` prints `true`).
+- Network access or configured substituters when the shared store volume is cold. A cold volume fills through normal Nix substitution inside check containers.
 
 ## Run
 
-Run all checks:
+Run both checks:
 
 ```sh
 cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture
@@ -19,28 +18,20 @@ cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture
 Filter to one check:
 
 ```sh
-cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture warm_only
 cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture end_to_end
 cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture base_image
 ```
 
-`--no-capture` shows substitution/copy diagnostics on stderr. Set `NIX_MOAT_E2E_PHASE_TIMINGS=1` to also print phase timings.
+`--no-capture` shows checks' diagnostics on stderr. Set `NIX_MOAT_E2E_PHASE_TIMINGS=1` to also print phase timings on stderr.
 
-## Persistent volumes
+## Shared store volume
 
-The checks reuse two Podman volumes across runs:
+Both checks use one shared persistent Podman volume, `nix-moat-e2e-test-store`, mounted read-write at `/nix`. The checks create it on demand when absent and never remove it, and they make no assertions about its contents. It may already contain store paths from previous checks or images, so the checks do not assume a cold or empty `/nix` tree and may run concurrently.
 
-- `nix-moat-e2e-test-store-deps` holds shared dependencies. It is additive and unlabeled; removing it is the only way to reset or compact it.
-- `nix-moat-e2e-test-store-binaries` holds project binaries and is rebuilt when its key or required paths are invalid. Recreating the dependency volume does not force a rebuild of a still-valid binaries volume.
-
-Reset only the dependency volume, then let the next run recreate and warm it:
+Reset the shared volume manually:
 
 ```sh
-podman volume rm nix-moat-e2e-test-store-deps
+podman volume rm nix-moat-e2e-test-store
 ```
 
-Force a cold rebuild of both base volumes:
-
-```sh
-podman volume rm nix-moat-e2e-test-store-deps nix-moat-e2e-test-store-binaries
-```
+The next run recreates it; a cold volume requires network access or configured substituters and may be slower.
