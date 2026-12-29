@@ -1,11 +1,11 @@
 //! Shared base Nix store volume descriptors, bootstrapping, additive
-//! convergence, copy checks, and Nix store/validity-database verification.
+//! convergence, clean FUSE delta materialization, and Nix store/validity-database
+//! verification.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -17,98 +17,41 @@ use sha2::{Digest, Sha256};
 use crate::fixture::EvaluatedFixture;
 use crate::harness::{
     LAYER_KEY_LABEL, Phase, TestWorkspace, VolumeInfo, assert_reuse_without_layer_work,
-    assert_success, find_executable_on_path, force_remove_temp_container, inspect_volume,
-    inspect_volume_untraced, output_text, path_text, run_ok, run_quiet_podman, sha256_hex,
-    shell_quote, unique_name,
+    assert_success, inspect_volume, inspect_volume_untraced, output_text, path_text, run_ok,
+    run_quiet_podman, sha256_hex, unique_name,
+};
+
+#[path = "layers/host_store.rs"]
+mod host_store;
+#[path = "layers/layout.rs"]
+mod layout;
+#[path = "layers/validity_db.rs"]
+mod validity_db;
+#[path = "layers/warming.rs"]
+mod warming;
+
+pub(super) use host_store::HostStoreStateSnapshot;
+pub(crate) use host_store::{
+    HOST_STORE_DISABLED_ENV, host_store_substitution_was_available,
+    probe_image_read_only_host_store, validate_host_store_layout, validate_host_store_layout_at,
+};
+pub(crate) use layout::{REQUIRED_EMPTY_NIX_STATE_DIRS, assert_clean_binaries_delta_layer};
+use layout::{
+    validate_binaries_validity_db, validate_clean_binaries_layout, validate_layer_volume_structure,
+};
+use validity_db::{VALIDITY_DB_SNAPSHOT_FILES, dump_validity_db, validity_db_path};
+pub(crate) use validity_db::{
+    validity_db_registered_paths, validity_db_registered_paths_at_mount,
+    validity_db_registered_paths_from_dump,
+};
+pub(crate) use warming::{
+    set_binaries_dependency_copyup_injection, set_binaries_warming_failure_injection,
+    try_bootstrap_binaries, try_bootstrap_dependency,
 };
 
 pub(crate) const STALE_SENTINEL: &str = "e2e-stale-volume-sentinel";
 
 pub(crate) const IMAGE_PACKAGE_ATTR: &str = ".#packages.x86_64-linux.image";
-
-const HOST_STORE_ROOT: &str = "/nix";
-const HOST_STORE_CONTAINER_MOUNT: &str = "/host-nix/nix";
-const HOST_STORE_READ_ONLY_STORE_URL: &str = "local?root=/host-nix&read-only=true";
-const HOST_STORE_NIX_CONFIG: &str = "extra-experimental-features = read-only-local-store\nextra-substituters = local?root=/host-nix&read-only=true&trusted=true";
-pub(crate) const HOST_STORE_DISABLED_ENV: &str = "NIX_MOAT_E2E_DISABLE_HOST_STORE";
-const BINARIES_WARMING_FAILURE_MARKER: &str = ".nix-moat-e2e-fail-binaries-warming";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostStoreSubstitution {
-    Unprobed,
-    Unavailable,
-    Available,
-}
-
-static HOST_STORE_SUBSTITUTION: OnceLock<Mutex<HostStoreSubstitution>> = OnceLock::new();
-
-fn host_store_substitution_state() -> MutexGuard<'static, HostStoreSubstitution> {
-    HOST_STORE_SUBSTITUTION
-        .get_or_init(|| Mutex::new(HostStoreSubstitution::Unprobed))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct HostStoreEntryState {
-    file_type: &'static str,
-    len: u64,
-    mode: u32,
-    inode: u64,
-    modified: Option<SystemTime>,
-    changed_seconds: i64,
-    changed_nanos: i64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct HostStoreStateSnapshot {
-    entries: BTreeMap<PathBuf, Option<HostStoreEntryState>>,
-}
-
-impl HostStoreStateSnapshot {
-    fn capture() -> Self {
-        Self::capture_at(Path::new("/"))
-    }
-
-    fn capture_at(root: &Path) -> Self {
-        // Exclude daemon-owned volatile state that unrelated host Nix clients
-        // change even for read-only operations: the validity database WAL/SHM
-        // files and their directory metadata, lock/reserved files, and
-        // temproots entries.
-        let stable_paths = [
-            "nix",
-            "nix/store",
-            "nix/store/.links",
-            "nix/var/nix",
-            "nix/var/nix/db/db.sqlite",
-            "nix/var/nix/db/schema",
-            "nix/var/nix/profiles",
-            "nix/var/nix/profiles/per-user",
-            "nix/var/nix/gcroots",
-            "nix/var/nix/gcroots/per-user",
-        ];
-        let mut entries = BTreeMap::new();
-        for path in stable_paths {
-            capture_host_entry(&mut entries, &root.join(path));
-        }
-        Self { entries }
-    }
-}
-
-fn capture_host_entry(entries: &mut BTreeMap<PathBuf, Option<HostStoreEntryState>>, path: &Path) {
-    let state = fs::symlink_metadata(path)
-        .ok()
-        .map(|metadata| HostStoreEntryState {
-            file_type: file_type_name(&metadata),
-            len: metadata.len(),
-            mode: metadata.permissions().mode() & 0o7777,
-            inode: metadata.ino(),
-            modified: metadata.modified().ok(),
-            changed_seconds: metadata.ctime(),
-            changed_nanos: metadata.ctime_nsec(),
-        });
-    entries.insert(path.to_path_buf(), state);
-}
 
 fn file_type_name(metadata: &Metadata) -> &'static str {
     let file_type = metadata.file_type();
@@ -139,6 +82,10 @@ pub(crate) struct LayerSpec {
     pub(crate) key_attr: Option<&'static str>,
     pub(crate) paths_attr: &'static str,
     pub(crate) target_attr: &'static str,
+}
+
+pub(crate) fn layer_spec(layer_index: usize) -> &'static LayerSpec {
+    &LAYERS[layer_index]
 }
 
 pub(crate) const LAYERS: [LayerSpec; 2] = [
@@ -202,12 +149,9 @@ pub(crate) fn required_layer_store_paths(
     fixture: &EvaluatedFixture,
     layer_index: usize,
 ) -> Vec<&str> {
-    let mut paths = Vec::new();
-    for index in 0..=layer_index {
-        let layer = fixture.layer(index);
-        paths.extend(layer.paths.iter().map(String::as_str));
-        paths.push(layer.target.as_str());
-    }
+    let layer = fixture.layer(layer_index);
+    let mut paths: Vec<&str> = layer.paths.iter().map(String::as_str).collect();
+    paths.push(layer.target.as_str());
     paths
 }
 
@@ -227,18 +171,21 @@ pub(crate) fn expected_outcomes(
                 }
                 Some(_) => BootstrapOutcome::Updated,
             },
-            LayerKind::Binaries => {
-                let key = fixture.required_layer_key(index);
-                match state {
-                    Some(volume)
-                        if volume.label.as_deref() == Some(key)
-                            && missing_store_paths(volume, &required).is_empty() =>
-                    {
-                        BootstrapOutcome::Reused
-                    }
-                    _ => BootstrapOutcome::Rebuilt,
+            LayerKind::Binaries => match state {
+                Some(volume)
+                    if validate_layer_volume_structure(
+                        volume,
+                        fixture,
+                        index,
+                        "binaries layer reuse check",
+                        "candidate",
+                    )
+                    .is_ok() =>
+                {
+                    BootstrapOutcome::Reused
                 }
-            }
+                _ => BootstrapOutcome::Rebuilt,
+            },
         };
         outcomes.push(outcome);
     }
@@ -356,10 +303,6 @@ pub(crate) struct BaseVolumeBaselines {
     pub(crate) binaries: VolumeBaseline,
 }
 
-fn validity_db_path(volume: &VolumeInfo) -> PathBuf {
-    volume.mountpoint.join("var/nix/db/db.sqlite")
-}
-
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct StoreEntryState {
     file_type: &'static str,
@@ -418,35 +361,6 @@ fn read_store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntry
 pub(crate) fn store_entry_manifest(volume: &VolumeInfo) -> BTreeMap<String, StoreEntryState> {
     let _phase = Phase::new("store_entry_manifest");
     read_store_entry_manifest(volume)
-}
-
-fn dump_validity_db(volume: &VolumeInfo) -> Vec<u8> {
-    let state_dir = volume.mountpoint.join("var/nix");
-    let db_path = validity_db_path(volume);
-    assert!(
-        db_path.is_file(),
-        "Nix validity database '{}' should exist before inspecting mutation state",
-        db_path.display()
-    );
-    let output = Command::new("nix-store")
-        .arg("--dump-db")
-        .env("NIX_STATE_DIR", &state_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "failed to dump Nix validity database '{}': {error}",
-                db_path.display()
-            )
-        });
-    assert_success(
-        &output,
-        &format!(
-            "failed to dump Nix validity database '{}'",
-            db_path.display()
-        ),
-    );
-    output.stdout
 }
 
 pub(crate) fn assert_store_entries_preserved(
@@ -582,7 +496,9 @@ pub(crate) enum VerificationPolicy {
 }
 
 pub(crate) fn all_layer_store_paths(fixture: &EvaluatedFixture) -> Vec<&str> {
-    required_layer_store_paths(fixture, BINARIES_LAYER_INDEX)
+    let mut paths = required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX);
+    paths.extend(required_layer_store_paths(fixture, BINARIES_LAYER_INDEX));
+    paths
 }
 
 pub(crate) fn store_path_basename(path: &str) -> &str {
@@ -617,7 +533,6 @@ fn assert_store_paths_in_volume(
 
 fn verify_volume_store_paths(
     workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
     volume: &VolumeInfo,
     paths: &[&str],
     context: &str,
@@ -631,36 +546,70 @@ fn verify_volume_store_paths(
     if paths_to_verify.is_empty() {
         return;
     }
-    let image_ref = ensure_pinned_image(workspace, fixture);
     let _phase = Phase::new(format!("store_verify/{}", volume.name));
-    let volume_mount = format!("{}:/nix", volume.name);
+    let root = workspace.root.join(unique_name(&format!(
+        "nix-moat-store-verify-{}",
+        volume.name
+    )));
+    let root_db = root.join("nix/var/nix/db");
+    fs::create_dir_all(&root_db).unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot create temporary verification store root '{}': {error}",
+            root_db.display()
+        )
+    });
+    let link = root.join("nix/store");
+    symlink(volume.mountpoint.join("store"), &link).unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot link verification store root '{}' to volume store '{}': {error}",
+            link.display(),
+            volume.mountpoint.join("store").display()
+        )
+    });
+    let volume_db = volume.mountpoint.join("var/nix/db");
+    for file in VALIDITY_DB_SNAPSHOT_FILES {
+        let source = volume_db.join(file);
+        if source.exists() {
+            fs::copy(&source, root_db.join(file)).unwrap_or_else(|error| {
+                panic!(
+                    "{context}; cannot copy validity database file '{}' for verification: {error}",
+                    source.display()
+                )
+            });
+        }
+    }
+    let store_uri = format!("local?root={}", path_text(&root));
     let mut args: Vec<OsString> = vec![
-        "run".into(),
-        "--rm".into(),
-        "--volume".into(),
-        volume_mount.into(),
-        image_ref.as_str().into(),
-        "nix".into(),
         "store".into(),
         "verify".into(),
+        "--store".into(),
+        store_uri.into(),
         "--no-trust".into(),
     ];
-    args.extend(paths_to_verify.iter().map(OsString::from));
-    let arg_refs: Vec<&str> = args
+    args.extend(paths_to_verify.iter().map(|path| OsString::from(*path)));
+    let output = Command::new("nix")
+        .args(&args)
+        .env("NIX_IGNORE_SYMLINK_STORE", "1")
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_dir_all(&root);
+    let output = output.unwrap_or_else(|error| {
+        panic!(
+            "{context}; failed to run host 'nix store verify' for volume '{}': {error}",
+            volume.name
+        )
+    });
+    let arg_texts: Vec<String> = args
         .iter()
-        .map(|argument| {
-            argument
-                .to_str()
-                .unwrap_or_else(|| panic!("expected UTF-8 podman argument; actual: {argument:?}"))
-        })
+        .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    let output = match policy {
-        VerificationPolicy::Memoized => workspace.podman(&arg_refs),
-        VerificationPolicy::Fresh => workspace.raw_podman(&arg_refs),
-    };
     assert_success(
         &output,
-        &format!("{context}; `podman {}`", arg_refs.join(" ")),
+        &format!(
+            "{context}; `nix {}` verifying volume '{}'",
+            arg_texts.join(" "),
+            volume.name
+        ),
     );
     verification_memo().container_verification_runs += 1;
     remember_volume_verification(key, paths);
@@ -700,6 +649,10 @@ fn assert_volume_store_contents_with_policy(
     volume
 }
 
+fn layer_index_for_volume(volume_name: &str) -> Option<usize> {
+    LAYERS.iter().position(|spec| spec.volume == volume_name)
+}
+
 fn assert_inspected_volume_contents(
     workspace: &TestWorkspace,
     fixture: &EvaluatedFixture,
@@ -717,44 +670,15 @@ fn assert_inspected_volume_contents(
         "{context}; volume '{volume_name}' should include the Nix store validity database at '{}'; actual: missing",
         validity_db.display()
     );
-    verify_volume_store_paths(workspace, fixture, volume, paths, context, policy);
-}
-
-fn validate_layer_volume_structure(
-    volume: &VolumeInfo,
-    fixture: &EvaluatedFixture,
-    layer_index: usize,
-    context: &str,
-    role: &str,
-) -> Result<(), String> {
-    let spec = &LAYERS[layer_index];
-    if spec.kind == LayerKind::Binaries {
-        let expected_key = fixture.required_layer_key(layer_index);
-        if volume.label.as_deref() != Some(expected_key) {
-            return Err(format!(
-                "{context}; {} {role} volume '{}' does not carry the expected layer key label '{LAYER_KEY_LABEL}'; expected label: {expected_key:?}; actual label: {:?}",
-                spec.name, spec.volume, volume.label
-            ));
-        }
+    if let Some(layer_index) = layer_index_for_volume(volume_name)
+        && LAYERS[layer_index].kind == LayerKind::Binaries
+    {
+        validate_clean_binaries_layout(volume, fixture, context)
+            .unwrap_or_else(|reason| panic!("{reason}"));
+        validate_binaries_validity_db(volume, fixture, context)
+            .unwrap_or_else(|reason| panic!("{reason}"));
     }
-    let required = required_layer_store_paths(fixture, layer_index);
-    let missing = missing_store_paths(volume, &required);
-    if !missing.is_empty() {
-        return Err(format!(
-            "{context}; {} {role} volume '{}' is missing required store paths; expected all required paths present; actual missing paths: {missing:?}",
-            spec.name, spec.volume
-        ));
-    }
-    let validity_db = validity_db_path(volume);
-    if !validity_db.is_file() {
-        return Err(format!(
-            "{context}; {} {role} volume '{}' is missing its Nix validity database at '{}'",
-            spec.name,
-            spec.volume,
-            validity_db.display()
-        ));
-    }
-    Ok(())
+    verify_volume_store_paths(workspace, volume, paths, context, policy);
 }
 
 fn inspect_validated_layer_volume(
@@ -873,7 +797,7 @@ fn reuse_layer_expectations(
         let missing = missing_store_paths(volume, &required);
         assert!(
             missing.is_empty(),
-            "{context}; {} layer volume '{}' should contain every required store path before reuse check; missing: {missing:?}",
+            "{context}; {} layer volume '{}' should contain every required own-layer store path before reuse check; missing: {missing:?}",
             spec.name,
             spec.volume
         );
@@ -888,6 +812,8 @@ fn reuse_layer_expectations(
                 volume.label
             );
         }
+        validate_layer_volume_structure(volume, fixture, index, context, "reused")
+            .unwrap_or_else(|reason| panic!("{reason}"));
         expected.push(BootstrapOutcome::Reused);
     }
     (states, expected)
@@ -913,12 +839,9 @@ pub(crate) fn reuse_layers_without_work_without_snapshots_or_verification(
     assert_layer_collection_lengths(&expected, &states, context);
     let mut layers: Vec<LayerEvidence> = Vec::with_capacity(LAYERS.len());
     for index in 0..LAYERS.len() {
-        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
+        bootstrap_layer(workspace, fixture, index, expected[index], context);
         let volume = inspect_validated_layer_volume(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, &states, &expected, context);
-        if let Some(marker) = marker {
-            marker.assert_copied_to(&volume, LAYERS[index].name, context);
-        }
         assert_reused_volume_identity(index, &volume, &states, &expected, context);
         layers.push(LayerEvidence {
             volume,
@@ -953,21 +876,9 @@ fn bootstrap_layer(
     fixture: &EvaluatedFixture,
     index: usize,
     expected_outcome: BootstrapOutcome,
-    completed_layers: &[LayerEvidence],
     context: &str,
-) -> Option<CopyMarker> {
+) {
     let spec = &LAYERS[index];
-    let marker =
-        if expected_outcome == BootstrapOutcome::Rebuilt && spec.kind == LayerKind::Binaries {
-            let source_volume = &completed_layers[DEPENDENCIES_LAYER_INDEX].volume;
-            Some(CopyMarker::write(
-                source_volume,
-                LAYERS[DEPENDENCIES_LAYER_INDEX].name,
-            ))
-        } else {
-            None
-        };
-
     workspace.reset_podman_log();
     let outcome = match spec.kind {
         LayerKind::Dependencies => bootstrap_dependency(workspace, fixture),
@@ -982,13 +893,12 @@ fn bootstrap_layer(
         assert_reuse_without_layer_work(
             workspace,
             &format!(
-                "{context}; reusing {} layer must not recreate, copy, or rewarm its volume",
+                "{context}; reusing {} layer must not recreate, replace, or rewarm its volume",
                 spec.name
             ),
         );
     }
     assert_binaries_rebuild_avoids_export(workspace, spec, expected_outcome, context);
-    marker
 }
 
 pub(crate) fn bootstrap_and_check_layers(
@@ -1005,12 +915,9 @@ pub(crate) fn bootstrap_and_check_layers(
 
     for index in 0..layer_count {
         let spec = &LAYERS[index];
-        let marker = bootstrap_layer(workspace, fixture, index, expected[index], &layers, context);
+        bootstrap_layer(workspace, fixture, index, expected[index], context);
         let volume = assert_layer_volume_contents(workspace, fixture, index, context);
         assert_dependency_label_unchanged(index, &volume, initial_volumes, expected, context);
-        if let Some(marker) = marker {
-            marker.assert_copied_to(&volume, spec.name, context);
-        }
         let after_snapshot = assert_layer_outcome_preserved(
             index,
             &volume,
@@ -1048,7 +955,7 @@ fn assert_binaries_rebuild_avoids_export(
     for forbidden in ["volume export ", "volume import "] {
         assert!(
             !podman_log.lines().any(|line| line.starts_with(forbidden)),
-            "{context}; rebuilding {} layer should copy directly between volume mountpoints instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
+            "{context}; rebuilding {} layer should materialize its clean delta directly from temporary FUSE warming volumes instead of using Podman volume export/import; unexpected invocation starting with {forbidden:?}; podman log: {podman_log:?}",
             spec.name
         );
     }
@@ -1244,93 +1151,8 @@ fn bootstrap_dependency(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -
     try_bootstrap_dependency(workspace, fixture).unwrap_or_else(|failure| panic!("{failure}"))
 }
 
-pub(crate) fn try_bootstrap_dependency(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-) -> Result<BootstrapOutcome, String> {
-    let spec = &LAYERS[DEPENDENCIES_LAYER_INDEX];
-    let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
-    let state = inspect_volume(workspace, spec.volume);
-    let required = required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX);
-    if let Some(volume) = &state {
-        if missing_store_paths(volume, &required).is_empty() {
-            return Ok(BootstrapOutcome::Reused);
-        }
-        let image_ref = ensure_pinned_image(workspace, fixture);
-        warm_layer(workspace, &image_ref, spec.volume, spec)?;
-        return Ok(BootstrapOutcome::Updated);
-    }
-
-    let image_ref = ensure_pinned_image(workspace, fixture);
-    workspace.podman_ok(
-        &["volume", "create", spec.volume],
-        &format!(
-            "missing {} dependency volume '{}' should be creatable",
-            spec.name, spec.volume
-        ),
-    );
-    warm_layer(workspace, &image_ref, spec.volume, spec)?;
-    Ok(BootstrapOutcome::Created)
-}
-
 fn bootstrap_binaries(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> BootstrapOutcome {
     try_bootstrap_binaries(workspace, fixture).unwrap_or_else(|failure| panic!("{failure}"))
-}
-
-pub(crate) fn try_bootstrap_binaries(
-    workspace: &TestWorkspace,
-    fixture: &EvaluatedFixture,
-) -> Result<BootstrapOutcome, String> {
-    let spec = &LAYERS[BINARIES_LAYER_INDEX];
-    let _phase = Phase::new(format!("bootstrap_layer/{}", spec.name));
-    let state = inspect_volume(workspace, spec.volume);
-    let key = fixture.required_layer_key(BINARIES_LAYER_INDEX);
-    let required = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX);
-    if let Some(volume) = &state
-        && volume.label.as_deref() == Some(key)
-        && missing_store_paths(volume, &required).is_empty()
-    {
-        return Ok(BootstrapOutcome::Reused);
-    }
-
-    let image_ref = ensure_pinned_image(workspace, fixture);
-    let staging = unique_name(&format!("{}-staging", spec.volume));
-    workspace.track_temp_volume(&staging);
-    let label = format!("{LAYER_KEY_LABEL}={key}");
-    workspace.podman_ok(
-        &["volume", "create", "--label", &label, &staging],
-        &format!("staging {} layer volume should be creatable", spec.name),
-    );
-    let _ = copy_volume(workspace, LAYERS[DEPENDENCIES_LAYER_INDEX].volume, &staging);
-    if let Err(failure) = warm_layer(workspace, &image_ref, &staging, spec) {
-        let remove_output = workspace.podman(&["volume", "rm", "--force", &staging]);
-        if !workspace.volume_exists(&staging) {
-            workspace.untrack_temp_volume(&staging);
-        }
-        return Err(format!(
-            "{failure}; removing failed {} staging volume '{staging}' status: {:?}, stderr: {:?}",
-            spec.name,
-            remove_output.status,
-            output_text(&remove_output.stderr)
-        ));
-    }
-    if state.is_some() {
-        workspace.podman_ok(
-            &["volume", "rm", spec.volume],
-            &format!(
-                "stale or incomplete {} layer volume should be removed",
-                spec.name
-            ),
-        );
-    }
-    workspace.podman_ok(
-        &["volume", "rename", &staging, spec.volume],
-        &format!(
-            "warmed {} layer volume should replace the base volume name",
-            spec.name
-        ),
-    );
-    Ok(BootstrapOutcome::Rebuilt)
 }
 
 pub(crate) fn ensure_pinned_image(workspace: &TestWorkspace, fixture: &EvaluatedFixture) -> String {
@@ -1491,704 +1313,6 @@ fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> Str
     }
 }
 
-fn host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
-    if env::var_os(HOST_STORE_DISABLED_ENV).is_some() {
-        report_host_store_fallback(&format!(
-            "disabled by deterministic test toggle {HOST_STORE_DISABLED_ENV}"
-        ));
-        return false;
-    }
-    let mut state = host_store_substitution_state();
-    if *state == HostStoreSubstitution::Unprobed {
-        *state = if probe_host_store_substitution(workspace, image_ref) {
-            HostStoreSubstitution::Available
-        } else {
-            HostStoreSubstitution::Unavailable
-        };
-    }
-    *state == HostStoreSubstitution::Available
-}
-
-pub(crate) fn host_store_substitution_was_available() -> bool {
-    env::var_os(HOST_STORE_DISABLED_ENV).is_none()
-        && *host_store_substitution_state() == HostStoreSubstitution::Available
-}
-
-fn probe_host_store_substitution(workspace: &TestWorkspace, image_ref: &str) -> bool {
-    let _phase = Phase::new("probe_host_store_substitution");
-    let probe_path = match validate_host_store_layout() {
-        Ok(probe_path) => probe_path,
-        Err(reason) => {
-            report_host_store_fallback(&reason);
-            return false;
-        }
-    };
-    if let Err(reason) = probe_image_read_only_host_store(workspace, image_ref, &probe_path) {
-        report_host_store_fallback(&reason);
-        return false;
-    }
-    true
-}
-
-fn report_host_store_fallback(reason: &str) {
-    eprintln!(
-        "nix-moat e2e host-store substitution unavailable; falling back to configured substituters: {reason}"
-    );
-}
-
-fn validate_host_store_directory(root: &Path, relative: &str) -> Result<(), String> {
-    let path = root.join(relative);
-    let metadata = fs::metadata(&path).map_err(|error| {
-        format!(
-            "host Nix store layout is missing directory '{}': {error}",
-            path.display()
-        )
-    })?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "host Nix store layout path '{}' is not a directory",
-            path.display()
-        ));
-    }
-    fs::read_dir(&path).map_err(|error| {
-        format!(
-            "host Nix store layout directory '{}' is not readable: {error}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
-pub(crate) fn validate_host_store_layout() -> Result<String, String> {
-    validate_host_store_layout_at(Path::new(HOST_STORE_ROOT))
-}
-
-pub(crate) fn validate_host_store_layout_at(root: &Path) -> Result<String, String> {
-    validate_host_store_directory(root, "store/.links")?;
-    for relative in ["var/nix/db/db.sqlite", "var/nix/db/schema"] {
-        let path = root.join(relative);
-        let metadata = fs::metadata(&path).map_err(|error| {
-            format!(
-                "host Nix store layout is missing file '{}': {error}",
-                path.display()
-            )
-        })?;
-        if !metadata.is_file() {
-            return Err(format!(
-                "host Nix store layout path '{}' is not a file",
-                path.display()
-            ));
-        }
-        fs::File::open(&path).map_err(|error| {
-            format!(
-                "host Nix store layout file '{}' is not readable: {error}",
-                path.display()
-            )
-        })?;
-    }
-    for relative in [
-        "var/nix/profiles/per-user",
-        "var/nix/temproots",
-        "var/nix/gcroots/per-user",
-    ] {
-        validate_host_store_directory(root, relative)?;
-    }
-    find_host_store_probe_path()
-}
-
-fn find_host_store_probe_path() -> Result<String, String> {
-    let nix = find_executable_on_path("nix").ok_or_else(|| {
-        "cannot find 'nix' on PATH to select a valid host store path for the capability probe"
-            .to_owned()
-    })?;
-    let canonical = fs::canonicalize(&nix).map_err(|error| {
-        format!(
-            "cannot resolve host 'nix' executable '{}' to select a valid host store path for the capability probe: {error}",
-            nix.display()
-        )
-    })?;
-    let store_root = Path::new("/nix/store");
-    let entry = canonical
-        .ancestors()
-        .find(|path| path.parent() == Some(store_root))
-        .ok_or_else(|| {
-            format!(
-                "host 'nix' executable '{}' is not inside '/nix/store'; cannot select a valid host store path for the capability probe",
-                canonical.display()
-            )
-        })?;
-    entry.to_str().map(str::to_owned).ok_or_else(|| {
-        format!(
-            "host Nix store probe path '{}' is not valid UTF-8",
-            entry.display()
-        )
-    })
-}
-
-pub(crate) fn probe_image_read_only_host_store(
-    workspace: &TestWorkspace,
-    image_ref: &str,
-    probe_path: &str,
-) -> Result<(), String> {
-    let container = unique_name("nix-moat-e2e-host-store-probe");
-    workspace.track_temp_container(&container);
-    let host_mount = format!("{HOST_STORE_ROOT}:{HOST_STORE_CONTAINER_MOUNT}:ro");
-    let nix_config = format!("NIX_CONFIG={HOST_STORE_NIX_CONFIG}");
-    let script = format!(
-        "set -eu\nprintf 'SUBSTITUTERS=%s\\n' \"$(nix config show substituters)\"\nnix path-info --store {} {} >/dev/null\n",
-        shell_quote(HOST_STORE_READ_ONLY_STORE_URL),
-        shell_quote(probe_path),
-    );
-    let output = workspace
-        .podman_command(&[
-            "run",
-            "--name",
-            &container,
-            "--volume",
-            &host_mount,
-            "--env",
-            &nix_config,
-            image_ref,
-            "sh",
-            "-c",
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .output();
-    let remove_output = force_remove_temp_container(workspace, &container);
-    let removed = !workspace.container_exists(&container);
-    let output = output.map_err(|error| {
-        format!(
-            "failed to run host-store capability probe container from pinned image '{image_ref}': {error}"
-        )
-    })?;
-    if !output.status.success() {
-        return Err(format!(
-            "host-store capability probe from pinned image '{}' could not query the host Nix store read-only; expected exit status 0; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-            image_ref,
-            output.status,
-            output_text(&output.stdout),
-            output_text(&output.stderr)
-        ));
-    }
-    validate_probe_substituters(&output_text(&output.stdout), image_ref)?;
-    if !removed {
-        return Err(format!(
-            "host-store capability probe container '{}' should be removable after probing host-store support; podman rm status: {:?}, stderr: {:?}",
-            container,
-            remove_output.status,
-            output_text(&remove_output.stderr)
-        ));
-    }
-    Ok(())
-}
-
-fn validate_probe_substituters(probe_stdout: &str, image_ref: &str) -> Result<(), String> {
-    let line = probe_stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("SUBSTITUTERS="))
-        .ok_or_else(|| {
-            format!(
-                "host-store capability probe from pinned image '{image_ref}' did not report configured substituters; actual stdout: {probe_stdout:?}"
-            )
-        })?;
-    let substituters: Vec<&str> = line.split_whitespace().collect();
-    let has_local = substituters.iter().any(|substituter| {
-        substituter.contains("local")
-            && substituter.contains("root=/host-nix")
-            && substituter.contains("read-only=true")
-    });
-    let has_configured = substituters
-        .iter()
-        .any(|substituter| !substituter.contains("local") && substituter.contains("://"));
-    if !has_local || !has_configured {
-        return Err(format!(
-            "host-store capability probe from pinned image '{image_ref}' should keep configured substituters active alongside the read-only host local store; expected local root=/host-nix plus a non-local configured substituter; actual substituters: {substituters:?}"
-        ));
-    }
-    Ok(())
-}
-
-fn assert_host_store_mount_read_only(mounts: &[crate::harness::ContainerMount], container: &str) {
-    let host_mount = mounts.iter().any(|mount| {
-        mount.mount_type == "bind"
-            && mount.source == HOST_STORE_ROOT
-            && mount.destination == HOST_STORE_CONTAINER_MOUNT
-            && !mount.read_write
-    });
-    assert!(
-        host_mount,
-        "warming container '{container}' should mount host Nix store '{HOST_STORE_ROOT}' read-only at '{HOST_STORE_CONTAINER_MOUNT}' when optional host-store substitution is enabled; actual mounts: {mounts:?}"
-    );
-}
-
-pub(crate) fn set_binaries_warming_failure_injection(project: &Path, enabled: bool) {
-    let _phase = Phase::new(format!("set_binaries_warming_failure_injection/{enabled}"));
-    let path = project.join(BINARIES_WARMING_FAILURE_MARKER);
-    if enabled {
-        fs::write(&path, b"enabled\n").unwrap_or_else(|error| {
-            panic!("failed to write binaries warming failure marker {path:?}: {error}")
-        });
-    } else if path.exists() {
-        fs::remove_file(&path).unwrap_or_else(|error| {
-            panic!("failed to remove binaries warming failure marker {path:?}: {error}")
-        });
-    }
-}
-
-fn warm_layer(
-    workspace: &TestWorkspace,
-    image_ref: &str,
-    volume: &str,
-    spec: &LayerSpec,
-) -> Result<(), String> {
-    let _phase = Phase::new(format!("warm_layer/{}", spec.name));
-    let container = unique_name(&format!("nix-moat-e2e-warm-{}", spec.name));
-    workspace.track_temp_container(&container);
-
-    let host_store_before = HostStoreStateSnapshot::capture();
-    let host_store = host_store_substitution(workspace, image_ref);
-
-    let project_text = path_text(&workspace.project);
-    let volume_mount = format!("{volume}:/nix");
-    let project_mount = format!("{project_text}:{project_text}:rw");
-    let failure_injection = if spec.kind == LayerKind::Binaries {
-        let marker = workspace.project.join(BINARIES_WARMING_FAILURE_MARKER);
-        format!(
-            "if [ -e {} ]; then echo 'intentional binaries warming failure' >&2; exit 1; fi\n",
-            shell_quote(path_text(&marker))
-        )
-    } else {
-        String::new()
-    };
-    let script = format!(
-        "set -eu\n{failure_injection}nix flake archive --json . >/dev/null\nnix build --no-link --no-write-lock-file {}",
-        spec.target_attr
-    );
-    let mut args: Vec<&str> = vec![
-        "run",
-        "--name",
-        &container,
-        "--volume",
-        &volume_mount,
-        "--volume",
-        &project_mount,
-    ];
-    let host_mount;
-    let nix_config;
-    if host_store {
-        host_mount = format!("{HOST_STORE_ROOT}:{HOST_STORE_CONTAINER_MOUNT}:ro");
-        nix_config = format!("NIX_CONFIG={HOST_STORE_NIX_CONFIG}");
-        args.extend(["--volume", &host_mount, "--env", &nix_config]);
-    }
-    args.extend(["--workdir", project_text, image_ref, "sh", "-c", &script]);
-    let mut command = workspace.podman_command(&args);
-    command.stdin(Stdio::null());
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = force_remove_temp_container(workspace, &container);
-            let host_store_after = HostStoreStateSnapshot::capture();
-            assert_host_store_state_unchanged(&host_store_before, &host_store_after, spec, volume);
-            return Err(format!(
-                "failed to start warming container '{container}' from pinned moat image '{image_ref}': {error}"
-            ));
-        }
-    };
-
-    let host_mounts = if output.status.success() && host_store {
-        Some(workspace.inspect_container_mounts(&container))
-    } else {
-        None
-    };
-    let host_store_after = HostStoreStateSnapshot::capture();
-    let remove_output = force_remove_temp_container(workspace, &container);
-    let remove_succeeded = remove_output.status.success();
-    assert_host_store_state_unchanged(&host_store_before, &host_store_after, spec, volume);
-
-    if !output.status.success() {
-        return Err(format!(
-            "cannot warm {} layer in Podman volume '{volume}' from pinned moat image '{image_ref}': archiving fixture flake inputs and running `nix build {}` failed; warming a cold layer requires network access or configured substituters; status: {:?}; stdout: {:?}; stderr: {:?}; podman rm status: {:?}",
-            spec.name,
-            spec.target_attr,
-            output.status,
-            output_text(&output.stdout),
-            output_text(&output.stderr),
-            remove_output.status
-        ));
-    }
-    if !remove_succeeded {
-        return Err(format!(
-            "temporary warming container '{container}' should be removable after warming {} layer; status: {:?}, stderr: {:?}",
-            spec.name,
-            remove_output.status,
-            output_text(&remove_output.stderr)
-        ));
-    }
-    if let Some(mounts) = host_mounts {
-        assert_host_store_mount_read_only(&mounts, &container);
-    }
-    Ok(())
-}
-
-fn assert_host_store_state_unchanged(
-    host_store_before: &HostStoreStateSnapshot,
-    host_store_after: &HostStoreStateSnapshot,
-    spec: &LayerSpec,
-    volume: &str,
-) {
-    assert_eq!(
-        host_store_after, host_store_before,
-        "warming {} layer in Podman volume '{volume}' with optional read-only host-store substitution must not write the host Nix store or stable Nix state paths (daemon-owned volatile state such as 'db.sqlite-wal', 'db.sqlite-shm', and '/nix/var/nix/temproots' is excluded); host state before: {:?}; after: {:?}",
-        spec.name, host_store_before.entries, host_store_after.entries
-    );
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CopyMechanism {
-    Reflink,
-    Normal,
-}
-
-impl CopyMechanism {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Reflink => "reflink",
-            Self::Normal => "normal-copy",
-        }
-    }
-
-    fn cp_flag(self) -> &'static str {
-        match self {
-            Self::Reflink => "--reflink=always",
-            Self::Normal => "--reflink=never",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CopyOutcome {
-    pub(crate) mechanism: CopyMechanism,
-    pub(crate) probe_supported: bool,
-}
-
-struct ReflinkProbe {
-    supported: bool,
-    diagnostics: String,
-}
-
-fn probe_reflink_support(destination_mountpoint: &Path, context: &str) -> ReflinkProbe {
-    let probe_name = unique_name(".nix-moat-e2e-reflink-probe");
-    let probe_source = destination_mountpoint.join(format!("{probe_name}-source"));
-    let probe_target = destination_mountpoint.join(format!("{probe_name}-target"));
-    let _source_guard = RemoveFileOnDrop::new(probe_source.clone());
-    let _target_guard = RemoveFileOnDrop::new(probe_target.clone());
-    fs::write(&probe_source, b"reflink probe\n").unwrap_or_else(|error| {
-        panic!(
-            "{context}; cannot write reflink probe file '{}' in destination volume mountpoint '{}': {error}",
-            probe_source.display(),
-            destination_mountpoint.display()
-        )
-    });
-    let output = Command::new("cp")
-        .args(["--reflink=always", "--"])
-        .arg(&probe_source)
-        .arg(&probe_target)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "{context}; cannot run `cp --reflink=always` to probe destination volume mountpoint '{}': {error}",
-                destination_mountpoint.display()
-            )
-        });
-    let diagnostics = format!(
-        "reflink probe: `cp --reflink=always -- '{}' '{}'`; probe status: {:?}; probe stdout: {:?}; probe stderr: {:?}",
-        probe_source.display(),
-        probe_target.display(),
-        output.status,
-        output_text(&output.stdout),
-        output_text(&output.stderr),
-    );
-    ReflinkProbe {
-        supported: output.status.success(),
-        diagnostics,
-    }
-}
-
-fn volume_filesystem_device(volume: &VolumeInfo, role: &str, context: &str) -> u64 {
-    fs::metadata(&volume.mountpoint)
-        .unwrap_or_else(|error| {
-            panic!(
-                "{context}; cannot inspect {role} volume '{}' mountpoint '{}': {error}",
-                volume.name,
-                volume.mountpoint.display()
-            )
-        })
-        .dev()
-}
-
-pub(crate) fn copy_volume(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-) -> CopyOutcome {
-    copy_volume_impl(workspace, source, destination, false)
-}
-
-pub(crate) fn copy_volume_with_injected_reflink_failure(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-) -> CopyOutcome {
-    copy_volume_impl(workspace, source, destination, true)
-}
-
-struct CopyPlan {
-    source: String,
-    destination: String,
-    destination_mountpoint: PathBuf,
-    source_root: PathBuf,
-    destination_root: PathBuf,
-    mechanism: CopyMechanism,
-    probe_supported: bool,
-    probe_diagnostics: String,
-    context: String,
-}
-
-impl CopyPlan {
-    fn outcome(&self, mechanism: CopyMechanism) -> CopyOutcome {
-        report_copy_mechanism(&self.source, &self.destination, mechanism);
-        CopyOutcome {
-            mechanism,
-            probe_supported: self.probe_supported,
-        }
-    }
-}
-
-fn copy_volume_impl(
-    workspace: &TestWorkspace,
-    source: &str,
-    destination: &str,
-    inject_reflink_failure: bool,
-) -> CopyOutcome {
-    let _phase = Phase::new(format!("copy_volume/{source}->{destination}"));
-    let plan = inspect_copy_plan(workspace, source, destination);
-    if inject_reflink_failure && plan.mechanism == CopyMechanism::Reflink {
-        let partial_path = plan
-            .destination_root
-            .join(".nix-moat-e2e-injected-partial-copy");
-        fs::write(&partial_path, b"partial reflink copy\n").unwrap_or_else(|error| {
-            panic!(
-                "{}; failed to write injected partial copy file '{}': {error}",
-                plan.context,
-                partial_path.display()
-            )
-        });
-        return fallback_to_normal_copy(
-            &plan,
-            &plan.context,
-            &format!(
-                "injected copy-time reflink failure after probe success; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; diagnostic: {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.probe_diagnostics,
-            ),
-        );
-    }
-    match run_copy_command(&plan, plan.mechanism) {
-        Ok(output) if output.status.success() => plan.outcome(plan.mechanism),
-        Ok(output) => {
-            let failure = format!(
-                "direct copy failed; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; status: {:?}; stdout: {:?}; stderr: {:?}; {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                output.status,
-                output_text(&output.stdout),
-                output_text(&output.stderr),
-                plan.probe_diagnostics,
-            );
-            handle_copy_failure(&plan, &failure)
-        }
-        Err(error) => {
-            let failure = format!(
-                "failed to start direct copy; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; error: {error}; {}",
-                plan.mechanism.name(),
-                plan.mechanism.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.probe_diagnostics,
-            );
-            handle_copy_failure(&plan, &failure)
-        }
-    }
-}
-
-fn inspect_copy_plan(workspace: &TestWorkspace, source: &str, destination: &str) -> CopyPlan {
-    let context = format!(
-        "cannot copy Podman volume '{source}' to '{destination}' with a direct reflink-aware copy"
-    );
-    let source_volume = inspect_volume(workspace, source).unwrap_or_else(|| {
-        panic!("{context}; source volume '{source}' should exist before copying")
-    });
-    let destination_volume = inspect_volume(workspace, destination).unwrap_or_else(|| {
-        panic!("{context}; destination volume '{destination}' should exist before copying")
-    });
-    let source_device = volume_filesystem_device(&source_volume, "source", &context);
-    let destination_device = volume_filesystem_device(&destination_volume, "destination", &context);
-    let (mechanism, probe_supported, probe_diagnostics) = if source_device == destination_device {
-        let probe = probe_reflink_support(&destination_volume.mountpoint, &context);
-        let mechanism = if probe.supported {
-            CopyMechanism::Reflink
-        } else {
-            CopyMechanism::Normal
-        };
-        (mechanism, probe.supported, probe.diagnostics)
-    } else {
-        (
-            CopyMechanism::Normal,
-            false,
-            format!(
-                "reflink probe skipped because source and destination volume mountpoints are on different filesystems; source device: {source_device}; destination device: {destination_device}"
-            ),
-        )
-    };
-    CopyPlan {
-        source: source.to_owned(),
-        destination: destination.to_owned(),
-        destination_mountpoint: destination_volume.mountpoint.clone(),
-        source_root: source_volume.mountpoint.join("."),
-        destination_root: destination_volume.mountpoint.join("."),
-        mechanism,
-        probe_supported,
-        probe_diagnostics,
-        context,
-    }
-}
-
-fn run_copy_command(
-    plan: &CopyPlan,
-    mechanism: CopyMechanism,
-) -> std::io::Result<std::process::Output> {
-    Command::new("cp")
-        .args(["-a", mechanism.cp_flag(), "--"])
-        .arg(&plan.source_root)
-        .arg(&plan.destination_root)
-        .stdin(Stdio::null())
-        .output()
-}
-
-fn handle_copy_failure(plan: &CopyPlan, failure: &str) -> CopyOutcome {
-    if plan.mechanism == CopyMechanism::Reflink {
-        fallback_to_normal_copy(plan, &plan.context, failure)
-    } else {
-        best_effort_clean_mountpoint(&plan.destination_mountpoint);
-        panic!(
-            "{}; {failure}; destination volume '{}' was cleaned after the failed copy",
-            plan.context, plan.destination
-        );
-    }
-}
-
-fn fallback_to_normal_copy(plan: &CopyPlan, context: &str, reflink_failure: &str) -> CopyOutcome {
-    eprintln!(
-        "nix-moat e2e copy: reflink copy from volume '{}' to '{}' failed; cleaning destination and retrying a normal copy: {reflink_failure}",
-        plan.source, plan.destination
-    );
-    clean_mountpoint(&plan.destination_mountpoint, context);
-    let normal = CopyMechanism::Normal;
-    match run_copy_command(plan, normal) {
-        Ok(output) if output.status.success() => plan.outcome(normal),
-        Ok(output) => {
-            let failure = format!(
-                "normal-copy fallback failed; mechanism: '{}'; command: `cp -a {} -- '{}' '{}'`; status: {:?}; stdout: {:?}; stderr: {:?}",
-                normal.name(),
-                normal.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                output.status,
-                output_text(&output.stdout),
-                output_text(&output.stderr),
-            );
-            best_effort_clean_mountpoint(&plan.destination_mountpoint);
-            panic!(
-                "{context}; reflink copy failed ({reflink_failure}); {failure}; destination volume '{}' was cleaned after the failed fallback",
-                plan.destination
-            );
-        }
-        Err(error) => {
-            best_effort_clean_mountpoint(&plan.destination_mountpoint);
-            panic!(
-                "{context}; reflink copy failed ({reflink_failure}); failed to start normal-copy fallback; command: `cp -a {} -- '{}' '{}'`; error: {error}; destination volume '{}' was cleaned after the failed fallback",
-                normal.cp_flag(),
-                plan.source_root.display(),
-                plan.destination_root.display(),
-                plan.destination
-            );
-        }
-    }
-}
-
-fn report_copy_mechanism(source: &str, destination: &str, mechanism: CopyMechanism) {
-    eprintln!(
-        "nix-moat e2e copy: copied volume '{source}' to '{destination}' using {}",
-        mechanism.name()
-    );
-}
-
-fn clean_mountpoint(mountpoint: &Path, context: &str) {
-    let entries = fs::read_dir(mountpoint).unwrap_or_else(|error| {
-        panic!(
-            "{context}; failed to read destination volume mountpoint '{}' for cleanup: {error}",
-            mountpoint.display()
-        )
-    });
-    for entry in entries {
-        let entry = entry.unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to read destination volume mountpoint '{}' entry for cleanup: {error}",
-                mountpoint.display()
-            )
-        });
-        let path = entry.path();
-        let file_type = entry.file_type().unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to inspect destination cleanup entry '{}': {error}",
-                path.display()
-            )
-        });
-        let result = if file_type.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
-        result.unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to remove destination cleanup entry '{}': {error}",
-                path.display()
-            )
-        });
-    }
-}
-
-fn best_effort_clean_mountpoint(mountpoint: &Path) {
-    if let Ok(entries) = fs::read_dir(mountpoint) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_dir() {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-}
 pub(crate) fn remove_volume(workspace: &TestWorkspace, volume: &str, context: &str) {
     workspace.podman_ok(&["volume", "rm", volume], context);
 }
@@ -2248,79 +1372,6 @@ pub(crate) fn create_matching_labeled_volume(
         &label,
         "missing-required-paths scenario",
     )
-}
-
-struct CopyMarker {
-    source_path: PathBuf,
-    file_name: String,
-    content: String,
-}
-
-impl CopyMarker {
-    fn write(source_volume: &VolumeInfo, source_name: &str) -> Self {
-        let file_name = format!("e2e-copy-{source_name}-sentinel");
-        let content = format!("{source_name} untouched\n");
-        let source_path = source_volume.mountpoint.join(&file_name);
-        fs::write(&source_path, &content).unwrap_or_else(|error| {
-            panic!("failed to mark {source_name} volume before copying at {source_path:?}: {error}")
-        });
-        Self {
-            source_path,
-            file_name,
-            content,
-        }
-    }
-
-    fn assert_copied_to(&self, target_volume: &VolumeInfo, target_layer: &str, context: &str) {
-        let target_path = target_volume.mountpoint.join(&self.file_name);
-        let _target_guard = RemoveFileOnDrop::new(target_path.clone());
-        let source_contents = fs::read_to_string(&self.source_path).unwrap_or_else(|error| {
-            panic!(
-                "{context}; failed to read copy marker '{}': {error}",
-                self.source_path.display()
-            )
-        });
-        assert_eq!(
-            source_contents,
-            self.content,
-            "{context}; rebuilding {target_layer} must not remove or change files in the copied source volume; marker '{}'",
-            self.source_path.display()
-        );
-        let target_contents = fs::read_to_string(&target_path).unwrap_or_else(|error| {
-            panic!(
-                "{context}; {target_layer} volume should be copied from the dependency volume and contain marker '{}': {error}",
-                target_path.display()
-            )
-        });
-        assert_eq!(
-            target_contents,
-            self.content,
-            "{context}; {target_layer} volume should copy the dependency volume contents; marker '{}'",
-            target_path.display()
-        );
-    }
-}
-
-impl Drop for CopyMarker {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.source_path);
-    }
-}
-
-struct RemoveFileOnDrop {
-    path: PathBuf,
-}
-
-impl RemoveFileOnDrop {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for RemoveFileOnDrop {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 #[cfg(test)]

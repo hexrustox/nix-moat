@@ -1,5 +1,6 @@
 //! Warm-only check: bootstraps, reuses, and converges the two base store
-//! volumes; verifies lock serialization and failure cleanup.
+//! volumes with host-side FUSE delta warming; verifies clean delta materialization,
+//! lock serialization, and failure cleanup.
 
 use std::env;
 use std::fs::{self, File};
@@ -13,21 +14,23 @@ use crate::fixture::{
 };
 use crate::harness::{
     FIXTURE_CONTEXT_ENV, LOCK_ACQUIRED_MARKER_ENV, LOCK_WAITING_MARKER_ENV, Phase, REUSE_ONLY_ENV,
-    StoreLayersLock, TestWorkspace, VolumeInfo, check_prerequisites, inspect_volume, unique_name,
+    StoreLayersLock, TestWorkspace, VolumeInfo, check_fuse_prerequisites, check_prerequisites,
+    inspect_volume, unique_name,
 };
 use crate::layers::{
-    BINARIES_LAYER_INDEX, BootstrapOutcome, CopyMechanism, DEPENDENCIES_LAYER_INDEX,
-    HOST_STORE_DISABLED_ENV, LAYERS, LayerBootstrapEvidence, STALE_SENTINEL, StoreEntryState,
-    VolumeBaseline, assert_layer_volume_contents, assert_store_entries_preserved,
-    assert_volume_store_contents_fresh, bootstrap_and_check_layers,
-    bootstrap_layers_with_validation, copy_volume, copy_volume_with_injected_reflink_failure,
-    create_matching_labeled_volume, create_stale_labeled_volume, ensure_pinned_image,
-    expected_outcomes, host_store_substitution_was_available, mark_stale_sentinels,
-    probe_image_read_only_host_store, remove_volume, required_layer_store_paths,
-    reuse_layers_without_work, reuse_layers_without_work_without_snapshots_or_verification,
-    set_binaries_warming_failure_injection, store_entry_manifest, store_path_in_volume,
-    try_bootstrap_binaries, try_bootstrap_dependency, validate_host_store_layout,
-    validate_host_store_layout_at, verification_container_runs,
+    BINARIES_LAYER_INDEX, BootstrapOutcome, DEPENDENCIES_LAYER_INDEX, HOST_STORE_DISABLED_ENV,
+    LAYERS, LayerBootstrapEvidence, STALE_SENTINEL, StoreEntryState, VolumeBaseline,
+    assert_clean_binaries_delta_layer, assert_layer_volume_contents,
+    assert_store_entries_preserved, assert_volume_store_contents_fresh, bootstrap_and_check_layers,
+    bootstrap_layers_with_validation, create_matching_labeled_volume, create_stale_labeled_volume,
+    ensure_pinned_image, expected_outcomes, host_store_substitution_was_available,
+    mark_stale_sentinels, probe_image_read_only_host_store, remove_volume,
+    required_layer_store_paths, reuse_layers_without_work,
+    reuse_layers_without_work_without_snapshots_or_verification,
+    set_binaries_dependency_copyup_injection, set_binaries_warming_failure_injection,
+    store_entry_manifest, store_path_in_volume, try_bootstrap_binaries, try_bootstrap_dependency,
+    validate_host_store_layout, validate_host_store_layout_at, validity_db_registered_paths,
+    validity_db_registered_paths_at_mount, verification_container_runs,
 };
 
 pub(crate) const WARM_ONLY_TEST_NAME: &str =
@@ -40,6 +43,7 @@ const CHILD_COMPLETION_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) fn run() {
     let _root_phase = Phase::new("warm_only");
     check_prerequisites("rootless Podman warm-only check");
+    check_fuse_prerequisites("rootless Podman warm-only check");
     let reuse_only = env::var_os(REUSE_ONLY_ENV).is_some();
     let mut lock = Some(StoreLayersLock::acquire());
     let workspace = TestWorkspace::new();
@@ -56,10 +60,16 @@ pub(crate) fn run() {
 
     materialize_fixture(&workspace.project, &[]);
     let fixture = EvaluatedFixture::evaluate(&workspace.project);
-    let _ = bootstrap_layers_with_validation(
+    let initial_volumes = bootstrap_layers_with_validation(
         &workspace,
         &fixture,
         "initial warm-only bootstrap should create, update, or reuse both base volumes while preserving existing dependency contents",
+    );
+    assert_clean_binaries_delta_layer(
+        &initial_volumes[BINARIES_LAYER_INDEX],
+        &initial_volumes[DEPENDENCIES_LAYER_INDEX],
+        &fixture,
+        "initial warm-only bootstrap should materialize a clean binaries delta over the dependency volume",
     );
     let verification_before_reuse = verification_container_runs();
     let _ = reuse_layers_without_work(
@@ -80,9 +90,9 @@ pub(crate) fn run() {
     exercise_missing_dependency_volume(&workspace, &fixture);
     exercise_failed_dependency_update(&workspace, &fixture);
     exercise_missing_binaries_paths_with_failed_rebuild(&workspace, &fixture);
+    verify_composed_binaries_validity_db_shadowing(&workspace, &fixture);
 
     verify_failure_cleanup(&workspace, &fixture);
-    verify_copy_mechanisms(&workspace);
     verify_host_store_probe_fallback_paths(&workspace, &fixture);
 
     let verification_before_final_reuse = verification_container_runs();
@@ -129,6 +139,10 @@ fn assert_binaries_snapshot_matches_baseline(
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "additive dependency convergence scenario stays in one test flow with shared diagnostics"
+)]
 fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
     let _phase = Phase::new("additive_dependency_update_and_stale_binaries");
     let dependency_before = existing_volume(
@@ -183,6 +197,12 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
 
     let dependency_after = &evidence.layers[DEPENDENCIES_LAYER_INDEX].volume;
     let binaries_after = &evidence.layers[BINARIES_LAYER_INDEX].volume;
+    assert_clean_binaries_delta_layer(
+        binaries_after,
+        dependency_after,
+        &updated_fixture,
+        "additive dependency update and stale binaries rebuild should materialize a clean binaries delta",
+    );
     assert_eq!(
         dependency_after.created_at, dependency_before.created_at,
         "additive dependency update must preserve dependency volume identity; before CreatedAt: {}, after CreatedAt: {}",
@@ -201,8 +221,12 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
             "additive dependency update should add controlled real Nix dependency path '{path}' to the dependency volume"
         );
         assert!(
-            store_path_in_volume(binaries_after, path),
-            "rebuilding binaries after an additive dependency update should copy controlled dependency path '{path}' from the converged dependency volume into the staged binaries volume"
+            !store_path_in_volume(binaries_after, path),
+            "rebuilding binaries after an additive dependency update must keep controlled dependency path '{path}' out of the binaries delta volume"
+        );
+        assert!(
+            validity_db_registered_paths(binaries_after).contains(path),
+            "rebuilding binaries after an additive dependency update should register controlled dependency path '{path}' in the binaries validity database"
         );
     }
 
@@ -219,8 +243,12 @@ fn exercise_additive_update_and_stale_binaries(workspace: &TestWorkspace) {
             "dependency volume must retain additive controlled store path '{path}' as an old path after the requirement is removed"
         );
         assert!(
-            store_path_in_volume(&restored[BINARIES_LAYER_INDEX], path),
-            "binaries volume must retain copied additive controlled store path '{path}' after the requirement is removed"
+            !store_path_in_volume(&restored[BINARIES_LAYER_INDEX], path),
+            "binaries delta volume must not retain controlled dependency store path '{path}' after the requirement is removed"
+        );
+        assert!(
+            validity_db_registered_paths(&restored[BINARIES_LAYER_INDEX]).contains(path),
+            "binaries validity database must retain registration of controlled dependency store path '{path}' after the requirement is removed"
         );
     }
 }
@@ -275,6 +303,12 @@ fn exercise_missing_dependency_volume(workspace: &TestWorkspace, fixture: &Evalu
     );
     let dependency_after = &evidence.layers[DEPENDENCIES_LAYER_INDEX].volume;
     let binaries_after = &evidence.layers[BINARIES_LAYER_INDEX].volume;
+    assert_clean_binaries_delta_layer(
+        binaries_after,
+        dependency_after,
+        fixture,
+        "missing dependency recreation should keep the reused binaries volume a clean delta",
+    );
     let verifications_run = verification_container_runs() - verifications_before;
     assert_eq!(
         verifications_run, 1,
@@ -691,7 +725,40 @@ fn exercise_missing_binaries_paths_with_failed_rebuild(
     let scenario = prepare_missing_binaries_scenario(workspace, fixture);
     let failure = run_failed_binaries_rebuild(workspace, fixture);
     assert_failed_binaries_rebuild_preserved_base(workspace, &scenario, &failure);
+    let copyup_failure = run_dependency_copyup_rejected_binaries_rebuild(workspace, fixture);
+    assert_failed_binaries_rebuild_preserved_base(workspace, &scenario, &copyup_failure);
     assert_successful_binaries_rebuild(workspace, fixture, &scenario);
+}
+
+fn run_dependency_copyup_rejected_binaries_rebuild(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+) -> String {
+    set_binaries_dependency_copyup_injection(&workspace.project, true);
+    workspace.reset_podman_log();
+    let verifications_before_failure = verification_container_runs();
+    let outcome = try_bootstrap_binaries(workspace, fixture);
+    set_binaries_dependency_copyup_injection(&workspace.project, false);
+    let failure = match outcome {
+        Ok(outcome) => panic!(
+            "unexpected dependency copy-up scenario; expected binaries bootstrap to fail after warming detects an existing dependency store entry in the delta upper; actual outcome: {outcome:?}"
+        ),
+        Err(failure) => failure,
+    };
+    assert!(
+        failure.contains(
+            "unexpectedly copied up, duplicated, or modified existing dependency store entry"
+        ) && failure.contains("refusing to publish layer")
+            && failure.contains("removing failed binaries staging volume"),
+        "unexpected dependency copy-up scenario; binaries warming should fail when the delta upper contains an existing dependency store entry and clean up its artifacts; actual failure: {failure:?}"
+    );
+    assert_eq!(
+        verification_container_runs(),
+        verifications_before_failure,
+        "rejected dependency copy-up must not run store verification on the unpublishable staging volume; expected verification runs: {verifications_before_failure}; actual: {}",
+        verification_container_runs()
+    );
+    failure
 }
 
 fn prepare_missing_binaries_scenario(
@@ -723,8 +790,8 @@ fn prepare_missing_binaries_scenario(
     let required = required_layer_store_paths(fixture, BINARIES_LAYER_INDEX);
     for path in &required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX) {
         assert!(
-            required.contains(path),
-            "binaries layer required store paths should include dependency store path '{path}'; actual required paths: {required:?}"
+            !required.contains(path),
+            "binaries layer required store paths must be its own delta paths, not dependency store path '{path}'; actual required paths: {required:?}"
         );
     }
     assert!(
@@ -778,8 +845,10 @@ fn run_failed_binaries_rebuild(workspace: &TestWorkspace, fixture: &EvaluatedFix
         failure.contains("cannot warm binaries layer")
             && failure.contains(LAYERS[BINARIES_LAYER_INDEX].target_attr)
             && failure.contains("intentional binaries warming failure")
-            && failure.contains("removing failed binaries staging volume"),
-        "failed binaries rebuild scenario; binaries warming should fail through the deterministic injection after staging copy; expected failure to name warming binaries layer, target attribute {:?}, injected failure, and staging cleanup; actual failure: {failure:?}",
+            && failure.contains("removing failed binaries staging volume")
+            && failure.contains("upper")
+            && failure.contains("work"),
+        "failed binaries rebuild scenario; binaries warming should fail through the deterministic injection over the FUSE delta; expected failure to name warming binaries layer, target attribute {:?}, injected failure, and staging/upper/work cleanup; actual failure: {failure:?}",
         LAYERS[BINARIES_LAYER_INDEX].target_attr,
     );
     assert_eq!(
@@ -791,6 +860,10 @@ fn run_failed_binaries_rebuild(workspace: &TestWorkspace, fixture: &EvaluatedFix
     failure
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "failed rebuild assertions share one diagnostic flow over base volumes and cleanup artifacts"
+)]
 fn assert_failed_binaries_rebuild_preserved_base(
     workspace: &TestWorkspace,
     scenario: &MissingBinariesScenario,
@@ -815,6 +888,36 @@ fn assert_failed_binaries_rebuild_preserved_base(
     assert!(
         !workspace.volume_exists(staging),
         "failed binaries rebuild should remove its temporary staging volume '{staging}' instead of leaving partial output; podman log: {podman_log:?}"
+    );
+    let created_volumes: Vec<&str> = podman_log
+        .lines()
+        .filter_map(|line| line.strip_prefix("volume create "))
+        .filter_map(|rest| rest.split_whitespace().last())
+        .collect();
+    for volume in &created_volumes {
+        assert!(
+            !workspace.volume_exists(volume),
+            "failed binaries rebuild should remove every temporary warming artifact volume '{volume}'; created volumes: {created_volumes:?}; podman log: {podman_log:?}"
+        );
+    }
+    assert!(
+        created_volumes
+            .iter()
+            .any(|volume| volume.contains("-upper-"))
+            && created_volumes
+                .iter()
+                .any(|volume| volume.contains("-work-")),
+        "failed binaries rebuild should create temporary upper and work volumes for the short-lived FUSE composition; created volumes: {created_volumes:?}; podman log: {podman_log:?}"
+    );
+    let processes = crate::fuse::fuse_overlayfs_processes_under(&workspace.root);
+    assert!(
+        processes.is_empty(),
+        "failed binaries rebuild should leave no running 'fuse-overlayfs' process for its temporary warm mount; processes: {processes:?}"
+    );
+    let mounts = crate::fuse::mounted_paths_under(&workspace.root);
+    assert!(
+        mounts.is_empty(),
+        "failed binaries rebuild should leave no FUSE mount under the test workspace; mounts: {mounts:?}"
     );
 
     let binaries_after_failure = existing_volume(
@@ -858,7 +961,7 @@ fn assert_failed_binaries_rebuild_preserved_base(
     assert_eq!(
         base_entries,
         vec![STALE_SENTINEL.to_owned()],
-        "failed binaries rebuild must not copy partial staged contents or replace the base volume before warming succeeds; actual base entry names: {base_entries:?}"
+        "failed binaries rebuild must not publish partial staged contents or replace the base volume before warming succeeds; actual base entry names: {base_entries:?}"
     );
     let dependency_after_failure = existing_volume(
         workspace,
@@ -903,79 +1006,88 @@ fn assert_successful_binaries_rebuild(
         "successful binaries rebuild should carry the evaluated binaries key label; expected: {expected_key:?}; actual: {:?}",
         volumes[BINARIES_LAYER_INDEX].label
     );
+    assert_clean_binaries_delta_layer(
+        &volumes[BINARIES_LAYER_INDEX],
+        &volumes[DEPENDENCIES_LAYER_INDEX],
+        fixture,
+        "successful binaries rebuild after failed attempt should publish a clean delta layer",
+    );
 }
 
-fn verify_copy_mechanisms(workspace: &TestWorkspace) {
-    let _phase = Phase::new("verify_copy_mechanisms");
-    let source_name = unique_name("nix-moat-e2e-copy-source");
-    let destination_name = unique_name("nix-moat-e2e-copy-destination");
-    let fallback_name = unique_name("nix-moat-e2e-copy-fallback-destination");
-    for name in [&source_name, &destination_name, &fallback_name] {
-        workspace.track_temp_volume(name);
-        workspace.podman_ok(
-            &["volume", "create", name],
-            "copy mechanism scenario temporary volume should be creatable",
+fn verify_composed_binaries_validity_db_shadowing(
+    workspace: &TestWorkspace,
+    fixture: &EvaluatedFixture,
+) {
+    let _phase = Phase::new("verify_composed_binaries_validity_db_shadowing");
+    let context = "composed clean binaries delta validation";
+    let binaries = existing_volume(
+        workspace,
+        LAYERS[BINARIES_LAYER_INDEX].volume,
+        "composed clean binaries delta validation",
+    );
+    let dependency = existing_volume(
+        workspace,
+        LAYERS[DEPENDENCIES_LAYER_INDEX].volume,
+        "composed clean binaries delta validation",
+    );
+    let run_volume_name = unique_name("nix-moat-e2e-shadow-run");
+    let mut upper_work =
+        crate::fuse::FuseUpperWorkVolume::create(workspace, &run_volume_name, context)
+            .unwrap_or_else(|reason| panic!("{reason}"));
+    let mountpoint = workspace
+        .root
+        .join(unique_name("nix-moat-e2e-shadow-mount"));
+    let mut composition = crate::fuse::FuseComposition::mount_base_store(
+        &binaries.mountpoint,
+        &dependency.mountpoint,
+        &upper_work.upper_dir,
+        &upper_work.work_dir,
+        &mountpoint,
+        context,
+    )
+    .unwrap_or_else(|reason| panic!("{reason}"));
+
+    let mut all_paths = required_layer_store_paths(fixture, DEPENDENCIES_LAYER_INDEX);
+    all_paths.extend(required_layer_store_paths(fixture, BINARIES_LAYER_INDEX));
+    for store_path in &all_paths {
+        let relative = store_path.strip_prefix("/nix/").unwrap_or_else(|| {
+            panic!("{context}; expected store path under /nix; actual: {store_path:?}")
+        });
+        let host_path = mountpoint.join(relative);
+        assert!(
+            host_path.exists(),
+            "{context}; composed binaries-first/dependency-second FUSE mount should expose store path '{store_path}' at '{}'",
+            host_path.display()
         );
     }
-    let source = existing_volume(workspace, &source_name, "copy mechanism scenario");
-    let destination = existing_volume(workspace, &destination_name, "copy mechanism scenario");
-    let fallback = existing_volume(workspace, &fallback_name, "copy mechanism scenario");
-    fs::write(source.mountpoint.join("payload.txt"), b"copy payload\n")
-        .unwrap_or_else(|error| panic!("failed to write copy marker payload: {error}"));
-    fs::create_dir(source.mountpoint.join("nested"))
-        .unwrap_or_else(|error| panic!("failed to create nested copy marker directory: {error}"));
-    fs::write(
-        source.mountpoint.join("nested").join("child.txt"),
-        b"nested copy payload\n",
-    )
-    .unwrap_or_else(|error| panic!("failed to write nested copy marker payload: {error}"));
-
-    let outcome = copy_volume(workspace, &source_name, &destination_name);
-    let expected_mechanism = if outcome.probe_supported {
-        CopyMechanism::Reflink
-    } else {
-        CopyMechanism::Normal
-    };
-    assert_eq!(
-        outcome.mechanism, expected_mechanism,
-        "copy mechanism should use reflink when the destination probe supports it and fall back to normal copy otherwise; probe supported: {}; expected mechanism: {:?}; actual: {:?}",
-        outcome.probe_supported, expected_mechanism, outcome.mechanism
-    );
-    assert_eq!(
-        fs::read(destination.mountpoint.join("payload.txt")).ok(),
-        Some(b"copy payload\n".to_vec()),
-        "copy mechanism scenario should copy payload contents to the destination volume"
-    );
-    assert_eq!(
-        fs::read(destination.mountpoint.join("nested").join("child.txt")).ok(),
-        Some(b"nested copy payload\n".to_vec()),
-        "copy mechanism scenario should copy nested contents to the destination volume"
-    );
-
-    let fallback_outcome =
-        copy_volume_with_injected_reflink_failure(workspace, &source_name, &fallback_name);
-    assert_eq!(
-        fallback_outcome.mechanism,
-        CopyMechanism::Normal,
-        "copy-time failure after successful reflink probe should retry with normal copy; actual mechanism: {:?}",
-        fallback_outcome.mechanism
-    );
-    assert_eq!(
-        fs::read(fallback.mountpoint.join("payload.txt")).ok(),
-        Some(b"copy payload\n".to_vec()),
-        "normal copy fallback should copy payload contents after cleaning partial reflink output"
-    );
+    let registered = validity_db_registered_paths_at_mount(&mountpoint, context);
+    for store_path in &all_paths {
+        assert!(
+            registered.contains(*store_path),
+            "{context}; binaries validity database shadowing the dependency database in the composed view should register store path '{store_path}'; registered count: {}",
+            registered.len()
+        );
+    }
+    let binaries_target = fixture.layer_target(BINARIES_LAYER_INDEX);
     assert!(
-        !fallback
-            .mountpoint
-            .join(".nix-moat-e2e-injected-partial-copy")
-            .exists(),
-        "normal copy fallback should clean partial destination contents from the failed reflink attempt"
+        registered.contains(binaries_target),
+        "{context}; composed view should expose the binaries validity database registration for binaries target '{binaries_target}' instead of being shadowed by the dependency database"
     );
-    assert_eq!(
-        fs::read(source.mountpoint.join("payload.txt")).ok(),
-        Some(b"copy payload\n".to_vec()),
-        "copy fallback should leave source volume payload unchanged"
+
+    composition
+        .cleanup()
+        .unwrap_or_else(|reason| panic!("{context}; {reason}"));
+    assert!(
+        !mountpoint.exists(),
+        "{context}; composed validation mountpoint '{}' should be removed by composition cleanup",
+        mountpoint.display()
+    );
+    upper_work
+        .cleanup()
+        .unwrap_or_else(|reason| panic!("{context}; {reason}"));
+    assert!(
+        !workspace.volume_exists(&run_volume_name),
+        "{context}; temporary composition upper/work volume '{run_volume_name}' should be removed after validation"
     );
 }
 

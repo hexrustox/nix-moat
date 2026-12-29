@@ -136,6 +136,10 @@ impl EvaluatedFixture {
         &self.layers[index]
     }
 
+    pub(crate) fn layer_target(&self, index: usize) -> &str {
+        self.layer(index).target.as_str()
+    }
+
     pub(crate) fn required_layer_key(&self, index: usize) -> &str {
         self.layer(index)
             .key
