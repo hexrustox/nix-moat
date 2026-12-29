@@ -33,10 +33,6 @@ let
     in
     if isDerivation entry then
       {
-        lifecycle = {
-          kind = "package";
-          storePath = builtins.unsafeDiscardStringContext "${lib.getBin entry}";
-        };
         packages = [ (lib.getBin entry) ];
         wrapper = null;
       }
@@ -112,12 +108,6 @@ let
           wrapper = builtins.seq validatedPackage (pkgs.writeShellScriptBin name wrapperScript);
         in
         {
-          lifecycle = builtins.seq validatedPackage {
-            kind = "spec";
-            inherit name;
-            command = commandTokens;
-            inherit options;
-          };
           packages = builtins.seq validatedPackage [ binPackage ];
           inherit wrapper;
         }
@@ -156,7 +146,6 @@ in
           invalid "invalid commandWrappers: expected a list";
     in
     {
-      lifecycle = map (entry: entry.lifecycle) entries;
       packages = dedupePackages (builtins.concatLists (map (entry: entry.packages) entries));
       wrappers = builtins.filter (wrapper: wrapper != null) (map (entry: entry.wrapper) entries);
     };
