@@ -324,11 +324,24 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
         "export __NIX_MOAT_CTL_CONFIG=",
         "export __NIX_MOAT_CLIENT_CONFIG=",
         "moat-ctl shell-hook",
-        "__NIX_MOAT_COMMAND_WRAPPER_DIR",
+        "eval \"$__nix_moat_ctl_assignments\"",
     ] {
         assert!(
             host_hook.contains(marker),
             "hostDevShell.shellHook should contain nix-moat's managed host setup marker {marker:?}; actual hook: {host_hook:?}"
+        );
+    }
+    for forbidden in [
+        "__NIX_MOAT_COMMAND_WRAPPER_DIR",
+        "export PATH",
+        "IFS=",
+        "read -r -a",
+        "__nix_moat_ctl_known_bin_dirs",
+        "__nix_moat_ctl_new_entries",
+    ] {
+        assert!(
+            !host_hook.contains(forbidden),
+            "hostDevShell.shellHook must not contain PATH ordering or wrapper-directory logic {forbidden:?}; actual hook: {host_hook:?}"
         );
     }
     let moat_hook = string_field(&fragments, "moatDevShellShellHook");
@@ -394,24 +407,50 @@ fn package_bin_dir(package_path: &str) -> String {
     format!("{package_path}/bin")
 }
 
-fn evaluate_host_hook_twice(
-    hook: &str,
-    initial_path: &str,
-    runtime_dir: &str,
-) -> (String, String, String) {
+struct EvaluatedHostHook {
+    ctl_config: Value,
+    client_config: Value,
+    project_root: String,
+    container: String,
+    path: String,
+    second_path: String,
+    stale_wrapper_dir: String,
+}
+
+fn evaluate_host_hook(hook: &str, emitted_path: &str) -> EvaluatedHostHook {
     let bash = find_executable_on_path("bash")
         .unwrap_or_else(|| panic!("bash should be available on PATH to run the managed host hook"));
-    let script = "set -eu\nmoat-ctl() {\n  printf \"export __NIX_MOAT_PROJECT_ROOT='/fake/project'\\nexport __NIX_MOAT_CONTAINER='fake-container'\\n\"\n  printf \"export __NIX_MOAT_COMMAND_WRAPPER_DIR='%s'\\n\" \"$FAKE_RUNTIME_DIR\"\n}\neval \"$HOST_HOOK\"\nprintf 'wrapper_dir=%s\\n' \"${__NIX_MOAT_COMMAND_WRAPPER_DIR-}\"\nprintf 'first_path=%s\\n' \"$PATH\"\neval \"$HOST_HOOK\"\nprintf 'second_path=%s\\n' \"$PATH\"\n";
+    let script = r#"set -eu
+moat-ctl() {
+  if [ "$#" -ne 1 ] || [ "$1" != "shell-hook" ]; then
+    printf 'unexpected moat-ctl arguments: %s\n' "$*" >&2
+    exit 1
+  fi
+  printf 'export __NIX_MOAT_PROJECT_ROOT=%s\n' "'/fake/project'"
+  printf 'export __NIX_MOAT_CONTAINER=%s\n' "'fake-container'"
+  printf 'export PATH=%s\n' "'$FAKE_EMITTED_PATH'"
+}
+export __NIX_MOAT_COMMAND_WRAPPER_DIR='/stale/wrapper/dir'
+eval "$HOST_HOOK"
+printf 'ctl_config=%s\n' "$__NIX_MOAT_CTL_CONFIG"
+printf 'client_config=%s\n' "$__NIX_MOAT_CLIENT_CONFIG"
+printf 'project_root=%s\n' "$__NIX_MOAT_PROJECT_ROOT"
+printf 'container=%s\n' "$__NIX_MOAT_CONTAINER"
+printf 'path=%s\n' "$PATH"
+printf 'stale_wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
+eval "$HOST_HOOK"
+printf 'second_path=%s\n' "$PATH"
+"#;
     let output = Command::new(bash)
         .args(["-c", script])
         .env("HOST_HOOK", hook)
-        .env("FAKE_RUNTIME_DIR", runtime_dir)
-        .env("PATH", initial_path)
+        .env("FAKE_EMITTED_PATH", emitted_path)
+        .env("PATH", "/fake/initial")
         .output()
         .unwrap_or_else(|error| panic!("managed host hook shell should run: {error}"));
     assert_success(
         &output,
-        "managed host hook should order PATH entries idempotently",
+        "managed host hook should evaluate moat-ctl shell-hook assignments",
     );
     let stdout = output_text(&output.stdout);
     let field = |name: &str| {
@@ -423,34 +462,29 @@ fn evaluate_host_hook_twice(
             })
             .to_owned()
     };
-    (
-        field("wrapper_dir"),
-        field("first_path"),
-        field("second_path"),
-    )
-}
-
-fn expected_ordered_path(
-    known_bin_dirs: &[String],
-    runtime_dir: &str,
-    initial_entries: &[String],
-) -> String {
-    let mut entries: Vec<String> = known_bin_dirs.to_vec();
-    entries.push(runtime_dir.to_owned());
-    for entry in initial_entries {
-        if entry != runtime_dir && !known_bin_dirs.iter().any(|known| known == entry) {
-            entries.push(entry.clone());
-        }
+    let parse_json = |name: &str| {
+        let text = field(name);
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            panic!("managed host hook field {name} should be JSON: {error}; actual: {text:?}")
+        })
+    };
+    EvaluatedHostHook {
+        ctl_config: parse_json("ctl_config"),
+        client_config: parse_json("client_config"),
+        project_root: field("project_root"),
+        container: field("container"),
+        path: field("path"),
+        second_path: field("second_path"),
+        stale_wrapper_dir: field("stale_wrapper_dir"),
     }
-    entries.join(":")
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "default and explicit-wrapper hook evaluation share one fixture contract check"
 )]
-pub(super) fn verify_managed_host_hook_orders_path(project: &Path) {
-    let _phase = Phase::new("verify_managed_host_hook_orders_path");
+pub(super) fn verify_managed_host_hook_delegates_path(project: &Path) {
+    let _phase = Phase::new("verify_managed_host_hook_delegates_path");
     let output = run_nix(project, &["eval", "--json", ".#moatFragments.x86_64-linux"]);
     assert_success(
         &output,
@@ -466,58 +500,53 @@ pub(super) fn verify_managed_host_hook_orders_path(project: &Path) {
         panic!("fixture managed host shell hook values should be a JSON object; actual: {value:?}");
     };
 
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let root = std::env::temp_dir().join(format!(
-        "nix-moat-managed-host-hook-{}-{unique}",
-        std::process::id()
-    ));
-    let runtime_dir = root.join("project/.nix-moat/command-wrapper-binaries");
-    let runtime_dir_text = runtime_dir.to_string_lossy().into_owned();
-    assert!(
-        !runtime_dir.exists(),
-        "managed host hook evaluation should use an unpublished runtime wrapper directory: {runtime_dir:?}"
-    );
-
     let built_ins = borrowed_object(&fragments, "builtInPackagePaths");
     let builtin_bin_dirs = vec![
         package_bin_dir(&string_field(built_ins, "moat")),
         package_bin_dir(&string_field(built_ins, "moat-ctl")),
     ];
     let default_hook = string_field(&fragments, "hostDevShellShellHook");
-    let default_remaining = [
-        "/fake/fake-moat-ctl-bin".to_owned(),
-        "/fake/host-package/bin".to_owned(),
-        "/fake/base-bin".to_owned(),
-        "/fake/tail".to_owned(),
-    ];
-    let default_initial = vec![
-        default_remaining[0].clone(),
-        builtin_bin_dirs[0].clone(),
-        default_remaining[1].clone(),
-        runtime_dir_text.clone(),
-        builtin_bin_dirs[1].clone(),
-        default_remaining[2].clone(),
-        builtin_bin_dirs[0].clone(),
-        runtime_dir_text.clone(),
-        default_remaining[3].clone(),
-    ];
-    let default_expected =
-        expected_ordered_path(&builtin_bin_dirs, &runtime_dir_text, &default_initial);
-    let (default_exported, default_first, default_second) =
-        evaluate_host_hook_twice(&default_hook, &default_initial.join(":"), &runtime_dir_text);
+    let default_config = shell_export_json(&default_hook, "__NIX_MOAT_CTL_CONFIG");
     assert_eq!(
-        default_exported, runtime_dir_text,
-        "managed host hook must keep exporting the runtime command wrapper directory even before it exists; actual hook: {default_hook:?}"
+        string_list_field(
+            default_config.as_object().unwrap_or_else(|| {
+                panic!("control configuration should be a JSON object; actual: {default_config:?}")
+            }),
+            "managedHostBinPaths",
+        ),
+        builtin_bin_dirs,
+        "default control configuration should carry built-in package bin directories in order; actual hook: {default_hook:?}"
+    );
+    let emitted_path = "/fake/emitted:/fake/second";
+    let default_evaluated = evaluate_host_hook(&default_hook, emitted_path);
+    assert_eq!(
+        default_evaluated.ctl_config, default_config,
+        "managed host hook must export the control configuration to the invoked moat-ctl"
+    );
+    assert!(
+        default_evaluated.client_config.is_object(),
+        "managed host hook must export client configuration to the invoked moat-ctl; actual: {:?}",
+        default_evaluated.client_config
     );
     assert_eq!(
-        default_first, default_expected,
-        "managed host hook must remove all earlier built-in and runtime wrapper directory occurrences, then prepend built-ins, the runtime wrapper directory, and remaining PATH entries; actual hook: {default_hook:?}"
+        default_evaluated.project_root, "/fake/project",
+        "managed host hook must evaluate project root assignments emitted by moat-ctl"
     );
     assert_eq!(
-        default_second, default_expected,
-        "re-evaluating the managed host hook must leave the same PATH with no duplicate known entries; actual: {default_second:?}"
+        default_evaluated.container, "fake-container",
+        "managed host hook must evaluate container assignments emitted by moat-ctl"
+    );
+    assert_eq!(
+        default_evaluated.path, emitted_path,
+        "managed host hook must accept PATH exactly as emitted by moat-ctl without reordering it"
+    );
+    assert_eq!(
+        default_evaluated.second_path, emitted_path,
+        "re-evaluating the managed host hook must preserve the PATH emitted by moat-ctl"
+    );
+    assert_eq!(
+        default_evaluated.stale_wrapper_dir, "/stale/wrapper/dir",
+        "managed host hook must leave inherited __NIX_MOAT_COMMAND_WRAPPER_DIR untouched"
     );
 
     let compiled_hook = string_field(&fragments, "compiledHostDevShellShellHook");
@@ -538,7 +567,7 @@ pub(super) fn verify_managed_host_hook_orders_path(project: &Path) {
     let compiled_config = shell_export_json(&compiled_hook, "__NIX_MOAT_CTL_CONFIG");
     let compiled_managed_bin_paths = string_list_field(
         compiled_config.as_object().unwrap_or_else(|| {
-            panic!("lifecycle configuration should be a JSON object; actual: {compiled_config:?}")
+            panic!("control configuration should be a JSON object; actual: {compiled_config:?}")
         }),
         "managedHostBinPaths",
     );
@@ -550,68 +579,22 @@ pub(super) fn verify_managed_host_hook_orders_path(project: &Path) {
         compiled_managed_bin_paths, expected_compiled_managed_bin_paths,
         "control configuration should carry the exact built-in package bin directories followed by explicit command wrapper package bin directories in declaration order; actual hook: {compiled_hook:?}"
     );
-    let mut known_bin_dirs = builtin_bin_dirs;
-    known_bin_dirs.extend(
-        compiled_packages[2..]
-            .iter()
-            .map(|path| package_bin_dir(path)),
-    );
-    for bin_dir in &known_bin_dirs {
-        assert!(
-            compiled_hook.contains(bin_dir),
-            "managed host hook must embed exact bin directory {bin_dir:?}; actual hook: {compiled_hook:?}"
-        );
-    }
-    let first_pytest = compiled_hook.find(&known_bin_dirs[3]).unwrap_or_else(|| {
-        panic!("explicit wrapper bin directory should be embedded: {compiled_hook:?}")
-    });
-    let second_pytest = compiled_hook.find(&known_bin_dirs[4]).unwrap_or_else(|| {
-        panic!("duplicate explicit wrapper bin directory should be embedded: {compiled_hook:?}")
-    });
-    assert!(
-        first_pytest < second_pytest,
-        "duplicate explicit wrapper names must keep declaration order when embedded in the managed host hook; actual hook: {compiled_hook:?}"
-    );
-    let compiled_remaining = [
-        "/fake/fake-moat-ctl-bin".to_owned(),
-        "/fake/host-package/bin".to_owned(),
-        "/fake/base-bin".to_owned(),
-        "/fake/tail".to_owned(),
-    ];
-    let compiled_initial = vec![
-        compiled_remaining[0].clone(),
-        known_bin_dirs[5].clone(),
-        runtime_dir_text.clone(),
-        compiled_remaining[1].clone(),
-        known_bin_dirs[4].clone(),
-        known_bin_dirs[2].clone(),
-        known_bin_dirs[1].clone(),
-        known_bin_dirs[0].clone(),
-        compiled_remaining[2].clone(),
-        known_bin_dirs[3].clone(),
-        known_bin_dirs[5].clone(),
-        runtime_dir_text.clone(),
-        known_bin_dirs[2].clone(),
-        compiled_remaining[3].clone(),
-    ];
-    let compiled_expected =
-        expected_ordered_path(&known_bin_dirs, &runtime_dir_text, &compiled_initial);
-    let (compiled_exported, compiled_first, compiled_second) = evaluate_host_hook_twice(
-        &compiled_hook,
-        &compiled_initial.join(":"),
-        &runtime_dir_text,
+    let compiled_evaluated = evaluate_host_hook(&compiled_hook, emitted_path);
+    assert_eq!(
+        compiled_evaluated.ctl_config, compiled_config,
+        "compiled managed host hook must export its control configuration to moat-ctl"
     );
     assert_eq!(
-        compiled_exported, runtime_dir_text,
-        "compiled managed host hook must export the runtime command wrapper directory"
+        compiled_evaluated.path, emitted_path,
+        "compiled managed host hook must evaluate PATH assignments emitted by moat-ctl"
     );
     assert_eq!(
-        compiled_first, compiled_expected,
-        "managed host hook must order built-in binaries, explicit wrappers in declaration order, runtime wrapper directory, then remaining PATH entries while removing earlier known directories; actual hook: {compiled_hook:?}"
+        compiled_evaluated.second_path, emitted_path,
+        "re-evaluating the compiled managed host hook must preserve the emitted PATH"
     );
     assert_eq!(
-        compiled_second, compiled_expected,
-        "re-evaluating the compiled managed host hook must be idempotent with no duplicate known directories; actual: {compiled_second:?}"
+        compiled_evaluated.stale_wrapper_dir, "/stale/wrapper/dir",
+        "compiled managed host hook must leave inherited __NIX_MOAT_COMMAND_WRAPPER_DIR untouched"
     );
 }
 
@@ -652,6 +635,10 @@ pub(super) fn verify_invalid_moat_arguments_fail_evaluation(project: &Path) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven wrapper configuration checks keep related assertions together"
+)]
 pub(super) fn verify_command_wrapper_configs(project: &Path) {
     let _phase = Phase::new("verify_command_wrapper_configs");
     let output = run_nix(
@@ -727,6 +714,27 @@ pub(super) fn verify_command_wrapper_configs(project: &Path) {
             assert_eq!(
                 managed_bin_paths, default_managed_bin_paths,
                 "bare package commandWrappers configuration '{name}' should not add explicit wrapper bin directories; actual: {managed_bin_paths:?}"
+            );
+        } else if name == "identicalWrappers" {
+            assert_eq!(
+                managed_bin_paths.len(),
+                default_managed_bin_paths.len() + 2,
+                "identical explicit command wrapper declarations must preserve both package bin directories; actual: {managed_bin_paths:?}"
+            );
+            let first = &managed_bin_paths[default_managed_bin_paths.len()];
+            let second = &managed_bin_paths[default_managed_bin_paths.len() + 1];
+            assert_eq!(
+                first, second,
+                "identical explicit command wrapper declarations must preserve declaration-order duplicates; actual: {managed_bin_paths:?}"
+            );
+            let first = first.as_str().unwrap_or_else(|| {
+                panic!(
+                    "identical explicit command wrapper bin directory should be a string; actual: {first:?}"
+                )
+            });
+            assert!(
+                first.starts_with("/nix/store/") && first.ends_with("/bin"),
+                "identical explicit command wrapper bin directory should be a Nix store bin path; actual: {first:?}"
             );
         } else {
             assert!(

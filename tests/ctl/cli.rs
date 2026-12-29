@@ -71,6 +71,13 @@ fn help_prints_shell_hook_subcommand_to_stdout_and_exits_0() {
         "--help must list the shell-hook, start, stop, restart, and teardown subcommands; actual: {stdout:?}"
     );
     assert!(
+        stdout.contains("shell-hook")
+            && stdout.contains("assignments")
+            && stdout.contains("project root")
+            && stdout.contains("PATH"),
+        "--help must describe shell-hook printing host devshell assignments for the project root, container, and PATH; actual: {stdout:?}"
+    );
+    assert!(
         workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
         "--help must not invoke tools; podman: {:?}, nix-store: {:?}",
         workspace.podman_lifecycle_calls(),

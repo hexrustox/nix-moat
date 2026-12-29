@@ -25,6 +25,8 @@ mod errors;
 mod harness;
 #[path = "ctl/host_entry.rs"]
 mod host_entry;
+#[path = "ctl/host_path.rs"]
+mod host_path;
 #[path = "ctl/identity.rs"]
 mod identity;
 #[path = "ctl/log.rs"]
@@ -70,12 +72,13 @@ use common::{
     launcher_state_frame,
 };
 use ctl_support::{
-    COMMAND_WRAPPER_DIR_ENV, EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT,
-    HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN, Workspace, assert_failure,
+    EMPTY_MOAT_DEV_SHELL_FINGERPRINT, EMPTY_OPTIONS_FINGERPRINT, HandshakeReaction, IMAGE_DRV,
+    IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN, REMOVED_WRAPPER_DIR_ENV, Workspace, assert_failure,
     assert_startup_socket_removed, assert_stdout_empty, assert_success, assert_success_with_states,
-    base_ctl_config_value, connect_startup_socket, ctl_config_json, expected_command_wrapper_dir,
-    expected_container_name, expected_create_call, expected_create_call_with_name_and_watch_files,
-    expected_create_call_with_watch_files, expected_options_fingerprint, expected_stdout,
+    assert_success_with_stderr, base_ctl_config_value, connect_startup_socket, ctl_config_json,
+    expected_command_wrapper_dir, expected_container_name, expected_create_call,
+    expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
+    expected_host_output_bytes, expected_host_path, expected_options_fingerprint, expected_stdout,
     invalid_ctl_config_cases, launcher_config_json, project_id, seed_devshell_cache, shell_quote,
     string_args, wait_for_process_exit, wait_for_startup_socket,
 };

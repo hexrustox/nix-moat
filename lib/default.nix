@@ -58,24 +58,6 @@ in
         inherit forwardEnv;
       };
 
-      dedupePaths =
-        paths:
-        let
-          step =
-            accumulated: seen: remaining:
-            if remaining == [ ] then
-              accumulated
-            else
-              let
-                path = builtins.head remaining;
-                key = builtins.unsafeDiscardStringContext path;
-              in
-              if builtins.elem key seen then
-                step accumulated seen (builtins.tail remaining)
-              else
-                step (accumulated ++ [ path ]) (seen ++ [ key ]) (builtins.tail remaining);
-        in
-        step [ ] [ ] paths;
       builtInBinPaths = [
         "${pkgs.lib.getBin builtPackages.moat}/bin"
         "${pkgs.lib.getBin builtPackages.moat-ctl}/bin"
@@ -84,7 +66,6 @@ in
         wrapper: "${pkgs.lib.getBin wrapper}/bin"
       ) commandWrapperCompilation.wrappers;
       configuredManagedHostBinPaths = builtInBinPaths ++ explicitCommandWrapperBinPaths;
-      managedHostBinPaths = dedupePaths configuredManagedHostBinPaths;
       lifecycleConfig = builtins.toJSON {
         inherit
           imageRef
@@ -96,46 +77,15 @@ in
         managedHostBinPaths = map builtins.unsafeDiscardStringContext configuredManagedHostBinPaths;
         podmanCreateOptions = podmanOptions;
       };
-      shellArray =
-        values:
-        "( " + builtins.concatStringsSep " " (map (value: pkgs.lib.escapeShellArg value) values) + " )";
 
       managedHostShellHook = ''
         export __NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg lifecycleConfig}
         export __NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
-        unset __NIX_MOAT_COMMAND_WRAPPER_DIR
         if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
           exit 1
         fi
         eval "$__nix_moat_ctl_assignments"
         unset __nix_moat_ctl_assignments
-        __nix_moat_ctl_known_bin_dirs=${shellArray managedHostBinPaths}
-        __nix_moat_ctl_new_entries=("''${__nix_moat_ctl_known_bin_dirs[@]}" "$__NIX_MOAT_COMMAND_WRAPPER_DIR")
-        __nix_moat_ctl_old_ifs=$IFS
-        if [ -n "''${PATH-}" ]; then
-          IFS=:
-          read -r -a __nix_moat_ctl_path_entries <<< "$PATH"
-          IFS=$__nix_moat_ctl_old_ifs
-          for __nix_moat_ctl_entry in "''${__nix_moat_ctl_path_entries[@]}"; do
-            __nix_moat_ctl_keep=1
-            for __nix_moat_ctl_known in "''${__nix_moat_ctl_known_bin_dirs[@]}"; do
-              if [ "$__nix_moat_ctl_entry" = "$__nix_moat_ctl_known" ]; then
-                __nix_moat_ctl_keep=0
-                break
-              fi
-            done
-            if [ "$__nix_moat_ctl_entry" = "$__NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
-              __nix_moat_ctl_keep=0
-            fi
-            if [ "$__nix_moat_ctl_keep" -eq 1 ]; then
-              __nix_moat_ctl_new_entries+=("$__nix_moat_ctl_entry")
-            fi
-          done
-        fi
-        IFS=:
-        export PATH="''${__nix_moat_ctl_new_entries[*]}"
-        IFS=$__nix_moat_ctl_old_ifs
-        unset __nix_moat_ctl_known_bin_dirs __nix_moat_ctl_new_entries __nix_moat_ctl_path_entries __nix_moat_ctl_entry __nix_moat_ctl_known __nix_moat_ctl_keep __nix_moat_ctl_old_ifs
       '';
     in
     {

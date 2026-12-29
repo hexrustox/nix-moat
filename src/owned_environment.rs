@@ -2,13 +2,12 @@
 //! **owned environment**.
 //!
 //! An owned environment is the set of nix-moat-owned environment variables
-//! belonging to a binary or to the generated host shell. Every owned
-//! variable's literal name is declared once in [`OwnedVariable::name`], its
-//! public constant is derived from that name, and its owners are recorded in
-//! [`OWNERSHIP_MANIFEST`]. A binary captures and removes its complete owned set
-//! at process entry, keeps captured values as raw operating-system strings, and
-//! asks for them through named policies only when the active path consumes
-//! them.
+//! belonging to a binary. Every owned variable's literal name is declared once
+//! in [`OwnedVariable::name`], its public constant is derived from that name,
+//! and its owners are recorded in [`OWNERSHIP_MANIFEST`]. A binary captures and
+//! removes its complete owned set at process entry, keeps captured values as
+//! raw operating-system strings, and asks for them through named policies only
+//! when the active path consumes them.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -24,7 +23,7 @@ use crate::failure::Failure;
 pub enum OwnedVariable {
     /// Host client configuration consumed by the **moat client**.
     ClientConfig,
-    /// Lifecycle configuration consumed by `moat-ctl`.
+    /// Control configuration consumed by `moat-ctl`.
     CtlConfig,
     /// Launcher configuration consumed by the **moat launcher**.
     LauncherConfig,
@@ -36,8 +35,6 @@ pub enum OwnedVariable {
     ServerPath,
     /// Command-wrapper package list consumed by the **moat launcher**.
     CommandWrapperPackages,
-    /// Runtime command-wrapper directory owned by the generated host shell.
-    CommandWrapperDir,
     /// Liveness probe timeout consumed by the **moat server**.
     ProbeTimeout,
 }
@@ -54,7 +51,6 @@ impl OwnedVariable {
             Self::Container => "__NIX_MOAT_CONTAINER",
             Self::ServerPath => "__NIX_MOAT_SERVER_PATH",
             Self::CommandWrapperPackages => "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
-            Self::CommandWrapperDir => "__NIX_MOAT_COMMAND_WRAPPER_DIR",
             Self::ProbeTimeout => "__NIX_MOAT_PROBE_TIMEOUT",
         }
     }
@@ -96,9 +92,6 @@ pub const SERVER_PATH_ENV: &str = OwnedVariable::ServerPath.name();
 /// Environment variable carrying the moat devshell command-wrapper package list.
 pub const COMMAND_WRAPPER_PACKAGES_ENV: &str = OwnedVariable::CommandWrapperPackages.name();
 
-/// Environment variable exporting the fixed runtime command wrapper directory.
-pub const COMMAND_WRAPPER_DIR_ENV: &str = OwnedVariable::CommandWrapperDir.name();
-
 /// Environment variable carrying the moat server liveness probe timeout.
 pub const PROBE_TIMEOUT_ENV: &str = OwnedVariable::ProbeTimeout.name();
 
@@ -117,8 +110,6 @@ pub enum Owner {
     MoatLauncher,
     /// The **moat server** executable.
     MoatServer,
-    /// The generated **host devshell** shell.
-    HostShell,
 }
 
 impl Owner {
@@ -155,8 +146,7 @@ impl VariableOwnership {
 /// The complete nix-moat-owned variable vocabulary and ownership manifest.
 ///
 /// Ownership may overlap when a variable is exported to and consumed by more
-/// than one binary. The runtime command-wrapper directory is owned only by the
-/// generated host shell and is not captured by any binary.
+/// than one binary.
 pub const OWNERSHIP_MANIFEST: &[VariableOwnership] = &[
     VariableOwnership {
         variable: OwnedVariable::ClientConfig,
@@ -185,10 +175,6 @@ pub const OWNERSHIP_MANIFEST: &[VariableOwnership] = &[
     VariableOwnership {
         variable: OwnedVariable::CommandWrapperPackages,
         owners: &[Owner::MoatLauncher],
-    },
-    VariableOwnership {
-        variable: OwnedVariable::CommandWrapperDir,
-        owners: &[Owner::HostShell],
     },
     VariableOwnership {
         variable: OwnedVariable::ProbeTimeout,
@@ -431,7 +417,7 @@ mod tests {
 
     #[test]
     fn ownership_manifest_names_every_variable_and_its_owners() {
-        let expected: [(&str, OwnedVariable, &[Owner]); 9] = [
+        let expected: [(&str, OwnedVariable, &[Owner]); 8] = [
             (
                 "__NIX_MOAT_CLIENT_CONFIG",
                 OwnedVariable::ClientConfig,
@@ -466,11 +452,6 @@ mod tests {
                 "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
                 OwnedVariable::CommandWrapperPackages,
                 &[Owner::MoatLauncher],
-            ),
-            (
-                "__NIX_MOAT_COMMAND_WRAPPER_DIR",
-                OwnedVariable::CommandWrapperDir,
-                &[Owner::HostShell],
             ),
             (
                 "__NIX_MOAT_PROBE_TIMEOUT",
@@ -510,17 +491,17 @@ mod tests {
             "input: __NIX_MOAT_PROJECT_ROOT; expected overlapping client and moat-ctl ownership; actual: {:?}",
             OwnedVariable::ProjectRoot.owners()
         );
-        assert_eq!(
-            OwnedVariable::CommandWrapperDir.owners(),
-            &[Owner::HostShell],
-            "input: __NIX_MOAT_COMMAND_WRAPPER_DIR; expected host-shell-only ownership; actual: {:?}",
-            OwnedVariable::CommandWrapperDir.owners()
+        assert!(
+            !OWNERSHIP_MANIFEST
+                .iter()
+                .any(|entry| entry.variable().name() == "__NIX_MOAT_COMMAND_WRAPPER_DIR"),
+            "removed __NIX_MOAT_COMMAND_WRAPPER_DIR must not appear in the ownership manifest"
         );
     }
 
     #[test]
     fn capture_selects_only_owned_variables_and_removes_them_immediately() {
-        let all_variables: [(&str, &[u8]); 9] = [
+        let all_variables: [(&str, &[u8]); 8] = [
             ("__NIX_MOAT_CLIENT_CONFIG", b"client"),
             ("__NIX_MOAT_CTL_CONFIG", b"ctl"),
             ("__NIX_MOAT_LAUNCHER_CONFIG", b"launcher"),
@@ -528,13 +509,13 @@ mod tests {
             ("__NIX_MOAT_CONTAINER", b"container"),
             ("__NIX_MOAT_SERVER_PATH", b"/bin/moat-server"),
             ("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"[]"),
-            ("__NIX_MOAT_COMMAND_WRAPPER_DIR", b"/project/.nix-moat/bin"),
             ("__NIX_MOAT_PROBE_TIMEOUT", b"7"),
         ];
         let mut entries = all_variables.to_vec();
-        let unowned: [(&str, &[u8]); 3] = [
+        let unowned: [(&str, &[u8]); 4] = [
             ("__NIX_MOAT_UNOWNED", b"keep-prefixed"),
             ("__NIX_MOAT_TEST_CONFIG", b"keep-test"),
+            ("__NIX_MOAT_COMMAND_WRAPPER_DIR", b"/stale/wrapper/dir"),
             ("UNRELATED", b"keep-unrelated"),
         ];
         entries.extend(unowned);
@@ -571,7 +552,12 @@ mod tests {
                 "input: capture for {owner:?}; expected removed variables {expected_removed:?}; actual: {:?}",
                 source.removed
             );
-            for kept in ["__NIX_MOAT_UNOWNED", "__NIX_MOAT_TEST_CONFIG", "UNRELATED"] {
+            for kept in [
+                "__NIX_MOAT_UNOWNED",
+                "__NIX_MOAT_TEST_CONFIG",
+                "__NIX_MOAT_COMMAND_WRAPPER_DIR",
+                "UNRELATED",
+            ] {
                 assert!(
                     source.values.contains_key(kept),
                     "input: capture for {owner:?}; expected unowned variable {kept} to remain; actual keys: {:?}",
@@ -720,10 +706,6 @@ mod tests {
             (
                 OwnedVariable::CommandWrapperPackages,
                 "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
-            ),
-            (
-                OwnedVariable::CommandWrapperDir,
-                "__NIX_MOAT_COMMAND_WRAPPER_DIR",
             ),
             (OwnedVariable::ProbeTimeout, "__NIX_MOAT_PROBE_TIMEOUT"),
         ];

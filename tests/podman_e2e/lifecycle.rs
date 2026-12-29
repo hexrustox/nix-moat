@@ -529,7 +529,7 @@ fn assert_fixed_wrapper_dir(workspace: &TestWorkspace, wrapper_dir: &Path, conte
     let expected = fixed_runtime_wrapper_dir(workspace);
     assert_eq!(
         wrapper_dir, expected,
-        "{context}; __NIX_MOAT_COMMAND_WRAPPER_DIR should always point at the fixed project-local runtime wrapper directory"
+        "{context}; expected the fixed project-local runtime wrapper directory"
     );
 }
 
@@ -577,19 +577,20 @@ pub(crate) fn verify_command_wrapper_host_devshell(workspace: &TestWorkspace, co
     let _phase = Phase::new("verify_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
+wrapper_dir="${__NIX_MOAT_PROJECT_ROOT}/.nix-moat/command-wrapper-binaries"
 count_wrapper_entries() {
   count=0
   old_ifs=$IFS
   IFS=:
   for entry in $PATH; do
-    if [ "$entry" = "$__NIX_MOAT_COMMAND_WRAPPER_DIR" ]; then
+    if [ "$entry" = "$wrapper_dir" ]; then
       count=$((count + 1))
     fi
   done
   IFS=$old_ifs
   printf '%s' "$count"
 }
-printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "$wrapper_dir"
 old_ifs=$IFS
 IFS=:
 read -r -a path_entries <<< "$PATH"
@@ -928,7 +929,7 @@ pub(crate) fn verify_mixed_command_wrapper_host_devshell(
     let _phase = Phase::new("verify_mixed_command_wrapper_host_devshell");
     let container_id = workspace.inspect_container(container, "{{.Id}}");
     let script = r#"
-printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "${__NIX_MOAT_PROJECT_ROOT}/.nix-moat/command-wrapper-binaries"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'args_tool_path=%s\n' "$(command -v moat-e2e-args-tool)"
 moat-e2e-moat-tool "mixed one"
@@ -1027,7 +1028,7 @@ pub(crate) fn verify_package_command_wrapper_host_devshell(
     fs::set_permissions(&base_tool, PermissionsExt::from_mode(0o755))
         .unwrap_or_else(|error| panic!("base PATH fixture tool should be executable: {error}"));
     let script = r#"
-printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "${__NIX_MOAT_PROJECT_ROOT}/.nix-moat/command-wrapper-binaries"
 old_ifs=$IFS
 IFS=:
 read -r -a path_entries <<< "$PATH"
@@ -1258,7 +1259,7 @@ pub(crate) fn verify_contributed_command_wrapper_change_uses_existing_cache(
     let wrapper_dir_before = fixed_runtime_wrapper_dir(workspace);
     let wrappers_before = directory_entry_names(&wrapper_dir_before);
     let script = r#"
-printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "${__NIX_MOAT_PROJECT_ROOT}/.nix-moat/command-wrapper-binaries"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'changed_wrapper_path=%s\n' "$(command -v moat-e2e-changed-options-wrapper)"
 if command -v moat-e2e-split-tool >/dev/null 2>&1; then
@@ -1428,7 +1429,7 @@ pub(crate) fn verify_moat_devshell_name_change_requires_manual_refresh(
     });
 
     let script = r#"
-printf 'wrapper_dir=%s\n' "$__NIX_MOAT_COMMAND_WRAPPER_DIR"
+printf 'wrapper_dir=%s\n' "${__NIX_MOAT_PROJECT_ROOT}/.nix-moat/command-wrapper-binaries"
 printf 'moat_tool_path=%s\n' "$(command -v moat-e2e-moat-tool)"
 printf 'alt_tool_path=%s\n' "$(command -v moat-e2e-alt-tool)"
 printf 'options_wrapper_path=%s\n' "$(command -v moat-e2e-options-wrapper)"
