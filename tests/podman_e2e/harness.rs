@@ -232,48 +232,156 @@ pub(crate) fn check_prerequisites(requirement: &str) {
     );
 }
 
-pub(crate) fn resolve_fuse_host_support(context: &str) -> Result<PathBuf, String> {
-    let fuse_overlayfs = find_executable_on_path("fuse-overlayfs").ok_or_else(|| {
-        format!(
-            "{context}; cannot find 'fuse-overlayfs' on PATH; install fuse-overlayfs as a host prerequisite; there is no automatic copy fallback"
-        )
-    })?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fuse")
-        .map_err(|error| {
-            format!(
-                "{context}; cannot open '/dev/fuse' read-write: {error}; host-side FUSE composition requires a usable '/dev/fuse' device with no automatic copy fallback"
-            )
-        })?;
-    Ok(fuse_overlayfs)
+pub(crate) fn overlay_volume_spec(lower_volume: &str, upper_dir: &Path, work_dir: &Path) -> String {
+    overlay_volume_spec_for_destination(lower_volume, "/nix", upper_dir, work_dir)
 }
 
-pub(crate) fn check_fuse_prerequisites(requirement: &str) {
-    let _phase = Phase::new("check_fuse_prerequisites");
-    let context = format!(
-        "{requirement} requires host-side FUSE composition with 'fuse-overlayfs' on PATH and a usable '/dev/fuse' host device"
+fn overlay_volume_spec_for_destination(
+    lower_volume: &str,
+    destination: &str,
+    upper_dir: &Path,
+    work_dir: &Path,
+) -> String {
+    format!(
+        "{lower_volume}:{destination}:O,upperdir={},workdir={}",
+        path_text(upper_dir),
+        path_text(work_dir)
+    )
+}
+
+pub(crate) fn create_overlay_upper_work_volume(
+    workspace: &TestWorkspace,
+    volume: &str,
+    context: &str,
+) -> (VolumeInfo, PathBuf, PathBuf) {
+    workspace.podman_ok(
+        &["volume", "create", volume],
+        &format!("{context}; overlay upper/work volume '{volume}' should be creatable"),
     );
-    let fuse_overlayfs =
-        resolve_fuse_host_support(&context).unwrap_or_else(|error| panic!("{error}"));
-    let output = Command::new(&fuse_overlayfs)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| {
+    let info = inspect_volume_untraced(workspace, volume).unwrap_or_else(|| {
+        panic!("{context}; overlay upper/work volume '{volume}' should exist after creation")
+    });
+    let upper_dir = info.mountpoint.join("upper");
+    let work_dir = info.mountpoint.join("work");
+    for (label, directory) in [("upper", &upper_dir), ("work", &work_dir)] {
+        fs::create_dir(directory).unwrap_or_else(|error| {
             panic!(
-                "{requirement} requires a working 'fuse-overlayfs' host prerequisite; failed to run '{}' --version: {error}",
-                fuse_overlayfs.display()
+                "{context}; failed to create overlay {label} directory '{}' for volume '{volume}': {error}",
+                directory.display()
             )
         });
-    assert_success(
-        &output,
-        &format!(
-            "{requirement} requires a working 'fuse-overlayfs' host prerequisite; '{}' --version",
-            fuse_overlayfs.display()
-        ),
+    }
+    (info, upper_dir, work_dir)
+}
+
+pub(crate) fn verify_rootless_overlay_prerequisite(
+    workspace: &TestWorkspace,
+    image_ref: &str,
+    requirement: &str,
+) {
+    let _phase = Phase::new("overlay_prerequisite");
+    let canary_lower = unique_name("nix-moat-e2e-overlay-canary-lower");
+    let canary_upper = unique_name("nix-moat-e2e-overlay-canary-upper");
+    let canary_container = unique_name("nix-moat-e2e-overlay-canary");
+    workspace.track_temp_volume(&canary_lower);
+    workspace.track_temp_volume(&canary_upper);
+    workspace.track_temp_container(&canary_container);
+
+    workspace.podman_ok(
+        &["volume", "create", &canary_lower],
+        &format!("{requirement}; overlay prerequisite canary lower volume should be creatable"),
     );
+    workspace.track_temp_volume(&canary_upper);
+    let (_upper_volume, upper_dir, work_dir) = create_overlay_upper_work_volume(
+        workspace,
+        &canary_upper,
+        &format!("{requirement}; overlay prerequisite canary"),
+    );
+    let lower = inspect_volume_untraced(workspace, &canary_lower).unwrap_or_else(|| {
+        panic!(
+            "{requirement}; overlay prerequisite canary lower volume '{canary_lower}' should exist after creation"
+        )
+    });
+    let sentinel = lower.mountpoint.join("sentinel");
+    fs::write(&sentinel, "overlay-canary-sentinel\n").unwrap_or_else(|error| {
+        panic!(
+            "{requirement}; failed to write overlay prerequisite canary sentinel '{}': {error}",
+            sentinel.display()
+        )
+    });
+
+    let volume_spec =
+        overlay_volume_spec_for_destination(&canary_lower, "/probe", &upper_dir, &work_dir);
+    let output = workspace.podman(&[
+        "run",
+        "--name",
+        &canary_container,
+        "--volume",
+        &volume_spec,
+        image_ref,
+        "sh",
+        "-c",
+        "set -eu\ntest \"$(cat /probe/sentinel)\" = overlay-canary-sentinel\nprintf 'overlay-canary-new\\n' > /probe/new\n",
+    ]);
+    let upper_new = fs::read_to_string(upper_dir.join("new")).ok();
+    let lower_sentinel = fs::read_to_string(&sentinel).ok();
+    let lower_has_new = lower.mountpoint.join("new").exists();
+
+    cleanup_overlay_canary(
+        workspace,
+        &canary_lower,
+        &canary_upper,
+        &canary_container,
+        requirement,
+    );
+
+    assert!(
+        output.status.success(),
+        "{requirement} requires rootless Podman overlay volume support with explicit upperdir and workdir; overlay prerequisite canary failed; unsupported rootless overlay mode is an explicit prerequisite failure; expected: exit status 0; actual: status {:?}, stdout: {:?}, stderr: {:?}",
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr)
+    );
+    assert_eq!(
+        upper_new.as_deref(),
+        Some("overlay-canary-new\n"),
+        "{requirement}; overlay prerequisite canary should write new files into the per-run upper directory; actual upper content: {upper_new:?}"
+    );
+    assert_eq!(
+        lower_sentinel.as_deref(),
+        Some("overlay-canary-sentinel\n"),
+        "{requirement}; overlay prerequisite canary must leave the lower directory unchanged; actual sentinel content: {lower_sentinel:?}"
+    );
+    assert!(
+        !lower_has_new,
+        "{requirement}; overlay prerequisite canary must not write new files into the lower directory"
+    );
+}
+
+fn cleanup_overlay_canary(
+    workspace: &TestWorkspace,
+    canary_lower: &str,
+    canary_upper: &str,
+    canary_container: &str,
+    requirement: &str,
+) {
+    let remove_container = force_remove_temp_container(workspace, canary_container);
+    assert!(
+        !workspace.container_exists(canary_container),
+        "{requirement}; overlay prerequisite canary container '{canary_container}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
+        remove_container.status,
+        output_text(&remove_container.stderr)
+    );
+
+    for (kind, volume) in [("lower", canary_lower), ("upper/work", canary_upper)] {
+        let remove = force_remove_temp_volume(workspace, volume);
+        assert!(
+            !workspace.volume_exists(volume),
+            "{requirement}; overlay prerequisite canary {kind} volume '{volume}' should be removed after the prerequisite check; podman rm status: {:?}, stderr: {:?}",
+            remove.status,
+            output_text(&remove.stderr)
+        );
+    }
 }
 
 pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: &str) -> Output {
@@ -284,129 +392,12 @@ pub(crate) fn force_remove_temp_container(workspace: &TestWorkspace, container: 
     output
 }
 
-/// Owns a temporary Podman volume and removes it on explicit cleanup or drop.
-pub(crate) struct TempVolume<'a> {
-    workspace: &'a TestWorkspace,
-    name: String,
-    description: String,
-    armed: bool,
-}
-
-impl<'a> TempVolume<'a> {
-    pub(crate) fn new(
-        workspace: &'a TestWorkspace,
-        name: impl Into<String>,
-        description: impl Into<String>,
-    ) -> Self {
-        let name = name.into();
-        workspace.track_temp_volume(&name);
-        Self {
-            workspace,
-            name,
-            description: description.into(),
-            armed: true,
-        }
+pub(crate) fn force_remove_temp_volume(workspace: &TestWorkspace, volume: &str) -> Output {
+    let output = workspace.podman(&["volume", "rm", "--force", volume]);
+    if !workspace.volume_exists(volume) {
+        workspace.untrack_temp_volume(volume);
     }
-
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub(crate) fn cleanup(&mut self) -> Result<(), String> {
-        if !self.armed {
-            return Ok(());
-        }
-        if !self.workspace.volume_exists(&self.name) {
-            self.workspace.untrack_temp_volume(&self.name);
-            self.armed = false;
-            return Ok(());
-        }
-        let output = self
-            .workspace
-            .podman(&["volume", "rm", "--force", &self.name]);
-        if self.workspace.volume_exists(&self.name) {
-            return Err(format!(
-                "cannot remove temporary {} volume '{}'; podman volume rm status: {:?}, stderr: {:?}",
-                self.description,
-                self.name,
-                output.status,
-                output_text(&output.stderr)
-            ));
-        }
-        self.workspace.untrack_temp_volume(&self.name);
-        self.armed = false;
-        Ok(())
-    }
-
-    /// Stops owning the tracked volume name without removing the volume, for
-    /// example after its name has been adopted or renamed into place.
-    pub(crate) fn disarm(&mut self) {
-        self.workspace.untrack_temp_volume(&self.name);
-        self.armed = false;
-    }
-}
-
-impl Drop for TempVolume<'_> {
-    fn drop(&mut self) {
-        if self.armed
-            && let Err(error) = self.cleanup()
-        {
-            eprintln!("nix-moat e2e temporary volume cleanup failed: {error}");
-        }
-    }
-}
-
-/// Owns a temporary Podman container and removes it on explicit cleanup or drop.
-pub(crate) struct TempContainer<'a> {
-    workspace: &'a TestWorkspace,
-    name: String,
-    description: String,
-    armed: bool,
-}
-
-impl<'a> TempContainer<'a> {
-    pub(crate) fn new(
-        workspace: &'a TestWorkspace,
-        name: impl Into<String>,
-        description: impl Into<String>,
-    ) -> Self {
-        let name = name.into();
-        workspace.track_temp_container(&name);
-        Self {
-            workspace,
-            name,
-            description: description.into(),
-            armed: true,
-        }
-    }
-
-    pub(crate) fn cleanup(&mut self) -> Result<(), String> {
-        if !self.armed {
-            return Ok(());
-        }
-        let remove = force_remove_temp_container(self.workspace, &self.name);
-        if self.workspace.container_exists(&self.name) {
-            return Err(format!(
-                "cannot remove temporary {} container '{}'; podman rm status: {:?}, stderr: {:?}",
-                self.description,
-                self.name,
-                remove.status,
-                output_text(&remove.stderr)
-            ));
-        }
-        self.armed = false;
-        Ok(())
-    }
-}
-
-impl Drop for TempContainer<'_> {
-    fn drop(&mut self) {
-        if self.armed
-            && let Err(error) = self.cleanup()
-        {
-            eprintln!("nix-moat e2e temporary container cleanup failed: {error}");
-        }
-    }
+    output
 }
 
 fn require_command(name: &str, version_args: &[&str], requirement: &str) {
