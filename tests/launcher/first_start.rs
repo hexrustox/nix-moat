@@ -256,12 +256,13 @@ fn first_start_publishes_env_closure_profile_and_metadata() {
         vec![
             ".gitignore",
             "closure-paths",
+            "command-wrapper-binaries",
             "env.sh",
             "metadata",
             "profile",
             "profile.export",
         ],
-        "published cache must contain only the expected files and leave no staging directory behind"
+        "published cache and runtime wrappers must contain only the expected files and leave no staging directory behind"
     );
 }
 

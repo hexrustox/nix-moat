@@ -157,6 +157,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
         vec![
             ".gitignore".to_owned(),
             "closure-paths".to_owned(),
+            "command-wrapper-binaries".to_owned(),
             "env.sh".to_owned(),
             "metadata".to_owned(),
             "profile".to_owned(),
