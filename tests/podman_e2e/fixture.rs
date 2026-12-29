@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn fixture_evaluation_reuses_each_remaining_state_within_process() {
+    fn fixture_evaluation_reuses_results_per_known_image_ref_within_process() {
         let project = FixtureCacheProjectGuard::new();
         let project_path = project.path();
         let evaluations = AtomicUsize::new(0);

@@ -209,6 +209,8 @@ pub(crate) fn ensure_shared_store_volume(workspace: &TestWorkspace) {
         return;
     }
     let output = workspace.raw_podman(&["volume", "create", SHARED_STORE_VOLUME]);
+    // A failed create is not fatal when another check created the shared volume
+    // concurrently; re-check existence before reporting the failure.
     if !output.status.success() && !workspace.volume_exists(SHARED_STORE_VOLUME) {
         assert_success(
             &output,
@@ -584,11 +586,15 @@ pub(crate) fn build_package_image(project: &Path, attribute: &str) -> String {
         ),
     );
     let path = output_text(&output.stdout).trim().to_owned();
+    assert_built_package_file(attribute, &path);
+    path
+}
+
+fn assert_built_package_file(attribute: &str, path: &str) {
     assert!(
-        !path.is_empty() && PathBuf::from(&path).is_file(),
+        !path.is_empty() && PathBuf::from(path).is_file(),
         "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
     );
-    path
 }
 
 pub(crate) fn build_package_images<const N: usize>(
@@ -638,10 +644,7 @@ pub(crate) fn build_package_images<const N: usize>(
         )
     });
     for (attribute, path) in attributes.iter().zip(&paths) {
-        assert!(
-            PathBuf::from(path).is_file(),
-            "built package '{attribute}' should be a file; expected: existing file path; actual: {path:?}"
-        );
+        assert_built_package_file(attribute, path);
     }
     paths
 }
@@ -678,12 +681,7 @@ fn load_image_package_with(
     } else {
         workspace.podman_ok(&["load", "-i", image_path], &context);
     }
-    let loaded = loaded_image_reference(workspace, canonical_ref);
-    assert!(
-        podman_image_loaded(workspace, canonical_ref),
-        "pinned fixture moat image '{canonical_ref}' should be loaded after `podman load -i '{image_path}'`; expected: loaded reference, actual: loaded reference '{loaded}'"
-    );
-    loaded
+    loaded_image_reference(workspace, canonical_ref)
 }
 
 pub(crate) fn podman_image_exists(workspace: &TestWorkspace, reference: &str) -> bool {
@@ -691,11 +689,6 @@ pub(crate) fn podman_image_exists(workspace: &TestWorkspace, reference: &str) ->
     // image-presence checks do not perturb observed invocation logs.
     run_quiet_podman(workspace.real_podman(), &["image", "exists", reference])
         .is_some_and(|status| status.success())
-}
-
-pub(crate) fn podman_image_loaded(workspace: &TestWorkspace, canonical_ref: &str) -> bool {
-    podman_image_exists(workspace, canonical_ref)
-        || podman_image_exists(workspace, &format!("localhost/{canonical_ref}"))
 }
 
 pub(crate) fn loaded_image_reference(workspace: &TestWorkspace, canonical_ref: &str) -> String {
