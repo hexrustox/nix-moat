@@ -308,3 +308,99 @@ fn empty_ctl_config_fails_with_uniform_empty_cause_and_host_devshell_hint() {
         );
     }
 }
+
+#[test]
+fn container_targeted_commands_require_container_identity_without_discovery() {
+    for command_name in ["stop", "teardown", "log"] {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let context = format!(
+            "input: moat-ctl {command_name} in a project directory without exported __NIX_MOAT_CONTAINER"
+        );
+
+        let output = workspace
+            .base_command(&project)
+            .arg(command_name)
+            .run(&format!("{context}: moat-ctl should run"));
+
+        assert_failure(&output, &context);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            concat!(
+                "moat-ctl: invalid environment variable __NIX_MOAT_CONTAINER: value is not set\n",
+                "moat-ctl: hint: enter the host devshell\n",
+            ),
+            "{context}; expected missing container identity error with host devshell hint; actual stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+            "{context}; expected failure before tool calls without discovery fallback; actual podman: {:?}, nix-store: {:?}",
+            workspace.podman_lifecycle_calls(),
+            workspace.nix_store_calls()
+        );
+    }
+}
+
+#[test]
+fn management_commands_require_project_root_and_container_identity_without_discovery() {
+    for command_name in ["start", "status", "restart"] {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+
+        let missing_root = workspace
+            .base_command(&project)
+            .arg(command_name)
+            .env(
+                "__NIX_MOAT_CTL_CONFIG",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]),
+            )
+            .env("__NIX_MOAT_CONTAINER", "exported-container")
+            .run("moat-ctl should run");
+        let context =
+            format!("input: moat-ctl {command_name} without exported __NIX_MOAT_PROJECT_ROOT");
+        assert_failure(&missing_root, &context);
+        assert_eq!(
+            String::from_utf8_lossy(&missing_root.stderr),
+            concat!(
+                "moat-ctl: invalid environment variable __NIX_MOAT_PROJECT_ROOT: value is not set\n",
+                "moat-ctl: hint: enter the host devshell\n",
+            ),
+            "{context}; expected missing project root error with host devshell hint; actual stderr: {:?}",
+            String::from_utf8_lossy(&missing_root.stderr)
+        );
+
+        let missing_container = workspace
+            .base_command(&project)
+            .arg(command_name)
+            .env(
+                "__NIX_MOAT_CTL_CONFIG",
+                ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]),
+            )
+            .env("__NIX_MOAT_PROJECT_ROOT", &project)
+            .run("moat-ctl should run");
+        let context =
+            format!("input: moat-ctl {command_name} without exported __NIX_MOAT_CONTAINER");
+        assert_failure(&missing_container, &context);
+        assert_eq!(
+            String::from_utf8_lossy(&missing_container.stderr),
+            concat!(
+                "moat-ctl: invalid environment variable __NIX_MOAT_CONTAINER: value is not set\n",
+                "moat-ctl: hint: enter the host devshell\n",
+            ),
+            "{context}; expected missing container identity error with host devshell hint; actual stderr: {:?}",
+            String::from_utf8_lossy(&missing_container.stderr)
+        );
+
+        assert!(
+            workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+            "{command_name} without exported identity must fail before tool calls without discovery fallback; actual podman: {:?}, nix-store: {:?}",
+            workspace.podman_lifecycle_calls(),
+            workspace.nix_store_calls()
+        );
+        assert!(
+            !project.join(".nix-moat").exists(),
+            "{command_name} without exported identity must fail before filesystem work"
+        );
+    }
+}
