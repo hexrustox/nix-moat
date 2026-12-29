@@ -760,6 +760,8 @@
         hostDevShellPackagePaths = packagePaths moat.hostDevShell.packages;
         moatDevShellPackagePaths = packagePaths moat.moatDevShell.packages;
         hostDevShellShellHook = moat.hostDevShell.shellHook;
+        compiledHostDevShellShellHook = moatWithCompiledCommandWrappers.hostDevShell.shellHook;
+        compiledHostDevShellPackagePaths = packagePaths moatWithCompiledCommandWrappers.hostDevShell.packages;
         moatDevShellShellHook = moat.moatDevShell.shellHook;
         builtInPackagePaths = {
           moat = packagePath (nixMoatLibrary.mkPackages pkgs).moat;
