@@ -18,32 +18,6 @@ _Avoid_: Outer system, base environment
 The persistent rootless Podman container that holds a project's **moat**, named `nix-moat-<sanitized-basename>-<project id>`. It survives **host devshell** entries while its **moat devshell fingerprint**, stored in the `nix-moat.moat-devshell-fingerprint` label, and its **options fingerprint** match; a missing **moat devshell fingerprint** (when **watch files** is empty) always makes it stale. Otherwise nix-moat replaces it automatically when the **moat devshell name**, **watch files**, or **Podman creation options** change, discarding its previous container state while preserving the **moat devshell cache**; **manual teardown** removes it explicitly.
 _Avoid_: Pod, VM, sandbox
 
-### Store layers and composition
-
-**Dependency volume**:
-The independent persistent base store volume in the rootless Podman checks that owns dependency and pinned-source store paths. It is additive and unlabeled: warming adds missing required paths in place while preserving previously added store entries and their validity-database registrations, and removing the volume is the only reset or compaction. Its validity database registers only dependency paths and is normalized through Nix's dump/init/load path after creation or update, removing lock, reserved, WAL, and SHM files so the read-only lower holds only canonical database files and schema and cannot merge stale sidecars or lock state into the composed view.
-_Avoid_: Deps cache, dependency store, lower store
-
-**Binaries volume**:
-The independent persistent labeled base store volume that is a **binaries delta** containing only the store paths added on top of the **dependency volume**, including project binaries. It is labeled with the **binaries layer key** chained to the dependency layer key, and it is not a standalone full store. Its validity database registers both dependency and binaries paths and shadows the dependency database in the composed view because the binaries volume is the leftmost read-only lower. A clean binaries layer contains only owned store entries, an empty `.links` directory, canonical validity database and schema files reconstructed through Nix's dump/load path, and the required empty Nix state directories verified by the **FUSE prerequisite canary**, excluding whiteouts, overlay xattrs, copy-up parent metadata, locks, temproots entries, profiles, gcroots, dependency store entries, SQLite sidecars, and unrelated files.
-_Avoid_: Full store, copied store, overlay upper
-
-**Binaries layer key**:
-The key stored in the `nix-moat.layer-key` label on the **binaries volume**, chained to the dependency layer key. Changing a dependency path or target changes the chained key and forces the **binaries volume** to rebuild even though dependency updates are additive; recreating a **dependency volume** with identical required contents keeps the key and can reuse a still-valid **binaries delta** without layer work. A stale or incomplete binaries volume is rebuilt in place with the matching key label and snapshot diagnostics.
-_Avoid_: Cache key, version tag, image hash
-
-**Host-side FUSE composition**:
-A per-run host `fuse-overlayfs` mount that stacks the **binaries volume** first and the **dependency volume** second as read-only lowers over a disposable per-run upper directory and sibling work directory on the same filesystem, then bind-mounts the composed host directory read-write at `/nix` in the **moat container**. Fixed binaries-first lower order makes the binaries validity database shadow the dependency database so binary registrations are visible alongside dependency registrations. One composition serves an end-to-end run and persists across container creation, running reuse, restart, **manual teardown**, and recreation; an RAII guard owns the mount, `fuse-overlayfs` process, mountpoint, and upper/work volume and tears them down on every success and failure path before tracked volumes are removed. It requires `fuse-overlayfs` on `PATH` and a usable `/dev/fuse` as explicit host prerequisites with no copy or reflink fallback.
-_Avoid_: Overlay volume, Podman overlay, merged store
-
-**Clean binaries staging layer**:
-The temporary labeled volume materialized from the accepted delta of a short-lived FUSE warming composition over the **dependency volume**. A raw overlay upper is never promoted: warming validates the delta, excludes dependency entries, copy-ups, whiteouts, and volatile state, copies only accepted owned store entries with sanitized metadata, initializes the store layout, loads the reconstructed validity database, and validates the resulting clean layer before promotion. Successful warming replaces the **binaries volume** through a backup/rename swap that renames the existing volume to a backup, renames the clean staging volume into place, restores the previous volume if promotion fails, and removes the backup after success; failed warming preserves the existing binaries volume and removes staging, upper, work, and FUSE artifacts.
-_Avoid_: Raw upper, copy staging, partial layer
-
-**FUSE prerequisite canary**:
-A check before end-to-end lifecycle work that proves host multi-lower FUSE composition and rootless Podman binding work, exposing entries from both read-only lowers in fixed order, directing writes and copy-ups only to the writable upper while both lowers stay unchanged, surfacing the required empty Nix state directories through the composed mount into the container, and cleaning up its temporary containers, volumes, mounts, and processes on both success and injected failure paths.
-_Avoid_: Overlay canary, smoke test
-
 ### Devshells and processes
 
 **Host devshell**:
