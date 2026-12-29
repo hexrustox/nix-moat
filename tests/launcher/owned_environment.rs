@@ -144,25 +144,29 @@ fn launcher_ignores_legacy_namespace_configuration() {
 
 #[test]
 fn normal_startup_ignores_and_removes_ambient_package_list() {
-    let workspace = Workspace::new();
-    let output = workspace
-        .launcher()
-        .env(PACKAGES_ENV, "{")
-        .run("moat-launcher should ignore ambient malformed package list");
+    for (label, value) in [("malformed", "{"), ("empty", "")] {
+        let workspace = Workspace::new();
+        let output = workspace
+            .launcher()
+            .env(PACKAGES_ENV, value)
+            .run("moat-launcher should ignore ambient package list");
 
-    assert_success(
-        &output,
-        "input: ambient malformed __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; expected: normal startup succeeds",
-    );
-    assert_eq!(
-        workspace.server_log(),
-        "started\n",
-        "input: ambient malformed package list; expected: moat-server started; actual log: {:?}",
-        workspace.server_log()
-    );
-    workspace.assert_children_did_not_inherit_launcher_environment(
-        "input: normal startup with ambient malformed package list",
-    );
+        assert_success(
+            &output,
+            &format!(
+                "input: ambient {label} __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; expected: normal startup succeeds"
+            ),
+        );
+        assert_eq!(
+            workspace.server_log(),
+            "started\n",
+            "input: ambient {label} package list; expected: moat-server started; actual log: {:?}",
+            workspace.server_log()
+        );
+        workspace.assert_children_did_not_inherit_launcher_environment(&format!(
+            "input: normal startup with ambient {label} package list"
+        ));
+    }
 }
 
 #[test]
@@ -321,4 +325,115 @@ fn internal_publication_ignores_launcher_config_and_empty_server_path() {
             &format!("{label}; published runtime wrapper mode"),
         );
     }
+}
+
+#[test]
+fn internal_publication_ignores_unset_launcher_config_and_server_path() {
+    let workspace = Workspace::new();
+    fs::create_dir_all(workspace.project.join(".nix-moat"))
+        .expect("project moat directory should be creatable");
+    let package = create_package_with_tool(&workspace, "unset-branch", "unset-branch-tool");
+    let packages = packages_json(&[package.as_path()]);
+    let output = run_internal_publication(&workspace, &[(PACKAGES_ENV, &packages)]);
+
+    assert_success(
+        &output,
+        "input: internal publication with unset launcher config and server path; expected: success",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "input: internal publication with unset launcher config and server path; expected: empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wrapper = workspace
+        .project
+        .join(".nix-moat")
+        .join(RUNTIME_DIR_NAME)
+        .join("unset-branch-tool");
+    assert!(
+        wrapper.is_file(),
+        "input: internal publication with unset launcher config and server path; expected published wrapper {wrapper:?}"
+    );
+}
+
+#[test]
+fn internal_publication_rejects_unset_or_empty_package_list() {
+    let cases = [
+        (
+            "unset",
+            vec![(LAUNCHER_CONFIG_ENV, "{"), (SERVER_PATH_ENV, "")],
+            "value is not set",
+        ),
+        (
+            "empty",
+            vec![
+                (LAUNCHER_CONFIG_ENV, "{"),
+                (SERVER_PATH_ENV, ""),
+                (PACKAGES_ENV, ""),
+            ],
+            "value is empty",
+        ),
+    ];
+
+    for (label, environment, expected_cause) in cases {
+        let workspace = Workspace::new();
+        let output = run_internal_publication(&workspace, &environment);
+
+        assert_failure(
+            &output,
+            &format!(
+                "input: {label} __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; expected: validation failure"
+            ),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "moat-launcher: invalid environment variable {PACKAGES_ENV}: {expected_cause}\n"
+            ),
+            "input: {label} {PACKAGES_ENV}; expected: uniform {expected_cause} cause for packages only"
+        );
+        let runtime_dir = workspace.project.join(".nix-moat").join(RUNTIME_DIR_NAME);
+        assert!(
+            !runtime_dir.exists(),
+            "input: {label} {PACKAGES_ENV}; expected: runtime wrapper directory {runtime_dir:?} not created"
+        );
+    }
+}
+
+#[test]
+fn internal_publication_accepts_empty_package_array_and_ignores_other_branch_values() {
+    let workspace = Workspace::new();
+    fs::create_dir_all(workspace.project.join(".nix-moat"))
+        .expect("project moat directory should be creatable");
+    let output = run_internal_publication(
+        &workspace,
+        &[
+            (LAUNCHER_CONFIG_ENV, "{"),
+            (SERVER_PATH_ENV, ""),
+            (PACKAGES_ENV, "[]"),
+        ],
+    );
+
+    assert_success(
+        &output,
+        "input: internal publication with [] package list and invalid launcher config/server path; expected: success",
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "input: internal publication with [] package list; expected: empty stderr; actual: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runtime_dir = workspace.project.join(".nix-moat").join(RUNTIME_DIR_NAME);
+    assert!(
+        runtime_dir.is_dir(),
+        "input: [] package list; expected: runtime wrapper directory {runtime_dir:?} created"
+    );
+    let entries: Vec<_> = fs::read_dir(&runtime_dir)
+        .expect("runtime wrapper directory should be readable")
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "input: [] package list; expected: empty runtime wrapper directory; actual entries: {}",
+        entries.len()
+    );
 }
