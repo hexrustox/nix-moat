@@ -1,14 +1,10 @@
-//! Explicit rootless Podman checks for the shared base store volumes, fresh
-//! host devshell entry over a disposable overlay upper, container reuse,
-//! restart, cache restoration after manual teardown, and the optional base
-//! image.
+//! Explicit rootless Podman checks for fresh host devshell entry, container
+//! reuse, restart, cache restoration after manual teardown, and the optional
+//! base image, all against a shared persistent Nix store volume.
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
-//! when a shared base store volume is cold. The `end_to_end` check additionally
-//! requires rootless Podman overlay volume support with explicit `upperdir`
-//! and `workdir` paths. Run
-//! checks explicitly with:
+//! when the shared store volume is cold. Run checks explicitly with:
 //!
 //! ```sh
 //! cargo nextest run --test podman_e2e --run-ignored only --no-capture
@@ -21,29 +17,15 @@
 mod base_image;
 #[path = "podman_e2e/end_to_end.rs"]
 mod end_to_end;
-#[expect(
-    dead_code,
-    reason = "ticket #210 deletes the remaining layer test scaffolding"
-)]
 #[path = "podman_e2e/fixture.rs"]
 mod fixture;
-#[expect(
-    dead_code,
-    reason = "ticket #210 deletes the remaining layer test scaffolding"
-)]
 #[path = "podman_e2e/harness.rs"]
 mod harness;
-#[expect(
-    dead_code,
-    reason = "ticket #210 deletes the remaining layer test scaffolding"
-)]
-#[path = "podman_e2e/layers.rs"]
-mod layers;
 #[path = "podman_e2e/lifecycle.rs"]
 mod lifecycle;
 
 #[test]
-#[ignore = "requires Nix, Git, a working rootless Podman installation with overlay volume support, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
+#[ignore = "requires Nix, Git, a working rootless Podman installation, and cold-cache network/substituters; run with `cargo nextest run --test podman_e2e --run-ignored only --no-capture`"]
 fn end_to_end_host_devshell_reuses_restarts_and_restores_cache() {
     end_to_end::run();
 }
