@@ -5,9 +5,7 @@ use serde::Deserialize;
 use crate::config_json;
 use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure};
-
-/// Environment variable carrying the host lifecycle-manager configuration.
-pub const CTL_CONFIG_ENV: &str = "NIX_MOAT_CTL_CONFIG";
+use crate::owned_environment::CTL_CONFIG_ENV;
 
 /// Validated lifecycle configuration exported by the host devshell.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

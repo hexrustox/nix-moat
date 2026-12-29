@@ -5,9 +5,7 @@ use serde::{Deserialize, Deserializer};
 use crate::config_json;
 use crate::env_spec::EnvSpec;
 use crate::failure::{Failure, quote};
-
-/// Environment variable carrying the host client configuration.
-pub const CLIENT_CONFIG_ENV: &str = "NIX_MOAT_CLIENT_CONFIG";
+use crate::owned_environment::CLIENT_CONFIG_ENV;
 
 /// Validated client configuration exported by the **host devshell**.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

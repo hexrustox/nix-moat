@@ -19,15 +19,14 @@ use nix_moat::{
     devshell_name::MoatDevShellSelector,
     ensure_gitignore, ensure_moat_dir,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
-    launcher_config::{LAUNCHER_CONFIG_ENV, LauncherConfig},
+    launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
+    owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure},
     quote, spawn_failure,
     startup_handshake::notify_launcher_state,
-    take_env_var,
     watch_files::WatchFiles,
 };
 
-const SERVER_PATH_ENV: &str = "NIX_MOAT_SERVER_PATH";
 const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
 const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
 const INTERNAL_PUBLISH_FD: i32 = 9;
@@ -40,10 +39,11 @@ struct Config {
 }
 
 fn main() -> ExitCode {
+    let environment = OwnedEnvironment::capture(Owner::MoatLauncher);
     let result = if internal_publish_requested() {
-        publish_runtime_wrappers()
+        publish_runtime_wrappers(&environment)
     } else {
-        run()
+        run(&environment)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -91,17 +91,17 @@ fn internal_publish_requested() -> bool {
     read == INTERNAL_PUBLISH_TOKEN.len() && &buffer[..read] == INTERNAL_PUBLISH_TOKEN
 }
 
-fn publish_runtime_wrappers() -> Result<(), Failure> {
+fn publish_runtime_wrappers(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let project_root = env::args_os().nth(1).map(PathBuf::from).ok_or_else(|| {
         Failure::cannot("publish", "runtime command wrappers")
             .cause(Detail::new("missing project root argument"))
     })?;
-    runtime_command_wrappers::publish(&project_root)
+    runtime_command_wrappers::publish(&project_root, environment)
 }
 
-fn run() -> Result<(), Failure> {
-    let config = parse_config()?;
-    let server_path = configured_server_path();
+fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let config = parse_config(environment)?;
+    let server_path = configured_server_path(environment)?;
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let root =
         env::current_dir().map_err(|error| Failure::cannot("read", "project root").cause(error))?;
@@ -139,20 +139,16 @@ fn run() -> Result<(), Failure> {
     exec_server(usable.env_script_path(), &server_path, &root)
 }
 
-fn configured_server_path() -> OsString {
-    select_server_path(take_env_var(SERVER_PATH_ENV))
+fn configured_server_path(environment: &OwnedEnvironment) -> Result<OsString, Failure> {
+    environment
+        .default_when_unset(OwnedVariable::ServerPath, OsStr::new(DEFAULT_SERVER_PATH))
+        .map_err(PresenceFailure::into_failure)
 }
 
-fn select_server_path(configured: Option<OsString>) -> OsString {
-    configured.unwrap_or_else(|| OsString::from(DEFAULT_SERVER_PATH))
-}
-
-fn parse_config() -> Result<Config, Failure> {
-    let value = take_env_var(LAUNCHER_CONFIG_ENV).ok_or_else(|| {
-        Failure::invalid(format!("environment variable {LAUNCHER_CONFIG_ENV}"))
-            .cause(Detail::new("value is not set"))
-            .hint("enter the host devshell")
-    })?;
+fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
+    let value = environment
+        .required(OwnedVariable::LauncherConfig)
+        .map_err(|failure| failure.into_failure().hint("enter the host devshell"))?;
     let config = LauncherConfig::parse(value.as_bytes())
         .map_err(|failure| failure.hint("enter the host devshell"))?;
 
@@ -341,6 +337,12 @@ if [ "$__nix_moat_publish_status" -ne 0 ]; then
 fi
 "#,
     );
+    script.push_str("unset");
+    for variable in Owner::MoatLauncher.owned_variables() {
+        script.push(' ');
+        script.push_str(variable.name());
+    }
+    script.push('\n');
     script.push_str("exec ");
     script.push_str(&INTERNAL_PUBLISH_FD.to_string());
     script.push_str("<&-\n");
@@ -367,29 +369,4 @@ exec "$__nix_moat_server_path"
     }
     let error = command.exec();
     Err(spawn_failure("bash", error))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsString;
-
-    use super::select_server_path;
-
-    #[test]
-    fn unset_server_path_defaults_to_bin_moat_server() {
-        assert_eq!(
-            select_server_path(None),
-            OsString::from("/bin/moat-server"),
-            "an unset server path should default to /bin/moat-server"
-        );
-    }
-
-    #[test]
-    fn configured_server_path_replaces_bin_moat_server() {
-        assert_eq!(
-            select_server_path(Some(OsString::from("/tmp/fake moat-server"))),
-            OsString::from("/tmp/fake moat-server"),
-            "a configured server path should be used instead of /bin/moat-server"
-        );
-    }
 }

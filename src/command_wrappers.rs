@@ -3,10 +3,8 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::owned_environment::COMMAND_WRAPPER_DIR_ENV;
 use crate::{MOAT_DIR, shell_quote};
-
-/// Environment variable exporting the fixed runtime command wrapper directory.
-pub const COMMAND_WRAPPER_DIR_ENV: &str = "NIX_MOAT_COMMAND_WRAPPER_DIR";
 
 const RUNTIME_WRAPPER_DIR_NAME: &str = "command-wrapper-binaries";
 
