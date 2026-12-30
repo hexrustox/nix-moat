@@ -168,7 +168,7 @@ impl RawLogLevel {
         match self {
             Self::String(value) => value,
             // Validation only distinguishes accepted from rejected spellings and
-            // never echoes rejected values, so an unparseable placeholder yields
+            // never echoes rejected values, so an invalid placeholder yields
             // the canonical validation cause after earlier fields are checked.
             Self::WrongType => String::new(),
         }
