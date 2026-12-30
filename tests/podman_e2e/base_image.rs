@@ -11,11 +11,11 @@ mod lifecycle;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 
-use crate::fixture::{materialize_fixture, nix_eval_raw};
+use crate::fixture::{materialize_fixture, nix_eval_raw, verify_fixture_checkout_unchanged};
 use crate::harness::{
     BoundedTasks, Phase, TestWorkspace, build_package_image, check_prerequisites,
-    ensure_shared_store_volume, load_image_package_untraced, loaded_image_reference,
-    lock_ignoring_poison, seed_shared_store_source, shared_store_podman_options,
+    ensure_shared_store_volume, load_image_package_untraced, lock_ignoring_poison,
+    seed_shared_store_source, shared_store_podman_options,
 };
 
 const BASE_IMAGE_MARKER: &str = "nix-moat-e2e-base-file";
@@ -122,7 +122,7 @@ pub(crate) fn run() {
     let workspace = TestWorkspace::new();
     ensure_shared_store_volume(&workspace);
     let podman_options = shared_store_podman_options();
-    let materialized = materialize_fixture(&workspace.project, &podman_options);
+    let nixpkgs_source = materialize_fixture(&workspace.project, &podman_options);
 
     let evaluation = evaluation::evaluate_base_image_values(&workspace.project);
     let packages = evaluation::build_base_image_packages(&workspace.project);
@@ -158,8 +158,16 @@ pub(crate) fn run() {
     let workspace = &workspace;
     let base_image_ref = base_image_ref.as_str();
     let alternate_image_ref = alternate_image_ref.as_str();
-    let nixpkgs_source = materialized.nixpkgs_source.as_str();
+    let nixpkgs_source = nixpkgs_source.as_str();
     let load_gate = LoadGate::new();
+    // Load the fixture moat image and seed the shared store before any fixture
+    // moat container starts, then let the remaining scenarios run in parallel.
+    let loaded_base_image_ref =
+        load_image_package_untraced(workspace, base_image_ref, base_image_path);
+    verify_fixture_checkout_unchanged(&workspace.project);
+    seed_shared_store_source(workspace, &loaded_base_image_ref, nixpkgs_source);
+    load_gate.mark_loaded(LoadedImage::Base);
+    let loaded_base_ref = loaded_base_image_ref.as_str();
     let load_gate = &load_gate;
     let mut tasks = BoundedTasks::<()>::new();
 
@@ -171,11 +179,9 @@ pub(crate) fn run() {
     tasks.push(move || {
         verify_main_base_image_scenario(
             workspace,
-            base_image_ref,
+            loaded_base_ref,
             base_tag,
-            base_image_path,
             managed_store_collision,
-            load_gate,
         );
     });
     tasks.push(move || {
@@ -193,7 +199,6 @@ pub(crate) fn run() {
             base_tag,
             alternate_image_ref,
             load_gate,
-            nixpkgs_source,
         );
     });
     tasks.push(move || {
@@ -221,27 +226,21 @@ pub(crate) fn run() {
 
 fn verify_main_base_image_scenario(
     workspace: &TestWorkspace,
-    base_image_ref: &str,
+    loaded_ref: &str,
     base_tag: &str,
-    image_path: &str,
     managed_store_collision: &str,
-    load_gate: &LoadGate,
 ) {
-    let loaded_ref = {
-        let _completion = LoadCompletion::new(load_gate, LoadedImage::Base);
-        load_image_package_untraced(workspace, base_image_ref, image_path)
-    };
     environment::verify_image_config_and_tags(
         workspace,
-        &loaded_ref,
+        loaded_ref,
         base_tag,
         &BASE_IMAGE_ENV,
         "resulting base-backed moat image should inherit sanitized base Env with nix-moat's managed SSL_CERT_FILE and ignore base configuration",
     );
-    environment::verify_image_filesystem_and_store(workspace, &loaded_ref, managed_store_collision);
+    environment::verify_image_filesystem_and_store(workspace, loaded_ref, managed_store_collision);
     environment::verify_container_environment(
         workspace,
-        &loaded_ref,
+        loaded_ref,
         "base",
         &[
             ("BASE_ONLY", "base-env"),
@@ -274,11 +273,8 @@ fn verify_lifecycle_scenario(
     base_tag: &str,
     alternate_image_ref: &str,
     load_gate: &LoadGate,
-    nixpkgs_source: &str,
 ) {
     load_gate.wait_for_base_and_alternate();
-    let loaded_base_ref = loaded_image_reference(workspace, base_image_ref);
-    seed_shared_store_source(workspace, &loaded_base_ref, nixpkgs_source);
     lifecycle::verify_host_base_shell(workspace, base_image_ref, base_tag);
     lifecycle::verify_base_image_manual_teardown_lifecycle(
         workspace,

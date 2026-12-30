@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::fixture::EvaluatedFixture;
+use crate::fixture::{EvaluatedFixture, verify_fixture_checkout_unchanged};
 use crate::harness::{
     FIXTURE_FORWARDED_ENV, FIXTURE_MOAT_OUTPUT, FIXTURE_MOAT_TOOL, HOST_SHELL, Phase,
     SERVER_READY_TIMEOUT, TestWorkspace, assert_has_line, assert_nix_store_invocation_count,
@@ -144,6 +144,7 @@ pub(crate) fn nix_develop(
     shell: &str,
     command_args: &[&str],
 ) -> Command {
+    verify_fixture_checkout_unchanged(project);
     let mut command = Command::new("nix");
     command
         .current_dir(project)
@@ -870,6 +871,7 @@ exit 0
         .map_or_else(|| PathBuf::from(&host_home).join(".config"), PathBuf::from);
     let host_cache_home = std::env::var_os("XDG_CACHE_HOME")
         .map_or_else(|| PathBuf::from(&host_home).join(".cache"), PathBuf::from);
+    verify_fixture_checkout_unchanged(&workspace.project);
     let mut interactive = Command::new("nix");
     interactive
         .current_dir(&workspace.project)

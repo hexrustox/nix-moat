@@ -9,12 +9,14 @@
 //!
 //! Both checks use one shared persistent Podman volume,
 //! `nix-moat-e2e-test-store`, mounted read-write at `/nix`. It is created on
-//! demand when absent and never removed by the checks. Before the first fixture
-//! moat container starts, each check resolves the pinned nixpkgs source on the
-//! host through the dev flake input and seeds it into the shared store through
-//! the loaded fixture moat image, skipping the import when the path is already
-//! valid. Each fixture consumes the live nix-moat checkout through a read-only
-//! mount at its canonical host path. Reset the shared volume manually with:
+//! demand when absent and never removed by the checks. After the fixture moat
+//! image is loaded and before the first fixture moat container starts, each
+//! check resolves the pinned nixpkgs source on the host through the dev flake
+//! input and seeds it into the shared store through the loaded fixture moat
+//! image, skipping the import when the path is already valid. Each fixture
+//! consumes the live nix-moat checkout through a read-only mount at its
+//! canonical host path, and a tracked checkout change after fixture lock
+//! generation fails the check visibly. Reset the shared volume manually with:
 //!
 //! ```sh
 //! podman volume rm nix-moat-e2e-test-store
