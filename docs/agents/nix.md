@@ -7,6 +7,16 @@ Manuals:
 
 Read the relevant manual page before changing Nix expressions, `flake.nix`, `flake.lock`, `nix` commands or flags, or Nix/flake configuration. Use the manuals for syntax and behavior over recalled details.
 
+## Pinned Nixpkgs source
+
+To inspect the source of the Nixpkgs pinned by the root `flake.lock` (for example `lib/types.nix`), resolve the flake input to its store path:
+
+```sh
+nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.rust-overlay.inputs.nixpkgs.outPath'
+```
+
+Use `./dev` in the same expression for `dev/flake.lock`, which pins the same Nixpkgs directly; the test fixture follows the root `rust-overlay/nixpkgs` input. The store may contain other Nixpkgs copies, so resolve the source through the relevant flake input.
+
 ## Common pages
 
 Paths are relative to the Nix reference manual URL above.
