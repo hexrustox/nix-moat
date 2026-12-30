@@ -841,6 +841,128 @@ pub(super) fn verify_plain_string_argument_validation_is_lazy(project: &Path) {
     );
 }
 
+pub(super) fn verify_log_level_configs(project: &Path) {
+    let _phase = Phase::new("verify_log_level_configs");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#logLevelConfigs.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "fixture logLevel control configurations should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture logLevel control configurations should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(configs) = value else {
+        panic!(
+            "fixture logLevel control configurations should be a JSON object; actual: {value:?}"
+        );
+    };
+    let cases = [
+        ("default", "info"),
+        ("error", "error"),
+        ("warning", "warning"),
+        ("info", "info"),
+    ];
+    for (name, expected) in cases {
+        let config = configs
+            .get(name)
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| {
+                panic!(
+                    "logLevel configuration '{name}' should be a JSON object; actual configs: {configs:?}"
+                )
+            });
+        assert_eq!(
+            config.get("logLevel").and_then(Value::as_str),
+            Some(expected),
+            "logLevel configuration '{name}' should preserve the canonical logLevel {expected:?}; actual config: {config:?}"
+        );
+    }
+}
+
+pub(super) fn verify_invalid_log_level_arguments_fail_evaluation(project: &Path) {
+    let _phase = Phase::new("verify_invalid_log_level_arguments_fail_evaluation");
+    let cases = [
+        (
+            "logLevel non-string",
+            ".#invalidLogLevelArguments.x86_64-linux.nonString",
+        ),
+        (
+            "logLevel null",
+            ".#invalidLogLevelArguments.x86_64-linux.nullValue",
+        ),
+        (
+            "logLevel list",
+            ".#invalidLogLevelArguments.x86_64-linux.listValue",
+        ),
+        (
+            "logLevel empty",
+            ".#invalidLogLevelArguments.x86_64-linux.empty",
+        ),
+        (
+            "logLevel uppercase",
+            ".#invalidLogLevelArguments.x86_64-linux.uppercase",
+        ),
+        (
+            "logLevel mixed case",
+            ".#invalidLogLevelArguments.x86_64-linux.mixedCase",
+        ),
+        (
+            "logLevel unsupported",
+            ".#invalidLogLevelArguments.x86_64-linux.unsupported",
+        ),
+        (
+            "logLevel leading whitespace",
+            ".#invalidLogLevelArguments.x86_64-linux.leadingWhitespace",
+        ),
+        (
+            "logLevel trailing whitespace",
+            ".#invalidLogLevelArguments.x86_64-linux.trailingWhitespace",
+        ),
+        (
+            "logLevel context",
+            ".#invalidLogLevelArguments.x86_64-linux.context",
+        ),
+    ];
+    let expected = "nix-moat: invalid logLevel: expected one of 'error', 'warning', or 'info' without Nix string context";
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_log_level_argument/{label}"));
+            run_nix(project, &["eval", "--raw", attribute])
+        });
+    }
+    for (&(label, _attribute), output) in cases.iter().zip(tasks.run()) {
+        assert_invalid_argument_fails("invalid logLevel argument", label, expected, &output);
+    }
+}
+
+pub(super) fn verify_log_level_validation_is_lazy(project: &Path) {
+    let _phase = Phase::new("verify_log_level_validation_is_lazy");
+    let context = "lazy invalid logLevel argument evaluation";
+    let object = eval_json_object(
+        project,
+        ".#lazyInvalidLogLevelArguments.x86_64-linux",
+        "evaluating an unrelated returned field should not force logLevel validation",
+        context,
+    );
+    let image_tag = object_string_field(&object, "imageTag", context);
+    let default_image_tag = object_string_field(&object, "defaultImageTag", context);
+    assert!(
+        !image_tag.is_empty(),
+        "evaluating the moat image with an invalid logLevel should yield a non-empty image tag; expected: non-empty tag; actual: {image_tag:?}"
+    );
+    assert_eq!(
+        image_tag, default_image_tag,
+        "invalid logLevel must not alter the moat image when an unrelated returned field is evaluated; expected image tag: {default_image_tag:?}; actual image tag: {image_tag:?}"
+    );
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "table-driven wrapper configuration checks keep related assertions together"

@@ -17,6 +17,7 @@ pub struct CtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: MoatDevShellSelector,
+    log_level: String,
     host_bin_paths: Vec<HostBinPath>,
     podman_create_options: Vec<String>,
 }
@@ -28,56 +29,33 @@ impl CtlConfig {
     ///
     /// Returns an error when any required string field or list entry is empty,
     /// when a host `bin` path is not an absolute path or contains `:`,
-    /// or when the moat devshell selector is invalid.
+    /// when the moat devshell selector is invalid, or when the log level is
+    /// unsupported.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "control configuration validation accepts one positional value per required JSON field"
+    )]
     pub fn new(
         image_ref: String,
         image_path: String,
         image_drv: String,
         watch_files: Vec<String>,
         moat_dev_shell_name: String,
+        log_level: String,
         host_bin_paths: Vec<String>,
         podman_create_options: Vec<String>,
     ) -> Result<Self, Failure> {
-        Self::from_fields(
+        Self::try_from(RawCtlConfig {
             image_ref,
             image_path,
             image_drv,
             watch_files,
             moat_dev_shell_name,
-            host_bin_paths,
-            podman_create_options,
-        )
-        .map_err(|detail| Failure::invalid("control configuration").cause(detail))
-    }
-
-    fn from_fields(
-        image_ref: String,
-        image_path: String,
-        image_drv: String,
-        watch_files: Vec<String>,
-        moat_dev_shell_name: String,
-        host_bin_paths: Vec<String>,
-        podman_create_options: Vec<String>,
-    ) -> Result<Self, Detail> {
-        ensure_non_empty("imageRef", &image_ref)?;
-        ensure_non_empty("imagePath", &image_path)?;
-        ensure_non_empty("imageDrv", &image_drv)?;
-        ensure_non_empty_entries("watchFiles", &watch_files)?;
-        let moat_dev_shell_name = MoatDevShellSelector::parse(moat_dev_shell_name)?;
-        let host_bin_paths = host_bin_paths
-            .into_iter()
-            .map(HostBinPath::parse)
-            .collect::<Result<Vec<_>, _>>()?;
-        ensure_non_empty_entries("podmanCreateOptions", &podman_create_options)?;
-        Ok(Self {
-            image_ref,
-            image_path,
-            image_drv,
-            watch_files,
-            moat_dev_shell_name,
+            log_level,
             host_bin_paths,
             podman_create_options,
         })
+        .map_err(|detail| Failure::invalid("control configuration").cause(detail))
     }
 
     /// Returns the configured image reference.
@@ -108,6 +86,12 @@ impl CtlConfig {
     #[must_use]
     pub fn moat_dev_shell_name(&self) -> &str {
         self.moat_dev_shell_name.as_str()
+    }
+
+    /// Returns the configured canonical log level.
+    #[must_use]
+    pub fn log_level(&self) -> &str {
+        &self.log_level
     }
 
     /// Returns the configured host `bin` paths in their original order.
@@ -152,6 +136,16 @@ fn ensure_non_empty_entries(field: &str, values: &[String]) -> Result<(), Detail
     }
 }
 
+fn ensure_log_level(value: String) -> Result<String, Detail> {
+    if matches!(value.as_str(), "error" | "warning" | "info") {
+        Ok(value)
+    } else {
+        Err(Detail::new(
+            "logLevel must be one of 'error', 'warning', or 'info'",
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawCtlConfig {
@@ -160,6 +154,7 @@ struct RawCtlConfig {
     image_drv: String,
     watch_files: Vec<String>,
     moat_dev_shell_name: String,
+    log_level: String,
     host_bin_paths: Vec<String>,
     podman_create_options: Vec<String>,
 }
@@ -168,15 +163,28 @@ impl TryFrom<RawCtlConfig> for CtlConfig {
     type Error = Detail;
 
     fn try_from(raw: RawCtlConfig) -> Result<Self, Self::Error> {
-        Self::from_fields(
-            raw.image_ref,
-            raw.image_path,
-            raw.image_drv,
-            raw.watch_files,
-            raw.moat_dev_shell_name,
-            raw.host_bin_paths,
-            raw.podman_create_options,
-        )
+        ensure_non_empty("imageRef", &raw.image_ref)?;
+        ensure_non_empty("imagePath", &raw.image_path)?;
+        ensure_non_empty("imageDrv", &raw.image_drv)?;
+        ensure_non_empty_entries("watchFiles", &raw.watch_files)?;
+        let moat_dev_shell_name = MoatDevShellSelector::parse(raw.moat_dev_shell_name)?;
+        let log_level = ensure_log_level(raw.log_level)?;
+        let host_bin_paths = raw
+            .host_bin_paths
+            .into_iter()
+            .map(HostBinPath::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure_non_empty_entries("podmanCreateOptions", &raw.podman_create_options)?;
+        Ok(Self {
+            image_ref: raw.image_ref,
+            image_path: raw.image_path,
+            image_drv: raw.image_drv,
+            watch_files: raw.watch_files,
+            moat_dev_shell_name,
+            log_level,
+            host_bin_paths,
+            podman_create_options: raw.podman_create_options,
+        })
     }
 }
 
@@ -190,12 +198,12 @@ mod tests {
         NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
     };
 
-    const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}"#;
+    const VALID_CONFIG_JSON: &str = r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#;
 
     #[test]
     fn parse_reports_one_environment_summary_and_validation_cause() {
         let error = CtlConfig::parse(
-            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}"#,
+            br#"{"imageRef":"","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#,
         )
         .expect_err("empty imageRef must be rejected");
 
@@ -305,37 +313,37 @@ mod tests {
         let invalid_cases = [
             (
                 "empty name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "dotted name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my.moat","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my.moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "whitespace name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my moat","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"my moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "hash name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat#shell","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat#shell","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "quoted name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\"shell","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\"shell","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "control-character name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\nshell","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"moat\nshell","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
             (
                 "leading digit name",
-                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"1moat","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
+                r#"{"imageRef":"image","imagePath":"/nix/store/image","imageDrv":"/nix/store/image.drv","watchFiles":[],"moatDevShellName":"1moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}"#.to_owned(),
                 "moatDevShellName",
             ),
         ];
@@ -405,6 +413,122 @@ mod tests {
     }
 
     #[test]
+    fn parse_preserves_supported_log_levels() {
+        for log_level in ["error", "warning", "info"] {
+            let value = VALID_CONFIG_JSON.replace(
+                r#""logLevel":"info""#,
+                &format!(r#""logLevel":"{log_level}""#),
+            );
+            let config = CtlConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+                panic!("input: logLevel {log_level:?}; expected: accepted; actual: {error}")
+            });
+            assert_eq!(
+                config.log_level(),
+                log_level,
+                "input: logLevel {log_level:?}; expected: canonical value preserved; actual: {:?}",
+                config.log_level()
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_missing_duplicate_and_wrongly_typed_log_level() {
+        let missing = VALID_CONFIG_JSON.replace(r#""logLevel":"info","#, "");
+        let missing_error =
+            CtlConfig::parse(missing.as_bytes()).expect_err("missing logLevel must be rejected");
+        assert!(
+            missing_error
+                .to_string()
+                .starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
+                && missing_error
+                    .to_string()
+                    .contains("missing field `logLevel`"),
+            "input: missing logLevel; expected: structured failure naming missing field; actual: {missing_error:?}"
+        );
+
+        let duplicate = VALID_CONFIG_JSON.replace(
+            r#""logLevel":"info""#,
+            r#""logLevel":"info","logLevel":"warning""#,
+        );
+        let duplicate_error = CtlConfig::parse(duplicate.as_bytes())
+            .expect_err("duplicate logLevel must be rejected");
+        assert!(
+            duplicate_error
+                .to_string()
+                .starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: ")
+                && duplicate_error
+                    .to_string()
+                    .contains("duplicate field `logLevel`"),
+            "input: duplicate logLevel; expected: structured failure naming duplicate field; actual: {duplicate_error:?}"
+        );
+
+        for (label, value, expected_detail) in [
+            ("integer", "1", "expected a string"),
+            ("null", "null", "expected a string"),
+            ("boolean", "true", "expected a string"),
+            ("array", r#"["info"]"#, "expected a string"),
+        ] {
+            let invalid = VALID_CONFIG_JSON
+                .replace(r#""logLevel":"info""#, &format!(r#""logLevel":{value}"#));
+            let error = CtlConfig::parse(invalid.as_bytes())
+                .expect_err(&format!("input: {label} logLevel; expected: rejection"));
+            let message = error.to_string();
+            assert!(
+                message.starts_with("invalid environment variable __NIX_MOAT_CTL_CONFIG: "),
+                "input: {label} logLevel; expected: structured environment-variable failure; actual: {message:?}"
+            );
+            assert!(
+                message.contains(expected_detail),
+                "input: {label} logLevel; expected: cause containing {expected_detail:?}; actual: {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_unsupported_log_level_values_without_echoing_them() {
+        for log_level in [
+            "",
+            "INFO",
+            "Warning",
+            "debug",
+            " info",
+            "info ",
+            "warning\n",
+        ] {
+            let value = VALID_CONFIG_JSON.replace(
+                r#""logLevel":"info""#,
+                &format!(
+                    r#""logLevel":{}"#,
+                    serde_json::to_string(log_level).expect("logLevel should serialize")
+                ),
+            );
+            let error = CtlConfig::parse(value.as_bytes()).expect_err(&format!(
+                "input: logLevel {log_level:?}; expected: rejection"
+            ));
+            let message = error.to_string();
+            assert_eq!(
+                message,
+                "invalid environment variable __NIX_MOAT_CTL_CONFIG: logLevel must be one of 'error', 'warning', or 'info'",
+                "input: logLevel {log_level:?}; expected: canonical structured validation cause naming logLevel and accepted values"
+            );
+            assert_eq!(
+                error
+                    .source()
+                    .expect("logLevel validation failure must expose its cause")
+                    .to_string(),
+                "logLevel must be one of 'error', 'warning', or 'info'",
+                "input: logLevel {log_level:?}; expected: validation cause exposed as failure source"
+            );
+            if !log_level.is_empty() {
+                assert!(
+                    !message.contains(log_level),
+                    "input: logLevel {log_level:?}; expected: invalid value not echoed; actual: {message:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn parse_rejects_removed_wrapper_config_fields() {
         for (field, value) in [
             ("moatClientPath", r#""/nix/store/moat/bin/moat""#),
@@ -432,6 +556,7 @@ mod tests {
             "/nix/store/image.drv".to_owned(),
             vec![String::new()],
             "moat".to_owned(),
+            "info".to_owned(),
             Vec::new(),
             Vec::new(),
         )
@@ -452,6 +577,7 @@ mod tests {
             "/nix/store/image.drv".to_owned(),
             Vec::new(),
             "my.moat".to_owned(),
+            "info".to_owned(),
             Vec::new(),
             Vec::new(),
         )
@@ -461,6 +587,27 @@ mod tests {
             error.to_string(),
             "invalid control configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or a project-root-relative selector starting with './' and optionally ending with '#<name>', where <name> matches the same pattern",
             "direct validation must render a structured configuration failure"
+        );
+    }
+
+    #[test]
+    fn new_validates_log_level() {
+        let error = CtlConfig::new(
+            "image".to_owned(),
+            "/nix/store/image".to_owned(),
+            "/nix/store/image.drv".to_owned(),
+            Vec::new(),
+            "moat".to_owned(),
+            "debug".to_owned(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("unsupported log level must be rejected");
+
+        assert_eq!(
+            error.to_string(),
+            "invalid control configuration: logLevel must be one of 'error', 'warning', or 'info'",
+            "direct validation must render a structured configuration failure without echoing the invalid value"
         );
     }
 }

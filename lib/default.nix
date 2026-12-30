@@ -25,6 +25,7 @@ in
       forwardEnv ? [ ],
       watchFiles ? [ ],
       moatDevShellName ? "moat",
+      logLevel ? "info",
       podmanOptions ? [ ],
       image ? null,
       commandWrappers ? [ ],
@@ -40,6 +41,7 @@ in
       validatedMoatDevShellName =
         validation.validate "moatDevShellName" validation.nonEmptyPlainString
           moatDevShellName;
+      validatedLogLevel = validation.validate "logLevel" validation.logLevel logLevel;
       validatedPodmanOptions =
         validation.validate "podmanOptions" validation.nonEmptyPlainStringList
           podmanOptions;
@@ -80,6 +82,7 @@ in
           ;
         watchFiles = validatedWatchFiles;
         moatDevShellName = validatedMoatDevShellName;
+        logLevel = validatedLogLevel;
         hostBinPaths = map builtins.unsafeDiscardStringContext configuredHostBinPaths;
         podmanCreateOptions = validatedPodmanOptions;
       };
