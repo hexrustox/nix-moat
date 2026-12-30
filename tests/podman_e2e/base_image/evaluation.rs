@@ -632,6 +632,25 @@ pub(super) fn verify_invalid_moat_arguments_fail_evaluation(project: &Path) {
     }
 }
 
+fn assert_invalid_argument_fails(subject: &str, label: &str, expected: &str, output: &Output) {
+    assert!(
+        !output.status.success(),
+        "{subject} ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+        output.status,
+        output_text(&output.stdout),
+        output_text(&output.stderr)
+    );
+    let stderr = output_text(&output.stderr);
+    assert!(
+        stderr.contains(expected),
+        "{subject} ({label}) should fail with {expected:?}; input: {label}; expected stderr containing: {expected:?}; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains(&format!("{expected}.")),
+        "{subject} ({label}) error message must not have a trailing period; input: {label}; expected no trailing period after: {expected:?}; actual stderr: {stderr:?}"
+    );
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "table-driven invalid plain-string argument evaluation cases keep related assertions together"
@@ -764,63 +783,54 @@ pub(super) fn verify_invalid_plain_string_arguments_fail_evaluation(project: &Pa
         });
     }
     for (&(label, _attribute, argument, description), output) in cases.iter().zip(tasks.run()) {
-        assert!(
-            !output.status.success(),
-            "invalid plain-string argument ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-            output.status,
-            output_text(&output.stdout),
-            output_text(&output.stderr)
-        );
-        let stderr = output_text(&output.stderr);
         let expected = format!("nix-moat: invalid {argument}: expected {description}");
-        assert!(
-            stderr.contains(&expected),
-            "invalid plain-string argument ({label}) should fail with {expected:?}; input: {label}; expected stderr containing: {expected:?}; actual stderr: {stderr:?}"
-        );
-        assert!(
-            !stderr.contains(&format!("{expected}.")),
-            "invalid plain-string argument ({label}) error message must not have a trailing period; input: {label}; expected no trailing period after: {expected:?}; actual stderr: {stderr:?}"
-        );
+        assert_invalid_argument_fails("invalid plain-string argument", label, &expected, &output);
     }
+}
+
+fn eval_json_object(
+    project: &Path,
+    attribute: &str,
+    success_message: &str,
+    context: &str,
+) -> serde_json::Map<String, Value> {
+    let output = run_nix(project, &["eval", "--json", attribute]);
+    assert_success(&output, success_message);
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "{context} should return valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(object) = value else {
+        panic!("{context} should return a JSON object; actual: {value:?}");
+    };
+    object
+}
+
+fn object_string_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> String {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{context} should include string '{key}'; actual: {object:?}"))
+        .to_owned()
 }
 
 pub(super) fn verify_plain_string_argument_validation_is_lazy(project: &Path) {
     let _phase = Phase::new("verify_plain_string_argument_validation_is_lazy");
-    let output = run_nix(
+    let context = "lazy invalid plain-string argument evaluation";
+    let object = eval_json_object(
         project,
-        &[
-            "eval",
-            "--json",
-            ".#lazyInvalidPlainStringArguments.x86_64-linux",
-        ],
-    );
-    assert_success(
-        &output,
+        ".#lazyInvalidPlainStringArguments.x86_64-linux",
         "evaluating an unrelated returned field should not force plain-string argument validation",
+        context,
     );
-    let text = output_text(&output.stdout);
-    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!(
-            "lazy invalid plain-string argument evaluation should return valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
-        )
-    });
-    let Value::Object(object) = value else {
-        panic!(
-            "lazy invalid plain-string argument evaluation should return a JSON object; actual: {value:?}"
-        );
-    };
-    let image_tag = object
-        .get("imageTag")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| {
-            panic!("lazy invalid plain-string argument evaluation should include string 'imageTag'; actual: {object:?}")
-        });
-    let default_image_tag = object
-        .get("defaultImageTag")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| {
-            panic!("lazy invalid plain-string argument evaluation should include string 'defaultImageTag'; actual: {object:?}")
-        });
+    let image_tag = object_string_field(&object, "imageTag", context);
+    let default_image_tag = object_string_field(&object, "defaultImageTag", context);
     assert!(
         !image_tag.is_empty(),
         "evaluating the moat image with invalid plain-string arguments should yield a non-empty image tag; expected: non-empty tag; actual: {image_tag:?}"
@@ -1333,6 +1343,8 @@ fn nix_store_requisites(project: &Path, path: &str) -> String {
     output_text(&output.stdout)
 }
 
+const FIRST_COMMAND_ERROR: &str = "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)";
+
 #[expect(
     clippy::too_many_lines,
     reason = "table-driven invalid command wrapper evaluation cases keep related assertions together"
@@ -1372,37 +1384,37 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "empty command",
             ".#invalidCommandWrappers.x86_64-linux.emptyCommand",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "whitespace command",
             ".#invalidCommandWrappers.x86_64-linux.whitespaceCommand",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "empty list command",
             ".#invalidCommandWrappers.x86_64-linux.emptyListCommand",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "empty list command token",
             ".#invalidCommandWrappers.x86_64-linux.emptyListCommandToken",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "whitespace list command token",
             ".#invalidCommandWrappers.x86_64-linux.whitespaceListCommandToken",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "wrong command type",
             ".#invalidCommandWrappers.x86_64-linux.wrongCommandType",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "wrong command list token type",
             ".#invalidCommandWrappers.x86_64-linux.wrongCommandListTokenType",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "invalid derived name",
@@ -1417,12 +1429,12 @@ fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str
         (
             "context command",
             ".#invalidCommandWrappers.x86_64-linux.contextCommand",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "context list command token",
             ".#invalidCommandWrappers.x86_64-linux.contextListCommand",
-            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+            FIRST_COMMAND_ERROR,
         ),
         (
             "empty option",
@@ -1562,58 +1574,21 @@ pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
         });
     }
     for (&(label, _attribute), output) in cases.iter().zip(tasks.run()) {
-        assert!(
-            !output.status.success(),
-            "invalid image value ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-            output.status,
-            output_text(&output.stdout),
-            output_text(&output.stderr)
-        );
-        let stderr = output_text(&output.stderr);
-        assert!(
-            stderr.contains(expected),
-            "invalid image value ({label}) should fail with {expected:?}; input: {label}; expected stderr containing: {expected:?}; actual stderr: {stderr:?}"
-        );
-        assert!(
-            !stderr.contains(&format!("{expected}.")),
-            "invalid image value ({label}) error message must not have a trailing period; input: {label}; expected no trailing period after: {expected:?}; actual stderr: {stderr:?}"
-        );
+        assert_invalid_argument_fails("invalid image value", label, expected, &output);
     }
 }
 
 pub(super) fn verify_invalid_image_validation_is_lazy(project: &Path) {
     let _phase = Phase::new("verify_invalid_image_validation_is_lazy");
-    let output = run_nix(
+    let context = "lazy invalid image argument evaluation";
+    let object = eval_json_object(
         project,
-        &["eval", "--json", ".#lazyInvalidImageArguments.x86_64-linux"],
-    );
-    assert_success(
-        &output,
+        ".#lazyInvalidImageArguments.x86_64-linux",
         "evaluating an unrelated returned field should not force image validation",
+        context,
     );
-    let text = output_text(&output.stdout);
-    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!(
-            "lazy invalid image argument evaluation should return valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
-        )
-    });
-    let Value::Object(object) = value else {
-        panic!(
-            "lazy invalid image argument evaluation should return a JSON object; actual: {value:?}"
-        );
-    };
-    let shell_hook = object
-        .get("moatDevShellShellHook")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| {
-            panic!("lazy invalid image argument evaluation should include string 'moatDevShellShellHook'; actual: {object:?}")
-        });
-    let default_shell_hook = object
-        .get("defaultMoatDevShellShellHook")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| {
-            panic!("lazy invalid image argument evaluation should include string 'defaultMoatDevShellShellHook'; actual: {object:?}")
-        });
+    let shell_hook = object_string_field(&object, "moatDevShellShellHook", context);
+    let default_shell_hook = object_string_field(&object, "defaultMoatDevShellShellHook", context);
     assert_eq!(
         shell_hook, default_shell_hook,
         "invalid image arguments must not alter the moat devshell when an unrelated returned field is evaluated; expected shell hook: {default_shell_hook:?}; actual shell hook: {shell_hook:?}"
