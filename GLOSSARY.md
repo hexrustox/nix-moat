@@ -15,7 +15,7 @@ The developer's machine and environment outside a **moat container**; it supplie
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**. nix-moat replaces it automatically when its **moat devshell fingerprint** is outdated, preserving the **moat devshell cache** but discarding container state; changing the **moat devshell name** or **Podman creation options** instead requires **manual teardown**, and changing the name also requires deleting the cache.
+The persistent rootless Podman container that holds a project's **moat**. nix-moat replaces it automatically when its **moat devshell fingerprint** is outdated, preserving the **moat devshell cache** but discarding container state; changing the **Log level** (`logLevel`), **moat devshell name**, or **Podman creation options** instead requires **manual teardown**, and changing the name also requires deleting the cache.
 _Avoid_: Pod, VM, sandbox
 
 ### Devshells and processes
@@ -63,6 +63,14 @@ _Avoid_: Ready socket, lock socket
 **State message**:
 A single-line phase notification from a nix-moat tool to the user that is neither a result nor an error.
 _Avoid_: Progress bar, status line, log message
+
+**Log message**:
+A single operational event written by the **moat server** to the **moat container**'s stderr, with a level of `ERROR`, `WARNING`, or `INFO` selected by its cause rather than its severity. It is distinct from a **State message** and from a user-facing error message.
+_Avoid_: Log line, status message, audit event
+
+**Log level**:
+The configured minimum level for emitted **Log messages**, one of `error`, `warning`, or `info`, corresponding to the **Log message** levels ordered `ERROR` > `WARNING` > `INFO`. It acts only as a threshold on **Moat server** **Log messages**; it does not change event classification or affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior. The threshold is recorded when the **moat container** is created, so changing `logLevel` on an existing **moat container** takes effect only after **manual teardown**.
+_Avoid_: Verbosity, log verbosity, debug level
 
 **Forwarded command**:
 A command sent by a **moat client** to the **moat server** and run directly, without a shell, in the **moat container** with a client-supplied working directory and the **moat devshell** environment overlaid by the **forwarded environment**. Its streams, signals, terminal, and exit outcome are forwarded, and its processes are cleaned up before the outcome returns.
@@ -145,5 +153,5 @@ A value derived from the **watch files** and their existence and content, record
 _Avoid_: Watch hash, file checksum
 
 **Manual teardown**:
-The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files**, such as changes to **Podman creation options**, the **moat image**, or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
+The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files**, such as changes to **Podman creation options**, the **Log level** (`logLevel`), the **moat image**, or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
 _Avoid_: Reset, rebuild, cleanup
