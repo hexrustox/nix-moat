@@ -30,6 +30,19 @@ in
       commandWrappers ? [ ],
     }:
     let
+      validation = import ./validation.nix { inherit pkgs; };
+      validatedForwardEnv =
+        validation.validate "forwardEnv" validation.nonEmptyPlainStringList
+          forwardEnv;
+      validatedWatchFiles =
+        validation.validate "watchFiles" validation.nonEmptyPlainStringList
+          watchFiles;
+      validatedMoatDevShellName =
+        validation.validate "moatDevShellName" validation.nonEmptyPlainString
+          moatDevShellName;
+      validatedPodmanOptions =
+        validation.validate "podmanOptions" validation.nonEmptyPlainStringList
+          podmanOptions;
       validImage =
         if image == null then
           null
@@ -55,7 +68,7 @@ in
         + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
         + "\n";
       clientConfig = builtins.toJSON {
-        inherit forwardEnv;
+        forwardEnv = validatedForwardEnv;
       };
 
       builtInBinPaths = [
@@ -71,11 +84,11 @@ in
           imageRef
           imagePath
           imageDrv
-          watchFiles
-          moatDevShellName
           ;
+        watchFiles = validatedWatchFiles;
+        moatDevShellName = validatedMoatDevShellName;
         hostBinPaths = map builtins.unsafeDiscardStringContext configuredHostBinPaths;
-        podmanCreateOptions = podmanOptions;
+        podmanCreateOptions = validatedPodmanOptions;
       };
 
       hostShellHook = ''
