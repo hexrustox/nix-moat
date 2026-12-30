@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +37,7 @@ const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_PROBE_TIMEOUT_SECONDS: &str = "10";
 
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
+use nix_moat::log_level::LogLevel;
 use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
 use nix_moat::protocol::{
     self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameKind,
@@ -96,6 +97,8 @@ fn main() -> ExitCode {
 }
 
 fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
+    let log_level = log_level_from_configuration(environment)?;
+    let _ = LOG_THRESHOLD.set(log_level);
     let probe_timeout = probe_timeout_from_configuration(environment)?;
     startup(become_child_subreaper(), "become child subreaper")?;
     let reaper = Arc::new(startup(ProcessReaper::start(), "start child reaper")?);
@@ -162,6 +165,32 @@ fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
     remove_command_socket(socket_path);
     shutdown_commands(&registry, signal);
     Ok(ExitCode::SUCCESS)
+}
+
+fn log_level_from_configuration(
+    environment: &OwnedEnvironment,
+) -> Result<LogLevel, StartupFailure> {
+    let operation = "read log level configuration";
+    let invalid = || StartupFailure {
+        operation,
+        cause: StartupCause::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            LogLevel::invalid_configuration_message(),
+        )),
+    };
+    let value = environment
+        .default_when_unset(OwnedVariable::LogLevel, OsStr::new(LogLevel::Info.as_str()))
+        .map_err(|_| StartupFailure {
+            operation,
+            cause: StartupCause::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "logLevel is empty; expected one of {}",
+                    LogLevel::ACCEPTED_VALUES
+                ),
+            )),
+        })?;
+    LogLevel::parse(value.as_os_str().as_bytes()).ok_or_else(invalid)
 }
 
 fn probe_timeout_from_configuration(
@@ -2323,21 +2352,10 @@ fn peer_closed_socket(stream: &UnixStream) -> bool {
 const MAX_LOG_LINE_BYTES: usize = 4096;
 const TRUNCATION_MARKER: &str = " ... [truncated]";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogLevel {
-    Error,
-    Warning,
-    Info,
-}
+static LOG_THRESHOLD: OnceLock<LogLevel> = OnceLock::new();
 
-impl LogLevel {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Error => "ERROR",
-            Self::Warning => "WARNING",
-            Self::Info => "INFO",
-        }
-    }
+fn configured_log_level() -> LogLevel {
+    LOG_THRESHOLD.get().copied().unwrap_or(LogLevel::Info)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2378,6 +2396,9 @@ fn emit_log_entries(entries: Vec<LogEntry>) {
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn log(level: LogLevel, command_id: Option<CommandId>, arguments: fmt::Arguments<'_>) {
+    if !level.is_at_least(configured_log_level()) {
+        return;
+    }
     let event = format!("{arguments}");
     let _guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let timestamp = format_timestamp(SystemTime::now());
@@ -2392,7 +2413,7 @@ fn format_log_line(
     command_id: Option<CommandId>,
     event: &str,
 ) -> String {
-    let mut line = format!("{timestamp} {} moat-server:", level.as_str());
+    let mut line = format!("{timestamp} {} moat-server:", level.message_label());
     if let Some(command_id) = command_id {
         let _ = write!(line, " command {command_id}:");
     }

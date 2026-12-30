@@ -238,14 +238,9 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_name_and_watch_files(
-                "my-moat",
-                &project,
-                &container,
-                None,
-                &[],
-                &[],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .name("my-moat")
+                .build(),
             string_args(&["start", &container]),
         ],
         "empty watch files with a configured moat devshell name must stop, remove, recreate without a fingerprint label, and start"
@@ -681,7 +676,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         string_args(&["stop", &container]),
         string_args(&["rm", &container]),
         string_args(&["load", "-i", IMAGE_PATH]),
-        expected_create_call(&project, &container, &[]),
+        ExpectedCreate::new(&project, &container).build(),
         string_args(&["start", &container]),
     ];
     assert_eq!(
@@ -820,13 +815,10 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&expected),
-                &[],
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .fingerprint(Some(&expected))
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", &container]),
         ],
         "missing label must stop the running container, remove it, recreate it with the label, and start it"
@@ -985,13 +977,10 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
             ]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&expected),
-                &[],
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .fingerprint(Some(&expected))
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", &container]),
         ],
         "stale stopped container must be removed without stop, then recreated and started"
@@ -1053,13 +1042,10 @@ fn changed_watch_file_content_recreates_running_container() {
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&expected),
-                &[],
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .fingerprint(Some(&expected))
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", &container]),
         ],
         "changed watch file content must stop, remove, recreate, and start the running container"
