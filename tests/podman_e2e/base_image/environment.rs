@@ -121,7 +121,7 @@ pub(super) const BASE_IMAGE_ENV_VARIANTS: [BaseImageEnvVariant; 5] = [
         expected_env: &[
             ("BASE_ONLY", "literal-path"),
             ("HOME", "/literal-home"),
-            ("PATH", "/bin::/bin"),
+            ("PATH", "/bin:"),
             ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
         ],
         verifies_config_and_tags: false,

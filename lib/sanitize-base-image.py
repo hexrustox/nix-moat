@@ -115,7 +115,11 @@ def sanitize_env(config, config_name):
             continue
         preserved.append(entry)
     home_value = home if home else "/root"
-    path_value = f"{path}:/bin" if path else "/bin"
+    if path:
+        path_entries = [entry for entry in path.split(":") if entry != "/bin"]
+        path_value = ":".join(["/bin", *path_entries])
+    else:
+        path_value = "/bin"
     return preserved + [f"HOME={home_value}", f"PATH={path_value}"]
 
 

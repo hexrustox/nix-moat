@@ -30,7 +30,7 @@ const DEFAULT_IMAGE_ENV: [&str; 3] = [
 const BASE_IMAGE_ENV: [&str; 4] = [
     "BASE_ONLY=base-env",
     "HOME=/base-home",
-    "PATH=/base-path:/bin",
+    "PATH=/bin:/base-path",
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
 ];
 
@@ -241,7 +241,7 @@ fn verify_main_base_image_scenario(
         &[
             ("BASE_ONLY", "base-env"),
             ("HOME", "/base-home"),
-            ("PATH", "/base-path:/bin"),
+            ("PATH", "/bin:/base-path"),
             ("SSL_CERT_FILE", MOAT_SSL_CERT_FILE),
         ],
     );
