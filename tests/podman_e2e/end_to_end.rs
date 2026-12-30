@@ -4,7 +4,9 @@
 
 use std::thread;
 
-use crate::fixture::{EvaluatedFixture, evaluate_image_ref, materialize_fixture};
+use crate::fixture::{
+    EvaluatedFixture, evaluate_image_ref, materialize_fixture, verify_fixture_checkout_unchanged,
+};
 use crate::harness::{
     IMAGE_PACKAGE_ATTR, Phase, TestWorkspace, build_package_image, check_prerequisites,
     container_name, ensure_shared_store_volume, load_image_package, run_quiet_podman,
@@ -26,8 +28,8 @@ pub(crate) fn run() {
     let workspace = TestWorkspace::new();
     ensure_shared_store_volume(&workspace);
     let podman_options = shared_store_podman_options();
-    let materialized = materialize_fixture(&workspace.project, &podman_options);
-    let fixture = prepare_fixture_and_pinned_image(&workspace, &materialized.nixpkgs_source);
+    let nixpkgs_source = materialize_fixture(&workspace.project, &podman_options);
+    let fixture = prepare_fixture_and_pinned_image(&workspace, &nixpkgs_source);
 
     let container = container_name(&workspace.project);
     workspace.track_temp_container(&container);
@@ -157,6 +159,7 @@ fn prepare_fixture_and_pinned_image(
         });
         let loaded_image_ref = load_image_package(workspace, &image_ref, &image_path);
         let fixture = join_scoped(fixture_handle);
+        verify_fixture_checkout_unchanged(&workspace.project);
         seed_shared_store_source(workspace, &loaded_image_ref, nixpkgs_source);
         fixture
     })
