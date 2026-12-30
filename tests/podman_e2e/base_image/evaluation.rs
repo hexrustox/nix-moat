@@ -1337,147 +1337,172 @@ fn nix_store_requisites(project: &Path, path: &str) -> String {
     clippy::too_many_lines,
     reason = "table-driven invalid command wrapper evaluation cases keep related assertions together"
 )]
-fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 28] {
+fn invalid_command_wrapper_cases() -> [(&'static str, &'static str, &'static str); 33] {
     [
         (
             "non-list",
             ".#invalidCommandWrappers.x86_64-linux.nonList",
-            "expected a list",
+            "commandWrappers: expected list of (derivation or explicit wrapper spec attrset)",
         ),
         (
             "non-spec entry",
             ".#invalidCommandWrappers.x86_64-linux.nonSpecEntry",
-            "expected an explicit wrapper spec",
+            "commandWrappers[0]: expected derivation or explicit wrapper spec attrset",
+        ),
+        (
+            "second entry command type",
+            ".#invalidCommandWrappers.x86_64-linux.secondEntryCommandType",
+            "commandWrappers[1].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "unknown field",
             ".#invalidCommandWrappers.x86_64-linux.unknownField",
-            "unknown field 'extra'",
+            "commandWrappers[0]: unknown field 'extra'",
         ),
         (
             "unknown field with single quote",
             ".#invalidCommandWrappers.x86_64-linux.unknownFieldWithSingleQuote",
-            "unknown field \"it's\"",
+            "commandWrappers[0]: unknown field \"it's\"",
         ),
         (
             "missing command",
             ".#invalidCommandWrappers.x86_64-linux.missingCommand",
-            "missing required field 'command'",
+            "commandWrappers[0]: missing required field 'command'",
         ),
         (
             "empty command",
             ".#invalidCommandWrappers.x86_64-linux.emptyCommand",
-            "non-empty plain string",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+        ),
+        (
+            "whitespace command",
+            ".#invalidCommandWrappers.x86_64-linux.whitespaceCommand",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "empty list command",
             ".#invalidCommandWrappers.x86_64-linux.emptyListCommand",
-            "non-empty list",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "empty list command token",
             ".#invalidCommandWrappers.x86_64-linux.emptyListCommandToken",
-            "non-empty list",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
+        ),
+        (
+            "whitespace list command token",
+            ".#invalidCommandWrappers.x86_64-linux.whitespaceListCommandToken",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "wrong command type",
             ".#invalidCommandWrappers.x86_64-linux.wrongCommandType",
-            "commandWrappers[0].command: expected a non-empty plain string",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "wrong command list token type",
             ".#invalidCommandWrappers.x86_64-linux.wrongCommandListTokenType",
-            "commandWrappers[0].command: expected a non-empty plain string",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "invalid derived name",
             ".#invalidCommandWrappers.x86_64-linux.invalidDerivedName",
-            "derived wrapper name 'not a command'",
+            "commandWrappers[0]: derived wrapper name 'not a command': must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'; set an explicit valid 'name'",
         ),
         (
             "invalid derived list name",
             ".#invalidCommandWrappers.x86_64-linux.invalidDerivedListName",
-            "derived wrapper name 'not a command'",
+            "commandWrappers[0]: derived wrapper name 'not a command': must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'; set an explicit valid 'name'",
         ),
         (
             "context command",
             ".#invalidCommandWrappers.x86_64-linux.contextCommand",
-            "Nix string context",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "context list command token",
             ".#invalidCommandWrappers.x86_64-linux.contextListCommand",
-            "Nix string context",
+            "commandWrappers[0].command: expected non-empty string without Nix string context or non-empty (list of non-empty string without Nix string context)",
         ),
         (
             "empty option",
             ".#invalidCommandWrappers.x86_64-linux.emptyOption",
-            "commandWrappers[0].options: expected a list",
+            "commandWrappers[0].options: expected list of non-empty string without Nix string context",
+        ),
+        (
+            "whitespace option",
+            ".#invalidCommandWrappers.x86_64-linux.whitespaceOption",
+            "commandWrappers[0].options: expected list of non-empty string without Nix string context",
         ),
         (
             "wrong options type",
             ".#invalidCommandWrappers.x86_64-linux.wrongOptionsType",
-            "commandWrappers[0].options: expected a list",
+            "commandWrappers[0].options: expected list of non-empty string without Nix string context",
         ),
         (
             "wrong option token type",
             ".#invalidCommandWrappers.x86_64-linux.wrongOptionTokenType",
-            "commandWrappers[0].options: expected a list",
+            "commandWrappers[0].options: expected list of non-empty string without Nix string context",
         ),
         (
             "context option",
             ".#invalidCommandWrappers.x86_64-linux.contextOption",
-            "Nix string context",
+            "commandWrappers[0].options: expected list of non-empty string without Nix string context",
         ),
         (
             "wrong name type",
             ".#invalidCommandWrappers.x86_64-linux.wrongNameType",
-            "commandWrappers[0].name: expected a non-empty plain string",
+            "commandWrappers[0].name: expected non-empty string without Nix string context matching the pattern '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "empty name",
             ".#invalidCommandWrappers.x86_64-linux.emptyName",
-            "commandWrappers[0].name: expected a non-empty plain string",
+            "commandWrappers[0].name: expected non-empty string without Nix string context matching the pattern '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+        ),
+        (
+            "whitespace name",
+            ".#invalidCommandWrappers.x86_64-linux.whitespaceName",
+            "commandWrappers[0].name: expected non-empty string without Nix string context matching the pattern '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "invalid explicit name",
             ".#invalidCommandWrappers.x86_64-linux.invalidExplicitName",
-            "name 'bad/name': must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+            "commandWrappers[0].name: expected non-empty string without Nix string context matching the pattern '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "invalid explicit name with single quote",
             ".#invalidCommandWrappers.x86_64-linux.invalidExplicitNameWithSingleQuote",
-            "name \"bad'name\": must match '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
+            "commandWrappers[0].name: expected non-empty string without Nix string context matching the pattern '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "context name",
             ".#invalidCommandWrappers.x86_64-linux.contextName",
-            "Nix string context",
+            "commandWrappers[0].name: expected non-empty string without Nix string context matching the pattern '[A-Za-z0-9_][A-Za-z0-9._+-]*'",
         ),
         (
             "null explicit package",
             ".#invalidCommandWrappers.x86_64-linux.explicitPackageNull",
-            "commandWrappers[0].package: expected a derivation",
+            "commandWrappers[0].package: expected derivation",
         ),
         (
             "string explicit package",
             ".#invalidCommandWrappers.x86_64-linux.explicitPackageString",
-            "commandWrappers[0].package: expected a derivation",
+            "commandWrappers[0].package: expected derivation",
         ),
         (
             "attrset explicit package",
             ".#invalidCommandWrappers.x86_64-linux.explicitPackageAttrset",
-            "commandWrappers[0].package: expected a derivation",
+            "commandWrappers[0].package: expected derivation",
         ),
         (
             "missing default package",
             ".#invalidCommandWrappers.x86_64-linux.missingDefaultPackage",
-            "default package 'nix-moat-e2e-missing-package'",
+            "commandWrappers[0]: default package 'nix-moat-e2e-missing-package' does not exist in nixpkgs; set an explicit 'package'",
         ),
         (
             "non-derivation default package",
             ".#invalidCommandWrappers.x86_64-linux.nonDerivationDefaultPackage",
-            "default package 'lib' is not a derivation",
+            "commandWrappers[0]: default package 'lib' is not a derivation; set an explicit 'package'",
         ),
     ]
 }

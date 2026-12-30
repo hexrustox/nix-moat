@@ -43,6 +43,7 @@ in
       validatedPodmanOptions =
         validation.validate "podmanOptions" validation.nonEmptyPlainStringList
           podmanOptions;
+      validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
       validImage =
         if image == null then
           null
@@ -59,7 +60,7 @@ in
       imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
       commandWrapperCompilation =
         (import ./command-wrappers.nix { inherit pkgs; }).compile
-          commandWrappers;
+          validatedCommandWrappers;
       commandWrapperPackagePaths = map (
         package: builtins.unsafeDiscardStringContext "${package}"
       ) commandWrapperCompilation.packages;
