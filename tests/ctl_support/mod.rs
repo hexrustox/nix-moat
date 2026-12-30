@@ -1082,134 +1082,99 @@ pub(crate) fn shell_quote(value: &str) -> String {
         .expect("shell quoting a UTF-8 string should remain UTF-8")
 }
 
-pub(crate) fn expected_create_call(
-    project: &Path,
-    container: &str,
-    options: &[&str],
-) -> Vec<String> {
-    expected_create_call_with_watch_files(project, container, None, options, &[])
+pub(crate) struct ExpectedCreate<'a> {
+    moat_dev_shell_name: &'a str,
+    project: &'a Path,
+    container: &'a str,
+    moat_dev_shell_fingerprint: Option<&'a str>,
+    options: &'a [&'a str],
+    watch_files: &'a [&'a str],
+    log_level: &'a str,
 }
 
-pub(crate) fn expected_create_call_with_watch_files(
-    project: &Path,
-    container: &str,
-    moat_dev_shell_fingerprint: Option<&str>,
-    options: &[&str],
-    watch_files: &[&str],
-) -> Vec<String> {
-    expected_create_call_with_name_and_watch_files(
-        "moat",
-        project,
-        container,
-        moat_dev_shell_fingerprint,
-        options,
-        watch_files,
-    )
-}
-
-pub(crate) fn expected_create_call_with_log_level(
-    project: &Path,
-    container: &str,
-    options: &[&str],
-    log_level: &str,
-) -> Vec<String> {
-    expected_create_call_with_name_and_watch_files_and_log_level(
-        "moat",
-        project,
-        container,
-        None,
-        options,
-        &[],
-        log_level,
-    )
-}
-
-pub(crate) fn expected_create_call_with_watch_files_and_log_level(
-    project: &Path,
-    container: &str,
-    moat_dev_shell_fingerprint: Option<&str>,
-    options: &[&str],
-    watch_files: &[&str],
-    log_level: &str,
-) -> Vec<String> {
-    expected_create_call_with_name_and_watch_files_and_log_level(
-        "moat",
-        project,
-        container,
-        moat_dev_shell_fingerprint,
-        options,
-        watch_files,
-        log_level,
-    )
-}
-
-pub(crate) fn expected_create_call_with_name_and_watch_files(
-    moat_dev_shell_name: &str,
-    project: &Path,
-    container: &str,
-    moat_dev_shell_fingerprint: Option<&str>,
-    options: &[&str],
-    watch_files: &[&str],
-) -> Vec<String> {
-    expected_create_call_with_name_and_watch_files_and_log_level(
-        moat_dev_shell_name,
-        project,
-        container,
-        moat_dev_shell_fingerprint,
-        options,
-        watch_files,
-        "info",
-    )
-}
-
-pub(crate) fn expected_create_call_with_name_and_watch_files_and_log_level(
-    moat_dev_shell_name: &str,
-    project: &Path,
-    container: &str,
-    moat_dev_shell_fingerprint: Option<&str>,
-    options: &[&str],
-    watch_files: &[&str],
-    log_level: &str,
-) -> Vec<String> {
-    let root = project.to_str().expect("test project path should be UTF-8");
-    let volume = format!("{root}:{root}:rw");
-    let moat_dev_shell_fingerprint_label = moat_dev_shell_fingerprint
-        .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
-    let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
-    let launcher_config = format!(
-        "__NIX_MOAT_LAUNCHER_CONFIG={}",
-        launcher_config_json_with_devshell_name(
-            moat_dev_shell_name,
-            moat_dev_shell_fingerprint,
-            watch_files
-        )
-    );
-    let log_level_config = format!("__NIX_MOAT_LOG_LEVEL={log_level}");
-    let mut args = string_args(&[
-        "create",
-        "--name",
-        container,
-        "--init",
-        "--workdir",
-        root,
-        "--volume",
-        &volume,
-    ]);
-    args.extend(options.iter().map(|option| (*option).to_owned()));
-    if let Some(label) = &moat_dev_shell_fingerprint_label {
-        args.push("--label".to_owned());
-        args.push(label.clone());
+impl<'a> ExpectedCreate<'a> {
+    pub(crate) fn new(project: &'a Path, container: &'a str) -> Self {
+        Self {
+            moat_dev_shell_name: "moat",
+            project,
+            container,
+            moat_dev_shell_fingerprint: None,
+            options: &[],
+            watch_files: &[],
+            log_level: "info",
+        }
     }
-    args.extend(string_args(&[
-        "--label",
-        &handshake_label,
-        "--env",
-        &launcher_config,
-        "--env",
-        &log_level_config,
-    ]));
-    args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
-    args
+
+    pub(crate) fn name(mut self, moat_dev_shell_name: &'a str) -> Self {
+        self.moat_dev_shell_name = moat_dev_shell_name;
+        self
+    }
+
+    pub(crate) fn fingerprint(mut self, moat_dev_shell_fingerprint: Option<&'a str>) -> Self {
+        self.moat_dev_shell_fingerprint = moat_dev_shell_fingerprint;
+        self
+    }
+
+    pub(crate) fn options(mut self, options: &'a [&'a str]) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub(crate) fn watch_files(mut self, watch_files: &'a [&'a str]) -> Self {
+        self.watch_files = watch_files;
+        self
+    }
+
+    pub(crate) fn log_level(mut self, log_level: &'a str) -> Self {
+        self.log_level = log_level;
+        self
+    }
+
+    pub(crate) fn build(self) -> Vec<String> {
+        let root = self
+            .project
+            .to_str()
+            .expect("test project path should be UTF-8");
+        let volume = format!("{root}:{root}:rw");
+        let moat_dev_shell_fingerprint_label = self
+            .moat_dev_shell_fingerprint
+            .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
+        let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
+        let launcher_config = format!(
+            "__NIX_MOAT_LAUNCHER_CONFIG={}",
+            launcher_config_json_with_devshell_name(
+                self.moat_dev_shell_name,
+                self.moat_dev_shell_fingerprint,
+                self.watch_files
+            )
+        );
+        let log_level_config = format!("__NIX_MOAT_LOG_LEVEL={}", self.log_level);
+        let mut args = string_args(&[
+            "create",
+            "--name",
+            self.container,
+            "--init",
+            "--workdir",
+            root,
+            "--volume",
+            &volume,
+        ]);
+        args.extend(self.options.iter().map(|option| (*option).to_owned()));
+        if let Some(label) = &moat_dev_shell_fingerprint_label {
+            args.push("--label".to_owned());
+            args.push(label.clone());
+        }
+        args.extend(string_args(&[
+            "--label",
+            &handshake_label,
+            "--env",
+            &launcher_config,
+            "--env",
+            &log_level_config,
+        ]));
+        args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
+        args
+    }
 }
 
 pub(crate) struct SeededCache {
@@ -1577,33 +1542,21 @@ pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
 
 pub(crate) fn invalid_ctl_config_log_level_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = Vec::new();
-    for (label, invalid_value, expected_detail) in [
-        (
-            "wrong logLevel type",
-            serde_json::json!(1),
-            "expected a string",
-        ),
-        (
-            "null logLevel",
-            serde_json::json!(null),
-            "expected a string",
-        ),
-        ("empty logLevel", serde_json::json!(""), "logLevel"),
-        (
-            "unsupported logLevel",
-            serde_json::json!("debug"),
-            "logLevel",
-        ),
-        ("uppercase logLevel", serde_json::json!("INFO"), "logLevel"),
-        (
-            "whitespace-padded logLevel",
-            serde_json::json!(" info "),
-            "logLevel",
-        ),
+    let invalid_log_level = "logLevel must be one of 'error', 'warning', or 'info'";
+    for (label, invalid_value) in [
+        ("wrong logLevel type", serde_json::json!(1)),
+        ("null logLevel", serde_json::json!(null)),
+        ("boolean logLevel", serde_json::json!(true)),
+        ("array logLevel", serde_json::json!(["debug"])),
+        ("object logLevel", serde_json::json!({"level": "debug"})),
+        ("empty logLevel", serde_json::json!("")),
+        ("unsupported logLevel", serde_json::json!("debug")),
+        ("uppercase logLevel", serde_json::json!("INFO")),
+        ("whitespace-padded logLevel", serde_json::json!(" info ")),
     ] {
         let mut value = base_ctl_config_value();
         value["logLevel"] = invalid_value;
-        cases.push((label, OsString::from(value.to_string()), expected_detail));
+        cases.push((label, OsString::from(value.to_string()), invalid_log_level));
     }
     cases
 }

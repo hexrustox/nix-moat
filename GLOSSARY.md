@@ -69,7 +69,7 @@ A single operational event written by the **moat server** to the **moat containe
 _Avoid_: Log line, status message, audit event
 
 **Log level**:
-The configured minimum level for emitted **Log messages**, one of `error`, `warning`, or `info`, corresponding to the **Log message** levels ordered `ERROR` > `WARNING` > `INFO`. It acts only as a threshold on **Moat server** **Log messages**; it does not change event classification or affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior. The threshold is recorded when the **moat container** is created, so changing `logLevel` on an existing **moat container** takes effect only after **manual teardown**.
+The configured minimum level for emitted **Log messages**, one of `error`, `warning`, or `info`, corresponding to the **Log message** levels ordered `ERROR` > `WARNING` > `INFO`. It acts only as a threshold on **Moat server** **Log messages**; it does not change event classification or affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior. The **moat server** applies the threshold centrally to every **Log message**: emitters assign each line's level by cause and do not check the threshold or suppress qualifying lines locally. The threshold is recorded when the **moat container** is created, so changing `logLevel` on an existing **moat container** takes effect only after **manual teardown**.
 _Avoid_: Verbosity, log verbosity, debug level
 
 **Forwarded command**:

@@ -35,9 +35,9 @@ const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_PROBE_TIMEOUT_SECONDS: &str = "10";
-const DEFAULT_LOG_LEVEL: &str = "info";
 
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
+use nix_moat::log_level::LogLevel;
 use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
 use nix_moat::protocol::{
     self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameKind,
@@ -171,28 +171,26 @@ fn log_level_from_configuration(
     environment: &OwnedEnvironment,
 ) -> Result<LogLevel, StartupFailure> {
     let operation = "read log level configuration";
-    let value = environment
-        .default_when_unset(OwnedVariable::LogLevel, OsStr::new(DEFAULT_LOG_LEVEL))
-        .map_err(|failure| StartupFailure {
-            operation,
-            cause: StartupCause::Presence(failure),
-        })?;
-    parse_log_level(value.as_os_str()).map_err(|cause| StartupFailure {
+    let invalid = || StartupFailure {
         operation,
-        cause: StartupCause::Io(cause),
-    })
-}
-
-fn parse_log_level(value: &OsStr) -> io::Result<LogLevel> {
-    match value.as_bytes() {
-        b"error" => Ok(LogLevel::Error),
-        b"warning" => Ok(LogLevel::Warning),
-        b"info" => Ok(LogLevel::Info),
-        _ => Err(io::Error::new(
+        cause: StartupCause::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid log level: expected 'error', 'warning', or 'info'",
+            LogLevel::invalid_configuration_message(),
         )),
-    }
+    };
+    let value = environment
+        .default_when_unset(OwnedVariable::LogLevel, OsStr::new(LogLevel::Info.as_str()))
+        .map_err(|_| StartupFailure {
+            operation,
+            cause: StartupCause::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "logLevel is empty; expected one of {}",
+                    LogLevel::ACCEPTED_VALUES
+                ),
+            )),
+        })?;
+    LogLevel::parse(value.as_os_str().as_bytes()).ok_or_else(invalid)
 }
 
 fn probe_timeout_from_configuration(
@@ -2354,35 +2352,6 @@ fn peer_closed_socket(stream: &UnixStream) -> bool {
 const MAX_LOG_LINE_BYTES: usize = 4096;
 const TRUNCATION_MARKER: &str = " ... [truncated]";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogLevel {
-    Error,
-    Warning,
-    Info,
-}
-
-impl LogLevel {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Error => "ERROR",
-            Self::Warning => "WARNING",
-            Self::Info => "INFO",
-        }
-    }
-
-    const fn severity_rank(self) -> u8 {
-        match self {
-            Self::Error => 2,
-            Self::Warning => 1,
-            Self::Info => 0,
-        }
-    }
-
-    const fn is_at_least(self, minimum: Self) -> bool {
-        self.severity_rank() >= minimum.severity_rank()
-    }
-}
-
 static LOG_THRESHOLD: OnceLock<LogLevel> = OnceLock::new();
 
 fn configured_log_level() -> LogLevel {
@@ -2444,7 +2413,7 @@ fn format_log_line(
     command_id: Option<CommandId>,
     event: &str,
 ) -> String {
-    let mut line = format!("{timestamp} {} moat-server:", level.as_str());
+    let mut line = format!("{timestamp} {} moat-server:", level.message_label());
     if let Some(command_id) = command_id {
         let _ = write!(line, " command {command_id}:");
     }
