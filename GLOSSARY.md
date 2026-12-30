@@ -137,7 +137,7 @@ Project-root-relative paths whose existence and content determine the **moat dev
 _Avoid_: Watched files, watch list, tracked files
 
 **Podman creation options**:
-Extra options passed to Podman when creating a **moat container**, beyond nix-moat's managed creation options.
+Extra options passed to Podman when creating a **moat container**, beyond nix-moat's managed creation options. Relative host paths in them resolve from the **project root**.
 _Avoid_: Podman flags, extra args, container options
 
 **Moat devshell fingerprint**:

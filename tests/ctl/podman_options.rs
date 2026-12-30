@@ -100,6 +100,58 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
 }
 
 #[test]
+fn podman_create_uses_project_root_as_working_directory_for_relative_option_paths() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let nested = project.join("nested/working-directory");
+    fs::create_dir_all(&nested).expect("nested project directory should be creatable");
+    let container = expected_container_name("project", &project);
+    let options = ["--env-file", "./.env"];
+    let expected_fingerprint = expected_options_fingerprint(&options);
+
+    workspace.arm_ready_once(&project);
+    let output = workspace
+        .command_with_watch_files_and_options(&nested, &[], &options)
+        .run("moat-ctl should run");
+
+    let context = "input: moat-ctl from nested directory with relative podman option path";
+    assert_success_with_states(
+        &output,
+        &[
+            &format!("creating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        context,
+    );
+    let calls = workspace.podman_lifecycle_calls();
+    let create = calls
+        .iter()
+        .find(|call| call.first().map(String::as_str) == Some("create"))
+        .unwrap_or_else(|| panic!("{context}; expected podman create call; actual: {calls:?}"));
+    assert_eq!(
+        create,
+        &expected_create_call_with_watch_files(
+            &project,
+            &container,
+            None,
+            &options,
+            &expected_fingerprint,
+            &[],
+        ),
+        "{context}; relative option should be forwarded verbatim with verbatim options fingerprint"
+    );
+    let create_cwd = workspace
+        .podman_subcommand_cwd("create")
+        .unwrap_or_else(|| panic!("{context}; expected fake podman to record create cwd"));
+    assert_eq!(
+        create_cwd,
+        project.to_str().expect("project root should be UTF-8"),
+        "{context}; expected podman create working directory {}; actual: {create_cwd:?}",
+        project.display()
+    );
+}
+
+#[test]
 fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");

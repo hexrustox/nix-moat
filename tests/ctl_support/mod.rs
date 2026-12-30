@@ -266,6 +266,12 @@ impl Workspace {
     pub(crate) fn podman_calls(&self) -> Vec<Vec<String>> {
         self.podman.calls()
     }
+
+    pub(crate) fn podman_subcommand_cwd(&self, subcommand: &str) -> Option<String> {
+        fs::read_to_string(self.state_dir.join(format!("cwd.{subcommand}")))
+            .ok()
+            .map(|value| value.strip_suffix('\n').unwrap_or(&value).to_owned())
+    }
     /// Returns Podman calls in order, excluding concurrent `podman wait`
     /// monitoring. Lifecycle assertions that do not exercise wait behavior use
     /// this so an immediately-completed readiness race cannot make the wait
@@ -706,6 +712,7 @@ print_label_file() {
 
 subcommand=$1
 shift
+printf '%s\n' "$(pwd -P)" > "$FAKE_PODMAN_STATE/cwd.$subcommand"
 case "$subcommand" in
   container)
     if [ "$1" != "exists" ]; then

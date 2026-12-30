@@ -83,7 +83,9 @@ pub fn logs(container: &str, options: &LogsOptions) -> Result<ExitStatus, Failur
 pub struct CreateRequest<'a> {
     /// Container name passed to `--name`.
     pub container: &'a str,
-    /// Canonical project root mounted into the container and used as its workdir.
+    /// Canonical project root mounted into the container, used as its workdir,
+    /// and used as Podman's working directory so relative host paths in
+    /// [`extra_options`](Self::extra_options) resolve from it.
     pub project_root: &'a Path,
     /// Extra Podman creation options in configured order.
     pub extra_options: &'a [OsString],
@@ -189,7 +191,7 @@ pub fn create(request: &CreateRequest<'_>) -> Result<(), Error> {
     push_key_value_arguments(&mut arguments, "--env", request.environment);
     arguments.push(request.image.to_os_string());
     arguments.push(request.launcher.to_os_string());
-    run_checked(&arguments)
+    run_checked_in(&arguments, request.project_root)
 }
 
 fn push_key_value_arguments(
@@ -248,7 +250,20 @@ fn run_container_command(subcommand: &str, container: &str) -> Result<(), Error>
 }
 
 fn run_checked(arguments: &[OsString]) -> Result<(), Error> {
-    let output = run(arguments)?;
+    check_output(run(arguments)?)
+}
+
+fn run_checked_in(arguments: &[OsString], working_directory: &Path) -> Result<(), Error> {
+    let output = Command::new("podman")
+        .current_dir(working_directory)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(Error::Spawn)?;
+    check_output(output)
+}
+
+fn check_output(output: Output) -> Result<(), Error> {
     if output.status.success() {
         Ok(())
     } else {
