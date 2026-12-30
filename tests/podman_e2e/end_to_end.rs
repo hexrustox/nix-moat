@@ -8,7 +8,7 @@ use crate::fixture::{EvaluatedFixture, evaluate_image_ref, materialize_fixture};
 use crate::harness::{
     IMAGE_PACKAGE_ATTR, Phase, TestWorkspace, build_package_image, check_prerequisites,
     container_name, ensure_shared_store_volume, load_image_package, run_quiet_podman,
-    shared_store_podman_options,
+    seed_shared_store_source, shared_store_podman_options,
 };
 use crate::lifecycle::{
     verify_command_wrapper_host_devshell,
@@ -26,8 +26,8 @@ pub(crate) fn run() {
     let workspace = TestWorkspace::new();
     ensure_shared_store_volume(&workspace);
     let podman_options = shared_store_podman_options();
-    materialize_fixture(&workspace.project, &podman_options);
-    let fixture = prepare_fixture_and_pinned_image(&workspace);
+    let materialized = materialize_fixture(&workspace.project, &podman_options);
+    let fixture = prepare_fixture_and_pinned_image(&workspace, &materialized.nixpkgs_source);
 
     let container = container_name(&workspace.project);
     workspace.track_temp_container(&container);
@@ -135,7 +135,10 @@ fn verify_cleanup_after_success(workspace: TestWorkspace, container: &str) {
     );
 }
 
-fn prepare_fixture_and_pinned_image(workspace: &TestWorkspace) -> EvaluatedFixture {
+fn prepare_fixture_and_pinned_image(
+    workspace: &TestWorkspace,
+    nixpkgs_source: &str,
+) -> EvaluatedFixture {
     let _phase = Phase::new("prepare_fixture_and_pinned_image");
     let image_ref_context = Phase::context();
     let fixture_context = Phase::context();
@@ -152,8 +155,10 @@ fn prepare_fixture_and_pinned_image(workspace: &TestWorkspace) -> EvaluatedFixtu
                 EvaluatedFixture::evaluate_with_image_ref(fixture_project, &fixture_image_ref)
             })
         });
-        load_image_package(workspace, &image_ref, &image_path);
-        join_scoped(fixture_handle)
+        let loaded_image_ref = load_image_package(workspace, &image_ref, &image_path);
+        let fixture = join_scoped(fixture_handle);
+        seed_shared_store_source(workspace, &loaded_image_ref, nixpkgs_source);
+        fixture
     })
 }
 

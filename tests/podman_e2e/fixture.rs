@@ -22,6 +22,10 @@ pub(crate) struct EvaluatedFixture {
     pub(crate) fixture_moat_package_paths: Vec<String>,
 }
 
+pub(crate) struct MaterializedFixture {
+    pub(crate) nixpkgs_source: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FixtureEvaluationKey {
     project: PathBuf,
@@ -419,7 +423,31 @@ fn checkout_git_common_dir(checkout: &Path) -> PathBuf {
     })
 }
 
-pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
+fn resolve_nixpkgs_source(checkout: &Path) -> String {
+    let _phase = Phase::new("resolve_nixpkgs_source");
+    let expression = "(builtins.getFlake (toString ./dev)).inputs.nixpkgs.outPath";
+    let mut command = Command::new("nix");
+    command
+        .current_dir(checkout)
+        .args(["eval", "--raw", "--impure", "--expr", expression]);
+    let output = run_ok(
+        &mut command,
+        &format!(
+            "fixture nixpkgs source resolution failed: pinned nixpkgs source should resolve on the host from the dev flake input for checkout {checkout:?}; fetching a cold source requires network access or configured substituters"
+        ),
+    );
+    let source = output_text(&output.stdout).trim().to_owned();
+    assert!(
+        source.starts_with("/nix/store/") && Path::new(&source).is_dir(),
+        "fixture nixpkgs source resolution failed: pinned nixpkgs source should be an existing Nix store directory; actual: {source:?}"
+    );
+    source
+}
+
+pub(crate) fn materialize_fixture(
+    project: &Path,
+    podman_options: &[String],
+) -> MaterializedFixture {
     let _phase = Phase::new("materialize_fixture");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let (checkout, git_common_dir) = {
@@ -430,6 +458,7 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         let git_common_dir = checkout_git_common_dir(&checkout);
         (checkout, git_common_dir)
     };
+    let nixpkgs_source = resolve_nixpkgs_source(&checkout);
 
     let template_path = checkout.join("tests/e2e/fixture/flake.nix");
     let rendered = {
@@ -506,6 +535,7 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         &["commit", "-q", "-m", "lock"],
         "fixture lock commit should succeed",
     );
+    MaterializedFixture { nixpkgs_source }
 }
 
 pub(crate) fn run_git(project: &Path, args: &[&str], context: &str) {

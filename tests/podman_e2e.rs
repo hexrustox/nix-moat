@@ -9,7 +9,12 @@
 //!
 //! Both checks use one shared persistent Podman volume,
 //! `nix-moat-e2e-test-store`, mounted read-write at `/nix`. It is created on
-//! demand when absent and never removed by the checks. Reset it manually with:
+//! demand when absent and never removed by the checks. Before the first fixture
+//! moat container starts, each check resolves the pinned nixpkgs source on the
+//! host through the dev flake input and seeds it into the shared store through
+//! the loaded fixture moat image, skipping the import when the path is already
+//! valid. Each fixture consumes the live nix-moat checkout through a read-only
+//! mount at its canonical host path. Reset the shared volume manually with:
 //!
 //! ```sh
 //! podman volume rm nix-moat-e2e-test-store
@@ -17,7 +22,8 @@
 //!
 //! These tests are ignored by default because they require real Nix, Git, a
 //! working rootless Podman installation, and network or substituter access
-//! when the shared volume is cold. Run checks explicitly with:
+//! when the shared volume is cold or the pinned nixpkgs source is absent from
+//! the host store. Run checks explicitly with:
 //!
 //! ```sh
 //! cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture
