@@ -1,20 +1,25 @@
 //! Fixture project materialization and Nix evaluation helpers.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use nix_moat::hex_encode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::harness::{Phase, assert_success, output_text, run_ok};
 
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-linux";
 const FIXTURE_CHECKOUT_PLACEHOLDER: &str = "@NIX_MOAT_CHECKOUT@";
+const FIXTURE_CHECKOUT_STATE_PATH: &str = ".nix-moat/fixture-checkout-state.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvaluatedFixture {
@@ -22,8 +27,10 @@ pub(crate) struct EvaluatedFixture {
     pub(crate) fixture_moat_package_paths: Vec<String>,
 }
 
-pub(crate) struct MaterializedFixture {
-    pub(crate) nixpkgs_source: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckoutState {
+    checkout: PathBuf,
+    fingerprint: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -115,6 +122,7 @@ struct RawFixture {
 }
 
 fn evaluate_fixture_cached(project: &Path, known_image_ref: Option<&str>) -> EvaluatedFixture {
+    verify_fixture_checkout_unchanged(project);
     let key = FixtureEvaluationKey::new(project, known_image_ref);
     memoized_fixture_evaluation(key, || evaluate_fixture(project, known_image_ref))
 }
@@ -148,6 +156,7 @@ fn evaluate_per_attribute(project: &Path, include_image_tag: bool) -> RawFixture
 }
 
 fn evaluate_batch(project: &Path, known_image_ref: Option<&str>) -> Option<EvaluatedFixture> {
+    verify_fixture_checkout_unchanged(project);
     let _phase = Phase::new("nix_eval/batch");
     let include_image_tag = known_image_ref.is_none();
     let expression = batch_evaluation_expression(include_image_tag);
@@ -323,6 +332,7 @@ pub(crate) fn nix_eval_json_paths(project: &Path, attribute: &str, context: &str
 }
 
 pub(crate) fn run_nix(project: &Path, args: &[&str]) -> Output {
+    verify_fixture_checkout_unchanged(project);
     Command::new("nix")
         .current_dir(project)
         .args(args)
@@ -365,24 +375,6 @@ fn read_only_mount_options(path: &Path) -> [String; 2] {
     ["--volume".to_owned(), format!("{path}:{path}:ro")]
 }
 
-fn find_unresolved_placeholder(text: &str) -> Option<&str> {
-    let mut remaining = text;
-    while let Some(open) = remaining.find('@') {
-        let after_open = &remaining[open + 1..];
-        let close = after_open.find('@')?;
-        let token = &after_open[..close];
-        if !token.is_empty()
-            && token
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        {
-            return Some(&remaining[open..open + close + 2]);
-        }
-        remaining = &after_open[close + 1..];
-    }
-    None
-}
-
 fn render_fixture_flake(template: &str, checkout: &Path) -> Result<String, String> {
     if !template.contains(FIXTURE_CHECKOUT_PLACEHOLDER) {
         return Err(format!(
@@ -391,12 +383,177 @@ fn render_fixture_flake(template: &str, checkout: &Path) -> Result<String, Strin
     }
     let checkout = encode_fixture_checkout_path(checkout);
     let rendered = template.replace(FIXTURE_CHECKOUT_PLACEHOLDER, &checkout);
-    if let Some(placeholder) = find_unresolved_placeholder(&rendered) {
+    if rendered.contains(FIXTURE_CHECKOUT_PLACEHOLDER) {
         return Err(format!(
-            "fixture flake template rendering left unresolved placeholder '{placeholder}'"
+            "fixture flake template rendering left unresolved placeholder '{FIXTURE_CHECKOUT_PLACEHOLDER}'"
         ));
     }
     Ok(rendered)
+}
+
+fn update_checkout_hash(hasher: &mut Sha256, bytes: &[u8]) {
+    let length =
+        u64::try_from(bytes.len()).expect("checkout fingerprint segment length should fit in u64");
+    hasher.update(length.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_checkout_path(hasher: &mut Sha256, path: &Path) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            update_checkout_hash(hasher, b"missing");
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect checkout path {path:?}: {error}"));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        update_checkout_hash(hasher, b"symlink");
+        let target = fs::read_link(path)
+            .map_err(|error| format!("cannot read checkout symlink {path:?}: {error}"))?;
+        update_checkout_hash(hasher, target.as_os_str().as_bytes());
+    } else if metadata.file_type().is_file() {
+        update_checkout_hash(hasher, b"file");
+        let kind = if metadata.permissions().mode() & 0o111 != 0 {
+            &b"executable"[..]
+        } else {
+            &b"regular"[..]
+        };
+        update_checkout_hash(hasher, kind);
+        let contents = fs::read(path)
+            .map_err(|error| format!("cannot read checkout file {path:?}: {error}"))?;
+        update_checkout_hash(hasher, &contents);
+    } else if metadata.file_type().is_dir() {
+        update_checkout_hash(hasher, b"directory");
+    } else {
+        update_checkout_hash(hasher, b"other");
+    }
+    Ok(())
+}
+
+fn hash_tracked_checkout_files(hasher: &mut Sha256, checkout: &Path) -> Result<(), String> {
+    let output = Command::new("git")
+        .current_dir(checkout)
+        .args(["ls-files", "-z"])
+        .output()
+        .map_err(|error| format!("cannot list tracked checkout files in {checkout:?}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot list tracked checkout files in {checkout:?}: git ls-files exited with {:?}: {}",
+            output.status,
+            output_text(&output.stderr)
+        ));
+    }
+    update_checkout_hash(hasher, b"tracked-files");
+    for tracked_path in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        update_checkout_hash(hasher, tracked_path);
+        let path = checkout.join(OsStr::from_bytes(tracked_path));
+        hash_checkout_path(hasher, &path)?;
+    }
+    Ok(())
+}
+
+fn hash_directory(hasher: &mut Sha256, root: &Path, relative: &Path) -> Result<(), String> {
+    let directory = root.join(relative);
+    let metadata = fs::symlink_metadata(&directory)
+        .map_err(|error| format!("cannot inspect checkout directory {directory:?}: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "checkout directory should be a directory; actual: {directory:?}"
+        ));
+    }
+    let mut entries = fs::read_dir(&directory)
+        .map_err(|error| format!("cannot read checkout directory {directory:?}: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot read checkout directory {directory:?}: {error}"))?;
+    entries.sort_by(|left, right| {
+        left.file_name()
+            .as_bytes()
+            .cmp(right.file_name().as_bytes())
+    });
+    for entry in entries {
+        let name = entry.file_name();
+        if name.as_bytes() == b".git" {
+            continue;
+        }
+        let relative = relative.join(&name);
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("cannot inspect checkout path {path:?}: {error}"))?;
+        update_checkout_hash(hasher, relative.as_os_str().as_bytes());
+        if metadata.file_type().is_dir() {
+            update_checkout_hash(hasher, b"directory");
+            hash_directory(hasher, root, &relative)?;
+        } else {
+            hash_checkout_path(hasher, &path)?;
+        }
+    }
+    Ok(())
+}
+
+impl CheckoutState {
+    fn capture(checkout: &Path) -> Result<Self, String> {
+        let mut hasher = Sha256::new();
+        hash_tracked_checkout_files(&mut hasher, checkout)?;
+        update_checkout_hash(&mut hasher, b"dev-directory");
+        hash_directory(&mut hasher, checkout, Path::new("dev"))?;
+        Ok(Self {
+            checkout: checkout.to_path_buf(),
+            fingerprint: hex_encode(&hasher.finalize()),
+        })
+    }
+
+    fn verify_unchanged(&self) -> Result<(), String> {
+        let actual = Self::capture(&self.checkout)?;
+        if actual.fingerprint != self.fingerprint {
+            return Err(format!(
+                "fixture checkout changed after lock generation: checkout {:?} no longer matches the locked fixture inputs; expected fingerprint '{}', actual fingerprint '{}'; rerun the check to regenerate the fixture state",
+                self.checkout, self.fingerprint, actual.fingerprint
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn fixture_checkout_state_path(project: &Path) -> PathBuf {
+    project.join(FIXTURE_CHECKOUT_STATE_PATH)
+}
+
+fn write_fixture_checkout_state(project: &Path, state: &CheckoutState) {
+    let path = fixture_checkout_state_path(project);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap_or_else(|error| {
+            panic!("fixture checkout state directory {parent:?} should be creatable: {error}")
+        });
+    }
+    let mut json =
+        serde_json::to_string(state).expect("fixture checkout state should serialize as JSON");
+    json.push('\n');
+    fs::write(&path, json).unwrap_or_else(|error| {
+        panic!("fixture checkout state {path:?} should be writable: {error}")
+    });
+}
+
+fn read_fixture_checkout_state(project: &Path) -> Result<CheckoutState, String> {
+    let path = fixture_checkout_state_path(project);
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read fixture checkout state {path:?}: {error}"))?;
+    serde_json::from_str(&text)
+        .map_err(|error| format!("cannot parse fixture checkout state {path:?}: {error}"))
+}
+
+pub(crate) fn verify_fixture_checkout_unchanged(project: &Path) {
+    let state = read_fixture_checkout_state(project)
+        .unwrap_or_else(|reason| panic!("fixture checkout verification failed: {reason}"));
+    state
+        .verify_unchanged()
+        .unwrap_or_else(|reason| panic!("{reason}"));
 }
 
 fn checkout_git_common_dir(checkout: &Path) -> PathBuf {
@@ -444,10 +601,7 @@ fn resolve_nixpkgs_source(checkout: &Path) -> String {
     source
 }
 
-pub(crate) fn materialize_fixture(
-    project: &Path,
-    podman_options: &[String],
-) -> MaterializedFixture {
+pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) -> String {
     let _phase = Phase::new("materialize_fixture");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let (checkout, git_common_dir) = {
@@ -514,6 +668,9 @@ pub(crate) fn materialize_fixture(
         "initial fixture commit should succeed",
     );
 
+    let checkout_state_before_lock = CheckoutState::capture(&checkout).unwrap_or_else(|reason| {
+        panic!("fixture locking failed: cannot fingerprint checkout {checkout:?}: {reason}")
+    });
     let mut lock_command = Command::new("nix");
     lock_command
         .current_dir(project)
@@ -525,6 +682,13 @@ pub(crate) fn materialize_fixture(
             "fixture locking failed: fixture flake.lock should be generated from the mounted nix-moat checkout and its dev flake's pinned nixpkgs input; generating a cold lock requires network access or configured substituters",
         );
     }
+    let checkout_state = CheckoutState::capture(&checkout).unwrap_or_else(|reason| {
+        panic!("fixture locking failed: cannot fingerprint checkout {checkout:?}: {reason}")
+    });
+    assert_eq!(
+        checkout_state, checkout_state_before_lock,
+        "fixture locking failed: checkout {checkout:?} changed while generating the fixture lock; rerun the check to regenerate the fixture state"
+    );
     run_git(
         project,
         &["add", "flake.lock"],
@@ -535,7 +699,8 @@ pub(crate) fn materialize_fixture(
         &["commit", "-q", "-m", "lock"],
         "fixture lock commit should succeed",
     );
-    MaterializedFixture { nixpkgs_source }
+    write_fixture_checkout_state(project, &checkout_state);
+    nixpkgs_source
 }
 
 pub(crate) fn run_git(project: &Path, args: &[&str], context: &str) {
@@ -551,10 +716,64 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        EvaluatedFixture, FixtureEvaluationKey, fixture_evaluation_cache,
-        memoized_fixture_evaluation, read_only_mount_options, render_fixture_flake,
+        CheckoutState, EvaluatedFixture, FixtureEvaluationKey, fixture_evaluation_cache,
+        memoized_fixture_evaluation, read_only_mount_options, render_fixture_flake, run_git,
     };
     use crate::harness::unique_name;
+
+    struct TempCheckout {
+        path: PathBuf,
+    }
+
+    impl TempCheckout {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(unique_name("nix-moat-checkout-state"));
+            fs::create_dir_all(path.join("dev"))
+                .expect("test checkout dev directory should be creatable");
+            fs::write(path.join("flake.nix"), "{ outputs = { self }: {}; }\n")
+                .expect("test checkout flake should be writable");
+            fs::write(path.join("tracked.txt"), "tracked\n")
+                .expect("test checkout tracked file should be writable");
+            fs::write(path.join("dev/flake.nix"), "{ outputs = { self }: {}; }\n")
+                .expect("test checkout dev flake should be writable");
+            run_git(
+                &path,
+                &["init", "-q"],
+                "test checkout git init should succeed",
+            );
+            run_git(
+                &path,
+                &["config", "user.email", "e2e@example.invalid"],
+                "test checkout git config user.email should succeed",
+            );
+            run_git(
+                &path,
+                &["config", "user.name", "nix-moat e2e"],
+                "test checkout git config user.name should succeed",
+            );
+            run_git(
+                &path,
+                &["add", "-A"],
+                "test checkout git add should succeed",
+            );
+            run_git(
+                &path,
+                &["commit", "-q", "-m", "initial"],
+                "test checkout initial commit should succeed",
+            );
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempCheckout {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     struct FixtureCacheProjectGuard {
         path: PathBuf,
@@ -658,10 +877,9 @@ mod tests {
     }
 
     #[test]
-    fn render_fixture_flake_fails_when_a_placeholder_remains() {
+    fn render_fixture_flake_fails_when_template_lacks_checkout_placeholder() {
         let template = r#"{
-  nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
-  other.url = "path:@UNRESOLVED_PLACEHOLDER@/other";
+  nix-moat.url = "git+file://@UNRESOLVED_PLACEHOLDER@";
 }"#;
         let checkout = Path::new("/srv/nix-moat");
 
@@ -673,8 +891,142 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            error.contains("@UNRESOLVED_PLACEHOLDER@"),
-            "input: template with unresolved placeholder @UNRESOLVED_PLACEHOLDER@ and checkout {checkout:?}; expected error identifying placeholder; actual error: {error:?}"
+            error.contains("@NIX_MOAT_CHECKOUT@"),
+            "input: template lacking the checkout placeholder and checkout {checkout:?}; expected error identifying expected placeholder; actual error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn checkout_state_detects_tracked_change_after_clean_lock() {
+        let checkout = TempCheckout::new();
+        let state = CheckoutState::capture(checkout.path()).unwrap_or_else(|reason| {
+            panic!(
+                "input: clean checkout {:?}; expected: fingerprint capture succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        state.verify_unchanged().unwrap_or_else(|reason| {
+            panic!(
+                "input: unchanged clean checkout {:?}; expected: verification succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        fs::write(checkout.path().join("tracked.txt"), "changed\n")
+            .expect("test checkout tracked file should be writable");
+
+        let error = match state.verify_unchanged() {
+            Ok(()) => panic!(
+                "input: clean-locked checkout with later tracked change outside dev/; expected: verification error; actual: Ok(())"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("changed after lock generation") && error.contains("rerun the check"),
+            "input: clean-locked checkout with later tracked change outside dev/; expected error explaining rerun; actual error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn checkout_state_detects_tracked_change_after_dirty_lock() {
+        let checkout = TempCheckout::new();
+        fs::write(checkout.path().join("tracked.txt"), "dirty at lock\n")
+            .expect("test checkout tracked file should be writable");
+        let state = CheckoutState::capture(checkout.path()).unwrap_or_else(|reason| {
+            panic!(
+                "input: dirty checkout {:?}; expected: fingerprint capture succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        state.verify_unchanged().unwrap_or_else(|reason| {
+            panic!(
+                "input: unchanged dirty checkout {:?}; expected: verification succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        fs::write(checkout.path().join("tracked.txt"), "changed again\n")
+            .expect("test checkout tracked file should be writable");
+
+        let error = match state.verify_unchanged() {
+            Ok(()) => panic!(
+                "input: dirty-locked checkout with later tracked change; expected: verification error; actual: Ok(())"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("changed after lock generation") && error.contains("rerun the check"),
+            "input: dirty-locked checkout with later tracked change; expected error explaining rerun; actual error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn checkout_state_detects_new_staged_file_outside_dev() {
+        let checkout = TempCheckout::new();
+        let state = CheckoutState::capture(checkout.path()).unwrap_or_else(|reason| {
+            panic!(
+                "input: clean checkout {:?}; expected: fingerprint capture succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        fs::write(checkout.path().join("new-source.txt"), "new\n")
+            .expect("test checkout new file should be writable");
+        run_git(
+            checkout.path(),
+            &["add", "new-source.txt"],
+            "test checkout git add new file should succeed",
+        );
+
+        let error = match state.verify_unchanged() {
+            Ok(()) => panic!(
+                "input: clean-locked checkout with new staged file outside dev/; expected: verification error; actual: Ok(())"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("changed after lock generation"),
+            "input: clean-locked checkout with new staged file outside dev/; expected change error; actual error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn checkout_state_ignores_untracked_file_outside_dev() {
+        let checkout = TempCheckout::new();
+        let state = CheckoutState::capture(checkout.path()).unwrap_or_else(|reason| {
+            panic!(
+                "input: clean checkout {:?}; expected: fingerprint capture succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        fs::write(checkout.path().join("untracked.txt"), "untracked\n")
+            .expect("test checkout untracked file should be writable");
+
+        state.verify_unchanged().unwrap_or_else(|reason| {
+            panic!(
+                "input: checkout with untracked file outside dev/; expected: verification succeeds; actual error: {reason}"
+            )
+        });
+    }
+
+    #[test]
+    fn checkout_state_detects_dev_directory_change() {
+        let checkout = TempCheckout::new();
+        let state = CheckoutState::capture(checkout.path()).unwrap_or_else(|reason| {
+            panic!(
+                "input: clean checkout {:?}; expected: fingerprint capture succeeds; actual error: {reason}",
+                checkout.path()
+            )
+        });
+        fs::write(checkout.path().join("dev/extra.txt"), "extra\n")
+            .expect("test checkout dev extra file should be writable");
+
+        let error = match state.verify_unchanged() {
+            Ok(()) => panic!(
+                "input: checkout with new file under dev/; expected: verification error; actual: Ok(())"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("changed after lock generation"),
+            "input: checkout with new file under dev/; expected change error; actual error: {error:?}"
         );
     }
 
