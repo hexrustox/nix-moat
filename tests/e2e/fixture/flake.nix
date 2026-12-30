@@ -1,7 +1,7 @@
 {
   inputs = {
     nix-moat.url = "path:./nix-moat";
-    nixpkgs.follows = "nix-moat/rust-overlay/nixpkgs";
+    nixpkgs.url = "github:nixos/nixpkgs?ref=nixpkgs-unstable";
   };
 
   outputs =

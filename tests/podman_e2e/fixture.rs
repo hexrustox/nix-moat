@@ -335,6 +335,26 @@ fn validate_store_paths(paths: &[String], context: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn dev_nixpkgs_ref(lock_path: &Path) -> String {
+    let contents = fs::read_to_string(lock_path)
+        .unwrap_or_else(|error| panic!("failed to read dev flake lock {lock_path:?}: {error}"));
+    let lock: Value = serde_json::from_str(&contents).unwrap_or_else(|error| {
+        panic!("dev flake lock {lock_path:?} should be valid JSON: {error}")
+    });
+    let locked = &lock["nodes"]["nixpkgs"]["locked"];
+    let field = |name: &str| {
+        locked[name].as_str().unwrap_or_else(|| {
+            panic!("dev flake lock {lock_path:?} should contain string nodes.nixpkgs.locked.{name}")
+        })
+    };
+    format!(
+        "github:{}/{}/{}",
+        field("owner"),
+        field("repo"),
+        field("rev")
+    )
+}
+
 pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
     let _phase = Phase::new("materialize_fixture");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -387,8 +407,15 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         "initial fixture commit should succeed",
     );
 
+    let nixpkgs_ref = dev_nixpkgs_ref(&repository.join("dev/flake.lock"));
     let mut lock_command = Command::new("nix");
-    lock_command.current_dir(project).args(["flake", "lock"]);
+    lock_command.current_dir(project).args([
+        "flake",
+        "lock",
+        "--override-input",
+        "nixpkgs",
+        &nixpkgs_ref,
+    ]);
     {
         let _lock_phase = Phase::new("flake_lock");
         run_ok(
@@ -447,7 +474,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        EvaluatedFixture, FixtureEvaluationKey, fixture_evaluation_cache,
+        EvaluatedFixture, FixtureEvaluationKey, dev_nixpkgs_ref, fixture_evaluation_cache,
         memoized_fixture_evaluation,
     };
     use crate::harness::unique_name;
@@ -475,6 +502,23 @@ mod tests {
             drop(cache);
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn dev_nixpkgs_ref_uses_locked_owner_repo_rev() {
+        let project = FixtureCacheProjectGuard::new();
+        let lock_path = project.path().join("flake.lock");
+        fs::write(
+            &lock_path,
+            r#"{"nodes":{"nixpkgs":{"locked":{"owner":"nixos","repo":"nixpkgs","rev":"abc123"}}}}"#,
+        )
+        .expect("dev flake lock should be writable");
+
+        assert_eq!(
+            dev_nixpkgs_ref(&lock_path),
+            "github:nixos/nixpkgs/abc123",
+            "dev nixpkgs ref should use locked owner, repo, and revision"
+        );
     }
 
     #[test]
