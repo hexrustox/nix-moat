@@ -564,9 +564,19 @@
       managedStoreCollision.${system} = managedStoreCollision;
       invalidImages.${system} = {
         registryReference = (mkFixtureMoat { image = "ghcr.io/example/base:latest"; }).image.imageTag;
+        absolutePathString = (mkFixtureMoat { image = "/tmp/base-image.tar"; }).image.imageTag;
+        storePathString =
+          (mkFixtureMoat {
+            image = builtins.unsafeDiscardStringContext "${baseImage}";
+          }).image.imageTag;
         list = (mkFixtureMoat { image = [ baseImage ]; }).image.imageTag;
         number = (mkFixtureMoat { image = 42; }).image.imageTag;
         attrset = (mkFixtureMoat { image = { }; }).image.imageTag;
+      };
+      lazyInvalidImageArguments.${system} = {
+        moatDevShellShellHook =
+          (mkFixtureMoat { image = "ghcr.io/example/base:latest"; }).moatDevShell.shellHook;
+        defaultMoatDevShellShellHook = moat.moatDevShell.shellHook;
       };
       commandWrapperConfigs.${system} = {
         default = controlConfigFromMoat moat;
