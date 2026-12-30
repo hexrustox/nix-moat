@@ -22,7 +22,7 @@ When creating a commit, follow `docs/agents/commits.md`.
 
 ## Rust
 
-When writing Rust code, load the `rust-best-practices` skill.
+When changing `.rs` files, load the `rust-best-practices` skill.
 
 ## Messages
 
