@@ -34,7 +34,7 @@ fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdo
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            expected_create_call(&project, &container, &[]),
             string_args(&["start", &container]),
         ],
         "start must check existence, load the image, create the managed container, and start it"
@@ -82,13 +82,7 @@ fn start_reuses_running_current_container_silently_without_exporting_identity() 
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
         ],
@@ -107,7 +101,7 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "new-lock").expect("watch file should be writable");
-    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+    workspace.set_current_container(&container, true, &"0".repeat(64));
     let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("new-lock"))]);
 
     workspace.arm_ready_once(&project);
@@ -132,13 +126,7 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
@@ -149,7 +137,6 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
                 &container,
                 Some(&expected),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
             ),
             string_args(&["start", &container]),
@@ -249,13 +236,7 @@ fn start_starts_stopped_current_v2_container_and_waits_for_handshake() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[

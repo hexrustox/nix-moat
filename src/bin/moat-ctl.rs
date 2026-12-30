@@ -19,7 +19,6 @@ use nix_moat::{
     ctl_config::CtlConfig,
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
-    fingerprint::Fingerprint,
     host_path::{HostBinPath, compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
@@ -39,8 +38,7 @@ use nix_moat::{
 };
 
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
-const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
-const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
+const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.devshell-fingerprint";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -90,11 +88,6 @@ struct Config {
     moat_dev_shell_name: String,
     host_bin_paths: Vec<HostBinPath>,
     podman_create_options: Vec<OsString>,
-}
-
-struct Fingerprints {
-    moat_dev_shell_fingerprint: MoatDevShellFingerprint,
-    options: String,
 }
 
 impl Config {
@@ -282,13 +275,13 @@ fn run_restart(environment: &OwnedEnvironment) -> Result<(), Failure> {
 fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let config = load_control_config(environment)?;
     let identity = resolve_required_identity(environment)?;
-    let fingerprints = compute_fingerprints(&config, identity.project_root())?;
+    let fingerprint = compute_fingerprint(&config, identity.project_root())?;
     let container = identity.container();
     let state = inspect_management_container(container)?;
     let freshness = match state {
         ManagementContainerState::Absent => None,
         ManagementContainerState::Stopped | ManagementContainerState::Running => {
-            Some(if container_is_current(container, &fingerprints)? {
+            Some(if container_is_current(container, &fingerprint)? {
                 "current"
             } else {
                 "stale"
@@ -319,28 +312,24 @@ fn load_control_config(environment: &OwnedEnvironment) -> Result<Config, Failure
     Ok(config)
 }
 
-fn compute_fingerprints(config: &Config, root: &Path) -> Result<Fingerprints, Failure> {
-    let watch_files = WatchFiles::new(&config.watch_files)?;
-    Ok(Fingerprints {
-        moat_dev_shell_fingerprint: watch_files.fingerprint(root)?,
-        options: podman_create_options_fingerprint(&config.podman_create_options)?,
-    })
+fn compute_fingerprint(config: &Config, root: &Path) -> Result<MoatDevShellFingerprint, Failure> {
+    WatchFiles::new(&config.watch_files)?.fingerprint(root)
 }
 
 struct PreparedContainer {
-    fingerprints: Fingerprints,
+    fingerprint: MoatDevShellFingerprint,
     launcher_config: LauncherConfig,
 }
 
 fn prepare_container(config: &Config, root: &Path) -> Result<PreparedContainer, Failure> {
-    let fingerprints = compute_fingerprints(config, root)?;
+    let fingerprint = compute_fingerprint(config, root)?;
     let launcher_config = build_launcher_config(
         &config.moat_dev_shell_name,
         &config.watch_files,
-        &fingerprints.moat_dev_shell_fingerprint,
+        &fingerprint,
     )?;
     Ok(PreparedContainer {
-        fingerprints,
+        fingerprint,
         launcher_config,
     })
 }
@@ -423,19 +412,6 @@ fn validate_podman_create_options(options: &[OsString]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn podman_create_options_fingerprint(options: &[OsString]) -> Result<String, Failure> {
-    let mut fingerprint = Fingerprint::new();
-    let count = u32::try_from(options.len()).map_err(|_| {
-        Failure::cannot("fingerprint", "podman create options")
-            .cause(Detail::new("too many options for the 32-bit length prefix"))
-    })?;
-    fingerprint.write_bytes(&count.to_le_bytes())?;
-    for option in options {
-        fingerprint.write_length_prefixed(option.as_bytes())?;
-    }
-    Ok(fingerprint.finish())
-}
-
 #[derive(Clone, Copy)]
 struct LifecycleDecision {
     stop_running_first: bool,
@@ -478,7 +454,7 @@ fn ensure_container(
     container: &ContainerName,
     prepared: &PreparedContainer,
 ) -> Result<(), Failure> {
-    let decision = decide_lifecycle(container, &prepared.fingerprints)?;
+    let decision = decide_lifecycle(container, &prepared.fingerprint)?;
     run_lifecycle(config, root, container, prepared, decision)
 }
 
@@ -488,7 +464,7 @@ fn restart_container(
     container: &ContainerName,
     prepared: &PreparedContainer,
 ) -> Result<(), Failure> {
-    let decision = decide_restart_lifecycle(container, &prepared.fingerprints)?;
+    let decision = decide_restart_lifecycle(container, &prepared.fingerprint)?;
     run_lifecycle(config, root, container, prepared, decision)
 }
 
@@ -503,7 +479,7 @@ fn run_lifecycle(
         config,
         root,
         container,
-        fingerprints: &prepared.fingerprints,
+        fingerprint: &prepared.fingerprint,
         launcher_config: &prepared.launcher_config,
     }
     .run(decision)
@@ -511,7 +487,7 @@ fn run_lifecycle(
 
 fn decide_lifecycle(
     container: &ContainerName,
-    fingerprints: &Fingerprints,
+    fingerprint: &MoatDevShellFingerprint,
 ) -> Result<LifecycleDecision, Failure> {
     match inspect_management_container(container)? {
         ManagementContainerState::Absent => Ok(LifecycleDecision {
@@ -520,18 +496,18 @@ fn decide_lifecycle(
         }),
         ManagementContainerState::Stopped => Ok(LifecycleDecision {
             stop_running_first: false,
-            action: decide_existing_container(container, fingerprints, false)?,
+            action: decide_existing_container(container, fingerprint, false)?,
         }),
         ManagementContainerState::Running => Ok(LifecycleDecision {
             stop_running_first: false,
-            action: decide_existing_container(container, fingerprints, true)?,
+            action: decide_existing_container(container, fingerprint, true)?,
         }),
     }
 }
 
 fn decide_restart_lifecycle(
     container: &ContainerName,
-    fingerprints: &Fingerprints,
+    fingerprint: &MoatDevShellFingerprint,
 ) -> Result<LifecycleDecision, Failure> {
     match inspect_management_container(container)? {
         ManagementContainerState::Absent => Ok(LifecycleDecision {
@@ -540,21 +516,21 @@ fn decide_restart_lifecycle(
         }),
         ManagementContainerState::Stopped => Ok(LifecycleDecision {
             stop_running_first: false,
-            action: decide_existing_container(container, fingerprints, false)?,
+            action: decide_existing_container(container, fingerprint, false)?,
         }),
         ManagementContainerState::Running => Ok(LifecycleDecision {
             stop_running_first: true,
-            action: decide_existing_container(container, fingerprints, false)?,
+            action: decide_existing_container(container, fingerprint, false)?,
         }),
     }
 }
 
 fn decide_existing_container(
     container: &ContainerName,
-    fingerprints: &Fingerprints,
+    fingerprint: &MoatDevShellFingerprint,
     running: bool,
 ) -> Result<LifecycleAction, Failure> {
-    if !container_is_current(container, fingerprints)? {
+    if !container_is_current(container, fingerprint)? {
         return Ok(LifecycleAction::Recreate { running });
     }
     if running {
@@ -571,18 +547,14 @@ fn decide_existing_container(
 
 fn container_is_current(
     container: &ContainerName,
-    fingerprints: &Fingerprints,
+    fingerprint: &MoatDevShellFingerprint,
 ) -> Result<bool, Failure> {
-    match &fingerprints.moat_dev_shell_fingerprint {
+    match fingerprint {
         MoatDevShellFingerprint::Empty => Ok(false),
         MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
             let current_moat_dev_shell_fingerprint =
                 inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
-            let current_options = inspect_label(container, OPTIONS_FINGERPRINT_LABEL)?;
-            Ok(
-                current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint)
-                    && current_options.as_deref() == Some(fingerprints.options.as_str()),
-            )
+            Ok(current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint))
         }
     }
 }
@@ -600,7 +572,7 @@ struct StartTransaction<'a> {
     config: &'a Config,
     root: &'a Path,
     container: &'a ContainerName,
-    fingerprints: &'a Fingerprints,
+    fingerprint: &'a MoatDevShellFingerprint,
     launcher_config: &'a LauncherConfig,
 }
 
@@ -671,18 +643,12 @@ impl StartTransaction<'_> {
         })?;
 
         let mut labels = Vec::new();
-        if let MoatDevShellFingerprint::Active(fingerprint) =
-            &self.fingerprints.moat_dev_shell_fingerprint
-        {
+        if let MoatDevShellFingerprint::Active(fingerprint) = self.fingerprint {
             labels.push((
                 MOAT_DEV_SHELL_FINGERPRINT_LABEL.to_owned(),
                 fingerprint.clone(),
             ));
         }
-        labels.push((
-            OPTIONS_FINGERPRINT_LABEL.to_owned(),
-            self.fingerprints.options.clone(),
-        ));
         labels.push((
             STARTUP_HANDSHAKE_LABEL.to_owned(),
             STARTUP_HANDSHAKE_VERSION.to_owned(),

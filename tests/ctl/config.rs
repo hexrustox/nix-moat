@@ -195,8 +195,6 @@ fn ctl_config_serializes_special_characters_safely() {
         ("quoted \"name\".lock", Some("content-1")),
         ("spaced name.lock", Some("content-0")),
     ]);
-    let expected_options_fingerprint = expected_options_fingerprint(&options);
-
     workspace.arm_ready_once(&project);
     let output = workspace
         .command_with_config(
@@ -246,11 +244,6 @@ fn ctl_config_serializes_special_characters_safely() {
         workspace.container_label(&container),
         Some(expected_moat_dev_shell_fingerprint.clone()),
         "special-character watch files must fingerprint normally"
-    );
-    assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(expected_options_fingerprint),
-        "special-character options must fingerprint normally"
     );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
