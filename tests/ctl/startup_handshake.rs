@@ -99,7 +99,7 @@ fn container_exit_during_recreation_fails_with_container_status_and_cleans_socke
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+    workspace.set_current_container(&container, true, &"0".repeat(64));
 
     let output = workspace
         .command(&project)

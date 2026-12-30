@@ -34,7 +34,7 @@ fn restart_creates_absent_container_waits_for_handshake_and_prints_nothing_to_st
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            expected_create_call(&project, &container, &[]),
             string_args(&["start", &container]),
         ],
         "restart of an absent container must reconcile like start without a stop call"
@@ -89,13 +89,7 @@ fn restart_stops_running_current_container_then_starts_it_and_preserves_cache() 
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[
@@ -156,7 +150,7 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "new-lock").expect("watch file should be writable");
-    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+    workspace.set_current_container(&container, true, &"0".repeat(64));
     let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("new-lock"))]);
     let cache = seed_devshell_cache(&project, &"0".repeat(64));
 
@@ -188,13 +182,7 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
@@ -205,7 +193,6 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
                 &container,
                 Some(&expected),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
             ),
             string_args(&["start", &container]),
@@ -262,13 +249,7 @@ fn restart_starts_stopped_current_container_without_stopping_it() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[
@@ -441,7 +422,6 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
                 override_container,
                 Some(&fingerprint),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
             ),
             string_args(&["start", override_container]),
@@ -735,13 +715,7 @@ fn restart_running_container_with_active_startup_listener_fails_before_stopping(
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[

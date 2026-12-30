@@ -15,7 +15,7 @@ The developer's machine and environment outside a **moat container**; it supplie
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**. nix-moat replaces it automatically when its **moat devshell fingerprint** or **options fingerprint** is outdated, preserving the **moat devshell cache** but discarding container state; changing the **moat devshell name** instead requires **manual teardown**.
+The persistent rootless Podman container that holds a project's **moat**. nix-moat replaces it automatically when its **moat devshell fingerprint** is outdated, preserving the **moat devshell cache** but discarding container state; changing the **moat devshell name** or **Podman creation options** instead requires **manual teardown**, and changing the name also requires deleting the cache.
 _Avoid_: Pod, VM, sandbox
 
 ### Devshells and processes
@@ -144,10 +144,6 @@ _Avoid_: Podman flags, extra args, container options
 A value derived from the **watch files** and their existence and content, recorded on a **moat container** and in **moat devshell cache** metadata to determine whether each is current. It ignores the ordering and exact duplicates of **watch files** and the **moat devshell name**; it is absent when there are no watch files, and absence never matches.
 _Avoid_: Watch hash, file checksum
 
-**options fingerprint**:
-A value derived from the configured **Podman creation options** in order, recorded on a **moat container** to determine whether it is current. It is independent of the **moat devshell fingerprint**: changing **Podman creation options** replaces the container without invalidating a valid **moat devshell cache**, while changing the **moat devshell name** or **watch files** leaves it unchanged.
-_Avoid_: Option hash, config hash
-
 **Manual teardown**:
-The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files** or **Podman creation options**, such as changes to the **moat image** or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
+The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files**, such as changes to **Podman creation options**, the **moat image**, or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
 _Avoid_: Reset, rebuild, cleanup

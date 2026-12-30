@@ -136,13 +136,7 @@ fn changing_only_moat_devshell_name_reuses_running_container() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
         ],
@@ -203,13 +197,7 @@ fn unchanged_configured_moat_devshell_name_and_watch_files_reuse_running_contain
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
         ],
@@ -222,7 +210,7 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+    workspace.set_current_container(&container, true, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -256,7 +244,6 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
                 &container,
                 None,
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &[],
             ),
             string_args(&["start", &container]),
@@ -670,7 +657,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_running_with_labels(&container, true, &"0".repeat(64), EMPTY_OPTIONS_FINGERPRINT);
+    workspace.set_current_container(&container, true, &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
     let output = workspace.command(&project).run("moat-ctl should run");
@@ -694,7 +681,7 @@ fn empty_watch_files_always_recreate_existing_running_container() {
         string_args(&["stop", &container]),
         string_args(&["rm", &container]),
         string_args(&["load", "-i", IMAGE_PATH]),
-        expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+        expected_create_call(&project, &container, &[]),
         string_args(&["start", &container]),
     ];
     assert_eq!(
@@ -784,13 +771,7 @@ fn reordered_or_duplicated_watch_files_reuse_matching_container() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
         ],
@@ -806,7 +787,6 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
-    workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -834,13 +814,7 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
@@ -851,7 +825,6 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
                 &container,
                 Some(&expected),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
             ),
             string_args(&["start", &container]),
@@ -866,11 +839,6 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
         workspace.container_label(&container),
         Some(expected),
         "recreated container must carry the current moat devshell fingerprint"
-    );
-    assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
-        "recreated container must carry the current options fingerprint"
     );
     assert_startup_socket_removed(&project, "recreation with missing label");
 }
@@ -940,8 +908,7 @@ fn existing_running_container_with_old_moat_dev_shell_fingerprint_label_is_recre
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
     workspace.set_container_running(&container, true);
-    workspace.set_container_label_for(&container, "nix-moat.watch-files-fingerprint", &expected);
-    workspace.set_options_fingerprint(&container, EMPTY_OPTIONS_FINGERPRINT);
+    workspace.set_container_label_for(&container, "nix-moat.moat-devshell-fingerprint", &expected);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -967,7 +934,7 @@ fn existing_running_container_with_old_moat_dev_shell_fingerprint_label_is_recre
         "recreated container must carry the renamed fingerprint label"
     );
     assert_eq!(
-        workspace.container_label_for(&container, "nix-moat.watch-files-fingerprint"),
+        workspace.container_label_for(&container, "nix-moat.moat-devshell-fingerprint"),
         None,
         "recreated container must not carry the old fingerprint label"
     );
@@ -1013,13 +980,7 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["rm", &container]),
@@ -1029,7 +990,6 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
                 &container,
                 Some(&expected),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
             ),
             string_args(&["start", &container]),
@@ -1087,13 +1047,7 @@ fn changed_watch_file_content_recreates_running_container() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
@@ -1104,7 +1058,6 @@ fn changed_watch_file_content_recreates_running_container() {
                 &container,
                 Some(&expected),
                 &[],
-                EMPTY_OPTIONS_FINGERPRINT,
                 &["flake.lock"],
             ),
             string_args(&["start", &container]),

@@ -34,12 +34,9 @@ pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
 pub(crate) const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
 pub(crate) const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
 pub(crate) const REMOVED_WRAPPER_DIR_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_DIR";
-pub(crate) const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.moat-devshell-fingerprint";
-pub(crate) const OPTIONS_FINGERPRINT_LABEL: &str = "nix-moat.options-fingerprint";
+pub(crate) const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.devshell-fingerprint";
 pub(crate) const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-pub(crate) const EMPTY_OPTIONS_FINGERPRINT: &str =
-    "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119";
 
 pub(crate) fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&str]) -> String {
     launcher_config_json_with_devshell_name("moat", fingerprint, watch_files)
@@ -362,42 +359,18 @@ impl Workspace {
         self.set_container_label_for(name, MOAT_DEV_SHELL_FINGERPRINT_LABEL, value);
     }
 
-    pub(crate) fn set_options_fingerprint(&self, name: &str, value: &str) {
-        self.set_container_label_for(name, OPTIONS_FINGERPRINT_LABEL, value);
-    }
-
     pub(crate) fn set_current_container(
         &self,
         name: &str,
         running: bool,
         moat_dev_shell_fingerprint: &str,
     ) {
-        self.set_running_with_labels(
-            name,
-            running,
-            moat_dev_shell_fingerprint,
-            EMPTY_OPTIONS_FINGERPRINT,
-        );
-    }
-
-    pub(crate) fn set_running_with_labels(
-        &self,
-        name: &str,
-        running: bool,
-        moat_dev_shell_fingerprint: &str,
-        options_fingerprint: &str,
-    ) {
         self.set_container_running(name, running);
         self.set_container_label(name, moat_dev_shell_fingerprint);
-        self.set_options_fingerprint(name, options_fingerprint);
     }
 
     pub(crate) fn container_label(&self, name: &str) -> Option<String> {
         self.container_label_for(name, MOAT_DEV_SHELL_FINGERPRINT_LABEL)
-    }
-
-    pub(crate) fn container_options_fingerprint(&self, name: &str) -> Option<String> {
-        self.container_label_for(name, OPTIONS_FINGERPRINT_LABEL)
     }
 
     pub(crate) fn container_label_for(&self, name: &str, label: &str) -> Option<String> {
@@ -744,11 +717,8 @@ case "$subcommand" in
         read -r running < "$FAKE_PODMAN_STATE/$name/running"
         printf '%s\n' "$running"
         ;;
-      '{{index .Config.Labels "nix-moat.moat-devshell-fingerprint"}}')
-        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.moat-devshell-fingerprint"
-        ;;
-      '{{index .Config.Labels "nix-moat.options-fingerprint"}}')
-        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.options-fingerprint"
+      '{{index .Config.Labels "nix-moat.devshell-fingerprint"}}')
+        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.devshell-fingerprint"
         ;;
       '{{index .Config.Labels "nix-moat.startup-handshake"}}')
         print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.startup-handshake"
@@ -1036,22 +1006,6 @@ pub(crate) fn assert_startup_socket_removed(project: &Path, context: &str) {
     );
 }
 
-pub(crate) fn expected_options_fingerprint(options: &[&str]) -> String {
-    let mut data = Vec::new();
-    let count = u32::try_from(options.len()).expect("test option count should fit in u32");
-    data.extend_from_slice(&count.to_le_bytes());
-    for option in options {
-        let option_bytes = option.as_bytes();
-        data.extend_from_slice(
-            &u32::try_from(option_bytes.len())
-                .expect("test option should fit in u32")
-                .to_le_bytes(),
-        );
-        data.extend_from_slice(option_bytes);
-    }
-    sha256_hex(&data)
-}
-
 pub(crate) fn project_id(project: &Path) -> String {
     let digest = sha256_hex(project.as_os_str().as_bytes());
     digest[..12].to_owned()
@@ -1132,16 +1086,8 @@ pub(crate) fn expected_create_call(
     project: &Path,
     container: &str,
     options: &[&str],
-    options_fingerprint: &str,
 ) -> Vec<String> {
-    expected_create_call_with_watch_files(
-        project,
-        container,
-        None,
-        options,
-        options_fingerprint,
-        &[],
-    )
+    expected_create_call_with_watch_files(project, container, None, options, &[])
 }
 
 pub(crate) fn expected_create_call_with_watch_files(
@@ -1149,7 +1095,6 @@ pub(crate) fn expected_create_call_with_watch_files(
     container: &str,
     moat_dev_shell_fingerprint: Option<&str>,
     options: &[&str],
-    options_fingerprint: &str,
     watch_files: &[&str],
 ) -> Vec<String> {
     expected_create_call_with_name_and_watch_files(
@@ -1158,7 +1103,6 @@ pub(crate) fn expected_create_call_with_watch_files(
         container,
         moat_dev_shell_fingerprint,
         options,
-        options_fingerprint,
         watch_files,
     )
 }
@@ -1169,14 +1113,12 @@ pub(crate) fn expected_create_call_with_name_and_watch_files(
     container: &str,
     moat_dev_shell_fingerprint: Option<&str>,
     options: &[&str],
-    options_fingerprint: &str,
     watch_files: &[&str],
 ) -> Vec<String> {
     let root = project.to_str().expect("test project path should be UTF-8");
     let volume = format!("{root}:{root}:rw");
     let moat_dev_shell_fingerprint_label = moat_dev_shell_fingerprint
         .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
-    let options_label = format!("{OPTIONS_FINGERPRINT_LABEL}={options_fingerprint}");
     let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
     let launcher_config = format!(
         "__NIX_MOAT_LAUNCHER_CONFIG={}",
@@ -1202,8 +1144,6 @@ pub(crate) fn expected_create_call_with_name_and_watch_files(
         args.push(label.clone());
     }
     args.extend(string_args(&[
-        "--label",
-        &options_label,
         "--label",
         &handshake_label,
         "--env",

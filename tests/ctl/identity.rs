@@ -47,7 +47,7 @@ fn git_repository_root_wins_over_nested_flake_without_root_flake() {
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&root, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            expected_create_call(&root, &container, &[]),
             string_args(&["start", &container]),
         ],
         "{context}; expected create to mount and use the git repository root"

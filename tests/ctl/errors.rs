@@ -394,13 +394,7 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[

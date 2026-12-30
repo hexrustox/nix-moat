@@ -75,7 +75,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            expected_create_call(&project, &container, &[]),
             string_args(&["start", &container]),
         ],
         "fresh entry must check existence, load the image, create the container with managed flags and label, then start it"
@@ -90,9 +90,9 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         "fresh entry with empty watchFiles must omit the moat devshell fingerprint label"
     );
     assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
-        "fresh entry with empty podmanCreateOptions must store the deterministic empty options fingerprint"
+        workspace.container_label_for(&container, "nix-moat.options-fingerprint"),
+        None,
+        "fresh entry must omit the removed options fingerprint label"
     );
     assert_eq!(
         workspace.container_label_for(&container, STARTUP_HANDSHAKE_LABEL),
@@ -191,13 +191,7 @@ fn existing_running_container_is_left_untouched() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
         ],
@@ -249,13 +243,7 @@ fn existing_stopped_container_is_started_without_image_work() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[
@@ -313,7 +301,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[], EMPTY_OPTIONS_FINGERPRINT),
+            expected_create_call(&project, &container, &[]),
             string_args(&["start", &container]),
         ],
         "manual teardown must create and start a fresh container without stop or remove calls"
@@ -372,13 +360,7 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
         ],

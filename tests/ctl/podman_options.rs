@@ -1,4 +1,4 @@
-//! Podman creation options validation, forwarding, and fingerprint refresh.
+//! Podman creation options validation, forwarding, and freshness independence.
 
 use super::*;
 
@@ -57,7 +57,6 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         "--add-host",
         "example.test:127.0.0.1",
     ];
-    let expected_fingerprint = expected_options_fingerprint(&options);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
         expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
@@ -85,7 +84,6 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
                 &container,
                 Some(&moat_dev_shell_fingerprint),
                 &options,
-                &expected_fingerprint,
                 &["flake.lock"],
             ),
             string_args(&["start", &container]),
@@ -93,9 +91,9 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         "consumer options must stay verbatim and ordered after base flags and before managed labels and image"
     );
     assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(expected_fingerprint),
-        "container must store the length-prefixed options fingerprint label"
+        workspace.container_label_for(&container, "nix-moat.options-fingerprint"),
+        None,
+        "container must not store an options fingerprint label"
     );
 }
 
@@ -107,7 +105,6 @@ fn podman_create_uses_project_root_as_working_directory_for_relative_option_path
     fs::create_dir_all(&nested).expect("nested project directory should be creatable");
     let container = expected_container_name("project", &project);
     let options = ["--env-file", "./.env"];
-    let expected_fingerprint = expected_options_fingerprint(&options);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -128,14 +125,8 @@ fn podman_create_uses_project_root_as_working_directory_for_relative_option_path
         .iter()
         .find(|call| call.first().map(String::as_str) == Some("create"))
         .unwrap_or_else(|| panic!("{context}; expected podman create call; actual: {calls:?}"));
-    let expected_create = expected_create_call_with_watch_files(
-        &project,
-        &container,
-        None,
-        &options,
-        &expected_fingerprint,
-        &[],
-    );
+    let expected_create =
+        expected_create_call_with_watch_files(&project, &container, None, &options, &[]);
     assert_eq!(
         create, &expected_create,
         "{context}; expected podman create call {expected_create:?}; actual: {create:?}"
@@ -152,18 +143,12 @@ fn podman_create_uses_project_root_as_working_directory_for_relative_option_path
 }
 
 #[test]
-fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_container() {
+fn reordering_podman_create_options_reuses_running_container() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     let first_options = ["--env", "A=1", "--env", "B=2"];
     let second_options = ["--env", "B=2", "--env", "A=1"];
-    let first_fingerprint = expected_options_fingerprint(&first_options);
-    let second_fingerprint = expected_options_fingerprint(&second_options);
-    assert_ne!(
-        first_fingerprint, second_fingerprint,
-        "reordering options must change the expected fingerprint"
-    );
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
         expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
@@ -189,11 +174,13 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
 
     assert_success_with_states(
         &second_output,
-        &[
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "reordered podman create options should recreate the container",
+        &[],
+        "reordered podman create options must not recreate the running container",
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "reordered podman create options must not realize the image; actual: {:?}",
+        workspace.nix_store_calls()
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -203,47 +190,32 @@ fn reordering_podman_create_options_changes_fingerprint_and_recreates_running_co
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&["stop", &container]),
-            string_args(&["rm", &container]),
-            string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&moat_dev_shell_fingerprint),
-                &second_options,
-                &second_fingerprint,
-                &["flake.lock"],
-            ),
-            string_args(&["start", &container]),
         ],
-        "reordered options must stop, remove, recreate in new order, and start the running container"
+        "reordered options must leave the running container untouched"
     );
     assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(second_fingerprint),
-        "recreated container must carry the reordered options fingerprint"
+        workspace.container_label(&container),
+        Some(moat_dev_shell_fingerprint),
+        "reused container must keep its watch-file fingerprint label"
+    );
+    assert!(
+        workspace.container_running(&container),
+        "reused container must remain running"
     );
 }
 
 #[test]
-fn existing_running_container_with_missing_options_label_is_recreated() {
+fn existing_running_container_with_missing_legacy_options_label_is_reused() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
         expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_container_running(&container, true);
-    workspace.set_container_label(&container, &moat_dev_shell_fingerprint);
+    workspace.set_current_container(&container, true, &moat_dev_shell_fingerprint);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -252,11 +224,13 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
 
     assert_success_with_states(
         &output,
-        &[
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "missing options-fingerprint label should trigger recreation",
+        &[],
+        "missing legacy options-fingerprint label must not trigger recreation",
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "reusing a container without a legacy options label must not realize the image; actual: {:?}",
+        workspace.nix_store_calls()
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -266,53 +240,29 @@ fn existing_running_container_with_missing_options_label_is_recreated() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&["stop", &container]),
-            string_args(&["rm", &container]),
-            string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&moat_dev_shell_fingerprint),
-                &[],
-                EMPTY_OPTIONS_FINGERPRINT,
-                &["flake.lock"],
-            ),
-            string_args(&["start", &container]),
         ],
-        "missing options label must stop, remove, recreate with the label, and start the container"
+        "missing legacy options label must not alter the lifecycle decision"
     );
-    assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(EMPTY_OPTIONS_FINGERPRINT.to_owned()),
-        "recreated container must carry the current options fingerprint"
+    assert!(
+        workspace.container_running(&container),
+        "reused container must remain running"
     );
 }
 
 #[test]
-fn existing_running_container_with_mismatching_options_label_is_recreated() {
+fn existing_running_container_with_mismatching_legacy_options_label_is_reused() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     let options = ["--env", "MODE=selinux"];
-    let expected_fingerprint = expected_options_fingerprint(&options);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let moat_dev_shell_fingerprint =
         expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_running_with_labels(
-        &container,
-        true,
-        &moat_dev_shell_fingerprint,
-        &"0".repeat(64),
-    );
+    workspace.set_current_container(&container, true, &moat_dev_shell_fingerprint);
+    workspace.set_container_label_for(&container, "nix-moat.options-fingerprint", &"0".repeat(64));
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -321,11 +271,13 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
 
     assert_success_with_states(
         &output,
-        &[
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "mismatching options-fingerprint label should trigger recreation",
+        &[],
+        "mismatching legacy options-fingerprint label must not trigger recreation",
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "reusing a container with a mismatching legacy options label must not realize the image; actual: {:?}",
+        workspace.nix_store_calls()
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -335,46 +287,27 @@ fn existing_running_container_with_mismatching_options_label_is_recreated() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.moat-devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
                 &container,
             ]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.options-fingerprint\"}}",
-                &container,
-            ]),
-            string_args(&["stop", &container]),
-            string_args(&["rm", &container]),
-            string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&moat_dev_shell_fingerprint),
-                &options,
-                &expected_fingerprint,
-                &["flake.lock"],
-            ),
-            string_args(&["start", &container]),
         ],
-        "mismatching options label must recreate the running container with new options"
+        "mismatching legacy options label must not alter the lifecycle decision"
     );
-    assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(expected_fingerprint),
-        "recreated container must carry the current options fingerprint"
+    assert!(
+        workspace.container_running(&container),
+        "reused container must remain running"
     );
 }
 
 #[test]
-fn changed_podman_create_options_recreate_container_without_discarding_cached_devshell() {
+fn changed_podman_create_options_reuse_container_and_preserve_cached_devshell() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let combined_fingerprint =
+    let moat_dev_shell_fingerprint =
         expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    let cache = seed_devshell_cache(&project, &combined_fingerprint);
+    let cache = seed_devshell_cache(&project, &moat_dev_shell_fingerprint);
 
     workspace.arm_ready_once(&project);
     let first = workspace
@@ -390,14 +323,13 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(combined_fingerprint.clone()),
-        "initial container must carry the combined fingerprint keying the seeded cache"
+        Some(moat_dev_shell_fingerprint.clone()),
+        "initial container must carry the watch-file fingerprint keying the seeded cache"
     );
     cache.assert_intact("initial container creation");
     workspace.clear_logs();
 
     let options = ["--env", "MODE=changed"];
-    let expected_options = expected_options_fingerprint(&options);
     workspace.arm_ready_once(&project);
     let second = workspace
         .command_with_watch_files_and_options(&project, &["flake.lock"], &options)
@@ -405,25 +337,41 @@ fn changed_podman_create_options_recreate_container_without_discarding_cached_de
 
     assert_success_with_states(
         &second,
-        &[
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "changing only Podman creation options should recreate the container",
+        &[],
+        "changing only Podman creation options must leave the running container untouched",
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "changed Podman creation options alone must not realize the image; actual: {:?}",
+        workspace.nix_store_calls()
     );
     assert_eq!(
-        workspace.container_options_fingerprint(&container),
-        Some(expected_options),
-        "recreated container must carry the updated options fingerprint"
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                &container,
+            ]),
+        ],
+        "changed options alone must not stop, remove, or recreate the running container"
+    );
+    assert_eq!(
+        workspace.container_label_for(&container, "nix-moat.options-fingerprint"),
+        None,
+        "reused container must not gain an options fingerprint label"
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(combined_fingerprint),
-        "options-only recreation must keep the combined moat devshell fingerprint unchanged"
+        Some(moat_dev_shell_fingerprint),
+        "reused container must keep its watch-file fingerprint"
     );
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
-        "recreated container must be running"
+        "reused container must remain running"
     );
-    cache.assert_intact("options-triggered container recreation");
+    cache.assert_intact("options-only freshness check");
 }
