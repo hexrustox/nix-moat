@@ -395,26 +395,6 @@ fn render_fixture_flake(template: &str, checkout: &Path) -> Result<String, Strin
     Ok(rendered)
 }
 
-fn dev_nixpkgs_ref(lock_path: &Path) -> String {
-    let contents = fs::read_to_string(lock_path)
-        .unwrap_or_else(|error| panic!("failed to read dev flake lock {lock_path:?}: {error}"));
-    let lock: Value = serde_json::from_str(&contents).unwrap_or_else(|error| {
-        panic!("dev flake lock {lock_path:?} should be valid JSON: {error}")
-    });
-    let locked = &lock["nodes"]["nixpkgs"]["locked"];
-    let field = |name: &str| {
-        locked[name].as_str().unwrap_or_else(|| {
-            panic!("dev flake lock {lock_path:?} should contain string nodes.nixpkgs.locked.{name}")
-        })
-    };
-    format!(
-        "github:{}/{}/{}",
-        field("owner"),
-        field("repo"),
-        field("rev")
-    )
-}
-
 fn checkout_git_common_dir(checkout: &Path) -> PathBuf {
     let mut command = Command::new("git");
     command
@@ -505,21 +485,15 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         "initial fixture commit should succeed",
     );
 
-    let nixpkgs_ref = dev_nixpkgs_ref(&checkout.join("dev/flake.lock"));
     let mut lock_command = Command::new("nix");
-    lock_command.current_dir(project).args([
-        "flake",
-        "lock",
-        "--allow-dirty-locks",
-        "--override-input",
-        "nixpkgs",
-        &nixpkgs_ref,
-    ]);
+    lock_command
+        .current_dir(project)
+        .args(["flake", "lock", "--allow-dirty-locks"]);
     {
         let _lock_phase = Phase::new("lock_fixture");
         run_ok(
             &mut lock_command,
-            "fixture locking failed: fixture flake.lock should be generated from the mounted nix-moat checkout and pinned nixpkgs input; generating a cold lock requires network access or configured substituters",
+            "fixture locking failed: fixture flake.lock should be generated from the mounted nix-moat checkout and its dev flake's pinned nixpkgs input; generating a cold lock requires network access or configured substituters",
         );
     }
     run_git(
@@ -547,7 +521,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        EvaluatedFixture, FixtureEvaluationKey, dev_nixpkgs_ref, fixture_evaluation_cache,
+        EvaluatedFixture, FixtureEvaluationKey, fixture_evaluation_cache,
         memoized_fixture_evaluation, read_only_mount_options, render_fixture_flake,
     };
     use crate::harness::unique_name;
@@ -578,19 +552,26 @@ mod tests {
     }
 
     #[test]
-    fn dev_nixpkgs_ref_uses_locked_owner_repo_rev() {
-        let project = FixtureCacheProjectGuard::new();
-        let lock_path = project.path().join("flake.lock");
-        fs::write(
-            &lock_path,
-            r#"{"nodes":{"nixpkgs":{"locked":{"owner":"nixos","repo":"nixpkgs","rev":"abc123"}}}}"#,
-        )
-        .expect("dev flake lock should be writable");
+    fn fixture_template_uses_checkout_dev_flake_nixpkgs_input() {
+        let template = include_str!("../e2e/fixture/flake.nix");
+        let checkout = Path::new("/srv/nix-moat");
 
-        assert_eq!(
-            dev_nixpkgs_ref(&lock_path),
-            "github:nixos/nixpkgs/abc123",
-            "dev nixpkgs ref should use locked owner, repo, and revision"
+        let rendered = render_fixture_flake(template, checkout)
+            .unwrap_or_else(|reason| panic!("input: committed fixture flake template and checkout {checkout:?}; expected: successful render; actual error: {reason}"));
+        let expected_lines = [
+            r#"nix-moat.url = "git+file:///srv/nix-moat";"#,
+            r#"dev.url = "path:/srv/nix-moat/dev";"#,
+            r#"nixpkgs.follows = "dev/nixpkgs";"#,
+        ];
+        for expected in expected_lines {
+            assert!(
+                rendered.contains(expected),
+                "input: committed fixture flake template and checkout {checkout:?}; expected rendered flake to contain {expected:?}; actual rendered flake: {rendered:?}"
+            );
+        }
+        assert!(
+            !rendered.contains("nixpkgs.url"),
+            "input: committed fixture flake template and checkout {checkout:?}; expected no top-level nixpkgs URL; actual rendered flake: {rendered:?}"
         );
     }
 
