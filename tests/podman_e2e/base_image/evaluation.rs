@@ -634,6 +634,205 @@ pub(super) fn verify_invalid_moat_arguments_fail_evaluation(project: &Path) {
 
 #[expect(
     clippy::too_many_lines,
+    reason = "table-driven invalid plain-string argument evaluation cases keep related assertions together"
+)]
+pub(super) fn verify_invalid_plain_string_arguments_fail_evaluation(project: &Path) {
+    const LIST_DESCRIPTION: &str = "list of non-empty string without Nix string context";
+    const STRING_DESCRIPTION: &str = "non-empty string without Nix string context";
+    let _phase = Phase::new("verify_invalid_plain_string_arguments_fail_evaluation");
+    let cases = [
+        (
+            "forwardEnv non-list",
+            ".#invalidPlainStringArguments.x86_64-linux.forwardEnvNonList",
+            "forwardEnv",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "forwardEnv empty entry",
+            ".#invalidPlainStringArguments.x86_64-linux.forwardEnvEmptyEntry",
+            "forwardEnv",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "forwardEnv whitespace entry",
+            ".#invalidPlainStringArguments.x86_64-linux.forwardEnvWhitespaceEntry",
+            "forwardEnv",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "forwardEnv context entry",
+            ".#invalidPlainStringArguments.x86_64-linux.forwardEnvContextEntry",
+            "forwardEnv",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "forwardEnv non-string entry",
+            ".#invalidPlainStringArguments.x86_64-linux.forwardEnvNonStringEntry",
+            "forwardEnv",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "watchFiles non-list",
+            ".#invalidPlainStringArguments.x86_64-linux.watchFilesNonList",
+            "watchFiles",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "watchFiles empty entry",
+            ".#invalidPlainStringArguments.x86_64-linux.watchFilesEmptyEntry",
+            "watchFiles",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "watchFiles whitespace entry",
+            ".#invalidPlainStringArguments.x86_64-linux.watchFilesWhitespaceEntry",
+            "watchFiles",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "watchFiles context entry",
+            ".#invalidPlainStringArguments.x86_64-linux.watchFilesContextEntry",
+            "watchFiles",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "watchFiles non-string entry",
+            ".#invalidPlainStringArguments.x86_64-linux.watchFilesNonStringEntry",
+            "watchFiles",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "moatDevShellName non-string",
+            ".#invalidPlainStringArguments.x86_64-linux.moatDevShellNameNonString",
+            "moatDevShellName",
+            STRING_DESCRIPTION,
+        ),
+        (
+            "moatDevShellName empty",
+            ".#invalidPlainStringArguments.x86_64-linux.moatDevShellNameEmpty",
+            "moatDevShellName",
+            STRING_DESCRIPTION,
+        ),
+        (
+            "moatDevShellName whitespace",
+            ".#invalidPlainStringArguments.x86_64-linux.moatDevShellNameWhitespace",
+            "moatDevShellName",
+            STRING_DESCRIPTION,
+        ),
+        (
+            "moatDevShellName context",
+            ".#invalidPlainStringArguments.x86_64-linux.moatDevShellNameContext",
+            "moatDevShellName",
+            STRING_DESCRIPTION,
+        ),
+        (
+            "podmanOptions non-list",
+            ".#invalidPlainStringArguments.x86_64-linux.podmanOptionsNonList",
+            "podmanOptions",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "podmanOptions empty entry",
+            ".#invalidPlainStringArguments.x86_64-linux.podmanOptionsEmptyEntry",
+            "podmanOptions",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "podmanOptions whitespace entry",
+            ".#invalidPlainStringArguments.x86_64-linux.podmanOptionsWhitespaceEntry",
+            "podmanOptions",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "podmanOptions context entry",
+            ".#invalidPlainStringArguments.x86_64-linux.podmanOptionsContextEntry",
+            "podmanOptions",
+            LIST_DESCRIPTION,
+        ),
+        (
+            "podmanOptions non-string entry",
+            ".#invalidPlainStringArguments.x86_64-linux.podmanOptionsNonStringEntry",
+            "podmanOptions",
+            LIST_DESCRIPTION,
+        ),
+    ];
+    let mut tasks = BoundedTasks::<Output>::new();
+    for &(label, attribute, _argument, _description) in &cases {
+        tasks.push(move || {
+            let _phase = Phase::new(format!("invalid_plain_string_argument/{label}"));
+            run_nix(project, &["eval", "--raw", attribute])
+        });
+    }
+    for (&(label, _attribute, argument, description), output) in cases.iter().zip(tasks.run()) {
+        assert!(
+            !output.status.success(),
+            "invalid plain-string argument ({label}) should fail evaluation; input: {label}; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        let stderr = output_text(&output.stderr);
+        let expected = format!("nix-moat: invalid {argument}: expected {description}");
+        assert!(
+            stderr.contains(&expected),
+            "invalid plain-string argument ({label}) should fail with {expected:?}; input: {label}; expected stderr containing: {expected:?}; actual stderr: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains(&format!("{expected}.")),
+            "invalid plain-string argument ({label}) error message must not have a trailing period; input: {label}; expected no trailing period after: {expected:?}; actual stderr: {stderr:?}"
+        );
+    }
+}
+
+pub(super) fn verify_plain_string_argument_validation_is_lazy(project: &Path) {
+    let _phase = Phase::new("verify_plain_string_argument_validation_is_lazy");
+    let output = run_nix(
+        project,
+        &[
+            "eval",
+            "--json",
+            ".#lazyInvalidPlainStringArguments.x86_64-linux",
+        ],
+    );
+    assert_success(
+        &output,
+        "evaluating an unrelated returned field should not force plain-string argument validation",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "lazy invalid plain-string argument evaluation should return valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(object) = value else {
+        panic!(
+            "lazy invalid plain-string argument evaluation should return a JSON object; actual: {value:?}"
+        );
+    };
+    let image_tag = object
+        .get("imageTag")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("lazy invalid plain-string argument evaluation should include string 'imageTag'; actual: {object:?}")
+        });
+    let default_image_tag = object
+        .get("defaultImageTag")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("lazy invalid plain-string argument evaluation should include string 'defaultImageTag'; actual: {object:?}")
+        });
+    assert!(
+        !image_tag.is_empty(),
+        "evaluating the moat image with invalid plain-string arguments should yield a non-empty image tag; expected: non-empty tag; actual: {image_tag:?}"
+    );
+    assert_eq!(
+        image_tag, default_image_tag,
+        "invalid plain-string arguments must not alter the moat image when an unrelated returned field is evaluated; expected image tag: {default_image_tag:?}; actual image tag: {image_tag:?}"
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
     reason = "table-driven wrapper configuration checks keep related assertions together"
 )]
 pub(super) fn verify_command_wrapper_configs(project: &Path) {
