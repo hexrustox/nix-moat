@@ -1107,6 +1107,42 @@ pub(crate) fn expected_create_call_with_watch_files(
     )
 }
 
+pub(crate) fn expected_create_call_with_log_level(
+    project: &Path,
+    container: &str,
+    options: &[&str],
+    log_level: &str,
+) -> Vec<String> {
+    expected_create_call_with_name_and_watch_files_and_log_level(
+        "moat",
+        project,
+        container,
+        None,
+        options,
+        &[],
+        log_level,
+    )
+}
+
+pub(crate) fn expected_create_call_with_watch_files_and_log_level(
+    project: &Path,
+    container: &str,
+    moat_dev_shell_fingerprint: Option<&str>,
+    options: &[&str],
+    watch_files: &[&str],
+    log_level: &str,
+) -> Vec<String> {
+    expected_create_call_with_name_and_watch_files_and_log_level(
+        "moat",
+        project,
+        container,
+        moat_dev_shell_fingerprint,
+        options,
+        watch_files,
+        log_level,
+    )
+}
+
 pub(crate) fn expected_create_call_with_name_and_watch_files(
     moat_dev_shell_name: &str,
     project: &Path,
@@ -1114,6 +1150,26 @@ pub(crate) fn expected_create_call_with_name_and_watch_files(
     moat_dev_shell_fingerprint: Option<&str>,
     options: &[&str],
     watch_files: &[&str],
+) -> Vec<String> {
+    expected_create_call_with_name_and_watch_files_and_log_level(
+        moat_dev_shell_name,
+        project,
+        container,
+        moat_dev_shell_fingerprint,
+        options,
+        watch_files,
+        "info",
+    )
+}
+
+pub(crate) fn expected_create_call_with_name_and_watch_files_and_log_level(
+    moat_dev_shell_name: &str,
+    project: &Path,
+    container: &str,
+    moat_dev_shell_fingerprint: Option<&str>,
+    options: &[&str],
+    watch_files: &[&str],
+    log_level: &str,
 ) -> Vec<String> {
     let root = project.to_str().expect("test project path should be UTF-8");
     let volume = format!("{root}:{root}:rw");
@@ -1128,6 +1184,7 @@ pub(crate) fn expected_create_call_with_name_and_watch_files(
             watch_files
         )
     );
+    let log_level_config = format!("__NIX_MOAT_LOG_LEVEL={log_level}");
     let mut args = string_args(&[
         "create",
         "--name",
@@ -1148,6 +1205,8 @@ pub(crate) fn expected_create_call_with_name_and_watch_files(
         &handshake_label,
         "--env",
         &launcher_config,
+        "--env",
+        &log_level_config,
     ]));
     args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
     args
@@ -1245,6 +1304,7 @@ pub(crate) fn ctl_config_json_with_name(
         "imageDrv": image_drv,
         "watchFiles": watch_files,
         "moatDevShellName": moat_dev_shell_name,
+        "logLevel": "info",
         "hostBinPaths": [],
         "podmanCreateOptions": podman_create_options,
     })
@@ -1260,6 +1320,7 @@ pub(crate) fn base_ctl_config_value() -> serde_json::Value {
         "imageDrv": IMAGE_DRV,
         "watchFiles": [],
         "moatDevShellName": "moat",
+        "logLevel": "info",
         "hostBinPaths": [],
         "podmanCreateOptions": [],
     })
@@ -1281,28 +1342,35 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
         (
             "duplicate imageRef field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "imageRef",
         ),
         (
             "duplicate watchFiles field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "watchFiles",
         ),
         (
             "duplicate moatDevShellName field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "moatDevShellName",
         ),
         (
+            "duplicate logLevel field",
+            OsString::from(format!(
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","logLevel":"warning","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+            )),
+            "logLevel",
+        ),
+        (
             "unknown field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[],"extra":true}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[],"extra":true}}"#
             )),
             "extra",
         ),
@@ -1324,7 +1392,7 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
             OsString::from_vec(format!(
                 r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":""#
             ).into_bytes().into_iter().chain([0xff]).chain(
-                r#"","hostBinPaths":[],"podmanCreateOptions":[]}}"#.bytes()
+                r#"","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#.bytes()
             ).collect()),
             "UTF-8",
         ),
@@ -1335,6 +1403,7 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
 pub(crate) fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = invalid_ctl_config_missing_field_cases();
     cases.extend(invalid_ctl_config_field_cases());
+    cases.extend(invalid_ctl_config_log_level_cases());
     cases.extend(invalid_ctl_config_host_bin_paths_cases());
     cases.extend(invalid_ctl_config_moat_devshell_name_cases());
     cases
@@ -1391,6 +1460,7 @@ pub(crate) fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCa
         "imageDrv",
         "watchFiles",
         "moatDevShellName",
+        "logLevel",
         "hostBinPaths",
         "podmanCreateOptions",
     ] {
@@ -1500,6 +1570,39 @@ pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
     ] {
         let mut value = base_ctl_config_value();
         value[field] = invalid_value;
+        cases.push((label, OsString::from(value.to_string()), expected_detail));
+    }
+    cases
+}
+
+pub(crate) fn invalid_ctl_config_log_level_cases() -> Vec<InvalidCtlConfigCase> {
+    let mut cases = Vec::new();
+    for (label, invalid_value, expected_detail) in [
+        (
+            "wrong logLevel type",
+            serde_json::json!(1),
+            "expected a string",
+        ),
+        (
+            "null logLevel",
+            serde_json::json!(null),
+            "expected a string",
+        ),
+        ("empty logLevel", serde_json::json!(""), "logLevel"),
+        (
+            "unsupported logLevel",
+            serde_json::json!("debug"),
+            "logLevel",
+        ),
+        ("uppercase logLevel", serde_json::json!("INFO"), "logLevel"),
+        (
+            "whitespace-padded logLevel",
+            serde_json::json!(" info "),
+            "logLevel",
+        ),
+    ] {
+        let mut value = base_ctl_config_value();
+        value["logLevel"] = invalid_value;
         cases.push((label, OsString::from(value.to_string()), expected_detail));
     }
     cases
