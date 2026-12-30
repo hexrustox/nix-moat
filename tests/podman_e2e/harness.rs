@@ -23,6 +23,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use nix_moat::hex_encode;
 use sha2::{Digest, Sha256};
 
+use crate::fixture::verify_fixture_checkout_unchanged;
+
 pub(crate) const HOST_SHELL: &str = "host";
 pub(crate) const FIXTURE_MOAT_TOOL: &str = "moat-e2e-moat-tool";
 pub(crate) const FIXTURE_MOAT_OUTPUT: &str = "moat-tool";
@@ -221,11 +223,12 @@ pub(crate) fn ensure_shared_store_volume(workspace: &TestWorkspace) {
     }
 }
 
+fn shared_store_mount_argument() -> String {
+    format!("{SHARED_STORE_VOLUME}:/nix:rw")
+}
+
 pub(crate) fn shared_store_podman_options() -> Vec<String> {
-    vec![
-        "--volume".to_owned(),
-        format!("{SHARED_STORE_VOLUME}:/nix:rw"),
-    ]
+    vec!["--volume".to_owned(), shared_store_mount_argument()]
 }
 
 struct SharedStoreSeedLock {
@@ -269,22 +272,40 @@ impl Drop for SharedStoreSeedLock {
     }
 }
 
+fn shared_store_run_command(
+    workspace: &TestWorkspace,
+    loaded_image_ref: &str,
+    run_options: &[&str],
+    command_args: &[&str],
+) -> Command {
+    let volume = shared_store_mount_argument();
+    let mut command = Command::new(workspace.real_podman());
+    command.args(["run", "--rm", "--volume", &volume]);
+    command.args(run_options);
+    command.arg(loaded_image_ref);
+    command.args(command_args);
+    command
+}
+
 fn shared_store_path_is_valid(
     workspace: &TestWorkspace,
     loaded_image_ref: &str,
     source_path: &str,
 ) -> Output {
-    let volume = format!("{SHARED_STORE_VOLUME}:/nix:rw");
-    workspace.raw_podman(&[
-        "run",
-        "--rm",
-        "--volume",
-        &volume,
+    let mut command = shared_store_run_command(
+        workspace,
         loaded_image_ref,
-        "nix-store",
-        "--check-validity",
-        source_path,
-    ])
+        &[],
+        &["nix-store", "--check-validity", source_path],
+    );
+    command
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "shared-store validity check failed: cannot run loaded fixture moat image '{loaded_image_ref}': {error}"
+            )
+        })
 }
 
 pub(crate) fn seed_shared_store_source(
@@ -317,19 +338,13 @@ pub(crate) fn seed_shared_store_source(
     let export_stdout = export.stdout.take().unwrap_or_else(|| {
         panic!("{context}; host `nix-store --export` should provide a stdout pipe")
     });
-    let volume = format!("{SHARED_STORE_VOLUME}:/nix:rw");
-    let mut import_command = Command::new(workspace.real_podman());
+    let mut import_command = shared_store_run_command(
+        workspace,
+        loaded_image_ref,
+        &["--interactive"],
+        &["nix-store", "--import"],
+    );
     import_command
-        .args([
-            "run",
-            "--rm",
-            "--interactive",
-            "--volume",
-            &volume,
-            loaded_image_ref,
-            "nix-store",
-            "--import",
-        ])
         .stdin(Stdio::from(export_stdout))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -706,6 +721,7 @@ pub(crate) fn run_quiet_podman(
 }
 
 fn package_build_command(project: &Path, attributes: &[&str]) -> Command {
+    verify_fixture_checkout_unchanged(project);
     let mut command = Command::new("nix");
     command.current_dir(project).args([
         "build",
