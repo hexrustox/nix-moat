@@ -2,11 +2,9 @@
 let
   lib = pkgs.lib;
 
-  namePattern = "[A-Za-z0-9_][A-Za-z0-9._+-]*";
-
-  isDerivation = value: builtins.isAttrs value && (value.type or null) == "derivation";
-
-  isValidWrapperName = name: builtins.match namePattern name != null;
+  wrapperNameRule = import ./command-wrapper-name.nix;
+  namePattern = wrapperNameRule.pattern;
+  isValidWrapperName = wrapperNameRule.isValid;
 
   quote =
     value:
@@ -24,7 +22,7 @@ let
     let
       prefix = "commandWrappers[${toString index}]";
     in
-    if isDerivation entry then
+    if lib.isDerivation entry then
       {
         packages = [ (lib.getBin entry) ];
         wrapper = null;
@@ -60,7 +58,7 @@ let
             let
               candidate = builtins.getAttr derivedName pkgs;
             in
-            if !isDerivation candidate then
+            if !lib.isDerivation candidate then
               invalid "${prefix}: default package ${quote derivedName} is not a derivation; set an explicit ${quote "package"}"
             else
               candidate;
