@@ -1,6 +1,6 @@
 # Log Messages
 
-A log message is one operational event written by the **moat server** to the **moat container**'s stderr, where the container runtime collects it. A log message records what a command or **moat server** process did. It is not a user-facing error message, a **State message**, a durable audit log, or a stable machine interface.
+A **Log message** is one operational event written by the **moat server** to the **moat container**'s stderr, where the container runtime collects it. A **Log message** records what a command or **moat server** process did. It is not a user-facing error message, a **State message**, a durable audit log, or a stable machine interface.
 
 ## Format
 
@@ -22,21 +22,30 @@ Write each event as one line in one of these forms:
 
 ## Emission
 
-Do not use the level as a filter or configuration setting. Emit every line with one of these levels.
+The configured minimum **Log level** determines which **Log messages** are written. Threshold filtering belongs to the central log-writing path in the **moat server**; call sites pass a complete line with an explicitly assigned level and must not check the configured threshold or suppress lines locally.
+
+- The valid minimum levels are `error`, `warning`, and `info`, corresponding to the `ERROR`, `WARNING`, and `INFO` line levels and ordered `ERROR` > `WARNING` > `INFO`.
+- Write a line only when its level is at or above the configured minimum: `info` emits `INFO`, `WARNING`, and `ERROR`; `warning` emits `WARNING` and `ERROR`; `error` emits only `ERROR`. Do not write filtered lines at all.
+- Filtering affects only **Moat server** **Log messages**. It does not affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior, streams, or protocol exchanges.
+- A condition earns a line independently of the configured minimum **Log level**. Assign its level by cause and let the central logger decide whether it is written.
+- Do not reclassify an event's level because of the configured minimum **Log level**.
 
 ### Levels
+
+Use only these three levels:
 
 - `ERROR`: the **moat server** failed at work it owns, or cleanup is incomplete.
 - `WARNING`: the **moat server** handled an unexpected external or **moat client** condition, or forced cleanup.
 - `INFO`: expected **moat server** and command lifecycle events, including start failures caused by the requested working directory or executable.
 - Select the level by who or what caused the condition, not only by severity. Log a user's missing working directory as an `INFO` command outcome even though the command failed. Log malformed **moat client** traffic as a `WARNING` even when the **moat server** rejects it cleanly.
+- Do not add another level such as `DEBUG`.
 
 ### Events
 
-An event earns a log line when it is a **server-owned boundary, change, or handled failure**: the **moat server** starts or ends work it owns, changes that work, or handles an unexpected condition. Log it once, at the point the server decides the outcome—not where the condition is observed, propagated, or repeated.
+An event earns a **Log message** when it is a **server-owned boundary, change, or handled failure**: the **moat server** starts or ends work it owns, changes that work, or handles an unexpected condition. Log it once, at the point the server decides the outcome—not where the condition is observed, propagated, or repeated.
 
 - A condition and its consequence are one event; log them on one line. Log a later, independent escalation on its own line.
-- Another line that already implies the condition replaces a log line for it. Successful internal steps and intermediate steps of one recovery therefore stay silent.
+- Another line that already implies the condition replaces a **Log message** for it. Successful internal steps and intermediate steps of one recovery therefore stay silent.
 - Do not repeat an error at an outer layer.
 
 ### Delivery
