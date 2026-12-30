@@ -581,6 +581,18 @@
           (mkFixtureMoat { image = "ghcr.io/example/base:latest"; }).moatDevShell.shellHook;
         defaultMoatDevShellShellHook = moat.moatDevShell.shellHook;
       };
+      logLevelConfigs.${system} = {
+        default = controlConfigFromMoat moat;
+        error = controlConfigFromMoat (mkFixtureMoat {
+          logLevel = "error";
+        });
+        warning = controlConfigFromMoat (mkFixtureMoat {
+          logLevel = "warning";
+        });
+        info = controlConfigFromMoat (mkFixtureMoat {
+          logLevel = "info";
+        });
+      };
       commandWrapperConfigs.${system} = {
         default = controlConfigFromMoat moat;
         explicit = controlConfigFromMoat (mkFixtureMoat {
@@ -821,6 +833,22 @@
             podmanOptions = [ "" ];
           }).image.imageTag;
         defaultImageTag = moat.image.imageTag;
+      };
+      lazyInvalidLogLevelArguments.${system} = {
+        imageTag = (mkFixtureMoat { logLevel = "unsupported"; }).image.imageTag;
+        defaultImageTag = moat.image.imageTag;
+      };
+      invalidLogLevelArguments.${system} = {
+        nonString = (mkFixtureMoat { logLevel = 42; }).hostDevShell.shellHook;
+        nullValue = (mkFixtureMoat { logLevel = null; }).hostDevShell.shellHook;
+        listValue = (mkFixtureMoat { logLevel = [ "info" ]; }).hostDevShell.shellHook;
+        empty = (mkFixtureMoat { logLevel = ""; }).hostDevShell.shellHook;
+        uppercase = (mkFixtureMoat { logLevel = "INFO"; }).hostDevShell.shellHook;
+        mixedCase = (mkFixtureMoat { logLevel = "Warning"; }).hostDevShell.shellHook;
+        unsupported = (mkFixtureMoat { logLevel = "debug"; }).hostDevShell.shellHook;
+        leadingWhitespace = (mkFixtureMoat { logLevel = " info"; }).hostDevShell.shellHook;
+        trailingWhitespace = (mkFixtureMoat { logLevel = "warning "; }).hostDevShell.shellHook;
+        context = (mkFixtureMoat { logLevel = "${pkgs.hello}"; }).hostDevShell.shellHook;
       };
       invalidPlainStringArguments.${system} = {
         forwardEnvNonList =

@@ -31,6 +31,8 @@ mod host_path;
 mod identity;
 #[path = "ctl/log.rs"]
 mod log;
+#[path = "ctl/log_level.rs"]
+mod log_level;
 #[path = "ctl/nested_selectors.rs"]
 mod nested_selectors;
 #[path = "ctl/owned_environment.rs"]
@@ -77,7 +79,8 @@ use ctl_support::{
     assert_startup_socket_removed, assert_stdout_empty, assert_success, assert_success_with_states,
     assert_success_with_stderr, base_ctl_config_value, connect_startup_socket, ctl_config_json,
     expected_command_wrapper_dir, expected_container_name, expected_create_call,
-    expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
+    expected_create_call_with_log_level, expected_create_call_with_name_and_watch_files,
+    expected_create_call_with_watch_files, expected_create_call_with_watch_files_and_log_level,
     expected_host_output_bytes, expected_stdout, invalid_ctl_config_cases, launcher_config_json,
     project_id, seed_devshell_cache, shell_quote, string_args, wait_for_process_exit,
     wait_for_startup_socket,

@@ -21,6 +21,20 @@ let
 
   nonEmptyPlainStringList = types.listOf nonEmptyPlainString;
 
+  logLevel = types.mkOptionType {
+    name = "logLevel";
+    description = "one of 'error', 'warning', or 'info' without Nix string context";
+    descriptionClass = "noun";
+    check =
+      value:
+      plainString.check value
+      && builtins.elem value [
+        "error"
+        "warning"
+        "info"
+      ];
+  };
+
   derivation = types.mkOptionType {
     name = "derivation";
     description = "derivation";
@@ -134,6 +148,7 @@ in
   inherit
     nonEmptyPlainString
     nonEmptyPlainStringList
+    logLevel
     imageArchive
     validate
     validateCommandWrappers
