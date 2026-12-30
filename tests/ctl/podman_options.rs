@@ -79,13 +79,11 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&moat_dev_shell_fingerprint),
-                &options,
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .fingerprint(Some(&moat_dev_shell_fingerprint))
+                .options(&options)
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", &container]),
         ],
         "consumer options must stay verbatim and ordered after base flags and before managed labels and image"
@@ -125,8 +123,9 @@ fn podman_create_uses_project_root_as_working_directory_for_relative_option_path
         .iter()
         .find(|call| call.first().map(String::as_str) == Some("create"))
         .unwrap_or_else(|| panic!("{context}; expected podman create call; actual: {calls:?}"));
-    let expected_create =
-        expected_create_call_with_watch_files(&project, &container, None, &options, &[]);
+    let expected_create = ExpectedCreate::new(&project, &container)
+        .options(&options)
+        .build();
     assert_eq!(
         create, &expected_create,
         "{context}; expected podman create call {expected_create:?}; actual: {create:?}"

@@ -75,7 +75,7 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[]),
+            ExpectedCreate::new(&project, &container).build(),
             string_args(&["start", &container]),
         ],
         "fresh entry must check existence, load the image, create the container with managed flags and label, then start it"
@@ -301,7 +301,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[]),
+            ExpectedCreate::new(&project, &container).build(),
             string_args(&["start", &container]),
         ],
         "manual teardown must create and start a fresh container without stop or remove calls"

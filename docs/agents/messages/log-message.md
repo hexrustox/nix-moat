@@ -22,17 +22,13 @@ Write each event as one line in one of these forms:
 
 ## Emission
 
-The configured minimum **Log level** determines which **Log messages** are written. Threshold filtering belongs to the central log-writing path in the **moat server**; call sites pass a complete line with an explicitly assigned level and must not check the configured threshold or suppress lines locally.
+The configured minimum **Log level** determines which **Log messages** are written; see **Log level** in `GLOSSARY.md` for its accepted values, ordering, scope, central filtering, and when a changed `logLevel` takes effect (**manual teardown**).
 
-- The valid minimum levels are `error`, `warning`, and `info`, corresponding to the `ERROR`, `WARNING`, and `INFO` line levels and ordered `ERROR` > `WARNING` > `INFO`.
-- Write a line only when its level is at or above the configured minimum: `info` emits `INFO`, `WARNING`, and `ERROR`; `warning` emits `WARNING` and `ERROR`; `error` emits only `ERROR`. Do not write filtered lines at all.
-- Filtering affects only **Moat server** **Log messages**. It does not affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior, streams, or protocol exchanges.
-- A condition earns a line independently of the configured minimum **Log level**. Assign its level by cause and let the central logger decide whether it is written.
+- Write a line only when its level is at or above the configured minimum **Log level**. Do not write filtered lines at all.
+- A condition earns a line independently of the configured minimum **Log level**. Assign its level by cause and let the configured threshold decide whether it is written.
 - Do not reclassify an event's level because of the configured minimum **Log level**.
 
 ### Levels
-
-Use only these three levels:
 
 - `ERROR`: the **moat server** failed at work it owns, or cleanup is incomplete.
 - `WARNING`: the **moat server** handled an unexpected external or **moat client** condition, or forced cleanup.

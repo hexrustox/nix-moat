@@ -124,6 +124,7 @@ pub mod fingerprint;
 pub mod forwarding;
 pub mod host_path;
 pub mod launcher_config;
+pub mod log_level;
 pub mod moat_dev_shell_fingerprint;
 pub mod owned_environment;
 pub mod podman;

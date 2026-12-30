@@ -34,7 +34,7 @@ fn restart_creates_absent_container_waits_for_handshake_and_prints_nothing_to_st
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[]),
+            ExpectedCreate::new(&project, &container).build(),
             string_args(&["start", &container]),
         ],
         "restart of an absent container must reconcile like start without a stop call"
@@ -188,13 +188,10 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&expected),
-                &[],
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .fingerprint(Some(&expected))
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", &container]),
         ],
         "restart must stop a stale running container once, remove it, and recreate it"
@@ -417,13 +414,10 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
         vec![
             string_args(&["container", "exists", override_container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                override_container,
-                Some(&fingerprint),
-                &[],
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, override_container)
+                .fingerprint(Some(&fingerprint))
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", override_container]),
         ],
         "restart must target only the override container and use the canonical project root"
