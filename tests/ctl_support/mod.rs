@@ -272,6 +272,7 @@ impl Workspace {
             .ok()
             .map(|value| value.strip_suffix('\n').unwrap_or(&value).to_owned())
     }
+
     /// Returns Podman calls in order, excluding concurrent `podman wait`
     /// monitoring. Lifecycle assertions that do not exercise wait behavior use
     /// this so an immediately-completed readiness race cannot make the wait

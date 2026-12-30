@@ -128,17 +128,17 @@ fn podman_create_uses_project_root_as_working_directory_for_relative_option_path
         .iter()
         .find(|call| call.first().map(String::as_str) == Some("create"))
         .unwrap_or_else(|| panic!("{context}; expected podman create call; actual: {calls:?}"));
+    let expected_create = expected_create_call_with_watch_files(
+        &project,
+        &container,
+        None,
+        &options,
+        &expected_fingerprint,
+        &[],
+    );
     assert_eq!(
-        create,
-        &expected_create_call_with_watch_files(
-            &project,
-            &container,
-            None,
-            &options,
-            &expected_fingerprint,
-            &[],
-        ),
-        "{context}; relative option should be forwarded verbatim with verbatim options fingerprint"
+        create, &expected_create,
+        "{context}; expected podman create call {expected_create:?}; actual: {create:?}"
     );
     let create_cwd = workspace
         .podman_subcommand_cwd("create")
