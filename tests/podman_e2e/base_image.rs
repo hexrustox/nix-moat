@@ -14,8 +14,8 @@ use std::sync::{Condvar, Mutex};
 use crate::fixture::{materialize_fixture, nix_eval_raw};
 use crate::harness::{
     BoundedTasks, Phase, TestWorkspace, build_package_image, check_prerequisites,
-    ensure_shared_store_volume, load_image_package_untraced, lock_ignoring_poison,
-    shared_store_podman_options,
+    ensure_shared_store_volume, load_image_package_untraced, loaded_image_reference,
+    lock_ignoring_poison, seed_shared_store_source, shared_store_podman_options,
 };
 
 const BASE_IMAGE_MARKER: &str = "nix-moat-e2e-base-file";
@@ -122,7 +122,7 @@ pub(crate) fn run() {
     let workspace = TestWorkspace::new();
     ensure_shared_store_volume(&workspace);
     let podman_options = shared_store_podman_options();
-    materialize_fixture(&workspace.project, &podman_options);
+    let materialized = materialize_fixture(&workspace.project, &podman_options);
 
     let evaluation = evaluation::evaluate_base_image_values(&workspace.project);
     let packages = evaluation::build_base_image_packages(&workspace.project);
@@ -158,6 +158,7 @@ pub(crate) fn run() {
     let workspace = &workspace;
     let base_image_ref = base_image_ref.as_str();
     let alternate_image_ref = alternate_image_ref.as_str();
+    let nixpkgs_source = materialized.nixpkgs_source.as_str();
     let load_gate = LoadGate::new();
     let load_gate = &load_gate;
     let mut tasks = BoundedTasks::<()>::new();
@@ -192,6 +193,7 @@ pub(crate) fn run() {
             base_tag,
             alternate_image_ref,
             load_gate,
+            nixpkgs_source,
         );
     });
     tasks.push(move || {
@@ -272,8 +274,11 @@ fn verify_lifecycle_scenario(
     base_tag: &str,
     alternate_image_ref: &str,
     load_gate: &LoadGate,
+    nixpkgs_source: &str,
 ) {
     load_gate.wait_for_base_and_alternate();
+    let loaded_base_ref = loaded_image_reference(workspace, base_image_ref);
+    seed_shared_store_source(workspace, &loaded_base_ref, nixpkgs_source);
     lifecycle::verify_host_base_shell(workspace, base_image_ref, base_tag);
     lifecycle::verify_base_image_manual_teardown_lifecycle(
         workspace,

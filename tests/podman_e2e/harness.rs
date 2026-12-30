@@ -228,6 +228,147 @@ pub(crate) fn shared_store_podman_options() -> Vec<String> {
     ]
 }
 
+struct SharedStoreSeedLock {
+    file: File,
+}
+
+impl SharedStoreSeedLock {
+    fn acquire(context: &str) -> Self {
+        let path = env::temp_dir().join(format!("{SHARED_STORE_VOLUME}.seed.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|error| {
+                panic!("{context}; cannot open shared-store seed lock {path:?}: {error}")
+            });
+        loop {
+            // SAFETY: `file` is an open file descriptor and `flock` only
+            // operates on it.
+            let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if result == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("{context}; cannot acquire shared-store seed lock {path:?}: {error}");
+        }
+        Self { file }
+    }
+}
+
+impl Drop for SharedStoreSeedLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.file` is an open file descriptor and `flock` only
+        // operates on it.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn shared_store_path_is_valid(
+    workspace: &TestWorkspace,
+    loaded_image_ref: &str,
+    source_path: &str,
+) -> Output {
+    let volume = format!("{SHARED_STORE_VOLUME}:/nix:rw");
+    workspace.raw_podman(&[
+        "run",
+        "--rm",
+        "--volume",
+        &volume,
+        loaded_image_ref,
+        "nix-store",
+        "--check-validity",
+        source_path,
+    ])
+}
+
+pub(crate) fn seed_shared_store_source(
+    workspace: &TestWorkspace,
+    loaded_image_ref: &str,
+    source_path: &str,
+) {
+    let _phase = Phase::new("seed_shared_store");
+    let context = format!(
+        "shared-store seeding failed: pinned nixpkgs source '{source_path}' should be valid in shared Nix store volume '{SHARED_STORE_VOLUME}' through loaded fixture moat image '{loaded_image_ref}'"
+    );
+    // Serialize seeding across concurrent checks so both do not import into
+    // the shared store or race the validity database at the same time.
+    let _lock = SharedStoreSeedLock::acquire(&context);
+    let check_output = shared_store_path_is_valid(workspace, loaded_image_ref, source_path);
+    if check_output.status.success() {
+        return;
+    }
+
+    let _import_phase = Phase::new("seed_shared_store/import");
+    let mut export_command = Command::new("nix-store");
+    export_command
+        .args(["--export", source_path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut export = export_command
+        .spawn()
+        .unwrap_or_else(|error| panic!("{context}; cannot run host `nix-store --export`: {error}"));
+    let export_stdout = export.stdout.take().unwrap_or_else(|| {
+        panic!("{context}; host `nix-store --export` should provide a stdout pipe")
+    });
+    let volume = format!("{SHARED_STORE_VOLUME}:/nix:rw");
+    let mut import_command = Command::new(workspace.real_podman());
+    import_command
+        .args([
+            "run",
+            "--rm",
+            "--interactive",
+            "--volume",
+            &volume,
+            loaded_image_ref,
+            "nix-store",
+            "--import",
+        ])
+        .stdin(Stdio::from(export_stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let import = import_command.spawn().unwrap_or_else(|error| {
+        panic!(
+            "{context}; cannot run loaded fixture moat image '{loaded_image_ref}' to import source: {error}"
+        )
+    });
+    let import_output = import.wait_with_output().unwrap_or_else(|error| {
+        panic!("{context}; failed to wait for `nix-store --import`: {error}")
+    });
+    let export_output = export.wait_with_output().unwrap_or_else(|error| {
+        panic!("{context}; failed to wait for host `nix-store --export`: {error}")
+    });
+    assert!(
+        export_output.status.success() && import_output.status.success(),
+        "{context}; expected host export and container import to succeed; initial validity check: status {:?}, stdout: {:?}, stderr: {:?}; host export: status {:?}, stderr: {:?}; container import: status {:?}, stdout: {:?}, stderr: {:?}",
+        check_output.status,
+        output_text(&check_output.stdout),
+        output_text(&check_output.stderr),
+        export_output.status,
+        output_text(&export_output.stderr),
+        import_output.status,
+        output_text(&import_output.stdout),
+        output_text(&import_output.stderr),
+    );
+    let recheck_output = shared_store_path_is_valid(workspace, loaded_image_ref, source_path);
+    assert!(
+        recheck_output.status.success(),
+        "{context}; seeded source should be valid in shared Nix store volume after import; validity check: status {:?}, stdout: {:?}, stderr: {:?}; container import: status {:?}, stdout: {:?}, stderr: {:?}",
+        recheck_output.status,
+        output_text(&recheck_output.stdout),
+        output_text(&recheck_output.stderr),
+        import_output.status,
+        output_text(&import_output.stdout),
+        output_text(&import_output.stderr),
+    );
+}
+
 pub(crate) fn check_prerequisites(requirement: &str) {
     let _phase = Phase::new("check_prerequisites");
     require_command("nix", &["--version"], requirement);
