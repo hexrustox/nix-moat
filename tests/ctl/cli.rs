@@ -73,9 +73,9 @@ fn help_prints_shell_hook_subcommand_to_stdout_and_exits_0() {
     );
     assert!(
         stdout.contains("direnv-watch-files")
-            && stdout.contains("watch_file")
+            && stdout.contains("direnv watch commands")
             && stdout.contains("configured watch files"),
-        "--help must describe direnv-watch-files printing watch_file calls for the configured watch files; actual: {stdout:?}"
+        "--help must describe direnv-watch-files printing direnv watch commands for the configured watch files; actual: {stdout:?}"
     );
     assert!(
         stdout.contains("shell-hook")
