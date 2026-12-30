@@ -57,7 +57,7 @@ struct Cli {
 enum CliCommand {
     /// Ensure the moat container is current and running and print host devshell assignments for the project root, container, and PATH
     ShellHook,
-    /// Print direnv `watch_file` calls for the configured watch files
+    /// Print direnv watch commands for the configured watch files
     DirenvWatchFiles,
     /// Ensure the moat container is current, running, and ready without printing exports
     Start,
@@ -130,6 +130,14 @@ fn render_failure(failure: &Failure) -> ExitCode {
     let rendered = failure.render_cli_line(env!("CARGO_BIN_NAME"));
     let _ = io::stderr().lock().write_all(&rendered);
     ExitCode::from(failure.exit_code())
+}
+
+fn write_stdout(output: &[u8], object: &str) -> Result<(), Failure> {
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(output)
+        .and_then(|()| stdout.flush())
+        .map_err(|error| Failure::cannot("write", object).cause(error))
 }
 
 fn print_state_message(phrase: &str) {
@@ -258,7 +266,7 @@ fn run_host_devshell(environment: &OwnedEnvironment) -> Result<(), Failure> {
 
 fn run_direnv_watch_files(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let config = load_control_config(environment)?;
-    let identity = resolve_shell_hook(env::current_dir)?;
+    let identity = resolve_required_identity(environment)?;
     let watch_files = WatchFiles::new(&config.watch_files)?;
     let mut output = Vec::new();
     if !watch_files.paths().is_empty() {
@@ -270,11 +278,7 @@ fn run_direnv_watch_files(environment: &OwnedEnvironment) -> Result<(), Failure>
         }
         output.push(b'\n');
     }
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(&output)
-        .and_then(|()| stdout.flush())
-        .map_err(|error| Failure::cannot("write", "direnv watch-file output").cause(error))
+    write_stdout(&output, "direnv watch-file output")
 }
 
 fn resolve_required_identity(environment: &OwnedEnvironment) -> Result<ProjectIdentity, Failure> {
@@ -326,11 +330,7 @@ fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
     if let Some(freshness) = freshness {
         let _ = writeln!(output, "freshness: {freshness}");
     }
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(output.as_bytes())
-        .and_then(|()| stdout.flush())
-        .map_err(|error| Failure::cannot("write", "status output").cause(error))
+    write_stdout(output.as_bytes(), "status output")
 }
 
 fn load_control_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
@@ -914,9 +914,5 @@ fn print_assignments(identity: &ProjectIdentity, config: &Config) -> Result<(), 
     let mut output = identity.render_shell_exports();
     output.extend_from_slice(&render_path_export(&host_path));
 
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(&output)
-        .and_then(|()| stdout.flush())
-        .map_err(|error| Failure::cannot("write", "exported assignments").cause(error))
+    write_stdout(&output, "exported assignments")
 }

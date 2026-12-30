@@ -2,23 +2,34 @@
 
 use super::*;
 
+fn direnv_watch_files_output(
+    workspace: &Workspace,
+    cwd: &Path,
+    project: &Path,
+    watch_files: &[&str],
+) -> std::process::Output {
+    let config = ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, watch_files, &[]);
+    let container = expected_container_name("project", project);
+    workspace
+        .command_with_config_json("direnv-watch-files", cwd, config)
+        .env("__NIX_MOAT_PROJECT_ROOT", project)
+        .env("__NIX_MOAT_CONTAINER", container)
+        .run("moat-ctl should run")
+}
+
 #[test]
 fn direnv_watch_files_prints_sorted_absolute_watch_file_calls_without_tooling() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let nested = project.join("nested/deep");
     fs::create_dir_all(&nested).expect("nested working directory should be creatable");
-    let config = ctl_config_json(
-        IMAGE_REF,
-        IMAGE_PATH,
-        IMAGE_DRV,
-        &["b.lock", "a.lock", "a.lock"],
-        &[],
-    );
 
-    let output = workspace
-        .command_with_config_json("direnv-watch-files", &nested, config)
-        .run("moat-ctl should run");
+    let output = direnv_watch_files_output(
+        &workspace,
+        &nested,
+        &project,
+        &["b.lock", "a.lock", "a.lock"],
+    );
 
     assert_success(
         &output,
@@ -50,13 +61,7 @@ fn direnv_watch_files_prints_nothing_for_empty_watch_files() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .command_with_config_json(
-            "direnv-watch-files",
-            &project,
-            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[], &[]),
-        )
-        .run("moat-ctl should run");
+    let output = direnv_watch_files_output(&workspace, &project, &project, &[]);
 
     assert_success(
         &output,
@@ -84,13 +89,7 @@ fn direnv_watch_files_quotes_shell_metacharacters_and_newlines_in_absolute_paths
     let project = workspace.create_project("project");
     let watch_file = "weird 'quote' $dollar \\ space\nline.lock";
 
-    let output = workspace
-        .command_with_config_json(
-            "direnv-watch-files",
-            &project,
-            ctl_config_json(IMAGE_REF, IMAGE_PATH, IMAGE_DRV, &[watch_file], &[]),
-        )
-        .run("moat-ctl should run");
+    let output = direnv_watch_files_output(&workspace, &project, &project, &[watch_file]);
 
     assert_success(
         &output,
@@ -111,19 +110,8 @@ fn direnv_watch_files_includes_missing_watch_files_as_absolute_paths() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
 
-    let output = workspace
-        .command_with_config_json(
-            "direnv-watch-files",
-            &project,
-            ctl_config_json(
-                IMAGE_REF,
-                IMAGE_PATH,
-                IMAGE_DRV,
-                &["missing/nested.lock"],
-                &[],
-            ),
-        )
-        .run("moat-ctl should run");
+    let output =
+        direnv_watch_files_output(&workspace, &project, &project, &["missing/nested.lock"]);
 
     assert_success(
         &output,
