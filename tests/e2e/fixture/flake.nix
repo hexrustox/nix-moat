@@ -1,6 +1,6 @@
 {
   inputs = {
-    nix-moat.url = "path:./nix-moat";
+    nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixpkgs-unstable";
   };
 
@@ -9,8 +9,10 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      nixMoatLibrary = import ./nix-moat/lib {
-        src = ./nix-moat;
+      # lib.fileset requires a path value, while flake inputs expose outPath as a string.
+      nixMoatSource = /. + builtins.unsafeDiscardStringContext nix-moat.outPath;
+      nixMoatLibrary = import (nixMoatSource + "/lib") {
+        src = nixMoatSource;
         rustOverlay = nix-moat.inputs.rust-overlay.overlays.default;
       };
       mkMoatArgs = {
