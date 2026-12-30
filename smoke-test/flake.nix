@@ -27,7 +27,13 @@
           shellHook = moat.hostDevShell.shellHook;
         };
         moat = pkgs.mkShellNoCC {
-          packages = moat.moatDevShell.packages ++ [ pkgs.hello ];
+          packages =
+            moat.moatDevShell.packages
+            ++ (with pkgs; [
+              hello
+              fishMinimal
+              helix
+            ]);
           shellHook = moat.moatDevShell.shellHook;
         };
       };
