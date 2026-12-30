@@ -43,6 +43,7 @@ in
       validatedPodmanOptions =
         validation.validate "podmanOptions" validation.nonEmptyPlainStringList
           podmanOptions;
+      validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
       validImage = validation.validate "image" validation.imageArchive image;
       plan = buildPlan.mkBuildPlan pkgs { baseImage = validImage; };
       builtPackages = plan.packages;
@@ -51,7 +52,7 @@ in
       imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
       commandWrapperCompilation =
         (import ./command-wrappers.nix { inherit pkgs; }).compile
-          commandWrappers;
+          validatedCommandWrappers;
       commandWrapperPackagePaths = map (
         package: builtins.unsafeDiscardStringContext "${package}"
       ) commandWrapperCompilation.packages;
