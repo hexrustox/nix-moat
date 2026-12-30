@@ -134,6 +134,9 @@ pub(crate) fn run() {
     evaluation::verify_invalid_moat_arguments_fail_evaluation(&workspace.project);
     evaluation::verify_invalid_plain_string_arguments_fail_evaluation(&workspace.project);
     evaluation::verify_plain_string_argument_validation_is_lazy(&workspace.project);
+    evaluation::verify_log_level_configs(&workspace.project);
+    evaluation::verify_invalid_log_level_arguments_fail_evaluation(&workspace.project);
+    evaluation::verify_log_level_validation_is_lazy(&workspace.project);
     evaluation::verify_command_wrapper_configs(&workspace.project);
     evaluation::verify_invalid_command_wrappers_fail_evaluation(&workspace.project);
     evaluation::verify_invalid_image_values_fail_evaluation(&workspace.project);
