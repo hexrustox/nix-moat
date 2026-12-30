@@ -1,7 +1,8 @@
 {
   inputs = {
     nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
-    nixpkgs.url = "github:nixos/nixpkgs?ref=nixpkgs-unstable";
+    dev.url = "path:@NIX_MOAT_CHECKOUT@/dev";
+    nixpkgs.follows = "dev/nixpkgs";
   };
 
   outputs =
