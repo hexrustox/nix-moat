@@ -799,6 +799,43 @@
         hostPackages = (mkFixtureMoat { packages = [ fixtureHostPackage ]; }).hostDevShell.shellHook;
         hostShellHook = (mkFixtureMoat { shellHook = "printf 'fixture-hook\\n'"; }).hostDevShell.shellHook;
       };
+      lazyInvalidPlainStringArguments.${system} = {
+        imageTag =
+          (mkFixtureMoat {
+            forwardEnv = [ "" ];
+            watchFiles = [ "" ];
+            moatDevShellName = "";
+            podmanOptions = [ "" ];
+          }).image.imageTag;
+        defaultImageTag = moat.image.imageTag;
+      };
+      invalidPlainStringArguments.${system} = {
+        forwardEnvNonList =
+          (mkFixtureMoat { forwardEnv = "MOAT_E2E_FORWARDED=value"; }).hostDevShell.shellHook;
+        forwardEnvEmptyEntry = (mkFixtureMoat { forwardEnv = [ "" ]; }).hostDevShell.shellHook;
+        forwardEnvWhitespaceEntry = (mkFixtureMoat { forwardEnv = [ " \t\n" ]; }).hostDevShell.shellHook;
+        forwardEnvContextEntry =
+          (mkFixtureMoat { forwardEnv = [ "${pkgs.hello}" ]; }).hostDevShell.shellHook;
+        forwardEnvNonStringEntry = (mkFixtureMoat { forwardEnv = [ 42 ]; }).hostDevShell.shellHook;
+        watchFilesNonList = (mkFixtureMoat { watchFiles = "flake.nix"; }).hostDevShell.shellHook;
+        watchFilesEmptyEntry = (mkFixtureMoat { watchFiles = [ "" ]; }).hostDevShell.shellHook;
+        watchFilesWhitespaceEntry = (mkFixtureMoat { watchFiles = [ " \t\n" ]; }).hostDevShell.shellHook;
+        watchFilesContextEntry =
+          (mkFixtureMoat { watchFiles = [ "${pkgs.hello}" ]; }).hostDevShell.shellHook;
+        watchFilesNonStringEntry = (mkFixtureMoat { watchFiles = [ 42 ]; }).hostDevShell.shellHook;
+        moatDevShellNameNonString = (mkFixtureMoat { moatDevShellName = 42; }).hostDevShell.shellHook;
+        moatDevShellNameEmpty = (mkFixtureMoat { moatDevShellName = ""; }).hostDevShell.shellHook;
+        moatDevShellNameWhitespace = (mkFixtureMoat { moatDevShellName = " \t\n"; }).hostDevShell.shellHook;
+        moatDevShellNameContext =
+          (mkFixtureMoat { moatDevShellName = "${pkgs.hello}"; }).hostDevShell.shellHook;
+        podmanOptionsNonList = (mkFixtureMoat { podmanOptions = "--cwd"; }).hostDevShell.shellHook;
+        podmanOptionsEmptyEntry = (mkFixtureMoat { podmanOptions = [ "" ]; }).hostDevShell.shellHook;
+        podmanOptionsWhitespaceEntry =
+          (mkFixtureMoat { podmanOptions = [ " \t\n" ]; }).hostDevShell.shellHook;
+        podmanOptionsContextEntry =
+          (mkFixtureMoat { podmanOptions = [ "${pkgs.hello}" ]; }).hostDevShell.shellHook;
+        podmanOptionsNonStringEntry = (mkFixtureMoat { podmanOptions = [ 42 ]; }).hostDevShell.shellHook;
+      };
       invalidCommandWrappers.${system} = {
         nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).moatDevShell.shellHook;
         nonSpecEntry = (mkFixtureMoat { commandWrappers = [ 42 ]; }).moatDevShell.shellHook;
