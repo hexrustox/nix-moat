@@ -2,10 +2,14 @@
 
 use super::*;
 
-fn config_with_log_level(log_level: &str) -> String {
+fn config_with_log_level_value(log_level: serde_json::Value) -> String {
     let mut config = base_ctl_config_value();
-    config["logLevel"] = serde_json::json!(log_level);
+    config["logLevel"] = log_level;
     config.to_string()
+}
+
+fn config_with_log_level(log_level: &str) -> String {
+    config_with_log_level_and_watch_files(log_level, &[])
 }
 
 fn config_with_log_level_and_watch_files(log_level: &str, watch_files: &[&str]) -> String {
@@ -13,6 +17,48 @@ fn config_with_log_level_and_watch_files(log_level: &str, watch_files: &[&str]) 
     config["logLevel"] = serde_json::json!(log_level);
     config["watchFiles"] = serde_json::json!(watch_files);
     config.to_string()
+}
+
+fn assert_invalid_log_level_failure(
+    workspace: &Workspace,
+    project: &Path,
+    output: &std::process::Output,
+    forbidden_echo: Option<&str>,
+    context: &str,
+) {
+    assert_failure(output, context);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        concat!(
+            "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: logLevel must be one of 'error', 'warning', or 'info'\n",
+            "moat-ctl: hint: enter the host devshell\n",
+        ),
+        "{context}: expected structured configuration failure naming logLevel and accepted values with the host-devshell hint"
+    );
+    if let Some(value) = forbidden_echo {
+        assert!(
+            !stderr.contains(value),
+            "{context}: error must not echo the invalid logLevel value; actual stderr: {stderr:?}"
+        );
+    }
+    assert!(
+        workspace.podman_lifecycle_calls().is_empty() && workspace.nix_store_calls().is_empty(),
+        "{context}: invalid logLevel must fail before invoking podman or nix-store; podman: {:?}, nix-store: {:?}",
+        workspace.podman_lifecycle_calls(),
+        workspace.nix_store_calls()
+    );
+    assert!(
+        !project.join(".nix-moat").exists(),
+        "{context}: invalid logLevel must fail before filesystem work"
+    );
+    assert!(
+        fs::read_dir(&workspace.state_dir)
+            .expect("state directory should be readable")
+            .next()
+            .is_none(),
+        "{context}: invalid logLevel must fail before touching container state"
+    );
 }
 
 #[test]
@@ -41,7 +87,9 @@ fn fresh_entry_records_configured_log_level_in_container_environment() {
             .into_iter()
             .find(|call| call.first().is_some_and(|arg| arg == "create"))
             .unwrap_or_else(|| panic!("{context}: fresh entry must create a container"));
-        let expected = expected_create_call_with_log_level(&project, &container, &[], log_level);
+        let expected = ExpectedCreate::new(&project, &container)
+            .log_level(log_level)
+            .build();
         assert_eq!(
             create, expected,
             "{context}: create must pass __NIX_MOAT_LOG_LEVEL as a separate environment entry alongside launcher configuration; actual create args: {create:?}"
@@ -118,39 +166,48 @@ fn invalid_log_level_fails_before_work_without_echoing_values() {
                 .env("__NIX_MOAT_CTL_CONFIG", config_with_log_level(log_level))
                 .run(&format!("{context}: moat-ctl should run"));
 
-            assert_failure(&output, &context);
-            assert_eq!(
-                String::from_utf8_lossy(&output.stderr),
-                concat!(
-                    "moat-ctl: invalid environment variable __NIX_MOAT_CTL_CONFIG: logLevel must be one of 'error', 'warning', or 'info'\n",
-                    "moat-ctl: hint: enter the host devshell\n",
-                ),
-                "{context}: expected structured configuration failure naming logLevel and accepted values with the host-devshell hint"
+            assert_invalid_log_level_failure(
+                &workspace,
+                &project,
+                &output,
+                (!log_level.is_empty()).then_some(log_level),
+                &context,
             );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !log_level.is_empty() {
-                assert!(
-                    !stderr.contains(log_level),
-                    "{context}: error must not echo the invalid logLevel value; actual stderr: {stderr:?}"
-                );
-            }
-            assert!(
-                workspace.podman_lifecycle_calls().is_empty()
-                    && workspace.nix_store_calls().is_empty(),
-                "{context}: invalid logLevel must fail before invoking podman or nix-store; podman: {:?}, nix-store: {:?}",
-                workspace.podman_lifecycle_calls(),
-                workspace.nix_store_calls()
-            );
-            assert!(
-                !project.join(".nix-moat").exists(),
-                "{context}: invalid logLevel must fail before filesystem work"
-            );
-            assert!(
-                fs::read_dir(&workspace.state_dir)
-                    .expect("state directory should be readable")
-                    .next()
-                    .is_none(),
-                "{context}: invalid logLevel must fail before touching container state"
+        }
+    }
+}
+
+#[test]
+fn wrongly_typed_log_level_fails_before_work_without_echoing_values() {
+    let cases = [
+        ("integer", serde_json::json!(1), "1"),
+        ("null", serde_json::json!(null), "null"),
+        ("boolean", serde_json::json!(true), "true"),
+        ("array", serde_json::json!(["debug"]), "debug"),
+        ("object", serde_json::json!({"level": "debug"}), "debug"),
+    ];
+
+    for command_name in ["shell-hook", "start", "status", "restart"] {
+        for (label, value, forbidden_echo) in &cases {
+            let workspace = Workspace::new();
+            let project = workspace.create_project("project");
+            let context = format!("input: moat-ctl {command_name} with {label} logLevel {value}");
+
+            let output = workspace
+                .base_command(&project)
+                .arg(command_name)
+                .env(
+                    "__NIX_MOAT_CTL_CONFIG",
+                    config_with_log_level_value(value.clone()),
+                )
+                .run(&format!("{context}: moat-ctl should run"));
+
+            assert_invalid_log_level_failure(
+                &workspace,
+                &project,
+                &output,
+                Some(*forbidden_echo),
+                &context,
             );
         }
     }
@@ -187,14 +244,11 @@ fn changing_log_level_reuses_existing_container_without_changing_freshness() {
         .expect("initial creation must record a create call");
     assert_eq!(
         create,
-        expected_create_call_with_watch_files_and_log_level(
-            &project,
-            &container,
-            Some(&fingerprint),
-            &[],
-            &["flake.lock"],
-            "info",
-        ),
+        ExpectedCreate::new(&project, &container)
+            .fingerprint(Some(&fingerprint))
+            .watch_files(&["flake.lock"])
+            .log_level("info")
+            .build(),
         "initial create must use the watch-file fingerprint and separate info log level environment entry"
     );
     assert_eq!(

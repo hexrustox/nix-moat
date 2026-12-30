@@ -1,13 +1,16 @@
 //! `server_log_level` forwarding integration tests.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::harness::{
-    POLL_INTERVAL, Server, assert_exit_code, assert_log_line_format,
-    assert_log_lines_timestamp_order, assert_success, client, client_hello_payload, frame,
-    host_shell, raw_exchange, server_hello_payload, signal_test_process, wait_for_server_exit,
+    POLL_INTERVAL, RunningClient, Server, assert_contains, assert_exit_code,
+    assert_log_line_format, assert_log_lines_timestamp_order, assert_success, client,
+    client_hello_payload, collect_data, frame, host_shell, raw_exchange, raw_exit_code,
+    raw_session, server_hello_payload, signal_test_process, tty_command_payload, wait_for_path,
+    wait_for_server_exit,
 };
 use crate::support::polling::wait_until;
 use crate::support::process::run_command;
@@ -148,28 +151,15 @@ fn server_defaults_to_info_and_filters_log_levels_by_configured_threshold() {
 
 #[test]
 fn server_rejects_empty_or_invalid_log_level_at_startup_without_echo_or_filesystem_work() {
+    let empty_cause = "read log level configuration: logLevel is empty; expected one of 'error', 'warning', or 'info'";
+    let invalid_cause =
+        "read log level configuration: logLevel must be one of 'error', 'warning', or 'info'";
     let cases: [(&str, &str, &str); 5] = [
-        ("empty", "", "read log level configuration: value is empty"),
-        (
-            "unsupported",
-            "debug",
-            "read log level configuration: invalid log level: expected 'error', 'warning', or 'info'",
-        ),
-        (
-            "uppercase",
-            "INFO",
-            "read log level configuration: invalid log level: expected 'error', 'warning', or 'info'",
-        ),
-        (
-            "leading whitespace",
-            " warning",
-            "read log level configuration: invalid log level: expected 'error', 'warning', or 'info'",
-        ),
-        (
-            "trailing whitespace",
-            "warning ",
-            "read log level configuration: invalid log level: expected 'error', 'warning', or 'info'",
-        ),
+        ("empty", "", empty_cause),
+        ("unsupported", "debug", invalid_cause),
+        ("uppercase", "INFO", invalid_cause),
+        ("leading whitespace", " warning", invalid_cause),
+        ("trailing whitespace", "warning ", invalid_cause),
     ];
 
     for (label, value, expected_cause) in cases {
@@ -207,6 +197,7 @@ fn server_rejects_empty_or_invalid_log_level_at_startup_without_echo_or_filesyst
         assert_log_line_format(lines[0]);
         assert!(
             lines[0].contains("ERROR moat-server: failed to start moat server:")
+                && lines[0].contains("logLevel")
                 && lines[0].contains(expected_cause),
             "{context}; expected operational startup log containing {expected_cause:?}; actual stderr: {stderr:?}"
         );
@@ -400,4 +391,173 @@ fn server_error_threshold_preserves_command_streams_exit_status_and_protocol() {
         stderr.is_empty(),
         "{context}; expected no server log lines below ERROR threshold; actual stderr: {stderr:?}"
     );
+}
+
+#[test]
+fn server_error_threshold_preserves_signal_forwarding() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "filtered-signal-command",
+        &host_shell(),
+        r"trap ': > usr1.received' USR1
+trap ': > term.received; exit 0' TERM
+: > ready
+while [ ! -e done ]; do :; done",
+    );
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("__NIX_MOAT_LOG_LEVEL", "error")],
+        Stdio::null(),
+    );
+    let context = "input: __NIX_MOAT_LOG_LEVEL=error with forwarded SIGUSR1 and SIGTERM";
+    let mut command = client(&workspace, &root);
+    command.current_dir(&root).arg(&script);
+    let running = RunningClient::spawn(command, context);
+    wait_for_path(&root.join("ready"), context);
+
+    signal_test_process(running.pid(), "USR1");
+    wait_for_path(
+        &root.join("usr1.received"),
+        &format!("{context}; forwarded SIGUSR1 must reach the child"),
+    );
+    signal_test_process(running.pid(), "TERM");
+    let output = running.wait(Instant::now() + Duration::from_secs(10), context);
+
+    assert_success(&output, context);
+    assert!(
+        root.join("term.received").exists(),
+        "{context}; forwarded SIGTERM must reach the child before exit"
+    );
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "{context}; expected signal forwarding to leave client streams unchanged; actual stdout: {:?}, stderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = server.stderr_text();
+    assert!(
+        stderr.is_empty(),
+        "{context}; expected command lifecycle INFO lines filtered under error threshold; actual stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn server_error_threshold_preserves_tty_command_behavior() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let script = workspace.install_script_in(
+        &root,
+        "filtered-tty-command",
+        &host_shell(),
+        concat!(
+            "printf 'out-marker'\n",
+            "printf 'err-marker' >&2\n",
+            "printf 'size='; stty size",
+        ),
+    );
+    let server = Server::start_with(
+        &workspace,
+        &root,
+        &[("__NIX_MOAT_LOG_LEVEL", "error")],
+        Stdio::null(),
+    );
+    let context = "input: __NIX_MOAT_LOG_LEVEL=error with raw TTY command";
+    let payload = tty_command_payload(
+        &[script.as_os_str().as_bytes()],
+        root.as_os_str().as_bytes(),
+        &[],
+        31,
+        121,
+    );
+
+    let responses = raw_session(&root, &[frame(wire::KIND_COMMAND, &payload)]);
+
+    assert!(
+        responses
+            .iter()
+            .all(|(kind, _)| *kind != wire::KIND_STDERR_DATA),
+        "{context}; TTY mode must never emit stderr frames; actual frames: {responses:?}"
+    );
+    let stdout = collect_data(&responses, wire::KIND_STDOUT_DATA);
+    assert_contains(
+        &stdout,
+        "out-marker",
+        &format!("{context}; expected child stdout in merged terminal stream"),
+    );
+    assert_contains(
+        &stdout,
+        "err-marker",
+        &format!("{context}; expected child stderr in merged terminal stream"),
+    );
+    assert_contains(
+        &stdout,
+        "size=31 121",
+        &format!("{context}; expected initial TTY size to reach the child"),
+    );
+    assert_eq!(
+        raw_exit_code(&responses),
+        Some(0),
+        "{context}; expected exit status 0; actual: {:?}",
+        raw_exit_code(&responses)
+    );
+    let stderr = server.stderr_text();
+    assert!(
+        stderr.is_empty(),
+        "{context}; expected TTY command lifecycle INFO lines filtered under error threshold; actual stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn server_ignores_failed_log_writes_under_non_default_thresholds() {
+    for log_level in ["warning", "error"] {
+        let workspace = Workspace::new();
+        let root = workspace.create_project("project");
+        let script = workspace.install_script_in(
+            &root,
+            "filtered-write-failure-command",
+            &host_shell(),
+            "printf 'ok\\n'",
+        );
+        let context =
+            format!("input: __NIX_MOAT_LOG_LEVEL={log_level} with failing log write target");
+        let full = OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap_or_else(|error| panic!("{context}; /dev/full should be writable: {error}"));
+        let mut server = Server::spawn_with_stderr(
+            &workspace,
+            &root,
+            &[("__NIX_MOAT_LOG_LEVEL", log_level)],
+            Stdio::null(),
+            Stdio::from(full),
+        );
+        server.wait_until_ready();
+
+        let output = run_command(
+            client(&workspace, &root).current_dir(&root).arg(&script),
+            &format!("{context}; moat client should run"),
+        );
+        assert_success(&output, &context);
+        assert_eq!(
+            output.stdout,
+            b"ok\n",
+            "{context}; failed log writes must not affect command stdout; actual: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let response = raw_exchange(&root, &foreign_hello_frame());
+        assert_eq!(
+            response,
+            expected_server_hello_frame(),
+            "{context}; failed log writes must not affect protocol responses"
+        );
+
+        let stderr = stop_with_socket_removal_failure(&mut server, &context);
+        assert!(
+            stderr.is_empty(),
+            "{context}; expected failed log writes to leave harness log empty; actual stderr: {stderr:?}"
+        );
+    }
 }

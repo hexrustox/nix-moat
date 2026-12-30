@@ -34,7 +34,7 @@ fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdo
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call(&project, &container, &[]),
+            ExpectedCreate::new(&project, &container).build(),
             string_args(&["start", &container]),
         ],
         "start must check existence, load the image, create the managed container, and start it"
@@ -132,13 +132,10 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            expected_create_call_with_watch_files(
-                &project,
-                &container,
-                Some(&expected),
-                &[],
-                &["flake.lock"],
-            ),
+            ExpectedCreate::new(&project, &container)
+                .fingerprint(Some(&expected))
+                .watch_files(&["flake.lock"])
+                .build(),
             string_args(&["start", &container]),
         ],
         "start must stop, remove, recreate, and start a stale running container"

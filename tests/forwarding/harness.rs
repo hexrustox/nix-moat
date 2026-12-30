@@ -90,6 +90,27 @@ impl Server {
         stdin: Stdio,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
+        Self::spawn_configured_with_stderr(workspace, root, envs, stdin, None, configure)
+    }
+
+    pub(crate) fn spawn_with_stderr(
+        workspace: &Workspace,
+        root: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+        stderr: Stdio,
+    ) -> Self {
+        Self::spawn_configured_with_stderr(workspace, root, envs, stdin, Some(stderr), |_| {})
+    }
+
+    fn spawn_configured_with_stderr(
+        workspace: &Workspace,
+        root: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+        stderr: Option<Stdio>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
         let serial = NEXT_SERVER.fetch_add(1, Ordering::Relaxed);
         let log_dir = root.parent().expect("project root should have a parent");
@@ -98,6 +119,7 @@ impl Server {
 
         let stdout_file = File::create(&stdout_log).expect("server stdout log should be creatable");
         let stderr_file = File::create(&stderr_log).expect("server stderr log should be creatable");
+        let stderr = stderr.unwrap_or_else(|| Stdio::from(stderr_file));
         let mut prepared = workspace.prepare_command(SERVER_BIN, root);
         for (key, value) in envs {
             prepared = prepared.env(key, value);
@@ -109,7 +131,7 @@ impl Server {
             ChildIo {
                 stdin: StdinInput::Stdio(stdin),
                 stdout: OutputTarget::Stdio(Stdio::from(stdout_file)),
-                stderr: OutputTarget::Stdio(Stdio::from(stderr_file)),
+                stderr: OutputTarget::Stdio(stderr),
             },
             "moat-server should spawn",
         );
