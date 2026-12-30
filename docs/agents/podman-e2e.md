@@ -5,7 +5,7 @@ These ignored checks drive real Nix and rootless Podman and are slow, especially
 ## Prerequisites
 
 - Nix (`nix` and `nix-store`) with flakes enabled, Git, and a working rootless Podman installation (`podman info --format '{{.Host.Security.Rootless}}'` prints `true`).
-- Network access or configured substituters when the shared store volume is cold. A cold volume fills through normal Nix substitution inside check containers.
+- Network access or configured substituters when the shared store volume is cold or the pinned nixpkgs source is not yet in the host Nix store. A cold shared volume is populated from the loaded fixture moat image and then seeded with the pinned nixpkgs source resolved on the host; other fixture inputs such as `rust-overlay` may still need network access or configured substituters inside the container.
 
 ## Run
 
@@ -24,9 +24,20 @@ cargo nextest run --locked --test podman_e2e --run-ignored only --no-capture bas
 
 `--no-capture` shows checks' diagnostics on stderr. Set `__NIX_MOAT_E2E_PHASE_TIMINGS=1` to also print phase timings on stderr.
 
+## Fixture checkout
+
+Each check materializes a temporary fixture project whose flake consumes the live nix-moat checkout:
+
+- The `nix-moat` input is a `git+file:` input pointing at the canonical checkout, which is also mounted read-only into the fixture's **moat container** at the same absolute path as on the host. Tracked working-tree changes, including uncommitted edits, are visible to the fixture; untracked files and ignored build output are not. Stage new source files with `git add` before running a check. The mount is read-only so a check cannot modify your checkout.
+- The `dev` input is a `path:` input pointing at the checkout's `dev` directory, and the fixture's `nixpkgs` input follows `dev/nixpkgs`, keeping `dev/flake.lock` as the single nixpkgs pin.
+- Fixture lock generation allows dirty tracked Git inputs and commits the resulting `flake.lock` in the temporary fixture project. If a tracked checkout file changes after lock generation and before container evaluation, evaluation fails visibly with a NAR hash mismatch; rerun the check to regenerate the fixture state.
+- For linked Git worktrees, the checkout's shared Git metadata directory is mounted read-only at the same absolute path too, so container-side Git input evaluation can resolve the worktree's `.git` file.
+
 ## Shared store volume
 
-Both checks use one shared persistent Podman volume, `nix-moat-e2e-test-store`, mounted read-write at `/nix`. The checks create it on demand when absent and never remove it, and they make no assertions about its contents. It may already contain store paths from previous checks or images, so the checks do not assume a cold or empty `/nix` tree and may run concurrently.
+Both checks use one shared persistent Podman volume, `nix-moat-e2e-test-store`, mounted read-write at `/nix`. The checks create it on demand when absent and never remove it, and they make no assertions about its initial contents. It may already contain store paths from previous checks or images, so the checks do not assume a cold or empty `/nix` tree and may run concurrently.
+
+Before a fixture **moat container** evaluates the fixture, each check resolves the pinned nixpkgs source on the host through the dev flake's `nixpkgs` input and seeds that store path into the shared volume through the loaded fixture **moat image**. Seeding checks whether the path is already valid in the shared store and skips unnecessary imports when it is; otherwise it exports the path from the host store and imports it into the shared volume. Seeding is idempotent and serialized across concurrently running checks so concurrent checks cannot corrupt the shared Nix store. Failures distinguish nixpkgs source resolution from shared-store seeding.
 
 Reset the shared volume manually:
 
@@ -34,4 +45,4 @@ Reset the shared volume manually:
 podman volume rm nix-moat-e2e-test-store
 ```
 
-The next run recreates it; a cold volume requires network access or configured substituters and may be slower.
+The next run recreates it; a cold volume requires network access or configured substituters on the host to fetch the pinned source and may be slower.
