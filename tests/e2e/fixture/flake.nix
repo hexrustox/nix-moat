@@ -839,6 +839,16 @@
       invalidCommandWrappers.${system} = {
         nonList = (mkFixtureMoat { commandWrappers = "cargo"; }).moatDevShell.shellHook;
         nonSpecEntry = (mkFixtureMoat { commandWrappers = [ 42 ]; }).moatDevShell.shellHook;
+        secondEntryCommandType =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                package = fixtureMoatPackage;
+              }
+              { command = 42; }
+            ];
+          }).moatDevShell.shellHook;
         unknownField =
           (mkFixtureMoat {
             commandWrappers = [
@@ -859,6 +869,8 @@
           }).moatDevShell.shellHook;
         missingCommand = (mkFixtureMoat { commandWrappers = [ { } ]; }).moatDevShell.shellHook;
         emptyCommand = (mkFixtureMoat { commandWrappers = [ { command = ""; } ]; }).moatDevShell.shellHook;
+        whitespaceCommand =
+          (mkFixtureMoat { commandWrappers = [ { command = " \t\n"; } ]; }).moatDevShell.shellHook;
         emptyListCommand =
           (mkFixtureMoat { commandWrappers = [ { command = [ ]; } ]; }).moatDevShell.shellHook;
         emptyListCommandToken =
@@ -868,6 +880,17 @@
                 command = [
                   "python"
                   ""
+                ];
+              }
+            ];
+          }).moatDevShell.shellHook;
+        whitespaceListCommandToken =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = [
+                  "python"
+                  " \t\n"
                 ];
               }
             ];
@@ -900,6 +923,15 @@
               {
                 command = "cargo";
                 options = [ "" ];
+              }
+            ];
+          }).moatDevShell.shellHook;
+        whitespaceOption =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                options = [ " \t\n" ];
               }
             ];
           }).moatDevShell.shellHook;
@@ -945,6 +977,15 @@
               {
                 command = "cargo";
                 name = "";
+              }
+            ];
+          }).moatDevShell.shellHook;
+        whitespaceName =
+          (mkFixtureMoat {
+            commandWrappers = [
+              {
+                command = "cargo";
+                name = " \t\n";
               }
             ];
           }).moatDevShell.shellHook;
