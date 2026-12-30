@@ -64,11 +64,18 @@ fn help_prints_shell_hook_subcommand_to_stdout_and_exits_0() {
         stdout.contains("Usage: moat-ctl")
             && stdout.contains("Commands:")
             && stdout.contains("shell-hook")
+            && stdout.contains("direnv-watch-files")
             && stdout.contains("start")
             && stdout.contains("stop")
             && stdout.contains("restart")
             && stdout.contains("teardown"),
-        "--help must list the shell-hook, start, stop, restart, and teardown subcommands; actual: {stdout:?}"
+        "--help must list the shell-hook, direnv-watch-files, start, stop, restart, and teardown subcommands; actual: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("direnv-watch-files")
+            && stdout.contains("watch_file")
+            && stdout.contains("configured watch files"),
+        "--help must describe direnv-watch-files printing watch_file calls for the configured watch files; actual: {stdout:?}"
     );
     assert!(
         stdout.contains("shell-hook")

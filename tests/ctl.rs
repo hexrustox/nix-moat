@@ -19,6 +19,8 @@ mod cli;
 mod command_wrappers;
 #[path = "ctl/config.rs"]
 mod config;
+#[path = "ctl/direnv_watch_files.rs"]
+mod direnv_watch_files;
 #[path = "ctl/errors.rs"]
 mod errors;
 #[path = "ctl/harness.rs"]

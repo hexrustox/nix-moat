@@ -32,7 +32,7 @@ use nix_moat::{
         ContainerName, ProjectIdentity, resolve_management_container, resolve_management_identity,
         resolve_shell_hook,
     },
-    quote, server_start_wait, spawn_failure,
+    quote, server_start_wait, shell_quote, spawn_failure,
     startup_handshake::{
         STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
     },
@@ -57,6 +57,8 @@ struct Cli {
 enum CliCommand {
     /// Ensure the moat container is current and running and print host devshell assignments for the project root, container, and PATH
     ShellHook,
+    /// Print direnv `watch_file` calls for the configured watch files
+    DirenvWatchFiles,
     /// Ensure the moat container is current, running, and ready without printing exports
     Start,
     /// Report the project identity, moat container state, and freshness
@@ -104,6 +106,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         CliCommand::ShellHook => finish_command(run_host_devshell(&environment)),
+        CliCommand::DirenvWatchFiles => finish_command(run_direnv_watch_files(&environment)),
         CliCommand::Start => finish_command(run_start(&environment)),
         CliCommand::Status => finish_command(run_status(&environment)),
         CliCommand::Stop => finish_command(run_stop(&environment)),
@@ -251,6 +254,27 @@ fn run_host_devshell(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let identity = resolve_shell_hook(env::current_dir)?;
     ensure_prepared_container(&config, identity.project_root(), identity.container())?;
     print_assignments(&identity, &config)
+}
+
+fn run_direnv_watch_files(environment: &OwnedEnvironment) -> Result<(), Failure> {
+    let config = load_control_config(environment)?;
+    let identity = resolve_shell_hook(env::current_dir)?;
+    let watch_files = WatchFiles::new(&config.watch_files)?;
+    let mut output = Vec::new();
+    if !watch_files.paths().is_empty() {
+        output.extend_from_slice(b"watch_file");
+        for watch_file in watch_files.paths() {
+            output.push(b' ');
+            let path = identity.project_root().join(watch_file);
+            output.extend_from_slice(&shell_quote(path.as_os_str().as_bytes()));
+        }
+        output.push(b'\n');
+    }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(&output)
+        .and_then(|()| stdout.flush())
+        .map_err(|error| Failure::cannot("write", "direnv watch-file output").cause(error))
 }
 
 fn resolve_required_identity(environment: &OwnedEnvironment) -> Result<ProjectIdentity, Failure> {
