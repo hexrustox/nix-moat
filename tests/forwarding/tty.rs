@@ -98,6 +98,39 @@ fn wait_for_terminal_restored(pty: &Pty, saved: &libc::termios, context: &str) {
     });
 }
 
+fn server_open_fd_count(server: &Server, context: &str) -> usize {
+    let path = format!("/proc/{}/fd", server.pid());
+    let entries = fs::read_dir(&path).unwrap_or_else(|error| {
+        panic!(
+            "{context}; expected server file descriptor directory {path} to be readable; actual error: {error}"
+        )
+    });
+    entries
+        .map(|entry| {
+            entry.unwrap_or_else(|error| {
+                panic!(
+                    "{context}; expected server file descriptor entry under {path}; actual error: {error}"
+                )
+            });
+        })
+        .count()
+}
+
+fn wait_for_server_open_fds_at_most(server: &Server, baseline: usize, context: &str) {
+    let wait_context = format!(
+        "{context}; input: server pid {} open file descriptors; expected: at most {baseline} within {WAIT_TIMEOUT:?}",
+        server.pid()
+    );
+    wait_until(WAIT_TIMEOUT, POLL_INTERVAL, &wait_context, || {
+        let count = server_open_fd_count(server, context);
+        if count <= baseline {
+            Ok(())
+        } else {
+            Err(format!("actual open file descriptors: {count}"))
+        }
+    });
+}
+
 fn filled_pipe(context: &str) -> (std::fs::File, std::fs::File) {
     let pipe = controlled_pipe(context);
     let fd = pipe.writer.as_raw_fd();
@@ -1970,6 +2003,7 @@ fn server_reports_pty_preparation_failure_and_keeps_serving() {
         apply_open_file_limit(command, 10);
     });
     let context = "input: TTY command when server cannot prepare PTY under fd limit";
+    let baseline_open_fds = server_open_fd_count(&server, context);
     let pty = Pty::open(context);
     let mut command = client(&workspace, &root);
     command.current_dir(&root).arg(&script);
@@ -1986,6 +2020,11 @@ fn server_reports_pty_preparation_failure_and_keeps_serving() {
         &server,
         "failed to start: cannot prepare PTY",
         &format!("{context}; server must log PTY preparation failure"),
+    );
+    wait_for_server_open_fds_at_most(
+        &server,
+        baseline_open_fds,
+        &format!("{context}; failed connection must release its file descriptors"),
     );
 
     let (stream, (hello_kind, hello_payload)) = raw_handshake(&root, wire::VERSION);
