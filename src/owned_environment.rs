@@ -37,6 +37,8 @@ pub enum OwnedVariable {
     CommandWrapperPackages,
     /// Liveness probe timeout consumed by the **moat server**.
     ProbeTimeout,
+    /// Log level consumed by the **moat server**.
+    LogLevel,
 }
 
 impl OwnedVariable {
@@ -52,6 +54,7 @@ impl OwnedVariable {
             Self::ServerPath => "__NIX_MOAT_SERVER_PATH",
             Self::CommandWrapperPackages => "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
             Self::ProbeTimeout => "__NIX_MOAT_PROBE_TIMEOUT",
+            Self::LogLevel => "__NIX_MOAT_LOG_LEVEL",
         }
     }
 
@@ -94,6 +97,9 @@ pub const COMMAND_WRAPPER_PACKAGES_ENV: &str = OwnedVariable::CommandWrapperPack
 
 /// Environment variable carrying the moat server liveness probe timeout.
 pub const PROBE_TIMEOUT_ENV: &str = OwnedVariable::ProbeTimeout.name();
+
+/// Environment variable carrying the moat server log level.
+pub const LOG_LEVEL_ENV: &str = OwnedVariable::LogLevel.name();
 
 /// Remedy hint for failures caused by missing or malformed host-provided
 /// configuration or identity.
@@ -178,6 +184,10 @@ pub const OWNERSHIP_MANIFEST: &[VariableOwnership] = &[
     },
     VariableOwnership {
         variable: OwnedVariable::ProbeTimeout,
+        owners: &[Owner::MoatServer],
+    },
+    VariableOwnership {
+        variable: OwnedVariable::LogLevel,
         owners: &[Owner::MoatServer],
     },
 ];
@@ -417,7 +427,7 @@ mod tests {
 
     #[test]
     fn ownership_manifest_names_every_variable_and_its_owners() {
-        let expected: [(&str, OwnedVariable, &[Owner]); 8] = [
+        let expected: [(&str, OwnedVariable, &[Owner]); 9] = [
             (
                 "__NIX_MOAT_CLIENT_CONFIG",
                 OwnedVariable::ClientConfig,
@@ -456,6 +466,11 @@ mod tests {
             (
                 "__NIX_MOAT_PROBE_TIMEOUT",
                 OwnedVariable::ProbeTimeout,
+                &[Owner::MoatServer],
+            ),
+            (
+                "__NIX_MOAT_LOG_LEVEL",
+                OwnedVariable::LogLevel,
                 &[Owner::MoatServer],
             ),
         ];
@@ -501,7 +516,7 @@ mod tests {
 
     #[test]
     fn capture_selects_only_owned_variables_and_removes_them_immediately() {
-        let all_variables: [(&str, &[u8]); 8] = [
+        let all_variables: [(&str, &[u8]); 9] = [
             ("__NIX_MOAT_CLIENT_CONFIG", b"client"),
             ("__NIX_MOAT_CTL_CONFIG", b"ctl"),
             ("__NIX_MOAT_LAUNCHER_CONFIG", b"launcher"),
@@ -510,6 +525,7 @@ mod tests {
             ("__NIX_MOAT_SERVER_PATH", b"/bin/moat-server"),
             ("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"[]"),
             ("__NIX_MOAT_PROBE_TIMEOUT", b"7"),
+            ("__NIX_MOAT_LOG_LEVEL", b"warning"),
         ];
         let mut entries = all_variables.to_vec();
         let unowned: [(&str, &[u8]); 4] = [
@@ -541,7 +557,10 @@ mod tests {
                     "__NIX_MOAT_SERVER_PATH",
                 ],
             ),
-            (Owner::MoatServer, &["__NIX_MOAT_PROBE_TIMEOUT"]),
+            (
+                Owner::MoatServer,
+                &["__NIX_MOAT_LOG_LEVEL", "__NIX_MOAT_PROBE_TIMEOUT"],
+            ),
         ];
 
         for (owner, expected_removed) in cases {
@@ -708,6 +727,7 @@ mod tests {
                 "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
             ),
             (OwnedVariable::ProbeTimeout, "__NIX_MOAT_PROBE_TIMEOUT"),
+            (OwnedVariable::LogLevel, "__NIX_MOAT_LOG_LEVEL"),
         ];
         for (variable, name) in expected {
             assert_eq!(

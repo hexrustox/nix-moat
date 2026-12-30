@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,7 @@ const POST_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_PROBE_TIMEOUT_SECONDS: &str = "10";
+const DEFAULT_LOG_LEVEL: &str = "info";
 
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
@@ -96,6 +97,8 @@ fn main() -> ExitCode {
 }
 
 fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
+    let log_level = log_level_from_configuration(environment)?;
+    let _ = LOG_THRESHOLD.set(log_level);
     let probe_timeout = probe_timeout_from_configuration(environment)?;
     startup(become_child_subreaper(), "become child subreaper")?;
     let reaper = Arc::new(startup(ProcessReaper::start(), "start child reaper")?);
@@ -162,6 +165,34 @@ fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
     remove_command_socket(socket_path);
     shutdown_commands(&registry, signal);
     Ok(ExitCode::SUCCESS)
+}
+
+fn log_level_from_configuration(
+    environment: &OwnedEnvironment,
+) -> Result<LogLevel, StartupFailure> {
+    let operation = "read log level configuration";
+    let value = environment
+        .default_when_unset(OwnedVariable::LogLevel, OsStr::new(DEFAULT_LOG_LEVEL))
+        .map_err(|failure| StartupFailure {
+            operation,
+            cause: StartupCause::Presence(failure),
+        })?;
+    parse_log_level(value.as_os_str()).map_err(|cause| StartupFailure {
+        operation,
+        cause: StartupCause::Io(cause),
+    })
+}
+
+fn parse_log_level(value: &OsStr) -> io::Result<LogLevel> {
+    match value.as_bytes() {
+        b"error" => Ok(LogLevel::Error),
+        b"warning" => Ok(LogLevel::Warning),
+        b"info" => Ok(LogLevel::Info),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid log level: expected 'error', 'warning', or 'info'",
+        )),
+    }
 }
 
 fn probe_timeout_from_configuration(
@@ -2338,6 +2369,24 @@ impl LogLevel {
             Self::Info => "INFO",
         }
     }
+
+    const fn severity_rank(self) -> u8 {
+        match self {
+            Self::Error => 2,
+            Self::Warning => 1,
+            Self::Info => 0,
+        }
+    }
+
+    const fn is_at_least(self, minimum: Self) -> bool {
+        self.severity_rank() >= minimum.severity_rank()
+    }
+}
+
+static LOG_THRESHOLD: OnceLock<LogLevel> = OnceLock::new();
+
+fn configured_log_level() -> LogLevel {
+    LOG_THRESHOLD.get().copied().unwrap_or(LogLevel::Info)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2378,6 +2427,9 @@ fn emit_log_entries(entries: Vec<LogEntry>) {
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn log(level: LogLevel, command_id: Option<CommandId>, arguments: fmt::Arguments<'_>) {
+    if !level.is_at_least(configured_log_level()) {
+        return;
+    }
     let event = format!("{arguments}");
     let _guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let timestamp = format_timestamp(SystemTime::now());
