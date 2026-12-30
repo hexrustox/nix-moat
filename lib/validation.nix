@@ -26,6 +26,13 @@ let
     check = lib.isDerivation;
   };
 
+  imageArchive = types.mkOptionType {
+    name = "imageArchive";
+    description = "Nix derivation or path to a single-image Docker archive";
+    descriptionClass = "noun";
+    check = value: value == null || builtins.isPath value || derivation.check value;
+  };
+
   matches =
     type: value:
     type.check value
@@ -49,6 +56,7 @@ in
     nonEmptyPlainString
     nonEmptyPlainStringList
     derivation
+    imageArchive
     validate
     ;
 }
