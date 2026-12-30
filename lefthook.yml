@@ -9,3 +9,8 @@ pre-merge-commit:
   commands:
     check-fast:
       run: task check:fast
+
+pre-push:
+  commands:
+    check:
+      run: task check
