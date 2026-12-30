@@ -31,6 +31,8 @@ mod host_path;
 mod identity;
 #[path = "ctl/log.rs"]
 mod log;
+#[path = "ctl/log_level.rs"]
+mod log_level;
 #[path = "ctl/nested_selectors.rs"]
 mod nested_selectors;
 #[path = "ctl/owned_environment.rs"]
@@ -72,15 +74,13 @@ use common::{
     launcher_state_frame,
 };
 use ctl_support::{
-    EMPTY_MOAT_DEV_SHELL_FINGERPRINT, HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF,
-    MOAT_CTL_BIN, REMOVED_WRAPPER_DIR_ENV, Workspace, assert_failure,
+    EMPTY_MOAT_DEV_SHELL_FINGERPRINT, ExpectedCreate, HandshakeReaction, IMAGE_DRV, IMAGE_PATH,
+    IMAGE_REF, MOAT_CTL_BIN, REMOVED_WRAPPER_DIR_ENV, Workspace, assert_failure,
     assert_startup_socket_removed, assert_stdout_empty, assert_success, assert_success_with_states,
     assert_success_with_stderr, base_ctl_config_value, connect_startup_socket, ctl_config_json,
-    expected_command_wrapper_dir, expected_container_name, expected_create_call,
-    expected_create_call_with_name_and_watch_files, expected_create_call_with_watch_files,
-    expected_host_output_bytes, expected_stdout, invalid_ctl_config_cases, launcher_config_json,
-    project_id, seed_devshell_cache, shell_quote, string_args, wait_for_process_exit,
-    wait_for_startup_socket,
+    expected_command_wrapper_dir, expected_container_name, expected_host_output_bytes,
+    expected_stdout, invalid_ctl_config_cases, launcher_config_json, project_id,
+    seed_devshell_cache, shell_quote, string_args, wait_for_process_exit, wait_for_startup_socket,
 };
 use support::polling::wait_until_default;
 use support::process::{ChildIo, OutputTarget, RunningChild, StdinInput};

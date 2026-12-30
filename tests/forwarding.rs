@@ -31,6 +31,8 @@ mod probes;
 mod pty_harness;
 #[path = "forwarding/server_forwarding.rs"]
 mod server_forwarding;
+#[path = "forwarding/server_log_level.rs"]
+mod server_log_level;
 #[path = "forwarding/server_process_cleanup.rs"]
 mod server_process_cleanup;
 #[path = "forwarding/server_protocol.rs"]
