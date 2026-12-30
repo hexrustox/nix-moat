@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -13,6 +14,7 @@ use crate::harness::{Phase, assert_success, output_text, run_ok};
 
 const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-linux";
+const FIXTURE_CHECKOUT_PLACEHOLDER: &str = "@NIX_MOAT_CHECKOUT@";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvaluatedFixture {
@@ -335,6 +337,64 @@ fn validate_store_paths(paths: &[String], context: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn encode_fixture_checkout_path(checkout: &Path) -> String {
+    // Percent-encode everything except unreserved URI characters and path
+    // separators so the result is safe in both a Nix string and a flake URL.
+    let mut encoded = String::new();
+    for &byte in checkout.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            encoded.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    encoded
+}
+
+fn read_only_mount_options(path: &Path) -> [String; 2] {
+    let path = path
+        .to_str()
+        .unwrap_or_else(|| panic!("fixture mount path should be UTF-8; actual: {path:?}"));
+    ["--volume".to_owned(), format!("{path}:{path}:ro")]
+}
+
+fn find_unresolved_placeholder(text: &str) -> Option<&str> {
+    let mut remaining = text;
+    while let Some(open) = remaining.find('@') {
+        let after_open = &remaining[open + 1..];
+        let close = after_open.find('@')?;
+        let token = &after_open[..close];
+        if !token.is_empty()
+            && token
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Some(&remaining[open..open + close + 2]);
+        }
+        remaining = &after_open[close + 1..];
+    }
+    None
+}
+
+fn render_fixture_flake(template: &str, checkout: &Path) -> Result<String, String> {
+    if !template.contains(FIXTURE_CHECKOUT_PLACEHOLDER) {
+        return Err(format!(
+            "fixture flake template should contain checkout placeholder '{FIXTURE_CHECKOUT_PLACEHOLDER}'"
+        ));
+    }
+    let checkout = encode_fixture_checkout_path(checkout);
+    let rendered = template.replace(FIXTURE_CHECKOUT_PLACEHOLDER, &checkout);
+    if let Some(placeholder) = find_unresolved_placeholder(&rendered) {
+        return Err(format!(
+            "fixture flake template rendering left unresolved placeholder '{placeholder}'"
+        ));
+    }
+    Ok(rendered)
+}
+
 fn dev_nixpkgs_ref(lock_path: &Path) -> String {
     let contents = fs::read_to_string(lock_path)
         .unwrap_or_else(|error| panic!("failed to read dev flake lock {lock_path:?}: {error}"));
@@ -355,13 +415,65 @@ fn dev_nixpkgs_ref(lock_path: &Path) -> String {
     )
 }
 
+fn checkout_git_common_dir(checkout: &Path) -> PathBuf {
+    let mut command = Command::new("git");
+    command
+        .current_dir(checkout)
+        .args(["rev-parse", "--git-common-dir"]);
+    let output = run_ok(
+        &mut command,
+        &format!(
+            "fixture checkout resolution failed: cannot resolve git common directory for checkout {checkout:?}"
+        ),
+    );
+    let reported = output_text(&output.stdout).trim().to_owned();
+    let common_dir = if Path::new(&reported).is_absolute() {
+        PathBuf::from(&reported)
+    } else {
+        checkout.join(&reported)
+    };
+    fs::canonicalize(&common_dir).unwrap_or_else(|error| {
+        panic!(
+            "fixture checkout resolution failed: cannot resolve git common directory {common_dir:?} for checkout {checkout:?}: {error}"
+        )
+    })
+}
+
 pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
     let _phase = Phase::new("materialize_fixture");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixture = repository.join("tests/e2e/fixture/flake.nix");
-    fs::copy(&fixture, project.join("flake.nix"))
-        .unwrap_or_else(|error| panic!("failed to copy fixture flake {fixture:?}: {error}"));
-    let podman_options_json = serde_json::to_string(podman_options)
+    let (checkout, git_common_dir) = {
+        let _phase = Phase::new("resolve_checkout");
+        let checkout = fs::canonicalize(&repository).unwrap_or_else(|error| {
+            panic!("fixture checkout resolution failed for {repository:?}: {error}")
+        });
+        let git_common_dir = checkout_git_common_dir(&checkout);
+        (checkout, git_common_dir)
+    };
+
+    let template_path = checkout.join("tests/e2e/fixture/flake.nix");
+    let rendered = {
+        let _phase = Phase::new("render_fixture_flake");
+        let template = fs::read_to_string(&template_path).unwrap_or_else(|error| {
+            panic!("fixture template rendering failed: cannot read {template_path:?}: {error}")
+        });
+        render_fixture_flake(&template, &checkout).unwrap_or_else(|reason| {
+            panic!("fixture template rendering failed for checkout {checkout:?}: {reason}")
+        })
+    };
+
+    let mut fixture_podman_options = podman_options.to_vec();
+    fixture_podman_options.extend(read_only_mount_options(&checkout));
+    // A linked worktree keeps its Git metadata in a common directory outside
+    // the checkout, so mount that read-only too for container-side git inputs.
+    if !git_common_dir.starts_with(&checkout) {
+        fixture_podman_options.extend(read_only_mount_options(&git_common_dir));
+    }
+
+    fs::write(project.join("flake.nix"), rendered).unwrap_or_else(|error| {
+        panic!("fixture template rendering failed: cannot write rendered flake.nix: {error}")
+    });
+    let podman_options_json = serde_json::to_string(&fixture_podman_options)
         .expect("fixture podman options should serialize as JSON");
     fs::write(
         project.join("podman-options.json"),
@@ -370,20 +482,6 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
     .expect("fixture podman-options.json should be writable");
     fs::write(project.join(".gitignore"), ".nix-moat/\n")
         .expect("fixture .gitignore should be writable");
-
-    let nix_moat_dir = project.join("nix-moat");
-    fs::create_dir(&nix_moat_dir).expect("fixture nix-moat directory should be creatable");
-    for entry in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "flake.nix",
-        "flake.lock",
-        "lib",
-        "src",
-        "tests",
-    ] {
-        copy_recursive(&repository.join(entry), &nix_moat_dir.join(entry));
-    }
 
     run_git(project, &["init", "-q"], "git init should succeed");
     run_git(
@@ -407,20 +505,21 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         "initial fixture commit should succeed",
     );
 
-    let nixpkgs_ref = dev_nixpkgs_ref(&repository.join("dev/flake.lock"));
+    let nixpkgs_ref = dev_nixpkgs_ref(&checkout.join("dev/flake.lock"));
     let mut lock_command = Command::new("nix");
     lock_command.current_dir(project).args([
         "flake",
         "lock",
+        "--allow-dirty-locks",
         "--override-input",
         "nixpkgs",
         &nixpkgs_ref,
     ]);
     {
-        let _lock_phase = Phase::new("flake_lock");
+        let _lock_phase = Phase::new("lock_fixture");
         run_ok(
             &mut lock_command,
-            "fixture flake.lock should be generated from the local nix-moat input; generating a cold lock requires network access or configured substituters",
+            "fixture locking failed: fixture flake.lock should be generated from the mounted nix-moat checkout and pinned nixpkgs input; generating a cold lock requires network access or configured substituters",
         );
     }
     run_git(
@@ -433,32 +532,6 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) {
         &["commit", "-q", "-m", "lock"],
         "fixture lock commit should succeed",
     );
-}
-
-fn copy_recursive(source: &Path, destination: &Path) {
-    let metadata = fs::metadata(source)
-        .unwrap_or_else(|error| panic!("failed to inspect fixture source {source:?}: {error}"));
-    if metadata.is_dir() {
-        fs::create_dir_all(destination).unwrap_or_else(|error| {
-            panic!("failed to create fixture directory {destination:?}: {error}")
-        });
-        let entries = fs::read_dir(source)
-            .unwrap_or_else(|error| panic!("failed to read fixture directory {source:?}: {error}"));
-        for entry in entries {
-            let entry =
-                entry.unwrap_or_else(|error| panic!("failed to read entry in {source:?}: {error}"));
-            copy_recursive(&entry.path(), &destination.join(entry.file_name()));
-        }
-    } else if metadata.is_file() {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).unwrap_or_else(|error| {
-                panic!("failed to create fixture parent directory {parent:?}: {error}")
-            });
-        }
-        fs::copy(source, destination).unwrap_or_else(|error| {
-            panic!("failed to copy fixture file {source:?} to {destination:?}: {error}")
-        });
-    }
 }
 
 pub(crate) fn run_git(project: &Path, args: &[&str], context: &str) {
@@ -475,7 +548,7 @@ mod tests {
 
     use super::{
         EvaluatedFixture, FixtureEvaluationKey, dev_nixpkgs_ref, fixture_evaluation_cache,
-        memoized_fixture_evaluation,
+        memoized_fixture_evaluation, read_only_mount_options, render_fixture_flake,
     };
     use crate::harness::unique_name;
 
@@ -518,6 +591,94 @@ mod tests {
             dev_nixpkgs_ref(&lock_path),
             "github:nixos/nixpkgs/abc123",
             "dev nixpkgs ref should use locked owner, repo, and revision"
+        );
+    }
+
+    #[test]
+    fn render_fixture_flake_replaces_every_placeholder_with_concrete_inputs() {
+        let template = r#"{
+  inputs = {
+    nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
+    dev.url = "path:@NIX_MOAT_CHECKOUT@/dev";
+  };
+}"#;
+        let checkout = Path::new("/srv/nix-moat");
+
+        let rendered = render_fixture_flake(template, checkout)
+            .unwrap_or_else(|reason| panic!("input: template with checkout placeholder; expected: successful render; actual error: {reason}"));
+        let expected = r#"{
+  inputs = {
+    nix-moat.url = "git+file:///srv/nix-moat";
+    dev.url = "path:/srv/nix-moat/dev";
+  };
+}"#;
+        assert_eq!(
+            rendered, expected,
+            "input: template with two checkout placeholders and checkout {checkout:?}; expected rendered concrete inputs: {expected:?}; actual: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn render_fixture_flake_percent_encodes_unusual_checkout_path() {
+        let template = "url = \"git+file://@NIX_MOAT_CHECKOUT@\";";
+        let checkout = Path::new("/srv/nix moat/project#1%");
+
+        let rendered = render_fixture_flake(template, checkout)
+            .unwrap_or_else(|reason| panic!("input: checkout path {checkout:?}; expected: successful render; actual error: {reason}"));
+        let expected = "url = \"git+file:///srv/nix%20moat/project%231%25\";";
+        assert_eq!(
+            rendered, expected,
+            "input: checkout path {checkout:?}; expected encoded flake URL: {expected:?}; actual: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn render_fixture_flake_encodes_nix_string_metacharacters_and_placeholder_text() {
+        let template = "url = \"git+file://@NIX_MOAT_CHECKOUT@\";";
+        let checkout = Path::new(r#"/srv/nix"moat/${env}/back\slash/@NIX_MOAT_CHECKOUT@"#);
+
+        let rendered = render_fixture_flake(template, checkout)
+            .unwrap_or_else(|reason| panic!("input: checkout path {checkout:?}; expected: successful render; actual error: {reason}"));
+        let expected = "url = \"git+file:///srv/nix%22moat/%24%7Benv%7D/back%5Cslash/%40NIX_MOAT_CHECKOUT%40\";";
+        assert_eq!(
+            rendered, expected,
+            "input: checkout path {checkout:?}; expected Nix-string-safe encoded URL: {expected:?}; actual: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn render_fixture_flake_fails_when_a_placeholder_remains() {
+        let template = r#"{
+  nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
+  other.url = "path:@UNRESOLVED_PLACEHOLDER@/other";
+}"#;
+        let checkout = Path::new("/srv/nix-moat");
+
+        let result = render_fixture_flake(template, checkout);
+        let error = match result {
+            Ok(rendered) => panic!(
+                "input: template with unresolved placeholder @UNRESOLVED_PLACEHOLDER@ and checkout {checkout:?}; expected: Err; actual: Ok({rendered:?})"
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("@UNRESOLVED_PLACEHOLDER@"),
+            "input: template with unresolved placeholder @UNRESOLVED_PLACEHOLDER@ and checkout {checkout:?}; expected error identifying placeholder; actual error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_mount_options_mount_checkout_at_same_path_read_only() {
+        let checkout = Path::new("/srv/nix moat/checkout");
+
+        let options = read_only_mount_options(checkout);
+        let expected = [
+            "--volume".to_owned(),
+            "/srv/nix moat/checkout:/srv/nix moat/checkout:ro".to_owned(),
+        ];
+        assert_eq!(
+            options, expected,
+            "input: checkout path {checkout:?}; expected read-only same-path bind mount options: {expected:?}; actual: {options:?}"
         );
     }
 
