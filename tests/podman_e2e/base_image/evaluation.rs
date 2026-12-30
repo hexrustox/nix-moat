@@ -1535,10 +1535,20 @@ pub(super) fn verify_invalid_command_wrappers_fail_evaluation(project: &Path) {
 
 pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
     let _phase = Phase::new("verify_invalid_image_values_fail_evaluation");
+    let expected =
+        "nix-moat: invalid image: expected Nix derivation or path to a single-image Docker archive";
     let cases = [
         (
             "registry reference string",
             ".#invalidImages.x86_64-linux.registryReference",
+        ),
+        (
+            "absolute path string",
+            ".#invalidImages.x86_64-linux.absolutePathString",
+        ),
+        (
+            "store-path string",
+            ".#invalidImages.x86_64-linux.storePathString",
         ),
         ("list", ".#invalidImages.x86_64-linux.list"),
         ("number", ".#invalidImages.x86_64-linux.number"),
@@ -1561,12 +1571,53 @@ pub(super) fn verify_invalid_image_values_fail_evaluation(project: &Path) {
         );
         let stderr = output_text(&output.stderr);
         assert!(
-            stderr.contains("invalid image")
-                && stderr.contains("derivation")
-                && stderr.contains("path"),
-            "invalid image value ({label}) should fail with a clear error naming image and accepted types; input: {label}; expected stderr containing 'invalid image', 'derivation', and 'path'; actual stderr: {stderr:?}"
+            stderr.contains(expected),
+            "invalid image value ({label}) should fail with {expected:?}; input: {label}; expected stderr containing: {expected:?}; actual stderr: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains(&format!("{expected}.")),
+            "invalid image value ({label}) error message must not have a trailing period; input: {label}; expected no trailing period after: {expected:?}; actual stderr: {stderr:?}"
         );
     }
+}
+
+pub(super) fn verify_invalid_image_validation_is_lazy(project: &Path) {
+    let _phase = Phase::new("verify_invalid_image_validation_is_lazy");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#lazyInvalidImageArguments.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "evaluating an unrelated returned field should not force image validation",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "lazy invalid image argument evaluation should return valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(object) = value else {
+        panic!(
+            "lazy invalid image argument evaluation should return a JSON object; actual: {value:?}"
+        );
+    };
+    let shell_hook = object
+        .get("moatDevShellShellHook")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("lazy invalid image argument evaluation should include string 'moatDevShellShellHook'; actual: {object:?}")
+        });
+    let default_shell_hook = object
+        .get("defaultMoatDevShellShellHook")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!("lazy invalid image argument evaluation should include string 'defaultMoatDevShellShellHook'; actual: {object:?}")
+        });
+    assert_eq!(
+        shell_hook, default_shell_hook,
+        "invalid image arguments must not alter the moat devshell when an unrelated returned field is evaluated; expected shell hook: {default_shell_hook:?}; actual shell hook: {shell_hook:?}"
+    );
 }
 
 pub(super) fn verify_invalid_base_archives_fail_build(project: &Path) {

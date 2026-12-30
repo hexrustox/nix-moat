@@ -44,15 +44,7 @@ in
         validation.validate "podmanOptions" validation.nonEmptyPlainStringList
           podmanOptions;
       validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
-      validImage =
-        if image == null then
-          null
-        else if builtins.isPath image then
-          image
-        else if builtins.isAttrs image && (image.type or null) == "derivation" then
-          image
-        else
-          throw "nix-moat: invalid image: expected a Nix derivation or path to a single-image Docker archive";
+      validImage = validation.validate "image" validation.imageArchive image;
       plan = buildPlan.mkBuildPlan pkgs { baseImage = validImage; };
       builtPackages = plan.packages;
       imageRef = "${imageName}:${builtPackages.image.imageTag}";

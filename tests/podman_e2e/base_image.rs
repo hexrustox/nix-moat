@@ -137,6 +137,7 @@ pub(crate) fn run() {
     evaluation::verify_command_wrapper_configs(&workspace.project);
     evaluation::verify_invalid_command_wrappers_fail_evaluation(&workspace.project);
     evaluation::verify_invalid_image_values_fail_evaluation(&workspace.project);
+    evaluation::verify_invalid_image_validation_is_lazy(&workspace.project);
     let (base_tag, alternate_tag) = verify_base_image_tags(&evaluation.base_image_tags);
     evaluation::verify_invalid_base_archives_fail_build(&workspace.project);
 
