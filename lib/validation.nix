@@ -3,7 +3,7 @@ let
   lib = pkgs.lib;
   types = lib.types;
 
-  wrapperNamePattern = "[A-Za-z0-9_][A-Za-z0-9._+-]*";
+  wrapperNameRule = import ./command-wrapper-name.nix;
 
   plainString = types.mkOptionType {
     name = "plainString";
@@ -37,9 +37,9 @@ let
 
   wrapperName = types.mkOptionType {
     name = "wrapperName";
-    description = "${nonEmptyPlainString.description} matching the pattern '${wrapperNamePattern}'";
+    description = "${nonEmptyPlainString.description} matching the pattern '${wrapperNameRule.pattern}'";
     descriptionClass = "noun";
-    check = value: nonEmptyPlainString.check value && builtins.match wrapperNamePattern value != null;
+    check = value: nonEmptyPlainString.check value && wrapperNameRule.isValid value;
   };
 
   wrappersCommand = types.either nonEmptyPlainString (types.nonEmptyListOf nonEmptyPlainString);
@@ -132,13 +132,9 @@ let
 in
 {
   inherit
-    plainString
     nonEmptyPlainString
     nonEmptyPlainStringList
-    derivation
     imageArchive
-    wrapperName
-    commandWrappers
     validate
     validateCommandWrappers
     ;
