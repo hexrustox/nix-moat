@@ -9,6 +9,14 @@
 use std::fs;
 use std::path::PathBuf;
 
+const SHARED_NIX_CACHE_SETTINGS: [&str; 5] = [
+    "/home/runner/.cache/nix",
+    "/nix/store",
+    "/nix/var/nix/db",
+    "nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}",
+    "restore-keys: |\n            nix-moat-nix-store-v1-${{ runner.os }}-",
+];
+
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -236,13 +244,7 @@ fn stable_workflow_verifies_beta_asset_and_publishes_without_checks_or_rebuild()
         workflow.contains("uses: nixbuild/nix-quick-install-action@"),
         "input: stable workflow Nix setup; expected pinned Nix installation action; actual workflow:\n{workflow}"
     );
-    for shared_cache_setting in [
-        "/home/runner/.cache/nix",
-        "/nix/store",
-        "/nix/var/nix/db",
-        "nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}",
-        "restore-keys: |\n            nix-moat-nix-store-v1-${{ runner.os }}-",
-    ] {
+    for shared_cache_setting in SHARED_NIX_CACHE_SETTINGS {
         for (name, text) in [
             ("stable workflow", &workflow),
             ("beta workflow", &beta_workflow),
@@ -276,6 +278,143 @@ fn stable_workflow_verifies_beta_asset_and_publishes_without_checks_or_rebuild()
         assert!(
             !workflow.contains(forbidden),
             "input: stable workflow; expected no {forbidden:?} check or rebuild path; actual workflow:\n{workflow}"
+        );
+    }
+}
+
+#[test]
+fn cache_warmer_triggers_only_on_main_push_for_build_relevant_paths_with_pinned_actions_and_minimal_permissions()
+ {
+    let workflow = read_workflow("cache-warmer.yml");
+
+    assert!(
+        workflow.contains("on:\n  push:\n    branches:\n      - main\n    paths:\n"),
+        "input: cache warmer trigger; expected main-only push trigger with path filters; actual workflow:\n{workflow}"
+    );
+    for required_path in [
+        "      - 'Cargo.lock'",
+        "      - 'Cargo.toml'",
+        "      - 'flake.lock'",
+        "      - 'flake.nix'",
+        "      - 'dev/flake.lock'",
+        "      - 'dev/flake.nix'",
+        "      - 'lib/**'",
+        "      - 'release/flake.lock'",
+        "      - 'release/flake.nix'",
+        "      - 'src/**'",
+    ] {
+        assert!(
+            workflow.contains(required_path),
+            "input: cache warmer paths; expected build-relevant path {required_path:?}; actual workflow:\n{workflow}"
+        );
+    }
+    for forbidden in [
+        "pull_request",
+        "pull_request_target",
+        "workflow_dispatch",
+        "schedule:",
+        "tags:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "input: cache warmer; expected no {forbidden:?} trigger or gate; actual workflow:\n{workflow}"
+        );
+    }
+    assert!(
+        workflow.contains("permissions:\n  contents: read\n"),
+        "input: cache warmer permissions; expected minimal contents: read permission; actual workflow:\n{workflow}"
+    );
+    for forbidden_permission in [
+        "actions:",
+        "packages:",
+        "id-token:",
+        "pull-requests:",
+        "statuses:",
+        "security-events:",
+        "deployments:",
+        "issues:",
+        "contents: write",
+    ] {
+        assert!(
+            !workflow.contains(forbidden_permission),
+            "input: cache warmer permissions; expected no {forbidden_permission:?} permission; actual workflow:\n{workflow}"
+        );
+    }
+    assert!(
+        !workflow.contains("secrets.") && !workflow.contains("secrets["),
+        "input: cache warmer; expected no extra secrets; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.to_ascii_lowercase().contains("cachix"),
+        "input: cache warmer; expected no Cachix integration; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("substituters"),
+        "input: cache warmer; expected no external binary cache configuration; actual workflow:\n{workflow}"
+    );
+    assert_pinned_actions(&workflow, "input: cache warmer");
+}
+
+#[test]
+fn cache_warmer_warms_release_and_dev_inputs_using_shared_cache_without_test_gate_or_publication() {
+    let workflow = read_workflow("cache-warmer.yml");
+    let beta_workflow = read_workflow("beta-release.yml");
+    let stable_workflow = read_workflow("stable-release.yml");
+
+    assert!(
+        workflow.contains("uses: actions/cache/restore@"),
+        "input: cache warmer cache; expected GitHub Actions restore action before warming; actual workflow:\n{workflow}"
+    );
+    assert!(
+        workflow.contains("uses: actions/cache/save@"),
+        "input: cache warmer cache; expected GitHub Actions save action after warming; actual workflow:\n{workflow}"
+    );
+    assert!(
+        workflow.contains("uses: nixbuild/nix-quick-install-action@"),
+        "input: cache warmer Nix setup; expected pinned Nix installation action; actual workflow:\n{workflow}"
+    );
+    for shared_cache_setting in SHARED_NIX_CACHE_SETTINGS {
+        for (name, text) in [
+            ("cache warmer", &workflow),
+            ("beta workflow", &beta_workflow),
+            ("stable workflow", &stable_workflow),
+        ] {
+            assert!(
+                text.contains(shared_cache_setting),
+                "input: {name} cache; expected shared cache setting {shared_cache_setting:?} so default-branch caches can be reused by tag workflows; actual workflow:\n{text}"
+            );
+        }
+    }
+    let phase_order = [
+        "uses: actions/cache/restore@",
+        "nix build --no-link --no-write-lock-file ./release#archive",
+        "nix develop ./dev --command true",
+        "uses: actions/cache/save@",
+    ];
+    let mut cursor = 0;
+    for command in phase_order {
+        let position = workflow
+            .find(command)
+            .unwrap_or_else(|| panic!("input: cache warmer; expected command {command:?}"));
+        assert!(
+            position >= cursor,
+            "input: cache warmer; expected {command:?} after previous warming phase; actual position {position}, previous {cursor}"
+        );
+        cursor = position;
+    }
+    for forbidden in [
+        "task check",
+        "task test",
+        "cargo nextest",
+        "moat-release",
+        "publish",
+        "GH_TOKEN",
+        "gh ",
+        "if:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "input: cache warmer; expected no {forbidden:?} test gate or publication path; actual workflow:\n{workflow}"
         );
     }
 }

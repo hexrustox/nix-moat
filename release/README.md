@@ -97,6 +97,12 @@ After verifying the beta bytes, it publishes those identical bytes to the stable
 
 `lefthook.yml` runs `release/pre-push.sh` with `use_stdin: true` so the hook receives Git's `<local-ref> <local-sha> <remote-ref> <remote-sha>` lines. Every pushed tag ref is routed to `moat-release validate-tag <tag> --commit <sha>` (using `moat-release` from `PATH` when present, otherwise `cargo run --locked --quiet --bin moat-release --`). Malformed release-like tags are rejected. Ordinary branch pushes keep the existing `task check` behavior and do not rebuild a release archive; an empty ref list or a mixed branch-and-tag push also runs `task check` in addition to validating tags.
 
+### Main-branch cache warmer
+
+`.github/workflows/cache-warmer.yml` triggers only on `push` to `main` when build-relevant paths change: `flake.nix`/`flake.lock`, `dev/flake.nix`/`dev/flake.lock`, `release/flake.nix`/`release/flake.lock`, `Cargo.toml`/`Cargo.lock`, `src/**`, and `lib/**`. Those inputs determine the pinned release environment, the development shell/tool closure, and the compiled archive derivation. Documentation, tests, smoke-test material, release tooling, manifest-only changes, and other workflow edits do not alter what the warmer populates and do not trigger it. There is no pull-request, tag, or scheduled trigger.
+
+The warmer uses the same pinned actions, minimal `contents: read` permission, and normal repository token as the release workflows with no extra secrets and no external binary cache. It restores the shared GitHub Actions cache, warms only the release archive dependencies (`nix build --no-link --no-write-lock-file ./release#archive`) and development shell/tool closure (`nix develop ./dev --command true`), and saves the same cache paths under the shared key. It does not run `task check` or any other test gate and does not build or publish release artifacts, so pull requests and ordinary main pushes gain no test or publication gate.
+
 ### Beta-tag workflow
 
 `.github/workflows/beta-release.yml` triggers only on `push` tags matching `v*-beta*`, so stable tags never enter the beta publication path and malformed beta-like tags reach shared validation instead of skipping it. It has no pull-request or main-branch gate. The job uses `permissions: { contents: write }` with the normal `github.token` (no extra secrets) and pins every action to a full commit SHA. It restores only the GitHub Actions cache populated on the default branch; no external binary cache or Cachix is configured.
