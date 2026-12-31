@@ -44,6 +44,18 @@ jobs:
           archive_path="$(nix build --no-link --print-out-paths ./release#archive)"
           version="$(nix eval --raw --impure --expr '(builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version')"
           asset="nix-moat-${version}-x86_64-linux.tar.gz"
+
+          expected_hash="$(sed -n 's/^[[:space:]]*hash = "\(sha256-[^"]*\)";$/\1/p' lib/prebuilt.nix)"
+          if [[ -z "$expected_hash" ]]; then
+            printf 'release: cannot read archive hash from lib/prebuilt.nix\n' >&2
+            exit 1
+          fi
+          actual_hash="$(nix hash file --type sha256 --sri "$archive_path")"
+          if [[ "$actual_hash" != "$expected_hash" ]]; then
+            printf 'release: archive hash mismatch: expected %s, got %s\n' "$expected_hash" "$actual_hash" >&2
+            exit 1
+          fi
+
           install -Dm0644 "$archive_path" "$asset"
           printf 'asset=%s\n' "$asset" >> "$GITHUB_OUTPUT"
 
