@@ -128,6 +128,7 @@ pub(crate) fn run() {
     let packages = evaluation::build_base_image_packages(&workspace.project);
 
     evaluation::verify_default_image_unchanged(&evaluation);
+    evaluation::verify_binary_source_selection(&workspace.project);
     evaluation::verify_moat_devshell_fragments(&workspace.project);
     evaluation::verify_host_shell_hook_delegates_path(&workspace.project);
     evaluation::verify_command_wrapper_compilation(&workspace.project);

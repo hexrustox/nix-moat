@@ -1,20 +1,18 @@
-{
-  src,
-  rustOverlay,
-}:
+{ src }:
 let
-  buildPlan = import ./build-plan.nix {
-    inherit
-      src
-      rustOverlay
-      ;
-  };
+  buildPlan = import ./build-plan.nix { inherit src; };
   inherit (buildPlan)
     rustVersion
     imageName
     ;
 
-  mkPackages = pkgs: (buildPlan.mkBuildPlan pkgs { }).packages;
+  mkPackages =
+    pkgs:
+    {
+      localCompile ? false,
+      rustOverlay ? null,
+    }:
+    (buildPlan.mkBuildPlan pkgs { inherit localCompile rustOverlay; }).packages;
 in
 {
   inherit mkPackages rustVersion;
@@ -29,6 +27,8 @@ in
       podmanOptions ? [ ],
       image ? null,
       commandWrappers ? [ ],
+      localCompile ? false,
+      rustOverlay ? null,
     }:
     let
       validation = import ./validation.nix { inherit pkgs; };
@@ -47,7 +47,10 @@ in
           podmanOptions;
       validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
       validImage = validation.validate "image" validation.imageArchive image;
-      plan = buildPlan.mkBuildPlan pkgs { baseImage = validImage; };
+      plan = buildPlan.mkBuildPlan pkgs {
+        baseImage = validImage;
+        inherit localCompile rustOverlay;
+      };
       builtPackages = plan.packages;
       imageRef = "${imageName}:${builtPackages.image.imageTag}";
       imagePath = builtins.unsafeDiscardStringContext "${builtPackages.image}";

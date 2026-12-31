@@ -3,24 +3,33 @@
     nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
     dev.url = "path:@NIX_MOAT_CHECKOUT@/dev";
     nixpkgs.follows = "dev/nixpkgs";
+    rust-overlay.follows = "dev/rust-overlay";
   };
 
   outputs =
-    { nix-moat, nixpkgs, ... }:
+    {
+      nix-moat,
+      nixpkgs,
+      rust-overlay,
+      ...
+    }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
       # lib.fileset requires a path value, while flake inputs expose outPath as a string.
       nixMoatSource = /. + builtins.unsafeDiscardStringContext nix-moat.outPath;
-      nixMoatLibrary = import (nixMoatSource + "/lib") {
-        src = nixMoatSource;
-        rustOverlay = nix-moat.inputs.rust-overlay.overlays.default;
+      nixMoatLibrary = import (nixMoatSource + "/lib") { src = nixMoatSource; };
+      localCompileArgs = {
+        localCompile = true;
+        rustOverlay = rust-overlay.overlays.default;
       };
+      mkPackages = nixMoatLibrary.mkPackages pkgs localCompileArgs;
       mkMoatArgs = {
         inherit pkgs;
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
-      };
+      }
+      // localCompileArgs;
       libraryMoat = nixMoatLibrary.mkMoat mkMoatArgs;
       fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
         if [ -n "''${MOAT_E2E_FORWARDED+x}" ]; then
@@ -545,10 +554,8 @@
       defaultImagePaths.${system} = {
         moatImage = builtins.unsafeDiscardStringContext libraryMoat.image.outPath;
         moatImageDrv = builtins.unsafeDiscardStringContext libraryMoat.image.drvPath;
-        mkPackagesImage = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.outPath;
-        mkPackagesImageDrv = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.drvPath;
+        mkPackagesImage = builtins.unsafeDiscardStringContext mkPackages.image.outPath;
+        mkPackagesImageDrv = builtins.unsafeDiscardStringContext mkPackages.image.drvPath;
       };
       forwardEnvImagePaths.${system} = {
         moatImage = builtins.unsafeDiscardStringContext moatWithForwardEnv.image.outPath;
@@ -742,8 +749,8 @@
       };
       commandWrapperCompilation.${system} = {
         builtInPackagePaths = {
-          moat = packagePath (nixMoatLibrary.mkPackages pkgs).moat;
-          moat-ctl = packagePath (nixMoatLibrary.mkPackages pkgs).moat-ctl;
+          moat = packagePath mkPackages.moat;
+          moat-ctl = packagePath mkPackages.moat-ctl;
         };
         expectedPackagePaths = {
           fixtureMoat = packagePath fixtureMoatPackage;
@@ -803,8 +810,8 @@
         compiledHostDevShellPackagePaths = packagePaths moatWithCompiledCommandWrappers.hostDevShell.packages;
         moatShellHook = moat.moatDevShell.shellHook;
         builtInPackagePaths = {
-          moat = packagePath (nixMoatLibrary.mkPackages pkgs).moat;
-          moat-ctl = packagePath (nixMoatLibrary.mkPackages pkgs).moat-ctl;
+          moat = packagePath mkPackages.moat;
+          moat-ctl = packagePath mkPackages.moat-ctl;
         };
         extraHostPackagePaths = packagePaths [ fixtureHostPackage ];
         extraHostShellHook = extraHostShellHook;
@@ -813,12 +820,72 @@
         composedHostDevShellDrv = builtins.unsafeDiscardStringContext composedHostShell.drvPath;
         imagePath = builtins.unsafeDiscardStringContext moat.image.outPath;
         imageDrvPath = builtins.unsafeDiscardStringContext moat.image.drvPath;
-        mkPackagesImagePath = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.outPath;
-        mkPackagesImageDrvPath = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.drvPath;
+        mkPackagesImagePath = builtins.unsafeDiscardStringContext mkPackages.image.outPath;
+        mkPackagesImageDrvPath = builtins.unsafeDiscardStringContext mkPackages.image.drvPath;
         commandWrappersImagePath = builtins.unsafeDiscardStringContext moatWithCommandWrappers.image.outPath;
         commandWrappersImageDrvPath = builtins.unsafeDiscardStringContext moatWithCommandWrappers.image.drvPath;
+      };
+      binarySourceMetadata.${system} =
+        let
+          binaryNames = [
+            "moat"
+            "moat-ctl"
+            "moat-launcher"
+            "moat-server"
+          ];
+        in
+        {
+          packageNames = builtins.attrNames mkPackages;
+          binaryNames = builtins.listToAttrs (
+            map (name: {
+              inherit name;
+              value = mkPackages.${name}.name;
+            }) binaryNames
+          );
+          mainPrograms = builtins.listToAttrs (
+            map (name: {
+              inherit name;
+              value = mkPackages.${name}.meta.mainProgram;
+            }) binaryNames
+          );
+          descriptions = builtins.listToAttrs (
+            map (name: {
+              inherit name;
+              value = mkPackages.${name}.meta.description;
+            }) binaryNames
+          );
+          imageName = mkPackages.image.name;
+          imageDescription = mkPackages.image.meta.description;
+        };
+      binarySourceCases.${system} = {
+        prebuiltDefaultMkPackages = (nixMoatLibrary.mkPackages pkgs { }).moat.drvPath;
+        prebuiltDefaultMkMoat =
+          (nix-moat.lib.mkMoat {
+            inherit pkgs;
+          }).hostDevShell.shellHook;
+        prebuiltThrowingOverlayMkPackages =
+          (nixMoatLibrary.mkPackages pkgs {
+            localCompile = false;
+            rustOverlay = throw "prebuilt overlay must not be evaluated";
+          }).moat.drvPath;
+        prebuiltThrowingOverlayMkMoat =
+          (nix-moat.lib.mkMoat {
+            inherit pkgs;
+            localCompile = false;
+            rustOverlay = throw "prebuilt overlay must not be evaluated";
+          }).hostDevShell.shellHook;
+        prebuiltThrowingOverlayMoatShellHook =
+          (nix-moat.lib.mkMoat {
+            inherit pkgs;
+            rustOverlay = throw "prebuilt overlay must not be evaluated";
+          }).moatDevShell.shellHook;
+        localMissingOverlayMkPackages =
+          (nixMoatLibrary.mkPackages pkgs { localCompile = true; }).moat.drvPath;
+        localMissingOverlayMkMoat =
+          (nix-moat.lib.mkMoat {
+            inherit pkgs;
+            localCompile = true;
+          }).hostDevShell.shellHook;
       };
       invalidMkMoatArguments.${system} = {
         hostPackages = (mkFixtureMoat { packages = [ fixtureHostPackage ]; }).hostDevShell.shellHook;

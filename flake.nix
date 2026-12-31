@@ -1,15 +1,5 @@
 {
-  inputs = {
-    rust-overlay.url = "github:oxalica/rust-overlay";
+  outputs = _: {
+    lib.mkMoat = (import ./lib { src = ./.; }).mkMoat;
   };
-
-  outputs =
-    { rust-overlay, ... }:
-    {
-      lib.mkMoat =
-        (import ./lib {
-          src = ./.;
-          rustOverlay = rust-overlay.overlays.default;
-        }).mkMoat;
-    };
 }

@@ -242,6 +242,162 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "binary source metadata and error-case assertions stay together in one fixture evaluation check"
+)]
+pub(super) fn verify_binary_source_selection(project: &Path) {
+    let _phase = Phase::new("verify_binary_source_selection");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#binarySourceMetadata.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "fixture local compilation package metadata should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let metadata: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!("fixture local compilation metadata should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}")
+    });
+    let expected_package_names =
+        serde_json::json!(["image", "moat", "moat-ctl", "moat-launcher", "moat-server"]);
+    assert_eq!(
+        metadata["packageNames"], expected_package_names,
+        "fixture local compilation should produce existing package names; expected: {expected_package_names:?}; actual metadata: {metadata:?}"
+    );
+    let expected_binary_names = serde_json::json!({
+        "moat": "moat-0.1.0",
+        "moat-ctl": "moat-ctl-0.1.0",
+        "moat-launcher": "moat-launcher-0.1.0",
+        "moat-server": "moat-server-0.1.0"
+    });
+    assert_eq!(
+        metadata["binaryNames"], expected_binary_names,
+        "fixture local compilation should preserve binary package names; expected: {expected_binary_names:?}; actual metadata: {metadata:?}"
+    );
+    let expected_main_programs = serde_json::json!({
+        "moat": "moat",
+        "moat-ctl": "moat-ctl",
+        "moat-launcher": "moat-launcher",
+        "moat-server": "moat-server"
+    });
+    assert_eq!(
+        metadata["mainPrograms"], expected_main_programs,
+        "fixture local compilation should preserve mainProgram metadata; expected: {expected_main_programs:?}; actual metadata: {metadata:?}"
+    );
+    let expected_descriptions = serde_json::json!({
+        "moat": "Client forwarding commands to a project's moat server",
+        "moat-ctl": "Host-side lifecycle manager for a project's moat container",
+        "moat-launcher": "Launcher that generates the moat devshell cache and starts moat-server",
+        "moat-server": "Server running commands forwarded by the moat client"
+    });
+    assert_eq!(
+        metadata["descriptions"], expected_descriptions,
+        "fixture local compilation should preserve package descriptions; expected: {expected_descriptions:?}; actual metadata: {metadata:?}"
+    );
+    assert_eq!(
+        metadata["imageName"], "docker-image-nix-moat.tar.gz",
+        "fixture local compilation should preserve image derivation name; actual metadata: {metadata:?}"
+    );
+    assert_eq!(
+        metadata["imageDescription"],
+        "Pinned Nix OCI image with the moat launcher, moat server, and minimal bootstrap tools for moat containers",
+        "fixture local compilation should preserve image description; actual metadata: {metadata:?}"
+    );
+
+    let cases = [
+        (
+            "default mkPackages missing release",
+            ".#binarySourceCases.x86_64-linux.prebuiltDefaultMkPackages",
+            "prebuilt",
+            None,
+        ),
+        (
+            "default mkMoat missing release",
+            ".#binarySourceCases.x86_64-linux.prebuiltDefaultMkMoat",
+            "prebuilt",
+            None,
+        ),
+        (
+            "mkPackages throwing prebuilt overlay",
+            ".#binarySourceCases.x86_64-linux.prebuiltThrowingOverlayMkPackages",
+            "prebuilt",
+            Some("prebuilt overlay must not be evaluated"),
+        ),
+        (
+            "mkMoat throwing prebuilt overlay",
+            ".#binarySourceCases.x86_64-linux.prebuiltThrowingOverlayMkMoat",
+            "prebuilt",
+            Some("prebuilt overlay must not be evaluated"),
+        ),
+        (
+            "mkPackages local missing overlay",
+            ".#binarySourceCases.x86_64-linux.localMissingOverlayMkPackages",
+            "local",
+            None,
+        ),
+        (
+            "mkMoat local missing overlay",
+            ".#binarySourceCases.x86_64-linux.localMissingOverlayMkMoat",
+            "local",
+            None,
+        ),
+    ];
+    for (label, attribute, mode, forbidden) in cases {
+        let output = run_nix(project, &["eval", "--raw", attribute]);
+        assert!(
+            !output.status.success(),
+            "fixture binary source case ({label}) should fail evaluation; expected: failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
+            output.status,
+            output_text(&output.stdout),
+            output_text(&output.stderr)
+        );
+        let stderr = output_text(&output.stderr);
+        for expected in ["localCompile", "rustOverlay"] {
+            assert!(
+                stderr.contains(expected),
+                "fixture binary source case ({label}) should name {expected:?}; actual stderr: {stderr:?}"
+            );
+        }
+        match mode {
+            "prebuilt" => assert!(
+                stderr.contains("release manifest"),
+                "fixture prebuilt case ({label}) should report the missing release manifest; actual stderr: {stderr:?}"
+            ),
+            "local" => assert!(
+                stderr.contains("cannot compile locally"),
+                "fixture local compilation case ({label}) should report the missing overlay; actual stderr: {stderr:?}"
+            ),
+            other => panic!("fixture test case ({label}) has unknown mode {other:?}"),
+        }
+        if let Some(forbidden) = forbidden {
+            assert!(
+                !stderr.contains(forbidden),
+                "fixture prebuilt case ({label}) must not evaluate the throwing overlay; actual stderr: {stderr:?}"
+            );
+        }
+    }
+
+    let lazy_output = run_nix(
+        project,
+        &[
+            "eval",
+            "--raw",
+            ".#binarySourceCases.x86_64-linux.prebuiltThrowingOverlayMoatShellHook",
+        ],
+    );
+    assert_success(
+        &lazy_output,
+        "fixture moat devshell hook must not force prebuilt packages or the throwing overlay",
+    );
+    assert!(
+        output_text(&lazy_output.stdout).contains("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        "fixture moat devshell hook should export command wrapper packages; actual stdout: {:?}",
+        output_text(&lazy_output.stdout)
+    );
+}
+
 fn borrowed_object<'a>(
     object: &'a serde_json::Map<String, Value>,
     key: &str,
