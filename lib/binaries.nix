@@ -47,9 +47,4 @@ let
       };
     };
 in
-{
-  moat = buildMoatBinary "moat" "Client forwarding commands to a project's moat server";
-  moat-launcher = buildMoatBinary "moat-launcher" "Launcher that generates the moat devshell cache and starts moat-server";
-  moat-server = buildMoatBinary "moat-server" "Server running commands forwarded by the moat client";
-  moat-ctl = buildMoatBinary "moat-ctl" "Host-side lifecycle manager for a project's moat container";
-}
+pkgs.lib.mapAttrs buildMoatBinary (import ./binary-descriptions.nix)
