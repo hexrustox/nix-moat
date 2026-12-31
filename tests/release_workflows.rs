@@ -155,3 +155,127 @@ fn beta_workflow_checks_validates_builds_verifies_and_publishes_in_order() {
         "input: beta workflow; expected no conditional bypass around validation or publication; actual workflow:\n{workflow}"
     );
 }
+
+#[test]
+fn stable_workflow_triggers_only_on_stable_release_tags_with_pinned_actions_and_minimal_permissions()
+ {
+    let workflow = read_workflow("stable-release.yml");
+
+    assert!(
+        workflow.contains("on:\n  push:\n    # Stable tags use v<version>."),
+        "input: stable workflow trigger; expected push trigger with stable-release documentation; actual workflow:\n{workflow}"
+    );
+    assert!(
+        workflow.contains("    tags:\n      - 'v*'\n      - '!v*-beta*'"),
+        "input: stable workflow triggers; expected stable release tag pattern excluding beta tags; actual workflow:\n{workflow}"
+    );
+    for forbidden in [
+        "pull_request",
+        "pull_request_target",
+        "workflow_dispatch",
+        "schedule:",
+        "branches:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "input: stable workflow; expected no {forbidden:?} trigger or gate; actual workflow:\n{workflow}"
+        );
+    }
+    assert!(
+        workflow.contains("permissions:\n  contents: write\n"),
+        "input: stable workflow permissions; expected contents: write for release publication; actual workflow:\n{workflow}"
+    );
+    for forbidden_permission in [
+        "actions:",
+        "packages:",
+        "id-token:",
+        "pull-requests:",
+        "statuses:",
+        "security-events:",
+        "deployments:",
+        "issues:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden_permission),
+            "input: stable workflow permissions; expected no {forbidden_permission:?} permission; actual workflow:\n{workflow}"
+        );
+    }
+    assert!(
+        workflow.contains("GH_TOKEN: ${{ github.token }}"),
+        "input: stable workflow publication token; expected the normal repository token; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("secrets.") && !workflow.contains("secrets["),
+        "input: stable workflow; expected no extra secrets; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.to_ascii_lowercase().contains("cachix"),
+        "input: stable workflow; expected no Cachix integration; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("substituters"),
+        "input: stable workflow; expected no external binary cache configuration; actual workflow:\n{workflow}"
+    );
+    assert_pinned_actions(&workflow, "input: stable workflow");
+}
+
+#[test]
+fn stable_workflow_verifies_beta_asset_and_publishes_without_checks_or_rebuild() {
+    let workflow = read_workflow("stable-release.yml");
+    let beta_workflow = read_workflow("beta-release.yml");
+
+    assert!(
+        workflow.contains("uses: actions/cache/restore@"),
+        "input: stable workflow cache; expected restore-only GitHub Actions cache usage; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("uses: actions/cache@"),
+        "input: stable workflow cache; expected no cache-saving action on a tag workflow; actual workflow:\n{workflow}"
+    );
+    assert!(
+        workflow.contains("uses: nixbuild/nix-quick-install-action@"),
+        "input: stable workflow Nix setup; expected pinned Nix installation action; actual workflow:\n{workflow}"
+    );
+    for shared_cache_setting in [
+        "/home/runner/.cache/nix",
+        "/nix/store",
+        "/nix/var/nix/db",
+        "nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}",
+        "restore-keys: |\n            nix-moat-nix-store-v1-${{ runner.os }}-",
+    ] {
+        for (name, text) in [
+            ("stable workflow", &workflow),
+            ("beta workflow", &beta_workflow),
+        ] {
+            assert!(
+                text.contains(shared_cache_setting),
+                "input: {name} cache; expected shared cache setting {shared_cache_setting:?} so the default-branch warmer can be reused; actual workflow:\n{text}"
+            );
+        }
+    }
+    let publish_position = workflow
+        .find("publish-stable \"$RELEASE_TAG\"")
+        .unwrap_or_else(|| {
+            panic!("input: stable workflow; expected shared stable publication command")
+        });
+    let checkout_position = workflow
+        .find("uses: actions/checkout@")
+        .unwrap_or_else(|| panic!("input: stable workflow; expected pinned checkout action"));
+    assert!(
+        publish_position > checkout_position,
+        "input: stable workflow; expected publication after checkout; actual publish position {publish_position}, checkout position {checkout_position}"
+    );
+    for forbidden in [
+        "task check",
+        "./release#archive",
+        "nix build",
+        "validate-tag",
+        "build-archive",
+        "if:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "input: stable workflow; expected no {forbidden:?} check or rebuild path; actual workflow:\n{workflow}"
+        );
+    }
+}
