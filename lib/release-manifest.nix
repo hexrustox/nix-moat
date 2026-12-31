@@ -173,6 +173,7 @@ in
     localCompileGuidance
     archiveFileName
     read
+    reject
     validate
     ;
 }
