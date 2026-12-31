@@ -1118,6 +1118,268 @@ in pkgs.writeClosure [ packages.moat-launcher packages.moat-server ]
     }
 }
 
+fn consumer_runtime_versions() -> Value {
+    evaluate_json(
+        r#"
+let
+  dev = builtins.getFlake (toString ./dev);
+  pkgs = import dev.inputs.nixpkgs { system = "x86_64-linux"; };
+in {
+  glibc = pkgs.glibc.version;
+  libgcc = pkgs.libgcc.version;
+}
+"#,
+        "consumer runtime versions should be evaluable",
+    )
+}
+
+#[test]
+fn supported_and_newer_consumer_runtimes_evaluate_prebuilt_packages() {
+    let fixture = FixtureSource::new("runtime-supported");
+    let fingerprint = fixture.source_fingerprint();
+    let versions = consumer_runtime_versions();
+    let glibc_version = versions["glibc"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected glibc version; actual: {versions:?}"));
+    let libgcc_version = versions["libgcc"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected libgcc version; actual: {versions:?}"));
+    let source = fixture.source_expression();
+    let expression = format!(
+        r#"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+  packages = lib.mkPackages pkgs {{ }};
+in builtins.all (
+  name: builtins.stringLength (
+    builtins.unsafeDiscardStringContext packages.${{name}}.drvPath
+  ) > 0
+) [ "moat" "moat-ctl" "moat-launcher" "moat-server" ]
+"#
+    );
+
+    fixture.write_manifest(&FixtureSource::manifest(
+        "0.1.0",
+        BETA_URL,
+        DUMMY_SRI_HASH,
+        &fingerprint,
+    ));
+    assert_eq!(
+        evaluate_json(
+            &expression,
+            "prebuilt packages with a newer consumer runtime should evaluate",
+        ),
+        json!(true),
+        "input: consumer runtime newer than manifest minima; expected all prebuilt packages to evaluate; actual: {versions:?}"
+    );
+
+    let mut exact_manifest =
+        FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+    exact_manifest["runtime"]["minimumVersions"]["glibc"] = json!(glibc_version);
+    exact_manifest["runtime"]["minimumVersions"]["libgcc"] = json!(libgcc_version);
+    exact_manifest["runtime"]["requiredSonames"] =
+        json!(["libc.so.6", "libgcc_s.so.1", "ld-linux-x86-64.so.2"]);
+    fixture.write_manifest(&exact_manifest);
+    assert_eq!(
+        evaluate_json(
+            &expression,
+            "prebuilt packages with an equal consumer runtime should evaluate",
+        ),
+        json!(true),
+        "input: consumer runtime equal to manifest minima; expected all prebuilt packages to evaluate; actual: {versions:?}"
+    );
+}
+
+#[test]
+fn older_consumer_runtime_libraries_reject_prebuilt_with_local_compilation_hint() {
+    let fixture = FixtureSource::new("runtime-older");
+    let fingerprint = fixture.source_fingerprint();
+    let source = fixture.source_expression();
+    let expression = format!(
+        r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{ }}).moat.drvPath
+"
+    );
+
+    let mut older_glibc = FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+    older_glibc["runtime"]["minimumVersions"]["glibc"] = json!("999.0");
+    fixture.write_manifest(&older_glibc);
+    assert_eval_fails(
+        &expression,
+        &["glibc", "999.0", "localCompile = true", "rustOverlay"],
+        &[],
+        "consumer glibc older than the manifest minimum should reject prebuilt selection",
+    );
+
+    let mut older_libgcc = FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+    older_libgcc["runtime"]["minimumVersions"]["libgcc"] = json!("999.0");
+    fixture.write_manifest(&older_libgcc);
+    assert_eval_fails(
+        &expression,
+        &["libgcc", "999.0", "localCompile = true", "rustOverlay"],
+        &[],
+        "consumer libgcc older than the manifest minimum should reject prebuilt selection",
+    );
+}
+
+#[test]
+fn missing_consumer_runtime_library_rejects_prebuilt_with_local_compilation_hint() {
+    let fixture = FixtureSource::new("runtime-missing");
+    let fingerprint = fixture.source_fingerprint();
+    fixture.write_manifest(&FixtureSource::manifest(
+        "0.1.0",
+        BETA_URL,
+        DUMMY_SRI_HASH,
+        &fingerprint,
+    ));
+    let source = fixture.source_expression();
+
+    for library in ["glibc", "libgcc"] {
+        let expression = format!(
+            r#"
+let
+  dev = builtins.getFlake (toString ./dev);
+  basePkgs = import dev.inputs.nixpkgs {{ system = "x86_64-linux"; }};
+  pkgs = removeAttrs basePkgs [ "{library}" ];
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{ }}).moat.drvPath
+"#
+        );
+        let raw_missing_attribute = format!("attribute '{library}' missing");
+        assert_eval_fails(
+            &expression,
+            &[library, "missing", "localCompile = true", "rustOverlay"],
+            &[&raw_missing_attribute],
+            &format!("consumer Nixpkgs without {library} should reject prebuilt selection"),
+        );
+    }
+}
+
+#[test]
+fn unknown_required_soname_rejects_prebuilt_with_local_compilation_hint() {
+    let fixture = FixtureSource::new("runtime-unknown-soname");
+    let fingerprint = fixture.source_fingerprint();
+    let mut manifest = FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+    manifest["runtime"]["requiredSonames"] =
+        json!(["libc.so.6", "libgcc_s.so.1", "libmystery.so.7"]);
+    fixture.write_manifest(&manifest);
+    let source = fixture.source_expression();
+    let expression = format!(
+        r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{ }}).moat.drvPath
+"
+    );
+    assert_eval_fails(
+        &expression,
+        &[
+            "libmystery.so.7",
+            "soname",
+            "localCompile = true",
+            "rustOverlay",
+        ],
+        &[],
+        "an unknown required soname should reject prebuilt selection",
+    );
+}
+
+#[test]
+fn invalid_runtime_requirements_do_not_affect_local_compilation_or_unrelated_outputs() {
+    let fixture = FixtureSource::new("runtime-lazy");
+    let fingerprint = fixture.source_fingerprint();
+    let mut invalid_runtime =
+        FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+    invalid_runtime["runtime"]["requiredSonames"] = json!(["libmystery.so.7"]);
+    invalid_runtime["runtime"]["minimumVersions"]["glibc"] = json!("999.0");
+    fixture.write_manifest(&invalid_runtime);
+    let source = fixture.source_expression();
+
+    let local_expression = format!(
+        r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{
+  localCompile = true;
+  rustOverlay = dev.inputs.rust-overlay.overlays.default;
+}}).moat.name
+"
+    );
+    assert_eq!(
+        evaluate_raw(
+            &local_expression,
+            "local compilation should not evaluate prebuilt runtime requirements",
+        ),
+        "moat-0.1.0",
+        "input: local compilation with invalid prebuilt runtime requirements; expected compiled package name"
+    );
+
+    let unrelated_expression = format!(
+        r#"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+  moat = lib.mkMoat {{
+    inherit pkgs;
+    localCompile = false;
+    rustOverlay = throw "prebuilt overlay must not be evaluated";
+  }};
+in moat.moatDevShell.shellHook
+"#
+    );
+    let shell_hook = evaluate_raw(
+        &unrelated_expression,
+        "unrelated mkMoat output should not evaluate prebuilt runtime requirements",
+    );
+    assert!(
+        shell_hook.contains("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES"),
+        "input: mkMoat unrelated output with invalid runtime requirements; expected shell hook; actual: {shell_hook:?}"
+    );
+
+    let package_names_expression = format!(
+        r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in builtins.attrNames (lib.mkPackages pkgs {{ }})
+"
+    );
+    assert_eq!(
+        evaluate_json(
+            &package_names_expression,
+            "enumerating prebuilt package names should not evaluate runtime requirements",
+        ),
+        json!(["image", "moat", "moat-ctl", "moat-launcher", "moat-server"]),
+        "input: invalid prebuilt runtime requirements; expected package names to remain evaluable"
+    );
+
+    let prebuilt_expression = format!(
+        r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{ }}).moat.drvPath
+"
+    );
+    assert_eval_fails(
+        &prebuilt_expression,
+        &[
+            "libmystery.so.7",
+            "soname",
+            "localCompile = true",
+            "rustOverlay",
+        ],
+        &[],
+        "prebuilt package evaluation should still reject invalid runtime requirements",
+    );
+}
+
 #[test]
 fn raw_archive_is_never_executed_before_runtime_rewrite() {
     let release_archive = build_release_archive("build release archive for raw archive check");

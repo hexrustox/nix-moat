@@ -19,13 +19,15 @@ let
   mkPrebuiltBinaries =
     pkgs:
     let
-      # Runtime minimum-version and soname enforcement consumes the validated
-      # manifest.runtime data (ticket #258); packaging only rewrites binaries to
-      # the consumer glibc and libgcc.
       manifest = releaseManifest.validate {
         inherit version;
         system = pkgs.stdenv.hostPlatform.system;
       };
+      runtimeLibraries = import ./runtime-libraries.nix {
+        inherit pkgs;
+        reject = releaseManifest.reject;
+      };
+      runtimeCheck = runtimeLibraries.validateRuntime manifest.runtime;
       archiveFileName = releaseManifest.archiveFileName {
         inherit (manifest) version target;
       };
@@ -44,43 +46,45 @@ let
 
       mkPackage =
         name: description:
-        pkgs.stdenv.mkDerivation {
-          pname = name;
-          inherit version;
-          src = archive;
-          dontUnpack = true;
-          dontFixup = true;
-          phases = [
-            "buildPhase"
-            "installPhase"
-          ];
-          nativeBuildInputs = [
-            pkgs.gnutar
-            pkgs.patchelf
-          ];
-          buildPhase = ''
-            unpacked="$TMPDIR/unpacked"
-            mkdir -p "$unpacked"
-            tar -xzf "$src" -C "$unpacked" "bin/${name}"
-            if [ ! -f "$unpacked/bin/${name}" ]; then
-              printf "nix-moat: cannot package prebuilt binary '${name}': archive is missing 'bin/${name}'\n" >&2
-              exit 1
-            fi
-            patchelf \
-              --set-interpreter "${interpreter}" \
-              --set-rpath "${rpath}" \
-              "$unpacked/bin/${name}"
-          '';
-          installPhase = ''
-            mkdir -p "$out/bin"
-            install -m 0755 "$TMPDIR/unpacked/bin/${name}" "$out/bin/${name}"
-          '';
-          passthru.prebuiltArchive = archive;
-          meta = {
-            inherit description;
-            mainProgram = name;
-          };
-        };
+        builtins.seq runtimeCheck (
+          pkgs.stdenv.mkDerivation {
+            pname = name;
+            inherit version;
+            src = archive;
+            dontUnpack = true;
+            dontFixup = true;
+            phases = [
+              "buildPhase"
+              "installPhase"
+            ];
+            nativeBuildInputs = [
+              pkgs.gnutar
+              pkgs.patchelf
+            ];
+            buildPhase = ''
+              unpacked="$TMPDIR/unpacked"
+              mkdir -p "$unpacked"
+              tar -xzf "$src" -C "$unpacked" "bin/${name}"
+              if [ ! -f "$unpacked/bin/${name}" ]; then
+                printf "nix-moat: cannot package prebuilt binary '${name}': archive is missing 'bin/${name}'\n" >&2
+                exit 1
+              fi
+              patchelf \
+                --set-interpreter "${interpreter}" \
+                --set-rpath "${rpath}" \
+                "$unpacked/bin/${name}"
+            '';
+            installPhase = ''
+              mkdir -p "$out/bin"
+              install -m 0755 "$TMPDIR/unpacked/bin/${name}" "$out/bin/${name}"
+            '';
+            passthru.prebuiltArchive = archive;
+            meta = {
+              inherit description;
+              mainProgram = name;
+            };
+          }
+        );
     in
     builtins.mapAttrs mkPackage binaryDefinitions;
 in
