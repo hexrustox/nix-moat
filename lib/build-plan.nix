@@ -113,6 +113,7 @@ in
 {
   inherit
     mkBuildPlan
+    version
     rustVersion
     imageName
     ;

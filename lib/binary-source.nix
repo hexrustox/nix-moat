@@ -15,7 +15,7 @@ let
       ];
     };
 
-  mkLocalBinaries =
+  mkCompiledBinaries =
     pkgs: rustOverlay:
     let
       rustPkgs = pkgs.appendOverlays [ rustOverlay ];
@@ -77,10 +77,10 @@ let
       if rustOverlay == null then
         throw "nix-moat: cannot compile locally: missing required rustOverlay input for localCompile = true"
       else
-        mkLocalBinaries pkgs rustOverlay
+        mkCompiledBinaries pkgs rustOverlay
     else
       mkPrebuiltBinaries pkgs;
 in
 {
-  inherit mkBinaries;
+  inherit mkBinaries mkCompiledBinaries;
 }
