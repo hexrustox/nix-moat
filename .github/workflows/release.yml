@@ -30,15 +30,10 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          staging="$(mktemp -d)"
-          mkdir -p "$staging/bin"
-          for binary in moat moat-ctl moat-launcher moat-server; do
-            out="$(nix build --no-link --print-out-paths "./release#${binary}")"
-            install -Dm0755 "$out/bin/$binary" "$staging/bin/$binary"
-          done
+          archive_path="$(nix build --no-link --print-out-paths ./release#archive)"
           version="$(nix eval --raw --impure --expr '(builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version')"
           asset="nix-moat-${version}-x86_64-linux.tar.gz"
-          tar -C "$staging" -czf "$asset" bin
+          install -Dm0644 "$archive_path" "$asset"
           printf 'asset=%s\n' "$asset" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release

@@ -155,3 +155,17 @@ _Avoid_: Watch hash, file checksum
 **Manual teardown**:
 The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files**, such as changes to **Podman creation options**, the **Log level** (`logLevel`), the **moat image**, or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
 _Avoid_: Reset, rebuild, cleanup
+
+### Release
+
+**Release archive**:
+The deterministic archive of the nix-moat executables published for a **Release tag**, whose content hash identifies the exact bytes used for **Prebuilt binaries**.
+_Avoid_: Tarball, release asset, bundle
+
+**Release tag**:
+The immutable tag `v<version>` matching the package version that identifies a published nix-moat release.
+_Avoid_: Version tag, release marker
+
+**Prebuilt binary**:
+A nix-moat executable downloaded from the **Release archive** for a **Release tag** instead of being compiled locally.
+_Avoid_: Binary artifact, released executable

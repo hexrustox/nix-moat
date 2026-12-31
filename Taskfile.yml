@@ -84,6 +84,12 @@ tasks:
     cmds:
       - cargo nextest run --locked
 
+  release:
+    desc: Prompt for a release version and create the release commit and tag
+    interactive: true
+    cmds:
+      - bash release/release.sh
+
   check:test:flaky:
     desc: Repeat tests to expose flaky tests
     vars:

@@ -23,11 +23,47 @@
       };
       inherit (import ../lib/rust-version.nix) rustVersion;
       nixMoat = import ../lib;
-    in
-    {
-      packages.${system} = nixMoat.mkMoatPackages {
+      compiled = nixMoat.mkMoatPackages {
         inherit pkgs;
         prebuilt = false;
+      };
+      archive =
+        pkgs.runCommand "nix-moat-release-archive"
+          {
+            nativeBuildInputs = [
+              pkgs.gnutar
+              pkgs.gzip
+            ];
+          }
+          ''
+            mkdir -p staging/bin
+            ${pkgs.lib.concatMapStrings
+              (binary: ''
+                install -Dm0755 "${compiled.${binary}}/bin/${binary}" "staging/bin/${binary}"
+              '')
+              [
+                "moat"
+                "moat-ctl"
+                "moat-launcher"
+                "moat-server"
+              ]
+            }
+            tar \
+              --sort=name \
+              --mtime='@0' \
+              --owner=0 \
+              --group=0 \
+              --numeric-owner \
+              -C staging \
+              -cf archive.tar \
+              bin
+            gzip -n archive.tar
+            install -Dm0644 archive.tar.gz "$out"
+          '';
+    in
+    {
+      packages.${system} = compiled // {
+        inherit archive;
       };
       devShells.${system}.default = pkgs.mkShell {
         packages = [
