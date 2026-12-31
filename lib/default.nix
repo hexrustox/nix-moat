@@ -1,21 +1,30 @@
-{ src }:
 let
-  binaries = import ./binaries.nix { inherit src; };
+  src = ../.;
 
   forPkgs =
     pkgs:
+    {
+      prebuilt ? true,
+    }:
     let
       imageModule = import ./image.nix { inherit pkgs; };
-      builtBinaries = binaries.mkBinaries pkgs;
+      builtBinaries =
+        if prebuilt then
+          import ./prebuilt.nix { inherit src pkgs; }
+        else
+          import ./binaries.nix { inherit src pkgs; };
     in
     {
       inherit imageModule builtBinaries;
     };
 
   mkMoatPackages =
-    pkgs:
+    {
+      pkgs,
+      prebuilt ? true,
+    }:
     let
-      pkgsContext = forPkgs pkgs;
+      pkgsContext = forPkgs pkgs { inherit prebuilt; };
     in
     pkgsContext.builtBinaries
     // {
@@ -28,6 +37,7 @@ in
   mkMoat =
     {
       pkgs,
+      prebuilt ? true,
       forwardEnv ? [ ],
       watchFiles ? [ ],
       moatDevShellName ? "moat",
@@ -56,7 +66,7 @@ in
       validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
       validatedBaseImage = validation.validate "image" validation.imageArchive image;
 
-      pkgsContext = forPkgs pkgs;
+      pkgsContext = forPkgs pkgs { inherit prebuilt; };
       inherit (pkgsContext) imageModule builtBinaries;
 
       moatImage = imageModule.mkImage {

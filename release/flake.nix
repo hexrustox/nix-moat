@@ -22,8 +22,13 @@
         overlays = [ rust-overlay.overlays.default ];
       };
       inherit (import ../lib/rust-version.nix) rustVersion;
+      nixMoat = import ../lib;
     in
     {
+      packages.${system} = nixMoat.mkMoatPackages {
+        inherit pkgs;
+        prebuilt = false;
+      };
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           pkgs.rust-bin.stable.${rustVersion}.default

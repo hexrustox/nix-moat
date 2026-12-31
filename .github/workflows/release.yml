@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@v36
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+
+      - name: Build release archive
+        id: build
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d)"
+          mkdir -p "$staging/bin"
+          for binary in moat moat-ctl moat-launcher moat-server; do
+            out="$(nix build --no-link --print-out-paths "./release#${binary}")"
+            install -Dm0755 "$out/bin/$binary" "$staging/bin/$binary"
+          done
+          version="$(nix eval --raw --impure --expr '(builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version')"
+          asset="nix-moat-${version}-x86_64-linux.tar.gz"
+          tar -C "$staging" -czf "$asset" bin
+          printf 'asset=%s\n' "$asset" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.build.outputs.asset }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ASSET" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag

@@ -9,7 +9,7 @@
   outputs =
     { flake-parts, ... }@inputs:
     let
-      nixMoat = import ../lib { src = ../.; };
+      nixMoat = import ../lib;
       inherit (import ../lib/rust-version.nix) rustVersion;
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
@@ -27,7 +27,10 @@
           };
         in
         {
-          packages = nixMoat.mkMoatPackages pkgs;
+          packages = nixMoat.mkMoatPackages {
+            inherit pkgs;
+            prebuilt = false;
+          };
           devShells = {
             default = pkgs.mkShell {
               packages = with pkgs; [

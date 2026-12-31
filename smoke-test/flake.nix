@@ -21,6 +21,7 @@
       };
       moat = nix-moat.lib.mkMoat {
         inherit pkgs;
+        prebuilt = false;
         watchFiles = [
           "flake.nix"
           "flake.lock"
