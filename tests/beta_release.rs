@@ -166,7 +166,7 @@ esac"#,
     }
 
     fn tag_commit(&self, tag: &str) -> Option<String> {
-        let output = Command::new("git")
+        let output = sanitized_git_command()
             .current_dir(&self.repo)
             .args([
                 "rev-parse",
@@ -198,8 +198,25 @@ esac"#,
     }
 }
 
+fn sanitized_git_command() -> Command {
+    let mut command = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn run_git(repo: &Path, args: &[&str], context: &str) -> Output {
-    let output = Command::new("git")
+    let output = sanitized_git_command()
         .current_dir(repo)
         .args(args)
         .output()

@@ -433,8 +433,25 @@ fn hash_checkout_path(hasher: &mut Sha256, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn sanitized_git_command() -> Command {
+    let mut command = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn hash_tracked_checkout_files(hasher: &mut Sha256, checkout: &Path) -> Result<(), String> {
-    let output = Command::new("git")
+    let output = sanitized_git_command()
         .current_dir(checkout)
         .args(["ls-files", "-z"])
         .output()
@@ -557,7 +574,7 @@ pub(crate) fn verify_fixture_checkout_unchanged(project: &Path) {
 }
 
 fn checkout_git_common_dir(checkout: &Path) -> PathBuf {
-    let mut command = Command::new("git");
+    let mut command = sanitized_git_command();
     command
         .current_dir(checkout)
         .args(["rev-parse", "--git-common-dir"]);
@@ -704,7 +721,7 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) -> 
 }
 
 pub(crate) fn run_git(project: &Path, args: &[&str], context: &str) {
-    let mut command = Command::new("git");
+    let mut command = sanitized_git_command();
     command.current_dir(project).args(args);
     let _ = run_ok(&mut command, context);
 }

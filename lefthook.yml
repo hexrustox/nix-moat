@@ -12,5 +12,6 @@ pre-merge-commit:
 
 pre-push:
   commands:
-    check:
-      run: task check
+    route:
+      run: sh release/pre-push.sh
+      use_stdin: true

@@ -1,6 +1,8 @@
 //! Git checkout inspection, Cargo version reading, and host platform checks.
 
+use std::env;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -10,9 +12,28 @@ use crate::manifest;
 
 pub(crate) const SUPPORTED_PLATFORM: &str = "x86_64-linux";
 
+const GIT_ENVIRONMENT_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+fn sanitized_git_command() -> Command {
+    let mut command = Command::new("git");
+    for key in GIT_ENVIRONMENT_VARIABLES {
+        command.env_remove(key);
+    }
+    command
+}
+
 /// Discovers the Git worktree root containing `cwd`.
 pub(crate) fn discover_root(cwd: &Path) -> Result<PathBuf, Failure> {
-    let output = Command::new("git")
+    let output = sanitized_git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -36,9 +57,9 @@ pub(crate) fn discover_root(cwd: &Path) -> Result<PathBuf, Failure> {
     Ok(PathBuf::from(root))
 }
 
-/// Runs `git` in `root` without interactive input.
+/// Runs `git` in `root` without interactive input or inherited Git repository overrides.
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Output, Failure> {
-    Command::new("git")
+    sanitized_git_command()
         .arg("-C")
         .arg(root)
         .args(args)
@@ -246,4 +267,190 @@ pub(crate) fn create_tag(
 /// Resets the current branch back to `original_head` after a failed release commit.
 pub(crate) fn rollback_commit(root: &Path, original_head: &str) {
     let _ = git(root, &["reset", "--hard", "--quiet", original_head]);
+}
+
+/// Private temporary directory removed when dropped.
+#[derive(Debug)]
+pub(crate) struct TemporaryDirectory {
+    path: PathBuf,
+}
+
+impl TemporaryDirectory {
+    pub(crate) fn create() -> Result<Self, Failure> {
+        let base = env::temp_dir();
+        let process_id = std::process::id();
+        for attempt in 0..1_000_u32 {
+            let path = base.join(format!("moat-release-{process_id}-{attempt}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(Failure::cannot(
+                        "create",
+                        format!("temporary directory in {}", quote(base.display())),
+                    )
+                    .cause(error));
+                }
+            }
+        }
+        Err(
+            Failure::cannot("create", "temporary directory").cause(Detail::new(
+                "too many existing temporary directories for this process",
+            )),
+        )
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TemporaryDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A clean checkout of a tagged commit that lives outside the working tree.
+#[derive(Debug)]
+pub(crate) struct SourceSnapshot {
+    _temporary: TemporaryDirectory,
+    root: PathBuf,
+}
+
+impl SourceSnapshot {
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// Resolves the commit to validate for `tag`, using an explicit revision when given.
+///
+/// Without an explicit commit, the local tag ref is used. A detached checkout
+/// without a local tag ref falls back to `HEAD`, which lets CI validate a tag
+/// checkout without relying on the tag ref being present locally.
+pub(crate) fn resolve_release_commit(
+    root: &Path,
+    tag: &str,
+    explicit_commit: Option<&str>,
+) -> Result<String, Failure> {
+    if let Some(commit) = explicit_commit {
+        return resolve_commit(root, commit, tag);
+    }
+    let tag_ref = format!("refs/tags/{tag}^{{commit}}");
+    if let Some(commit) = try_resolve_commit(root, &tag_ref)? {
+        return Ok(commit);
+    }
+    resolve_commit(root, "HEAD", tag)
+}
+
+fn resolve_commit(root: &Path, revision: &str, tag: &str) -> Result<String, Failure> {
+    let expression = format!("{revision}^{{commit}}");
+    if let Some(commit) = try_resolve_commit(root, &expression)? {
+        return Ok(commit);
+    }
+    let output = git(root, &["rev-parse", "--verify", &expression])?;
+    Err(Failure::cannot(
+        "resolve",
+        format!("tagged commit for release tag {}", quote(tag)),
+    )
+    .command_failure("git", &output)
+    .hint("pass a commit that contains the release tag's manifest with --commit <commit>"))
+}
+
+fn try_resolve_commit(root: &Path, expression: &str) -> Result<Option<String>, Failure> {
+    let output = git(root, &["rev-parse", "--verify", "--quiet", expression])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|_| {
+        Failure::invalid("tagged commit")
+            .cause(Detail::new("'git rev-parse' returned non-UTF-8 output"))
+    })?;
+    let commit = stdout.trim();
+    if commit.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(commit.to_owned()))
+}
+
+/// Exports `commit` from `root` into a clean temporary source tree.
+pub(crate) fn export_commit(
+    root: &Path,
+    commit: &str,
+    tag: &str,
+) -> Result<SourceSnapshot, Failure> {
+    let temporary = TemporaryDirectory::create()?;
+    let tree = temporary.path().join("tree");
+    fs::create_dir(&tree).map_err(|error| {
+        Failure::cannot(
+            "create",
+            format!("source snapshot {}", quote(tree.display())),
+        )
+        .cause(error)
+    })?;
+    let index = temporary.path().join("index");
+    let read_tree = git_with_index(root, &["read-tree", commit], &index)?;
+    if !read_tree.status.success() {
+        return Err(
+            Failure::cannot("export", format!("source for release tag {}", quote(tag)))
+                .command_failure("git", &read_tree),
+        );
+    }
+    let prefix = format!("{}/", tree.display());
+    let checkout = git_with_index(
+        root,
+        &["checkout-index", "--all", "--force", "--prefix", &prefix],
+        &index,
+    )?;
+    if !checkout.status.success() {
+        return Err(
+            Failure::cannot("export", format!("source for release tag {}", quote(tag)))
+                .command_failure("git", &checkout),
+        );
+    }
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "--force", "--all"][..],
+        &[
+            "-c",
+            "user.name=Release Validation",
+            "-c",
+            "user.email=release-validation@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "release source snapshot",
+        ][..],
+    ] {
+        let output = sanitized_git_command()
+            .arg("-C")
+            .arg(&tree)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| spawn_failure("git", error))?;
+        if !output.status.success() {
+            return Err(Failure::cannot(
+                "export",
+                format!("source for release tag {}", quote(tag)),
+            )
+            .command_failure("git", &output));
+        }
+    }
+    Ok(SourceSnapshot {
+        _temporary: temporary,
+        root: tree,
+    })
+}
+
+fn git_with_index(root: &Path, args: &[&str], index: &Path) -> Result<Output, Failure> {
+    sanitized_git_command()
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| spawn_failure("git", error))
 }
