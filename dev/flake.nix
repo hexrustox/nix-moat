@@ -27,6 +27,7 @@
           };
         in
         {
+          packages = nixMoat.mkMoatPackages pkgs;
           devShells = {
             default = pkgs.mkShell {
               packages = with pkgs; [
