@@ -1,6 +1,6 @@
 {
   inputs = {
-    nix-moat.url = "github:hexrustox/nix-moat?ref=v0.1.0";
+    nix-moat.url = "github:hexrustox/nix-moat?ref=v0.1.1";
     nixpkgs.url = "github:nixos/nixpkgs?ref=nixpkgs-unstable";
   };
 
