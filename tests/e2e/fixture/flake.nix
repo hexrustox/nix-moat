@@ -8,6 +8,7 @@
 
   outputs =
     {
+      dev,
       nix-moat,
       nixpkgs,
       rust-overlay,
@@ -19,17 +20,12 @@
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
       };
-      # lib.fileset requires a path value, while flake inputs expose outPath as a string.
-      nixMoatSource = /. + builtins.unsafeDiscardStringContext nix-moat.outPath;
-      nixMoatLibrary = import (nixMoatSource + "/lib") {
-        src = nixMoatSource;
-      };
+      devPackages = dev.packages.${system};
       mkMoatArgs = {
         inherit pkgs;
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
       };
-      libraryMoat = nixMoatLibrary.mkMoat mkMoatArgs;
       fixtureMoatPackage = pkgs.writeShellScriptBin "moat-e2e-moat-tool" ''
         if [ -n "''${MOAT_E2E_FORWARDED+x}" ]; then
           printf 'forwarded=%s\n' "$MOAT_E2E_FORWARDED"
@@ -551,12 +547,10 @@
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
       ];
       defaultImagePaths.${system} = {
-        moatImage = builtins.unsafeDiscardStringContext libraryMoat.image.outPath;
-        moatImageDrv = builtins.unsafeDiscardStringContext libraryMoat.image.drvPath;
-        mkPackagesImage = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.outPath;
-        mkPackagesImageDrv = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.drvPath;
+        moatImage = builtins.unsafeDiscardStringContext moat.image.outPath;
+        moatImageDrv = builtins.unsafeDiscardStringContext moat.image.drvPath;
+        devImage = builtins.unsafeDiscardStringContext devPackages.image.outPath;
+        devImageDrv = builtins.unsafeDiscardStringContext devPackages.image.drvPath;
       };
       forwardEnvImagePaths.${system} = {
         moatImage = builtins.unsafeDiscardStringContext moatWithForwardEnv.image.outPath;
@@ -750,8 +744,8 @@
       };
       commandWrapperCompilation.${system} = {
         builtInPackagePaths = {
-          moat = packagePath (nixMoatLibrary.mkPackages pkgs).moat;
-          moat-ctl = packagePath (nixMoatLibrary.mkPackages pkgs).moat-ctl;
+          moat = packagePath devPackages.moat;
+          moat-ctl = packagePath devPackages.moat-ctl;
         };
         expectedPackagePaths = {
           fixtureMoat = packagePath fixtureMoatPackage;
@@ -811,8 +805,8 @@
         compiledHostDevShellPackagePaths = packagePaths moatWithCompiledCommandWrappers.hostDevShell.packages;
         moatShellHook = moat.moatDevShell.shellHook;
         builtInPackagePaths = {
-          moat = packagePath (nixMoatLibrary.mkPackages pkgs).moat;
-          moat-ctl = packagePath (nixMoatLibrary.mkPackages pkgs).moat-ctl;
+          moat = packagePath devPackages.moat;
+          moat-ctl = packagePath devPackages.moat-ctl;
         };
         extraHostPackagePaths = packagePaths [ fixtureHostPackage ];
         extraHostShellHook = extraHostShellHook;
@@ -821,10 +815,8 @@
         composedHostDevShellDrv = builtins.unsafeDiscardStringContext composedHostShell.drvPath;
         imagePath = builtins.unsafeDiscardStringContext moat.image.outPath;
         imageDrvPath = builtins.unsafeDiscardStringContext moat.image.drvPath;
-        mkPackagesImagePath = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.outPath;
-        mkPackagesImageDrvPath = builtins.unsafeDiscardStringContext (nixMoatLibrary.mkPackages pkgs)
-          .image.drvPath;
+        devImagePath = builtins.unsafeDiscardStringContext devPackages.image.outPath;
+        devImageDrvPath = builtins.unsafeDiscardStringContext devPackages.image.drvPath;
         commandWrappersImagePath = builtins.unsafeDiscardStringContext moatWithCommandWrappers.image.outPath;
         commandWrappersImageDrvPath = builtins.unsafeDiscardStringContext moatWithCommandWrappers.image.drvPath;
       };

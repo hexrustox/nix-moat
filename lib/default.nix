@@ -12,7 +12,7 @@ let
       inherit imageModule builtBinaries;
     };
 
-  mkPackages =
+  mkMoatPackages =
     pkgs:
     let
       pkgsContext = forPkgs pkgs;
@@ -23,7 +23,7 @@ let
     };
 in
 {
-  inherit mkPackages;
+  inherit mkMoatPackages;
 
   mkMoat =
     {
@@ -40,35 +40,28 @@ in
       lib = pkgs.lib;
       validation = import ./validation.nix { inherit pkgs; };
 
-      validated = {
-        forwardEnv = validation.validate "forwardEnv" validation.nonEmptyPlainStringList forwardEnv;
-        watchFiles = validation.validate "watchFiles" validation.nonEmptyPlainStringList watchFiles;
-        moatDevShellName =
-          validation.validate "moatDevShellName" validation.nonEmptyPlainString
-            moatDevShellName;
-        logLevel = validation.validate "logLevel" validation.logLevel logLevel;
-        podmanOptions =
-          validation.validate "podmanOptions" validation.nonEmptyPlainStringList
-            podmanOptions;
-        commandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
-        baseImage = validation.validate "image" validation.imageArchive image;
-      };
-      inherit (validated)
-        forwardEnv
-        watchFiles
-        moatDevShellName
-        logLevel
-        podmanOptions
-        commandWrappers
-        baseImage
-        ;
+      validatedForwardEnv =
+        validation.validate "forwardEnv" validation.nonEmptyPlainStringList
+          forwardEnv;
+      validatedWatchFiles =
+        validation.validate "watchFiles" validation.nonEmptyPlainStringList
+          watchFiles;
+      validatedMoatDevShellName =
+        validation.validate "moatDevShellName" validation.nonEmptyPlainString
+          moatDevShellName;
+      validatedLogLevel = validation.validate "logLevel" validation.logLevel logLevel;
+      validatedPodmanOptions =
+        validation.validate "podmanOptions" validation.nonEmptyPlainStringList
+          podmanOptions;
+      validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
+      validatedBaseImage = validation.validate "image" validation.imageArchive image;
 
       pkgsContext = forPkgs pkgs;
       inherit (pkgsContext) imageModule builtBinaries;
 
       moatImage = imageModule.mkImage {
         binaries = builtBinaries;
-        baseImage = baseImage;
+        baseImage = validatedBaseImage;
       };
       inherit (imageModule) imageName;
       imageRef = "${imageName}:${moatImage.imageTag}";
@@ -77,7 +70,7 @@ in
 
       commandWrapperCompilation =
         (import ./command-wrappers.nix { inherit pkgs; }).compile
-          commandWrappers;
+          validatedCommandWrappers;
       explicitCommandWrappers = commandWrapperCompilation.wrappers;
       commandWrapperPackages = commandWrapperCompilation.packages;
       commandWrapperPackagePaths = map (
@@ -89,7 +82,7 @@ in
         + "\n";
 
       clientConfig = builtins.toJSON {
-        forwardEnv = forwardEnv;
+        forwardEnv = validatedForwardEnv;
       };
 
       builtInBinPaths = [
@@ -104,11 +97,11 @@ in
           imagePath
           imageDrv
           ;
-        watchFiles = watchFiles;
-        moatDevShellName = moatDevShellName;
-        logLevel = logLevel;
+        watchFiles = validatedWatchFiles;
+        moatDevShellName = validatedMoatDevShellName;
+        logLevel = validatedLogLevel;
         hostBinPaths = map builtins.unsafeDiscardStringContext configuredHostBinPaths;
-        podmanCreateOptions = podmanOptions;
+        podmanCreateOptions = validatedPodmanOptions;
       };
 
       hostDevShellHook = ''

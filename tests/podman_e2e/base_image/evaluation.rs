@@ -24,8 +24,8 @@ pub(super) struct MoatImagePaths {
 
 pub(super) struct DefaultImagePaths {
     moat_image: MoatImagePaths,
-    mk_packages_image: String,
-    mk_packages_image_drv: String,
+    dev_image: String,
+    dev_image_drv: String,
 }
 
 pub(super) struct BaseImageTags {
@@ -138,12 +138,12 @@ pub(super) fn evaluate_base_image_values(project: &Path) -> BaseImageEvaluation 
 
 fn base_image_evaluation_expression() -> String {
     flake_evaluation_expression(&format!(
-        "{} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; mkPackagesImage = {}; mkPackagesImageDrv = {}; }}; forwardEnvImagePaths = {{ moatImage = {}; moatImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {};",
+        "{} defaultImagePaths = {{ moatImage = {}; moatImageDrv = {}; devImage = {}; devImageDrv = {}; }}; forwardEnvImagePaths = {{ moatImage = {}; moatImageDrv = {}; }}; baseImageTags = {{ withDerivation = {}; withAlternateDerivation = {}; withMissingEnvKey = {}; withMissingEnvKeys = {}; withEmptyEnv = {}; withEmptyEnvValues = {}; withLiteralPath = {}; }}; managedStoreCollision = {};",
         fixture_batch_expression_fields(true),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImage"),
         nix_attribute_expression(".#defaultImagePaths.x86_64-linux.moatImageDrv"),
-        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.mkPackagesImage"),
-        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.mkPackagesImageDrv"),
+        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.devImage"),
+        nix_attribute_expression(".#defaultImagePaths.x86_64-linux.devImageDrv"),
         nix_attribute_expression(".#forwardEnvImagePaths.x86_64-linux.moatImage"),
         nix_attribute_expression(".#forwardEnvImagePaths.x86_64-linux.moatImageDrv"),
         nix_attribute_expression(".#baseImageTags.x86_64-linux.withDerivation"),
@@ -167,8 +167,8 @@ fn parse_moat_image_paths(object: &mut serde_json::Map<String, Value>) -> MoatIm
 fn parse_default_image_paths(object: &mut serde_json::Map<String, Value>) -> DefaultImagePaths {
     DefaultImagePaths {
         moat_image: parse_moat_image_paths(object),
-        mk_packages_image: take_string(object, "mkPackagesImage"),
-        mk_packages_image_drv: take_string(object, "mkPackagesImageDrv"),
+        dev_image: take_string(object, "devImage"),
+        dev_image_drv: take_string(object, "devImageDrv"),
     }
 }
 
@@ -212,20 +212,20 @@ pub(super) fn verify_default_image_unchanged(evaluation: &BaseImageEvaluation) {
             moat_image,
             moat_image_drv,
         },
-        mk_packages_image,
-        mk_packages_image_drv,
+        dev_image,
+        dev_image_drv,
     } = &evaluation.default_image_paths;
     let MoatImagePaths {
         moat_image: forward_env_image,
         moat_image_drv: forward_env_image_drv,
     } = &evaluation.forward_env_image_paths;
     assert_eq!(
-        moat_image, mk_packages_image,
-        "omitting image should keep mkMoat's image identical to mkPackages' default image; expected: {mk_packages_image:?}; actual mkMoat image: {moat_image:?}"
+        moat_image, dev_image,
+        "omitting image should keep mkMoat's image identical to the dev packages' default image; expected: {dev_image:?}; actual mkMoat image: {moat_image:?}"
     );
     assert_eq!(
-        moat_image_drv, mk_packages_image_drv,
-        "omitting image should keep mkMoat's image derivation identical to mkPackages' default image; expected: {mk_packages_image_drv:?}; actual mkMoat derivation: {moat_image_drv:?}"
+        moat_image_drv, dev_image_drv,
+        "omitting image should keep mkMoat's image derivation identical to the dev packages' default image; expected: {dev_image_drv:?}; actual mkMoat derivation: {moat_image_drv:?}"
     );
     assert_eq!(
         forward_env_image, moat_image,
@@ -381,25 +381,25 @@ pub(super) fn verify_moat_devshell_fragments(project: &Path) {
 
     let image_path = string_field(&fragments, "imagePath");
     let image_drv = string_field(&fragments, "imageDrvPath");
-    let mk_packages_image_path = string_field(&fragments, "mkPackagesImagePath");
-    let mk_packages_image_drv = string_field(&fragments, "mkPackagesImageDrvPath");
+    let dev_image_path = string_field(&fragments, "devImagePath");
+    let dev_image_drv = string_field(&fragments, "devImageDrvPath");
     assert_eq!(
-        image_path, mk_packages_image_path,
-        "mkMoat.image should remain identical to mkPackages' default image; expected: {mk_packages_image_path:?}; actual: {image_path:?}"
+        image_path, dev_image_path,
+        "mkMoat.image should remain identical to the dev packages' default image; expected: {dev_image_path:?}; actual: {image_path:?}"
     );
     assert_eq!(
-        image_drv, mk_packages_image_drv,
-        "mkMoat.image derivation should remain identical to mkPackages' default image derivation; expected: {mk_packages_image_drv:?}; actual: {image_drv:?}"
+        image_drv, dev_image_drv,
+        "mkMoat.image derivation should remain identical to the dev packages' default image derivation; expected: {dev_image_drv:?}; actual: {image_drv:?}"
     );
     let command_wrappers_image_path = string_field(&fragments, "commandWrappersImagePath");
     let command_wrappers_image_drv = string_field(&fragments, "commandWrappersImageDrvPath");
     assert_eq!(
-        command_wrappers_image_path, mk_packages_image_path,
-        "commandWrappers configuration must not alter mkMoat.image; expected: {mk_packages_image_path:?}; actual: {command_wrappers_image_path:?}"
+        command_wrappers_image_path, dev_image_path,
+        "commandWrappers configuration must not alter mkMoat.image; expected: {dev_image_path:?}; actual: {command_wrappers_image_path:?}"
     );
     assert_eq!(
-        command_wrappers_image_drv, mk_packages_image_drv,
-        "commandWrappers configuration must not alter mkMoat.image derivation; expected: {mk_packages_image_drv:?}; actual: {command_wrappers_image_drv:?}"
+        command_wrappers_image_drv, dev_image_drv,
+        "commandWrappers configuration must not alter mkMoat.image derivation; expected: {dev_image_drv:?}; actual: {command_wrappers_image_drv:?}"
     );
 }
 
