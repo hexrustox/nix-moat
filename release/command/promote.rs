@@ -1,15 +1,13 @@
 //! Local stable promotion from a verified beta release asset.
 
-use std::env;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use nix_moat::{Detail, Failure, quote};
 
 use crate::host::ReleaseHost;
 use crate::manifest::{self, MANIFEST_RELATIVE_PATH, ReleaseManifest};
-use crate::project;
+use crate::project::{self, TemporaryDirectory};
 use crate::tag::ReleaseTag;
 
 /// Promotes a verified beta manifest to a local stable release commit and tag.
@@ -193,44 +191,4 @@ fn validate_beta_manifest(
         }
     }
     Ok(expected_beta_tag)
-}
-
-struct TemporaryDirectory {
-    path: PathBuf,
-}
-
-impl TemporaryDirectory {
-    fn create() -> Result<Self, Failure> {
-        let base = env::temp_dir();
-        let process_id = std::process::id();
-        for attempt in 0..1_000_u32 {
-            let path = base.join(format!("moat-release-{process_id}-{attempt}"));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(Failure::cannot(
-                        "create",
-                        format!("temporary directory in {}", quote(base.display())),
-                    )
-                    .cause(error));
-                }
-            }
-        }
-        Err(
-            Failure::cannot("create", "temporary directory").cause(Detail::new(
-                "too many existing temporary directories for this process",
-            )),
-        )
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }

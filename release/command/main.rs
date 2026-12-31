@@ -19,6 +19,7 @@ mod manifest;
 mod project;
 mod promote;
 mod tag;
+mod validate;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +38,8 @@ enum CliCommand {
     Beta(BetaArgs),
     /// Verify a beta release asset, promote the manifest URL, and create the stable tag without pushing
     Promote(PromoteArgs),
+    /// Validate a release tag, its manifest, and an archive rebuilt from its tagged source
+    ValidateTag(ValidateTagArgs),
 }
 
 #[derive(Debug, Args)]
@@ -49,6 +52,15 @@ struct BetaArgs {
 struct PromoteArgs {
     /// Stable release tag in v<version> form
     tag: String,
+}
+
+#[derive(Debug, Args)]
+struct ValidateTagArgs {
+    /// Release tag in v<version>-beta.1 or v<version> form
+    tag: String,
+    /// Commit or revision to validate instead of the local tag ref
+    #[arg(long)]
+    commit: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -69,6 +81,7 @@ fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
         CliCommand::Beta(args) => beta::run(&args.tag, &cwd),
         CliCommand::Promote(args) => promote::run(&args.tag, &cwd),
+        CliCommand::ValidateTag(args) => validate::run(&args.tag, args.commit.as_deref(), &cwd),
     }
 }
 

@@ -7,6 +7,8 @@ use nix_moat::{Detail, Failure, quote};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::tag::ReleaseTag;
+
 pub(crate) const MANIFEST_RELATIVE_PATH: &str = "release/manifest.json";
 const REPOSITORY: &str = "hexrustox/nix-moat";
 
@@ -59,6 +61,210 @@ pub(crate) fn split_download_url(url: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((tag, archive))
+}
+
+/// Returns whether `value` is syntactically a SHA-256 SRI hash.
+pub(crate) fn is_sha256_sri(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("sha256-") else {
+        return false;
+    };
+    let unpadded = rest.trim_end_matches('=');
+    !unpadded.is_empty()
+        && unpadded
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '/'))
+}
+
+/// Returns whether `expected` matches the 64-character hex fingerprint `actual_hex`.
+pub(crate) fn fingerprint_matches(expected: &str, actual_hex: &str) -> bool {
+    expected == actual_hex || hex_fingerprint_sri(actual_hex).is_some_and(|sri| expected == sri)
+}
+
+fn hex_fingerprint_sri(hex: &str) -> Option<String> {
+    if hex.len() != 64 || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(32);
+    for &[high_byte, low_byte] in hex.as_bytes().as_chunks::<2>().0 {
+        let high = hex_digit(high_byte)?;
+        let low = hex_digit(low_byte)?;
+        bytes.push((high << 4) | low);
+    }
+    Some(format!("sha256-{}", base64_encode(&bytes)))
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn invalid_manifest(detail: String, hint: &str) -> Failure {
+    Failure::invalid(format!(
+        "release manifest {}",
+        quote(MANIFEST_RELATIVE_PATH)
+    ))
+    .cause(Detail::new(detail))
+    .hint(hint)
+}
+
+fn validate_manifest_identity(
+    manifest: &ReleaseManifest,
+    tag: &ReleaseTag,
+    supported_target: &str,
+) -> Result<(), Failure> {
+    if manifest.schema_version != 1 {
+        return Err(invalid_manifest(
+            format!("unsupported schema version {}", manifest.schema_version),
+            "commit a release manifest with schemaVersion 1",
+        ));
+    }
+    if manifest.version != tag.version() {
+        return Err(invalid_manifest(
+            format!(
+                "manifest version {} does not match {} release tag version {}",
+                quote(&manifest.version),
+                tag.channel(),
+                quote(tag.version())
+            ),
+            "commit a release manifest whose version matches the release tag",
+        ));
+    }
+    if manifest.target != supported_target {
+        return Err(invalid_manifest(
+            format!(
+                "manifest target {} does not match supported target {}",
+                quote(&manifest.target),
+                quote(supported_target)
+            ),
+            "commit a release manifest for the supported target",
+        ));
+    }
+    Ok(())
+}
+
+fn manifest_url_tag_mismatch_detail(url_tag: &str, tag: &ReleaseTag, tag_text: &str) -> String {
+    match ReleaseTag::parse(url_tag) {
+        Ok(url_release_tag) if url_release_tag.version() != tag.version() => format!(
+            "manifest URL tag {} does not match {} release tag version {}",
+            quote(url_tag),
+            tag.channel(),
+            quote(tag.version())
+        ),
+        Ok(url_release_tag) if url_release_tag.channel() != tag.channel() => format!(
+            "manifest URL channel '{}' from tag {} does not match {} release tag {}",
+            url_release_tag.channel(),
+            quote(url_tag),
+            tag.channel(),
+            quote(tag_text)
+        ),
+        _ => format!(
+            "manifest URL tag {} does not match {} release tag {}",
+            quote(url_tag),
+            tag.channel(),
+            quote(tag_text)
+        ),
+    }
+}
+
+fn validate_manifest_url(
+    manifest: &ReleaseManifest,
+    tag: &ReleaseTag,
+    tag_text: &str,
+    supported_target: &str,
+) -> Result<(), Failure> {
+    let expected_archive = archive_file_name(tag.version(), supported_target);
+    let Some((url_tag, url_archive)) = split_download_url(&manifest.url) else {
+        return Err(invalid_manifest(
+            format!(
+                "manifest URL {} is not a GitHub release download URL for a release tag and archive",
+                quote(&manifest.url)
+            ),
+            "commit a release manifest with the expected release download URL",
+        ));
+    };
+    if url_archive != expected_archive {
+        return Err(invalid_manifest(
+            format!(
+                "manifest URL archive filename {} does not match expected archive filename {}",
+                quote(url_archive),
+                quote(&expected_archive)
+            ),
+            "commit a release manifest with the expected archive filename",
+        ));
+    }
+    if url_tag != tag_text {
+        return Err(invalid_manifest(
+            manifest_url_tag_mismatch_detail(url_tag, tag, tag_text),
+            "commit a release manifest whose URL uses the release tag's channel and version",
+        ));
+    }
+    let expected_url = download_url(tag_text, &expected_archive);
+    if manifest.url != expected_url {
+        return Err(invalid_manifest(
+            format!(
+                "manifest URL {} does not match expected release URL {}",
+                quote(&manifest.url),
+                quote(&expected_url)
+            ),
+            "commit a release manifest with the expected release download URL",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_manifest_hash_and_runtime(manifest: &ReleaseManifest) -> Result<(), Failure> {
+    if !is_sha256_sri(&manifest.sha256) {
+        return Err(invalid_manifest(
+            format!(
+                "field 'sha256' must be an SRI SHA-256 hash, got {}",
+                quote(&manifest.sha256)
+            ),
+            "record the rebuilt archive's SRI SHA-256 hash in the release manifest",
+        ));
+    }
+    if manifest.source_fingerprint.is_empty() {
+        return Err(invalid_manifest(
+            "field 'sourceFingerprint' must be a non-empty string".to_owned(),
+            "record the shared source fingerprint in the release manifest",
+        ));
+    }
+    if manifest.runtime.minimum_versions.glibc.is_empty()
+        || manifest.runtime.minimum_versions.libgcc.is_empty()
+    {
+        return Err(invalid_manifest(
+            "runtime minimum glibc and libgcc versions must be non-empty".to_owned(),
+            "record the release baseline runtime minimum versions in the manifest",
+        ));
+    }
+    if manifest.runtime.required_sonames.is_empty()
+        || manifest
+            .runtime
+            .required_sonames
+            .iter()
+            .any(|soname| soname.is_empty() || soname.contains(['\n', '\r']))
+    {
+        return Err(invalid_manifest(
+            "runtime required sonames must be a non-empty list of non-empty names".to_owned(),
+            "record the release baseline runtime sonames in the manifest",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that `manifest` describes the release identified by `tag`.
+pub(crate) fn validate_for_release_tag(
+    manifest: &ReleaseManifest,
+    tag: &ReleaseTag,
+    tag_text: &str,
+    supported_target: &str,
+) -> Result<(), Failure> {
+    validate_manifest_identity(manifest, tag, supported_target)?;
+    validate_manifest_url(manifest, tag, tag_text, supported_target)?;
+    validate_manifest_hash_and_runtime(manifest)
 }
 
 /// Computes the SHA-256 SRI hash of `bytes`.

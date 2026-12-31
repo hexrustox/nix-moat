@@ -23,6 +23,21 @@ pub(crate) enum ReleaseTag {
 }
 
 impl ReleaseTag {
+    /// Returns the Cargo package version carried by the tag.
+    pub(crate) fn version(&self) -> &str {
+        match self {
+            Self::Beta { version } | Self::Stable { version } => version,
+        }
+    }
+
+    /// Returns the release channel name carried by the tag.
+    pub(crate) fn channel(&self) -> &'static str {
+        match self {
+            Self::Beta { .. } => "beta",
+            Self::Stable { .. } => "stable",
+        }
+    }
+
     /// Parses a release tag using the documented tag convention.
     pub(crate) fn parse(tag: &str) -> Result<Self, String> {
         let expected = format!("expected 'v<version>{BETA_SUFFIX}' or 'v<version>'");
