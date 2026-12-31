@@ -1,6 +1,5 @@
 //! Local beta release creation.
 
-use std::io::{self, Write};
 use std::path::Path;
 
 use nix_moat::{Detail, Failure, quote};
@@ -31,7 +30,7 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
         }
     };
 
-    project::ensure_clean_worktree(&root, tag_text)?;
+    project::ensure_clean_worktree(&root, "create beta release", tag_text)?;
     let platform = project::host_platform()?;
     if platform != project::SUPPORTED_PLATFORM {
         return Err(Failure::cannot("create beta release", quote(tag_text))
@@ -61,11 +60,11 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
 
     project::ensure_tag_unused(&root, tag_text, &version)?;
 
-    let original_head = rev_parse_head(&root)?;
+    let original_head = project::rev_parse_head(&root)?;
     let original_manifest = manifest::read_optional_manifest(&root)?;
     let environment = ReleaseEnvironment::from_env();
 
-    print_state_message("building release archive");
+    crate::print_state_message("building release archive");
     let archive_path = environment.build_archive(&root, &version, project::SUPPORTED_PLATFORM)?;
     let sha256 = manifest::sha256_sri_file(&archive_path)?;
     let source_fingerprint = environment.source_fingerprint(&root)?;
@@ -83,12 +82,13 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
     };
     let manifest_text = manifest::render_json(&manifest)?;
 
-    print_state_message("creating beta release");
+    crate::print_state_message("creating beta release");
     if let Err(failure) = manifest::write_manifest(&root, &manifest_text) {
         let _ = manifest::restore_manifest(&root, original_manifest.as_deref());
         return Err(failure);
     }
-    if let Err(failure) = commit_manifest(&root, tag_text) {
+    let commit_message = format!("chore(release): add beta manifest for {tag_text}");
+    if let Err(failure) = project::commit_manifest(&root, &commit_message) {
         let _ = project::git(
             &root,
             &["reset", "--quiet", "HEAD", "--", MANIFEST_RELATIVE_PATH],
@@ -96,76 +96,16 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
         let _ = manifest::restore_manifest(&root, original_manifest.as_deref());
         return Err(failure);
     }
-    let new_head = match rev_parse_head(&root) {
+    let new_head = match project::rev_parse_head(&root) {
         Ok(head) => head,
         Err(failure) => {
-            rollback_commit(&root, &original_head);
+            project::rollback_commit(&root, &original_head);
             return Err(failure);
         }
     };
-    if let Err(failure) = create_tag(&root, tag_text, &new_head) {
-        rollback_commit(&root, &original_head);
+    if let Err(failure) = project::create_tag(&root, "create beta tag", tag_text, &new_head) {
+        project::rollback_commit(&root, &original_head);
         return Err(failure);
     }
     Ok(())
-}
-
-fn rev_parse_head(root: &Path) -> Result<String, Failure> {
-    let output = project::git(root, &["rev-parse", "HEAD"])?;
-    if !output.status.success() {
-        return Err(
-            Failure::cannot("resolve", "current Git commit").command_failure("git", &output)
-        );
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(|_| {
-        Failure::invalid("current Git commit").cause(Detail::new(
-            "'git rev-parse HEAD' returned non-UTF-8 output",
-        ))
-    })?;
-    let head = stdout.trim();
-    if head.is_empty() {
-        return Err(Failure::invalid("current Git commit").cause(Detail::new(
-            "'git rev-parse HEAD' returned an empty commit id",
-        )));
-    }
-    Ok(head.to_owned())
-}
-
-fn commit_manifest(root: &Path, tag: &str) -> Result<(), Failure> {
-    let add = project::git(root, &["add", "--", MANIFEST_RELATIVE_PATH])?;
-    if !add.status.success() {
-        return Err(Failure::cannot("stage", "release manifest").command_failure("git", &add));
-    }
-    let message = format!("chore(release): add beta manifest for {tag}");
-    let commit = project::git(
-        root,
-        &[
-            "commit",
-            "--quiet",
-            "-m",
-            &message,
-            "--",
-            MANIFEST_RELATIVE_PATH,
-        ],
-    )?;
-    if !commit.status.success() {
-        return Err(Failure::cannot("commit", "release manifest").command_failure("git", &commit));
-    }
-    Ok(())
-}
-
-fn create_tag(root: &Path, tag: &str, commit: &str) -> Result<(), Failure> {
-    let output = project::git(root, &["tag", tag, commit])?;
-    if !output.status.success() {
-        return Err(Failure::cannot("create beta tag", quote(tag)).command_failure("git", &output));
-    }
-    Ok(())
-}
-
-fn rollback_commit(root: &Path, original_head: &str) {
-    let _ = project::git(root, &["reset", "--hard", "--quiet", original_head]);
-}
-
-fn print_state_message(phrase: &str) {
-    let _ = writeln!(io::stderr().lock(), "moat-release: {phrase}");
 }

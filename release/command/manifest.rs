@@ -50,13 +50,91 @@ pub(crate) fn download_url(tag: &str, archive_file_name: &str) -> String {
     format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{archive_file_name}")
 }
 
+/// Splits a GitHub release asset download URL into its tag and archive filename.
+pub(crate) fn split_download_url(url: &str) -> Option<(&str, &str)> {
+    let prefix = format!("https://github.com/{REPOSITORY}/releases/download/");
+    let rest = url.strip_prefix(&prefix)?;
+    let (tag, archive) = rest.split_once('/')?;
+    if tag.is_empty() || archive.is_empty() || archive.contains('/') {
+        return None;
+    }
+    Some((tag, archive))
+}
+
+/// Computes the SHA-256 SRI hash of `bytes`.
+pub(crate) fn sha256_sri_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    format!("sha256-{}", base64_encode(&digest))
+}
+
 /// Computes the SHA-256 SRI hash of the archive at `path`.
 pub(crate) fn sha256_sri_file(path: &Path) -> Result<String, Failure> {
     let bytes = fs::read(path).map_err(|error| {
         Failure::cannot("read", format!("release archive {}", quote(path.display()))).cause(error)
     })?;
-    let digest = Sha256::digest(&bytes);
-    Ok(format!("sha256-{}", base64_encode(&digest)))
+    Ok(sha256_sri_bytes(&bytes))
+}
+
+/// Reads the checked-in release manifest as UTF-8 text.
+pub(crate) fn read_manifest_text(repo_root: &Path) -> Result<String, Failure> {
+    let path = repo_root.join(MANIFEST_RELATIVE_PATH);
+    fs::read_to_string(&path).map_err(|error| {
+        Failure::cannot(
+            "read",
+            format!("release manifest {}", quote(MANIFEST_RELATIVE_PATH)),
+        )
+        .cause(error)
+    })
+}
+
+/// Parses release manifest JSON into its validated schema shape.
+pub(crate) fn parse_json(text: &str) -> Result<ReleaseManifest, Failure> {
+    serde_json::from_str(text).map_err(|error| {
+        Failure::invalid(format!(
+            "release manifest {}",
+            quote(MANIFEST_RELATIVE_PATH)
+        ))
+        .cause(Detail::new(format!("invalid JSON: {error}")))
+    })
+}
+
+/// Replaces the manifest URL string in `manifest_text` without touching other fields.
+pub(crate) fn replace_url(
+    manifest_text: &str,
+    old_url: &str,
+    new_url: &str,
+) -> Result<String, Failure> {
+    let old_literal = serde_json::to_string(old_url)
+        .map_err(|error| Failure::cannot("serialize", "manifest URL").cause(error))?;
+    let new_literal = serde_json::to_string(new_url)
+        .map_err(|error| Failure::cannot("serialize", "manifest URL").cause(error))?;
+    let Some(position) = manifest_text.find(&old_literal) else {
+        return Err(Failure::invalid(format!(
+            "release manifest {}",
+            quote(MANIFEST_RELATIVE_PATH)
+        ))
+        .cause(Detail::new(format!(
+            "URL {} is not present in the manifest JSON",
+            quote(old_url)
+        ))));
+    };
+    let mut updated = String::with_capacity(
+        manifest_text.len() + new_literal.len().saturating_sub(old_literal.len()),
+    );
+    updated.push_str(&manifest_text[..position]);
+    updated.push_str(&new_literal);
+    updated.push_str(&manifest_text[position + old_literal.len()..]);
+    let parsed = parse_json(&updated)?;
+    if parsed.url != new_url {
+        return Err(Failure::invalid(format!(
+            "release manifest {}",
+            quote(MANIFEST_RELATIVE_PATH)
+        ))
+        .cause(Detail::new(
+            "URL update did not produce the expected manifest URL",
+        )));
+    }
+    Ok(updated)
 }
 
 /// Serializes the manifest as stable pretty-printed JSON with a trailing newline.

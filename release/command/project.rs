@@ -6,6 +6,8 @@ use std::process::{Command, Output, Stdio};
 
 use nix_moat::{Detail, Failure, quote, spawn_failure};
 
+use crate::manifest;
+
 pub(crate) const SUPPORTED_PLATFORM: &str = "x86_64-linux";
 
 /// Discovers the Git worktree root containing `cwd`.
@@ -46,7 +48,11 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Output, Failure> {
 }
 
 /// Ensures the worktree has no modified or untracked changes.
-pub(crate) fn ensure_clean_worktree(root: &Path, tag: &str) -> Result<(), Failure> {
+pub(crate) fn ensure_clean_worktree(
+    root: &Path,
+    operation: &str,
+    tag: &str,
+) -> Result<(), Failure> {
     let output = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
     if !output.status.success() {
         return Err(
@@ -54,7 +60,7 @@ pub(crate) fn ensure_clean_worktree(root: &Path, tag: &str) -> Result<(), Failur
         );
     }
     if !output.stdout.is_empty() {
-        return Err(Failure::cannot("create beta release", quote(tag))
+        return Err(Failure::cannot(operation, quote(tag))
             .cause(Detail::new("worktree has modified or untracked changes"))
             .hint("commit or stash all changes and run the command again"));
     }
@@ -132,18 +138,11 @@ fn uname(flag: &str) -> Result<String, Failure> {
 
 /// Ensures no immutable release tag already uses the requested tag or version.
 pub(crate) fn ensure_tag_unused(root: &Path, tag: &str, version: &str) -> Result<(), Failure> {
-    let output = git(root, &["tag", "--list"])?;
-    if !output.status.success() {
-        return Err(Failure::cannot("list", "Git tags").command_failure("git", &output));
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(|_| {
-        Failure::invalid("Git tags")
-            .cause(Detail::new("'git tag --list' returned non-UTF-8 output"))
-    })?;
+    let existing = list_tags(root)?;
     let stable_tag = format!("v{version}");
     let beta_prefix = format!("v{version}-beta");
-    let conflicting = stdout.lines().map(str::trim).find(|existing| {
-        *existing == tag || *existing == stable_tag || existing.starts_with(&beta_prefix)
+    let conflicting = existing.iter().find(|existing| {
+        *existing == tag || *existing == &stable_tag || existing.starts_with(&beta_prefix)
     });
     if let Some(existing) = conflicting {
         let detail = if existing == tag {
@@ -160,4 +159,91 @@ pub(crate) fn ensure_tag_unused(root: &Path, tag: &str, version: &str) -> Result
             .hint("bump the Cargo package version to create a new beta release"));
     }
     Ok(())
+}
+
+/// Ensures the requested stable tag has not already been created.
+pub(crate) fn ensure_stable_tag_unused(root: &Path, tag: &str) -> Result<(), Failure> {
+    let existing = list_tags(root)?;
+    if existing.iter().any(|existing| existing == tag) {
+        return Err(Failure::cannot("promote stable release", quote(tag))
+            .cause(Detail::new(format!("tag {} already exists", quote(tag))))
+            .hint("release tags are immutable; bump the Cargo package version to create a new stable release"));
+    }
+    Ok(())
+}
+
+fn list_tags(root: &Path) -> Result<Vec<String>, Failure> {
+    let output = git(root, &["tag", "--list"])?;
+    if !output.status.success() {
+        return Err(Failure::cannot("list", "Git tags").command_failure("git", &output));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|_| {
+        Failure::invalid("Git tags")
+            .cause(Detail::new("'git tag --list' returned non-UTF-8 output"))
+    })?;
+    Ok(stdout.lines().map(|line| line.trim().to_owned()).collect())
+}
+
+/// Resolves the current commit id of `HEAD`.
+pub(crate) fn rev_parse_head(root: &Path) -> Result<String, Failure> {
+    let output = git(root, &["rev-parse", "HEAD"])?;
+    if !output.status.success() {
+        return Err(
+            Failure::cannot("resolve", "current Git commit").command_failure("git", &output)
+        );
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|_| {
+        Failure::invalid("current Git commit").cause(Detail::new(
+            "'git rev-parse HEAD' returned non-UTF-8 output",
+        ))
+    })?;
+    let head = stdout.trim();
+    if head.is_empty() {
+        return Err(Failure::invalid("current Git commit").cause(Detail::new(
+            "'git rev-parse HEAD' returned an empty commit id",
+        )));
+    }
+    Ok(head.to_owned())
+}
+
+/// Stages and commits only the release manifest with `message`.
+pub(crate) fn commit_manifest(root: &Path, message: &str) -> Result<(), Failure> {
+    let add = git(root, &["add", "--", manifest::MANIFEST_RELATIVE_PATH])?;
+    if !add.status.success() {
+        return Err(Failure::cannot("stage", "release manifest").command_failure("git", &add));
+    }
+    let commit = git(
+        root,
+        &[
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+            "--",
+            manifest::MANIFEST_RELATIVE_PATH,
+        ],
+    )?;
+    if !commit.status.success() {
+        return Err(Failure::cannot("commit", "release manifest").command_failure("git", &commit));
+    }
+    Ok(())
+}
+
+/// Creates local tag `tag` at `commit`.
+pub(crate) fn create_tag(
+    root: &Path,
+    operation: &str,
+    tag: &str,
+    commit: &str,
+) -> Result<(), Failure> {
+    let output = git(root, &["tag", tag, commit])?;
+    if !output.status.success() {
+        return Err(Failure::cannot(operation, quote(tag)).command_failure("git", &output));
+    }
+    Ok(())
+}
+
+/// Resets the current branch back to `original_head` after a failed release commit.
+pub(crate) fn rollback_commit(root: &Path, original_head: &str) {
+    let _ = git(root, &["reset", "--hard", "--quiet", original_head]);
 }

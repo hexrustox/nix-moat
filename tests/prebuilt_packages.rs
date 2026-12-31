@@ -811,6 +811,26 @@ in (lib.mkPackages pkgs {{ }}).moat.drvPath
         "manifest URL with the wrong archive filename should reject prebuilt selection",
     );
 
+    let mut url_wrong_channel = base_manifest.clone();
+    url_wrong_channel["url"] = json!(
+        "https://github.com/hexrustox/nix-moat/releases/download/v0.2.0/nix-moat-0.1.0-x86_64-linux.tar.gz"
+    );
+    fixture.write_manifest(&url_wrong_channel);
+    assert_eval_fails(
+        &prebuilt_expression,
+        &[
+            "manifest",
+            "url",
+            "channel",
+            "v0.2.0",
+            "v0.1.0-beta.1",
+            "localCompile = true",
+            "rustOverlay",
+        ],
+        &[],
+        "manifest URL whose tag does not match the manifest channel and version should reject prebuilt selection",
+    );
+
     let mut hash_mismatch = base_manifest.clone();
     hash_mismatch["sha256"] = json!("not-an-sri-hash");
     fixture.write_manifest(&hash_mismatch);

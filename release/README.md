@@ -34,7 +34,7 @@ Release tags are immutable and follow one convention:
 - Beta tag: `v<version>-beta.1`, where `<version>` is the `Cargo.toml` package version.
 - Stable tag: `v<version>`.
 
-There is one beta tag per version. A bad beta is replaced by bumping the Cargo package version and creating a new beta, never by moving or reusing a tag. The release manifest is written to `release/manifest.json` and has no channel field; the beta or stable channel is carried by the download URL (`https://github.com/hexrustox/nix-moat/releases/download/<tag>/<archive-file-name>`). Stable promotion will change only that URL while preserving the hash, fingerprint, runtime requirements, and tested bytes.
+There is one beta tag per version. A bad beta is replaced by bumping the Cargo package version and creating a new beta, never by moving or reusing a tag. The release manifest is written to `release/manifest.json` and has no channel field; the beta or stable channel is carried by the download URL (`https://github.com/hexrustox/nix-moat/releases/download/<tag>/<archive-file-name>`). The URL tag must be the manifest version's stable tag (`v<version>`) or beta tag (`v<version>-beta.1`). Stable promotion changes only that URL while preserving the hash, fingerprint, runtime requirements, and tested bytes.
 
 ### Create a local beta
 
@@ -46,7 +46,17 @@ Beta creation requires a clean worktree (no modified or untracked files), an `x8
 
 The archive is built through the pinned release environment (`./release#archive`). The source fingerprint is computed with `lib/source-fingerprint.nix`, shared with flake evaluation. Runtime minimum versions and required sonames come from `./release#lib.releaseBaseline`.
 
+### Promote a beta to stable
+
+```sh
+cargo run --locked --bin moat-release -- promote v0.1.0
+```
+
+Stable promotion requires a clean worktree, an unused stable tag, a Cargo package version matching the stable tag, and a committed beta manifest whose version, target, archive filename, and URL tag match the stable version. It asks the release host for the beta asset named by the manifest and verifies the downloaded bytes against the manifest SHA-256 SRI hash before changing anything.
+
+On success, promotion changes only the manifest download URL from the beta tag to the stable tag, commits only `release/manifest.json` with `chore(release): promote stable manifest for <tag>`, and creates the stable tag locally. It never pushes, never rebuilds the archive, and never recomputes the source fingerprint or runtime requirements. A missing beta asset, altered bytes, dirty worktree, existing stable tag, or host failure leaves no commit or tag behind. The stable URL points at the stable release asset that CI publishes later; until then the beta asset bytes remain the tested source of truth.
+
 ### Replaceable boundaries
 
 - `NIX_MOAT_RELEASE_ENVIRONMENT`: optional executable replacing the release environment for tests. It is invoked with `build-archive <repo> <version> <target>` (prints the archive path), `baseline <repo>` (prints the release baseline JSON), or `source-fingerprint <repo>` (prints the 64-character SHA-256 hex fingerprint). When unset, the command uses Nix and the pinned `release/flake.nix`.
-- `NIX_MOAT_RELEASE_HOST`: optional executable replacing external release-host operations (defaults to `gh`). Beta creation never contacts this boundary; stable promotion and publication operations will use it.
+- `NIX_MOAT_RELEASE_HOST`: optional executable replacing `gh` for external release-host operations. Stable promotion invokes it as `<host> release download <beta-tag> --pattern <archive-file-name> --dir <directory> --clobber`, the same arguments as `gh release download`, and expects the asset to be written as `<directory>/<archive-file-name>`. Beta creation never contacts this boundary; only operations that need the release host use it.
