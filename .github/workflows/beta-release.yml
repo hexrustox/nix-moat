@@ -1,0 +1,74 @@
+name: Beta release
+
+on:
+  push:
+    # Beta tags use v<version>-beta.1. The broader beta pattern lets malformed
+    # beta-like release tags reach shared validation and fail closed instead of
+    # silently skipping publication.
+    tags:
+      - 'v*-beta*'
+
+# Only release asset publication needs write access; use the normal token.
+permissions:
+  contents: write
+
+# Never run two publications for the same immutable tag concurrently.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-beta:
+    name: Validate and publish beta release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            sandbox = false
+
+      - name: Restore Nix cache from the default branch
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            /home/runner/.cache/nix
+            /nix/store
+            /nix/var/nix/db
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
+          restore-keys: |
+            nix-moat-nix-store-v1-${{ runner.os }}-
+
+      - name: Run repository checks
+        run: nix develop ./dev --command task check
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          nix develop ./dev --command cargo run --locked --quiet --bin moat-release -- \
+            validate-tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+
+      - name: Build release archive
+        id: build-archive
+        run: |
+          archive="$(nix build --no-link --no-write-lock-file --print-out-paths ./release#archive)"
+          test -f "$archive"
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Verify and publish beta prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          ARCHIVE_PATH: ${{ steps.build-archive.outputs.archive }}
+        run: |
+          nix develop ./dev --command cargo run --locked --quiet --bin moat-release -- \
+            publish "$RELEASE_TAG" "$ARCHIVE_PATH"
