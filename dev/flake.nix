@@ -11,10 +11,7 @@
   outputs =
     { flake-parts, ... }@inputs:
     let
-      nixMoat = import ../lib {
-        src = ../.;
-        rustOverlay = inputs.rust-overlay.overlays.default;
-      };
+      nixMoat = import ../lib { src = ../.; };
     in
     flake-parts.lib.mkFlake { inherit inputs; } {
       perSystem =
@@ -29,7 +26,10 @@
               inputs.rust-overlay.overlays.default
             ];
           };
-          packages = nixMoat.mkPackages pkgs;
+          packages = nixMoat.mkPackages pkgs {
+            localCompile = true;
+            rustOverlay = inputs.rust-overlay.overlays.default;
+          };
         in
         {
           packages = {

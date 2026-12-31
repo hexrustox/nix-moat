@@ -825,6 +825,25 @@ mod tests {
     }
 
     #[test]
+    fn fixture_template_selects_local_compilation_with_its_own_rust_overlay() {
+        let template = include_str!("../e2e/fixture/flake.nix");
+        for required in [
+            r#"rust-overlay.follows = "dev/rust-overlay";"#,
+            "localCompile = true;",
+            "rustOverlay = rust-overlay.overlays.default;",
+        ] {
+            assert!(
+                template.contains(required),
+                "input: committed fixture flake template; expected template to contain {required:?}; actual template: {template:?}"
+            );
+        }
+        assert!(
+            !template.contains("nix-moat.inputs.rust-overlay"),
+            "input: committed fixture flake template; expected fixture to use its own overlay input rather than the root flake overlay; actual template: {template:?}"
+        );
+    }
+
+    #[test]
     fn render_fixture_flake_replaces_every_placeholder_with_concrete_inputs() {
         let template = r#"{
   inputs = {
