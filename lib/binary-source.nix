@@ -61,11 +61,12 @@ let
       moat-ctl = buildMoatBinary "moat-ctl" "Host-side lifecycle manager for a project's moat container";
     };
 
-  # Prebuilt release packaging replaces this placeholder once a release
-  # manifest can be consumed.
-  mkPrebuiltBinaries =
-    _pkgs:
-    throw "nix-moat: cannot select prebuilt binaries: release manifest is missing; set localCompile = true and rustOverlay to compile from source";
+  prebuilt = import ./prebuilt.nix {
+    inherit
+      src
+      version
+      ;
+  };
 
   mkBinaries =
     pkgs:
@@ -79,7 +80,7 @@ let
       else
         mkCompiledBinaries pkgs rustOverlay
     else
-      mkPrebuiltBinaries pkgs;
+      prebuilt.mkPrebuiltBinaries pkgs;
 in
 {
   inherit mkBinaries mkCompiledBinaries;
