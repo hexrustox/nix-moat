@@ -1,15 +1,24 @@
 {
   inputs = {
     nix-moat.url = "git+file://@NIX_MOAT_CHECKOUT@";
-    dev.url = "path:@NIX_MOAT_CHECKOUT@/dev";
+    dev.url = "git+file://@NIX_MOAT_CHECKOUT@?dir=dev";
     nixpkgs.follows = "dev/nixpkgs";
+    rust-overlay.follows = "dev/rust-overlay";
   };
 
   outputs =
-    { nix-moat, nixpkgs, ... }:
+    {
+      nix-moat,
+      nixpkgs,
+      rust-overlay,
+      ...
+    }:
     let
       system = "x86_64-linux";
-      pkgs = import nixpkgs { inherit system; };
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ rust-overlay.overlays.default ];
+      };
       moat = nix-moat.lib.mkMoat {
         inherit pkgs;
         watchFiles = [

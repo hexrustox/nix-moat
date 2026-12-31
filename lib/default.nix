@@ -1,23 +1,29 @@
-{
-  src,
-  rustOverlay,
-}:
+{ src }:
 let
-  buildPlan = import ./build-plan.nix {
-    inherit
-      src
-      rustOverlay
-      ;
-  };
-  inherit (buildPlan)
-    rustVersion
-    imageName
-    ;
+  binaries = import ./binaries.nix { inherit src; };
 
-  mkPackages = pkgs: (buildPlan.mkBuildPlan pkgs { }).packages;
+  forPkgs =
+    pkgs:
+    let
+      imageModule = import ./image.nix { inherit pkgs; };
+      builtBinaries = binaries.mkBinaries pkgs;
+    in
+    {
+      inherit imageModule builtBinaries;
+    };
+
+  mkPackages =
+    pkgs:
+    let
+      pkgsContext = forPkgs pkgs;
+    in
+    pkgsContext.builtBinaries
+    // {
+      image = pkgsContext.imageModule.mkImage { binaries = pkgsContext.builtBinaries; };
+    };
 in
 {
-  inherit mkPackages rustVersion;
+  inherit mkPackages;
 
   mkMoat =
     {
@@ -31,48 +37,66 @@ in
       commandWrappers ? [ ],
     }:
     let
+      lib = pkgs.lib;
       validation = import ./validation.nix { inherit pkgs; };
-      validatedForwardEnv =
-        validation.validate "forwardEnv" validation.nonEmptyPlainStringList
-          forwardEnv;
-      validatedWatchFiles =
-        validation.validate "watchFiles" validation.nonEmptyPlainStringList
-          watchFiles;
-      validatedMoatDevShellName =
-        validation.validate "moatDevShellName" validation.nonEmptyPlainString
-          moatDevShellName;
-      validatedLogLevel = validation.validate "logLevel" validation.logLevel logLevel;
-      validatedPodmanOptions =
-        validation.validate "podmanOptions" validation.nonEmptyPlainStringList
-          podmanOptions;
-      validatedCommandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
-      validImage = validation.validate "image" validation.imageArchive image;
-      plan = buildPlan.mkBuildPlan pkgs { baseImage = validImage; };
-      builtPackages = plan.packages;
-      imageRef = "${imageName}:${builtPackages.image.imageTag}";
-      imagePath = builtins.unsafeDiscardStringContext "${builtPackages.image}";
-      imageDrv = builtins.unsafeDiscardStringContext builtPackages.image.drvPath;
+
+      validated = {
+        forwardEnv = validation.validate "forwardEnv" validation.nonEmptyPlainStringList forwardEnv;
+        watchFiles = validation.validate "watchFiles" validation.nonEmptyPlainStringList watchFiles;
+        moatDevShellName =
+          validation.validate "moatDevShellName" validation.nonEmptyPlainString
+            moatDevShellName;
+        logLevel = validation.validate "logLevel" validation.logLevel logLevel;
+        podmanOptions =
+          validation.validate "podmanOptions" validation.nonEmptyPlainStringList
+            podmanOptions;
+        commandWrappers = validation.validateCommandWrappers "commandWrappers" commandWrappers;
+        baseImage = validation.validate "image" validation.imageArchive image;
+      };
+      inherit (validated)
+        forwardEnv
+        watchFiles
+        moatDevShellName
+        logLevel
+        podmanOptions
+        commandWrappers
+        baseImage
+        ;
+
+      pkgsContext = forPkgs pkgs;
+      inherit (pkgsContext) imageModule builtBinaries;
+
+      moatImage = imageModule.mkImage {
+        binaries = builtBinaries;
+        baseImage = baseImage;
+      };
+      inherit (imageModule) imageName;
+      imageRef = "${imageName}:${moatImage.imageTag}";
+      imagePath = builtins.unsafeDiscardStringContext "${moatImage}";
+      imageDrv = builtins.unsafeDiscardStringContext moatImage.drvPath;
+
       commandWrapperCompilation =
         (import ./command-wrappers.nix { inherit pkgs; }).compile
-          validatedCommandWrappers;
+          commandWrappers;
+      explicitCommandWrappers = commandWrapperCompilation.wrappers;
+      commandWrapperPackages = commandWrapperCompilation.packages;
       commandWrapperPackagePaths = map (
         package: builtins.unsafeDiscardStringContext "${package}"
-      ) commandWrapperCompilation.packages;
-      moatShellHook =
+      ) commandWrapperPackages;
+      moatDevShellHook =
         "export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
-        + pkgs.lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
+        + lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
         + "\n";
+
       clientConfig = builtins.toJSON {
-        forwardEnv = validatedForwardEnv;
+        forwardEnv = forwardEnv;
       };
 
       builtInBinPaths = [
-        "${pkgs.lib.getBin builtPackages.moat}/bin"
-        "${pkgs.lib.getBin builtPackages.moat-ctl}/bin"
+        "${lib.getBin builtBinaries.moat}/bin"
+        "${lib.getBin builtBinaries.moat-ctl}/bin"
       ];
-      explicitCommandWrapperBinPaths = map (
-        wrapper: "${pkgs.lib.getBin wrapper}/bin"
-      ) commandWrapperCompilation.wrappers;
+      explicitCommandWrapperBinPaths = map (wrapper: "${lib.getBin wrapper}/bin") explicitCommandWrappers;
       configuredHostBinPaths = builtInBinPaths ++ explicitCommandWrapperBinPaths;
       controlConfig = builtins.toJSON {
         inherit
@@ -80,16 +104,16 @@ in
           imagePath
           imageDrv
           ;
-        watchFiles = validatedWatchFiles;
-        moatDevShellName = validatedMoatDevShellName;
-        logLevel = validatedLogLevel;
+        watchFiles = watchFiles;
+        moatDevShellName = moatDevShellName;
+        logLevel = logLevel;
         hostBinPaths = map builtins.unsafeDiscardStringContext configuredHostBinPaths;
-        podmanCreateOptions = validatedPodmanOptions;
+        podmanCreateOptions = podmanOptions;
       };
 
-      hostShellHook = ''
-        export __NIX_MOAT_CTL_CONFIG=${pkgs.lib.escapeShellArg controlConfig}
-        export __NIX_MOAT_CLIENT_CONFIG=${pkgs.lib.escapeShellArg clientConfig}
+      hostDevShellHook = ''
+        export __NIX_MOAT_CTL_CONFIG=${lib.escapeShellArg controlConfig}
+        export __NIX_MOAT_CLIENT_CONFIG=${lib.escapeShellArg clientConfig}
         if ! __nix_moat_ctl_assignments="$(moat-ctl shell-hook)"; then
           exit 1
         fi
@@ -98,18 +122,18 @@ in
       '';
     in
     {
-      inherit (builtPackages) image;
+      image = moatImage;
       hostDevShell = {
         packages = [
-          builtPackages.moat
-          builtPackages.moat-ctl
+          builtBinaries.moat
+          builtBinaries.moat-ctl
         ]
-        ++ commandWrapperCompilation.wrappers;
-        shellHook = hostShellHook;
+        ++ explicitCommandWrappers;
+        shellHook = hostDevShellHook;
       };
       moatDevShell = {
-        packages = commandWrapperCompilation.packages;
-        shellHook = moatShellHook;
+        packages = commandWrapperPackages;
+        shellHook = moatDevShellHook;
       };
     };
 }

@@ -679,7 +679,7 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) -> 
         let _lock_phase = Phase::new("lock_fixture");
         run_ok(
             &mut lock_command,
-            "fixture locking failed: fixture flake.lock should be generated from the mounted nix-moat checkout and its dev flake's pinned nixpkgs input; generating a cold lock requires network access or configured substituters",
+            "fixture locking failed: fixture flake.lock should be generated from the mounted nix-moat checkout and its dev flake's pinned nixpkgs and rust-overlay inputs; generating a cold lock requires network access or configured substituters",
         );
     }
     let checkout_state = CheckoutState::capture(&checkout).unwrap_or_else(|reason| {
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn fixture_template_uses_checkout_dev_flake_nixpkgs_input() {
+    fn fixture_template_uses_checkout_dev_flake_nixpkgs_and_rust_overlay_inputs() {
         let template = include_str!("../e2e/fixture/flake.nix");
         let checkout = Path::new("/srv/nix-moat");
 
@@ -809,8 +809,9 @@ mod tests {
             .unwrap_or_else(|reason| panic!("input: committed fixture flake template and checkout {checkout:?}; expected: successful render; actual error: {reason}"));
         let expected_lines = [
             r#"nix-moat.url = "git+file:///srv/nix-moat";"#,
-            r#"dev.url = "path:/srv/nix-moat/dev";"#,
+            r#"dev.url = "git+file:///srv/nix-moat?dir=dev";"#,
             r#"nixpkgs.follows = "dev/nixpkgs";"#,
+            r#"rust-overlay.follows = "dev/rust-overlay";"#,
         ];
         for expected in expected_lines {
             assert!(
@@ -819,8 +820,8 @@ mod tests {
             );
         }
         assert!(
-            !rendered.contains("nixpkgs.url"),
-            "input: committed fixture flake template and checkout {checkout:?}; expected no top-level nixpkgs URL; actual rendered flake: {rendered:?}"
+            !rendered.contains("nixpkgs.url") && !rendered.contains("rust-overlay.url"),
+            "input: committed fixture flake template and checkout {checkout:?}; expected no top-level nixpkgs or rust-overlay URL; actual rendered flake: {rendered:?}"
         );
     }
 
