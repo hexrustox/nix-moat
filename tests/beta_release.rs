@@ -6,23 +6,23 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::{Value, json};
 
-use support::workspace::{Workspace, find_program_on_path};
+use support::release::{
+    BETA_TAG, FIXTURE_ARCHIVE_BYTES, FIXTURE_FINGERPRINT, add_bare_remote, assert_failure_contains,
+    git_stdout, initialize_repository, install_archive_release_environment,
+    install_rejecting_release_host, prepare_release_command, read_calls, remote_refs, run_git,
+    shell, tag_commit, tags,
+};
+use support::workspace::Workspace;
 
 #[expect(
     dead_code,
     reason = "tests/support is shared across integration test crates that each use a subset"
 )]
 mod support;
-
-const MOAT_RELEASE_BIN: &str = env!("CARGO_BIN_EXE_moat-release");
-const BETA_TAG: &str = "v0.1.0-beta.1";
-const FIXTURE_FINGERPRINT: &str =
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const FIXTURE_ARCHIVE_BYTES: &str = "fixture beta release archive bytes\n";
 
 struct ReleaseFixture {
     workspace: Workspace,
@@ -35,78 +35,20 @@ struct ReleaseFixture {
 impl ReleaseFixture {
     fn new(cargo_version: &str) -> Self {
         let workspace = Workspace::new();
-        let sh = find_program_on_path("sh")
-            .unwrap_or_else(|| panic!("expected host shell 'sh' on PATH"));
-        let repo = workspace.create_project("repo");
-        fs::write(
-            repo.join("Cargo.toml"),
-            format!(
-                "[package]\nname = \"nix-moat\"\nversion = \"{cargo_version}\"\nedition = \"2024\"\n"
-            ),
-        )
-        .unwrap_or_else(|error| panic!("input: Cargo.toml; expected written; error: {error}"));
-        run_git(
-            &repo,
-            &["init", "--quiet"],
-            "initialize fixture Git repository",
-        );
-        run_git(
-            &repo,
-            &["config", "user.name", "Release Test"],
-            "configure Git user name",
-        );
-        run_git(
-            &repo,
-            &["config", "user.email", "release@example.invalid"],
-            "configure Git user email",
-        );
-        run_git(&repo, &["add", "Cargo.toml"], "stage fixture Cargo.toml");
-        run_git(
-            &repo,
-            &["commit", "--quiet", "-m", "initial"],
-            "commit fixture repository",
-        );
+        let repo = initialize_repository(&workspace, cargo_version, None, "initial", None);
 
         let environment_log = workspace.root().join("environment.log");
         let host_log = workspace.root().join("host.log");
-        fs::write(&environment_log, "").expect("environment log should be creatable");
-        fs::write(&host_log, "").expect("host log should be creatable");
         let archive_path = workspace.root().join("fixture-archive.tar.gz");
-        let environment_script = workspace.install_script(
-            "release-environment",
+        let sh = shell();
+        install_archive_release_environment(
+            &workspace,
             &sh,
-            r#"printf '%s\n' "$*" >> "${FAKE_RELEASE_ENVIRONMENT_LOG:?}"
-case "$1" in
-  build-archive)
-    printf 'fixture beta release archive bytes\n' > "${FAKE_RELEASE_ARCHIVE:?}"
-    printf '%s\n' "${FAKE_RELEASE_ARCHIVE:?}"
-    ;;
-  baseline)
-    printf '%s\n' '{"target":"x86_64-linux","glibcVersion":"2.42","libgccVersion":"15.3.0","runtimeSonames":["libc.so.6","libgcc_s.so.1"]}'
-    ;;
-  source-fingerprint)
-    printf '%s\n' "${FAKE_RELEASE_FINGERPRINT:?}"
-    ;;
-  *)
-    printf 'unexpected release environment subcommand: %s\n' "$1" >&2
-    exit 2
-    ;;
-esac"#,
+            &environment_log,
+            &archive_path,
+            FIXTURE_FINGERPRINT,
         );
-        let host_script = workspace.install_script(
-            "release-host",
-            &sh,
-            "printf '%s\\n' \"$*\" >> \"${FAKE_RELEASE_HOST_LOG:?}\"\nexit 1",
-        );
-        workspace.register_command_env(
-            "NIX_MOAT_RELEASE_ENVIRONMENT",
-            environment_script.as_os_str(),
-        );
-        workspace.register_command_env("NIX_MOAT_RELEASE_HOST", host_script.as_os_str());
-        workspace.register_command_env("FAKE_RELEASE_ENVIRONMENT_LOG", environment_log.as_os_str());
-        workspace.register_command_env("FAKE_RELEASE_ARCHIVE", archive_path.as_os_str());
-        workspace.register_command_env("FAKE_RELEASE_FINGERPRINT", FIXTURE_FINGERPRINT);
-        workspace.register_command_env("FAKE_RELEASE_HOST_LOG", host_log.as_os_str());
+        install_rejecting_release_host(&workspace, &sh, &host_log);
         Self {
             workspace,
             repo,
@@ -121,68 +63,34 @@ esac"#,
     }
 
     fn run_beta(&self, tag: &str) -> Output {
-        self.workspace
-            .prepare_command(MOAT_RELEASE_BIN, &self.repo)
-            .args(["beta", tag])
+        prepare_release_command(&self.workspace, &self.repo, &["beta", tag])
             .run("run moat-release beta")
     }
 
     fn run_beta_with_environment(&self, tag: &str, environment_script: &Path) -> Output {
-        self.workspace
-            .prepare_command(MOAT_RELEASE_BIN, &self.repo)
-            .args(["beta", tag])
+        prepare_release_command(&self.workspace, &self.repo, &["beta", tag])
             .env("NIX_MOAT_RELEASE_ENVIRONMENT", environment_script)
             .run("run moat-release beta with overridden environment")
     }
 
     fn install_tool(&self, name: &str, body: &str) -> PathBuf {
-        let sh = find_program_on_path("sh")
-            .unwrap_or_else(|| panic!("expected host shell 'sh' on PATH"));
-        self.workspace.install_tool(name, &sh, body)
+        self.workspace.install_tool(name, &shell(), body)
     }
 
     fn commit_count(&self) -> usize {
-        git_stdout(
-            &self.repo,
-            &["rev-list", "--count", "HEAD"],
-            "count fixture commits",
-        )
-        .trim()
-        .parse()
-        .unwrap_or_else(|error| panic!("input: commit count; expected integer; error: {error}"))
+        support::release::commit_count(&self.repo)
     }
 
     fn head(&self) -> String {
-        git_stdout(&self.repo, &["rev-parse", "HEAD"], "read fixture HEAD")
-            .trim()
-            .to_owned()
+        support::release::head(&self.repo)
     }
 
     fn tags(&self) -> Vec<String> {
-        git_stdout(&self.repo, &["tag", "--list"], "list fixture tags")
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        tags(&self.repo)
     }
 
     fn tag_commit(&self, tag: &str) -> Option<String> {
-        let output = sanitized_git_command()
-            .current_dir(&self.repo)
-            .args([
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/tags/{tag}"),
-            ])
-            .output()
-            .unwrap_or_else(|error| {
-                panic!("input: tag {tag:?}; expected git output; error: {error}")
-            });
-        if output.status.success() {
-            Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        } else {
-            None
-        }
+        tag_commit(&self.repo, tag)
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -195,79 +103,6 @@ esac"#,
 
     fn host_calls(&self) -> Vec<String> {
         read_calls(&self.host_log, "release host")
-    }
-}
-
-fn sanitized_git_command() -> Command {
-    let mut command = Command::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(key);
-    }
-    command
-}
-
-fn run_git(repo: &Path, args: &[&str], context: &str) -> Output {
-    let output = sanitized_git_command()
-        .current_dir(repo)
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("{context}; expected git to spawn; error: {error}"));
-    assert!(
-        output.status.success(),
-        "{context}; expected success; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
-fn git_stdout(repo: &Path, args: &[&str], context: &str) -> String {
-    let output = run_git(repo, args, context);
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn read_calls(path: &Path, tool: &str) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| {
-            panic!("input: {tool} log {path:?}; expected readable; error: {error}")
-        })
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn assert_failure_contains(output: &Output, expected: &[&str], context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context}; expected failure; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for fragment in expected {
-        assert!(
-            stderr.contains(fragment),
-            "{context}; expected stderr containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for line in stderr.lines() {
-        if let Some(start) = line.find("moat-release:") {
-            assert!(
-                !line[start..].trim_end().ends_with('.'),
-                "{context}; expected no trailing period in error message; actual line: {line:?}"
-            );
-        }
     }
 }
 
@@ -334,22 +169,7 @@ fn dirty_worktree_fails_without_commit_tag_or_build() {
 fn beta_creation_writes_manifest_commits_and_tags_without_pushing_or_contacting_host() {
     let fixture = ReleaseFixture::new("0.1.0");
     let original_head = fixture.head();
-    let remote = fixture.workspace.root().join("remote.git");
-    run_git(
-        fixture.workspace.root(),
-        &[
-            "init",
-            "--bare",
-            "--quiet",
-            remote.to_string_lossy().as_ref(),
-        ],
-        "create bare release remote",
-    );
-    run_git(
-        fixture.repo(),
-        &["remote", "add", "origin", remote.to_string_lossy().as_ref()],
-        "configure release remote",
-    );
+    let remote = add_bare_remote(&fixture.workspace, fixture.repo());
 
     let output = fixture.run_beta(BETA_TAG);
 
@@ -458,18 +278,10 @@ fn beta_creation_writes_manifest_commits_and_tags_without_pushing_or_contacting_
         "input: beta creation; expected clean worktree after commit"
     );
 
-    let remote_refs = git_stdout(
-        fixture.workspace.root(),
-        &[
-            "--git-dir",
-            remote.to_string_lossy().as_ref(),
-            "for-each-ref",
-        ],
-        "list remote refs after beta creation",
-    );
+    let refs = remote_refs(&remote);
     assert_eq!(
-        remote_refs, "",
-        "input: beta creation; expected nothing pushed to remote; actual remote refs: {remote_refs:?}"
+        refs, "",
+        "input: beta creation; expected nothing pushed to remote; actual remote refs: {refs:?}"
     );
     assert!(
         fixture.host_calls().is_empty(),
@@ -790,11 +602,9 @@ fn replacement_beta_requires_a_new_cargo_version() {
 fn archive_build_failure_leaves_repository_unchanged() {
     let fixture = ReleaseFixture::new("0.1.0");
     let original_head = fixture.head();
-    let sh =
-        find_program_on_path("sh").unwrap_or_else(|| panic!("expected host shell 'sh' on PATH"));
     let failing_environment = fixture.workspace.install_script(
         "failing-release-environment",
-        &sh,
+        &shell(),
         "printf 'archive build failed\\n' >&2\nexit 7",
     );
 

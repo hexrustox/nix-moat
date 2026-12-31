@@ -15,15 +15,24 @@ const REPOSITORY: &str = "hexrustox/nix-moat";
 /// Checked-in release manifest kept in `release/manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReleaseManifest {
-    #[serde(rename = "schemaVersion")]
+    #[serde(rename = "schemaVersion", default = "default_schema_version")]
     pub(crate) schema_version: u32,
     pub(crate) version: String,
+    #[serde(default = "default_target")]
     pub(crate) target: String,
     pub(crate) url: String,
     pub(crate) sha256: String,
     #[serde(rename = "sourceFingerprint")]
     pub(crate) source_fingerprint: String,
     pub(crate) runtime: RuntimeRequirements,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_target() -> String {
+    crate::project::SUPPORTED_PLATFORM.to_owned()
 }
 
 /// Required runtime-library information recorded by the manifest.
@@ -63,16 +72,33 @@ pub(crate) fn split_download_url(url: &str) -> Option<(&str, &str)> {
     Some((tag, archive))
 }
 
-/// Returns whether `value` is syntactically a SHA-256 SRI hash.
+/// Returns whether `value` is a canonical SHA-256 SRI hash for a 32-byte digest.
 pub(crate) fn is_sha256_sri(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("sha256-") else {
         return false;
     };
-    let unpadded = rest.trim_end_matches('=');
-    !unpadded.is_empty()
-        && unpadded
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '/'))
+    let bytes = rest.as_bytes();
+    if bytes.len() != 44 || bytes[43] != b'=' {
+        return false;
+    }
+    let Some(last_value) = base64_value(bytes[42]) else {
+        return false;
+    };
+    if last_value & 0b11 != 0 {
+        return false;
+    }
+    bytes[..43].iter().all(|&byte| base64_value(byte).is_some())
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 /// Returns whether `expected` matches the 64-character hex fingerprint `actual_hex`.
@@ -119,7 +145,7 @@ fn validate_manifest_identity(
     if manifest.schema_version != 1 {
         return Err(invalid_manifest(
             format!("unsupported schema version {}", manifest.schema_version),
-            "commit a release manifest with schemaVersion 1",
+            "commit a release manifest with 'schemaVersion' 1",
         ));
     }
     if manifest.version != tag.version() {
@@ -216,6 +242,23 @@ fn validate_manifest_url(
     Ok(())
 }
 
+fn validate_runtime_requirements(runtime: &RuntimeRequirements) -> Result<(), String> {
+    if runtime.minimum_versions.glibc.is_empty() || runtime.minimum_versions.libgcc.is_empty() {
+        return Err("runtime minimum glibc and libgcc versions must be non-empty".to_owned());
+    }
+    if runtime.required_sonames.is_empty()
+        || runtime
+            .required_sonames
+            .iter()
+            .any(|soname| soname.is_empty() || soname.contains(['\n', '\r']))
+    {
+        return Err(
+            "runtime required sonames must be a non-empty list of non-empty names".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_manifest_hash_and_runtime(manifest: &ReleaseManifest) -> Result<(), Failure> {
     if !is_sha256_sri(&manifest.sha256) {
         return Err(invalid_manifest(
@@ -232,27 +275,12 @@ fn validate_manifest_hash_and_runtime(manifest: &ReleaseManifest) -> Result<(), 
             "record the shared source fingerprint in the release manifest",
         ));
     }
-    if manifest.runtime.minimum_versions.glibc.is_empty()
-        || manifest.runtime.minimum_versions.libgcc.is_empty()
-    {
-        return Err(invalid_manifest(
-            "runtime minimum glibc and libgcc versions must be non-empty".to_owned(),
-            "record the release baseline runtime minimum versions in the manifest",
-        ));
-    }
-    if manifest.runtime.required_sonames.is_empty()
-        || manifest
-            .runtime
-            .required_sonames
-            .iter()
-            .any(|soname| soname.is_empty() || soname.contains(['\n', '\r']))
-    {
-        return Err(invalid_manifest(
-            "runtime required sonames must be a non-empty list of non-empty names".to_owned(),
-            "record the release baseline runtime sonames in the manifest",
-        ));
-    }
-    Ok(())
+    validate_runtime_requirements(&manifest.runtime).map_err(|detail| {
+        invalid_manifest(
+            detail,
+            "record the release baseline runtime requirements in the manifest",
+        )
+    })
 }
 
 /// Validates that `manifest` describes the release identified by `tag`.
@@ -265,6 +293,81 @@ pub(crate) fn validate_for_release_tag(
     validate_manifest_identity(manifest, tag, supported_target)?;
     validate_manifest_url(manifest, tag, tag_text, supported_target)?;
     validate_manifest_hash_and_runtime(manifest)
+}
+
+/// Validates a committed beta manifest before stable promotion and returns its beta URL tag.
+pub(crate) fn validate_beta_manifest(
+    manifest: &ReleaseManifest,
+    version: &str,
+    supported_target: &str,
+) -> Result<String, Failure> {
+    let invalid = |detail: String| {
+        invalid_manifest(
+            detail,
+            "create and commit the beta release manifest before promoting the stable release",
+        )
+    };
+    if manifest.schema_version != 1 {
+        return Err(invalid(format!(
+            "unsupported schema version {}",
+            manifest.schema_version
+        )));
+    }
+    if manifest.version != version {
+        return Err(invalid(format!(
+            "manifest version {} does not match stable tag version {}",
+            quote(&manifest.version),
+            quote(version)
+        )));
+    }
+    if manifest.target != supported_target {
+        return Err(invalid(format!(
+            "manifest target {} does not match supported target {}",
+            quote(&manifest.target),
+            quote(supported_target)
+        )));
+    }
+    let expected_archive_file_name = archive_file_name(version, supported_target);
+    let Some((url_tag, url_archive)) = split_download_url(&manifest.url) else {
+        return Err(invalid(format!(
+            "URL {} is not a GitHub release download URL for a release tag and archive",
+            quote(&manifest.url)
+        )));
+    };
+    if url_archive != expected_archive_file_name {
+        return Err(invalid(format!(
+            "URL archive filename {} does not match expected archive filename {}",
+            quote(url_archive),
+            quote(&expected_archive_file_name)
+        )));
+    }
+    let expected_beta_tag = format!("v{version}-beta.1");
+    match ReleaseTag::parse(url_tag) {
+        Ok(ReleaseTag::Beta {
+            version: beta_version,
+        }) if beta_version == version && url_tag == expected_beta_tag => {}
+        Ok(ReleaseTag::Stable { .. }) => {
+            return Err(invalid(format!(
+                "URL tag {} is already a stable release tag",
+                quote(url_tag)
+            )));
+        }
+        Ok(ReleaseTag::Beta { .. }) => {
+            return Err(invalid(format!(
+                "URL beta tag {} does not match stable release version {}",
+                quote(url_tag),
+                quote(version)
+            )));
+        }
+        Err(_) => {
+            return Err(invalid(format!(
+                "URL tag {} is not a valid release tag",
+                quote(url_tag)
+            )));
+        }
+    }
+    validate_manifest_hash_and_runtime(manifest)?;
+    Ok(expected_beta_tag)
 }
 
 /// Computes the SHA-256 SRI hash of `bytes`.
@@ -435,25 +538,14 @@ pub(crate) fn runtime_requirements(
     minimum_libgcc: String,
     required_sonames: Vec<String>,
 ) -> Result<RuntimeRequirements, Failure> {
-    if minimum_glibc.is_empty() || minimum_libgcc.is_empty() {
-        return Err(Failure::invalid("release baseline").cause(Detail::new(
-            "minimum glibc and libgcc versions must be non-empty",
-        )));
-    }
-    if required_sonames.is_empty()
-        || required_sonames
-            .iter()
-            .any(|soname| soname.is_empty() || soname.contains(['\n', '\r']))
-    {
-        return Err(Failure::invalid("release baseline").cause(Detail::new(
-            "runtime sonames must be a non-empty list of non-empty names",
-        )));
-    }
-    Ok(RuntimeRequirements {
+    let runtime = RuntimeRequirements {
         minimum_versions: MinimumVersions {
             glibc: minimum_glibc,
             libgcc: minimum_libgcc,
         },
         required_sonames,
-    })
+    };
+    validate_runtime_requirements(&runtime)
+        .map_err(|detail| Failure::invalid("release baseline").cause(Detail::new(detail)))?;
+    Ok(runtime)
 }

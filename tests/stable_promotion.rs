@@ -6,28 +6,23 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::{Value, json};
 
-use support::workspace::{Workspace, find_program_on_path};
+use support::release::{
+    ARCHIVE_FILE_NAME, BETA_TAG, BETA_URL, FIXTURE_ARCHIVE_BYTES, STABLE_TAG, STABLE_URL,
+    add_bare_remote, assert_failure_contains, assert_success, git_stdout, initialize_repository,
+    install_rejecting_release_environment, manifest, prepare_release_command, read_calls,
+    remote_refs, run_git, shell, tag_commit, tags,
+};
+use support::workspace::Workspace;
 
 #[expect(
     dead_code,
     reason = "tests/support is shared across integration test crates that each use a subset"
 )]
 mod support;
-
-const MOAT_RELEASE_BIN: &str = env!("CARGO_BIN_EXE_moat-release");
-const BETA_TAG: &str = "v0.1.0-beta.1";
-const STABLE_TAG: &str = "v0.1.0";
-const ARCHIVE_FILE_NAME: &str = "nix-moat-0.1.0-x86_64-linux.tar.gz";
-const BETA_URL: &str = "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0-beta.1/nix-moat-0.1.0-x86_64-linux.tar.gz";
-const STABLE_URL: &str = "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0/nix-moat-0.1.0-x86_64-linux.tar.gz";
-const FIXTURE_FINGERPRINT: &str =
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const FIXTURE_ARCHIVE_BYTES: &str = "fixture beta release archive bytes\n";
-const FIXTURE_ARCHIVE_SRI: &str = "sha256-iZb0JqR0F01/PG4o3/wqy/X+nrCprPCYqhiX+gzJWxs=";
 
 struct PromotionFixture {
     workspace: Workspace,
@@ -39,49 +34,25 @@ struct PromotionFixture {
 
 impl PromotionFixture {
     fn new() -> Self {
+        Self::new_with_manifest(&manifest(BETA_URL))
+    }
+
+    fn new_with_manifest(repo_manifest: &Value) -> Self {
         let workspace = Workspace::new();
-        let sh = find_program_on_path("sh")
-            .unwrap_or_else(|| panic!("expected host shell 'sh' on PATH"));
-        let repo = workspace.create_project("repo");
-        fs::write(
-            repo.join("Cargo.toml"),
-            "[package]\nname = \"nix-moat\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap_or_else(|error| panic!("input: Cargo.toml; expected written; error: {error}"));
-        write_manifest(&repo, &default_manifest());
-        run_git(
-            &repo,
-            &["init", "--quiet"],
-            "initialize fixture Git repository",
+        let repo = initialize_repository(
+            &workspace,
+            "0.1.0",
+            Some(repo_manifest),
+            "beta manifest",
+            Some(BETA_TAG),
         );
-        run_git(
-            &repo,
-            &["config", "user.name", "Release Test"],
-            "configure Git user name",
-        );
-        run_git(
-            &repo,
-            &["config", "user.email", "release@example.invalid"],
-            "configure Git user email",
-        );
-        run_git(
-            &repo,
-            &["add", "Cargo.toml", "release/manifest.json"],
-            "stage fixture repository",
-        );
-        run_git(
-            &repo,
-            &["commit", "--quiet", "-m", "beta manifest"],
-            "commit fixture repository",
-        );
-        run_git(&repo, &["tag", BETA_TAG], "create fixture beta tag");
 
         let host_log = workspace.root().join("host.log");
         let environment_log = workspace.root().join("environment.log");
         let asset_path = workspace.root().join("fixture-asset.tar.gz");
         fs::write(&host_log, "").expect("host log should be creatable");
-        fs::write(&environment_log, "").expect("environment log should be creatable");
         fs::write(&asset_path, FIXTURE_ARCHIVE_BYTES).expect("fixture asset should be creatable");
+        let sh = shell();
         let host_script = workspace.install_script(
             "release-host",
             &sh,
@@ -117,21 +88,10 @@ fi
 cat "${FAKE_RELEASE_ASSET_FILE:?}" > "$dir/$pattern"
 "#,
         );
-        let environment_script = workspace.install_script(
-            "release-environment",
-            &sh,
-            r#"printf '%s\n' "$*" >> "${FAKE_RELEASE_ENVIRONMENT_LOG:?}"
-printf 'unexpected release environment call\n' >&2
-exit 7"#,
-        );
         workspace.register_command_env("NIX_MOAT_RELEASE_HOST", host_script.as_os_str());
-        workspace.register_command_env(
-            "NIX_MOAT_RELEASE_ENVIRONMENT",
-            environment_script.as_os_str(),
-        );
         workspace.register_command_env("FAKE_RELEASE_HOST_LOG", host_log.as_os_str());
         workspace.register_command_env("FAKE_RELEASE_ASSET_FILE", asset_path.as_os_str());
-        workspace.register_command_env("FAKE_RELEASE_ENVIRONMENT_LOG", environment_log.as_os_str());
+        install_rejecting_release_environment(&workspace, &sh, &environment_log);
         Self {
             workspace,
             repo,
@@ -146,62 +106,30 @@ exit 7"#,
     }
 
     fn run_promote(&self, tag: &str) -> Output {
-        self.workspace
-            .prepare_command(MOAT_RELEASE_BIN, &self.repo)
-            .args(["promote", tag])
+        prepare_release_command(&self.workspace, &self.repo, &["promote", tag])
             .run("run moat-release promote")
     }
 
     fn run_promote_with_env(&self, tag: &str, name: &str, value: &str) -> Output {
-        self.workspace
-            .prepare_command(MOAT_RELEASE_BIN, &self.repo)
-            .args(["promote", tag])
+        prepare_release_command(&self.workspace, &self.repo, &["promote", tag])
             .env(name, value)
             .run("run moat-release promote with environment override")
     }
 
     fn head(&self) -> String {
-        git_stdout(&self.repo, &["rev-parse", "HEAD"], "read fixture HEAD")
-            .trim()
-            .to_owned()
+        support::release::head(&self.repo)
     }
 
     fn commit_count(&self) -> usize {
-        git_stdout(
-            &self.repo,
-            &["rev-list", "--count", "HEAD"],
-            "count fixture commits",
-        )
-        .trim()
-        .parse()
-        .unwrap_or_else(|error| panic!("input: commit count; expected integer; error: {error}"))
+        support::release::commit_count(&self.repo)
     }
 
     fn tags(&self) -> Vec<String> {
-        git_stdout(&self.repo, &["tag", "--list"], "list fixture tags")
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        tags(&self.repo)
     }
 
     fn tag_commit(&self, tag: &str) -> Option<String> {
-        let output = sanitized_git_command()
-            .current_dir(&self.repo)
-            .args([
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/tags/{tag}"),
-            ])
-            .output()
-            .unwrap_or_else(|error| {
-                panic!("input: tag {tag:?}; expected git output; error: {error}")
-            });
-        if output.status.success() {
-            Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        } else {
-            None
-        }
+        tag_commit(&self.repo, tag)
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -218,17 +146,7 @@ exit 7"#,
     }
 
     fn replace_manifest_and_commit(&self, manifest: &Value) {
-        write_manifest(&self.repo, manifest);
-        run_git(
-            &self.repo,
-            &["add", "release/manifest.json"],
-            "stage updated fixture manifest",
-        );
-        run_git(
-            &self.repo,
-            &["commit", "--quiet", "-m", "update fixture manifest"],
-            "commit updated fixture manifest",
-        );
+        support::release::replace_manifest_and_commit(&self.repo, manifest);
     }
 
     fn host_calls(&self) -> Vec<String> {
@@ -237,109 +155,6 @@ exit 7"#,
 
     fn environment_calls(&self) -> Vec<String> {
         read_calls(&self.environment_log, "release environment")
-    }
-}
-
-fn default_manifest() -> Value {
-    json!({
-        "schemaVersion": 1,
-        "version": "0.1.0",
-        "target": "x86_64-linux",
-        "url": BETA_URL,
-        "sha256": FIXTURE_ARCHIVE_SRI,
-        "sourceFingerprint": FIXTURE_FINGERPRINT,
-        "runtime": {
-            "minimumVersions": {
-                "glibc": "2.42",
-                "libgcc": "15.3.0"
-            },
-            "requiredSonames": [
-                "libc.so.6",
-                "libgcc_s.so.1"
-            ]
-        }
-    })
-}
-
-fn write_manifest(repo: &Path, manifest: &Value) {
-    let mut text = serde_json::to_string_pretty(manifest)
-        .unwrap_or_else(|error| panic!("input: manifest; expected JSON; error: {error}"));
-    text.push('\n');
-    fs::create_dir_all(repo.join("release")).expect("release directory should be creatable");
-    fs::write(repo.join("release/manifest.json"), text)
-        .expect("fixture release manifest should be writable");
-}
-
-fn sanitized_git_command() -> Command {
-    let mut command = Command::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(key);
-    }
-    command
-}
-
-fn run_git(repo: &Path, args: &[&str], context: &str) -> Output {
-    let output = sanitized_git_command()
-        .current_dir(repo)
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("{context}; expected git to spawn; error: {error}"));
-    assert!(
-        output.status.success(),
-        "{context}; expected success; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
-fn git_stdout(repo: &Path, args: &[&str], context: &str) -> String {
-    let output = run_git(repo, args, context);
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn read_calls(path: &Path, tool: &str) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| {
-            panic!("input: {tool} log {path:?}; expected readable; error: {error}")
-        })
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn assert_failure_contains(output: &Output, expected: &[&str], context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context}; expected failure; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for fragment in expected {
-        assert!(
-            stderr.contains(fragment),
-            "{context}; expected stderr containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for line in stderr.lines() {
-        if let Some(start) = line.find("moat-release:") {
-            assert!(
-                !line[start..].trim_end().ends_with('.'),
-                "{context}; expected no trailing period in error message; actual line: {line:?}"
-            );
-        }
     }
 }
 
@@ -352,22 +167,7 @@ fn promotion_changes_only_manifest_url_commits_and_tags_locally_without_rebuildi
     let fixture = PromotionFixture::new();
     let original_head = fixture.head();
     let original_manifest_text = fixture.manifest_text();
-    let remote = fixture.workspace.root().join("remote.git");
-    run_git(
-        fixture.workspace.root(),
-        &[
-            "init",
-            "--bare",
-            "--quiet",
-            remote.to_string_lossy().as_ref(),
-        ],
-        "create bare release remote",
-    );
-    run_git(
-        fixture.repo(),
-        &["remote", "add", "origin", remote.to_string_lossy().as_ref()],
-        "configure release remote",
-    );
+    let remote = add_bare_remote(&fixture.workspace, fixture.repo());
 
     let output = fixture.run_promote(STABLE_TAG);
 
@@ -391,7 +191,7 @@ fn promotion_changes_only_manifest_url_commits_and_tags_locally_without_rebuildi
     let manifest: Value = serde_json::from_str(&updated_manifest_text).unwrap_or_else(|error| {
         panic!("input: promoted manifest; expected valid JSON; actual: {updated_manifest_text:?}; error: {error}")
     });
-    let mut expected_manifest = default_manifest();
+    let mut expected_manifest = support::release::manifest(BETA_URL);
     expected_manifest["url"] = json!(STABLE_URL);
     assert_eq!(
         manifest, expected_manifest,
@@ -464,18 +264,10 @@ fn promotion_changes_only_manifest_url_commits_and_tags_locally_without_rebuildi
         "",
         "input: stable promotion; expected clean worktree after commit"
     );
-    let remote_refs = git_stdout(
-        fixture.workspace.root(),
-        &[
-            "--git-dir",
-            remote.to_string_lossy().as_ref(),
-            "for-each-ref",
-        ],
-        "list remote refs after stable promotion",
-    );
+    let refs = remote_refs(&remote);
     assert_eq!(
-        remote_refs, "",
-        "input: stable promotion; expected nothing pushed to remote; actual remote refs: {remote_refs:?}"
+        refs, "",
+        "input: stable promotion; expected nothing pushed to remote; actual remote refs: {refs:?}"
     );
     assert_eq!(
         fs::read(&fixture.asset_path).expect("fixture asset should remain readable"),
@@ -498,6 +290,29 @@ fn promotion_changes_only_manifest_url_commits_and_tags_locally_without_rebuildi
         fixture.environment_calls().is_empty(),
         "input: stable promotion; expected no release environment rebuild; actual calls: {:?}",
         fixture.environment_calls()
+    );
+}
+
+#[test]
+fn promotion_accepts_manifest_without_optional_schema_version_and_target() {
+    let mut repo_manifest = manifest(BETA_URL);
+    let Some(object) = repo_manifest.as_object_mut() else {
+        panic!("input: beta manifest; expected object; actual: {repo_manifest:?}");
+    };
+    object.remove("schemaVersion");
+    object.remove("target");
+    let fixture = PromotionFixture::new_with_manifest(&repo_manifest);
+
+    let output = fixture.run_promote(STABLE_TAG);
+
+    assert_success(
+        &output,
+        "input: beta manifest without optional schemaVersion and target; expected promotion to accept defaults",
+    );
+    assert!(
+        fixture.manifest_text().contains(STABLE_URL) && !fixture.manifest_text().contains(BETA_URL),
+        "input: promoted manifest without optional fields; expected URL updated to stable tag; actual: {:?}",
+        fixture.manifest_text()
     );
 }
 
@@ -820,7 +635,7 @@ fn mismatched_tags_and_manifest_fail_before_host_contact_or_commit() {
         );
     }
 
-    let manifest_cases: [ManifestMutationCase; 3] = [
+    let manifest_cases: [ManifestMutationCase; 4] = [
         (
             "manifest URL already uses stable channel",
             |manifest: &mut Value| {
@@ -860,10 +675,17 @@ fn mismatched_tags_and_manifest_fail_before_host_contact_or_commit() {
                 ARCHIVE_FILE_NAME,
             ][..],
         ),
+        (
+            "manifest sha256 is a malformed near-miss SRI hash",
+            |manifest: &mut Value| {
+                manifest["sha256"] = json!(format!("sha256-{}B=", "A".repeat(42)));
+            },
+            &["invalid release manifest", "sha256", "SRI SHA-256"][..],
+        ),
     ];
     for (case, mutate, expected) in manifest_cases {
         let fixture = PromotionFixture::new();
-        let mut manifest = default_manifest();
+        let mut manifest = manifest(BETA_URL);
         mutate(&mut manifest);
         fixture.replace_manifest_and_commit(&manifest);
         let original_head = fixture.head();

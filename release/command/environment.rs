@@ -48,6 +48,16 @@ struct ReleaseBaseline {
     runtime_sonames: Vec<String>,
 }
 
+struct EnvironmentCommand<'a> {
+    nix_args: &'a [&'a str],
+    nix_env: Option<(&'a str, &'a Path)>,
+    process_args: Vec<String>,
+    operation: &'a str,
+    failure_object: &'a str,
+    output_context: &'a str,
+    hint: Option<&'a str>,
+}
+
 impl ReleaseEnvironment {
     /// Selects the process override when configured, otherwise the Nix path.
     pub(crate) fn from_env() -> Self {
@@ -66,49 +76,29 @@ impl ReleaseEnvironment {
         version: &str,
         target: &str,
     ) -> Result<PathBuf, Failure> {
-        let stdout = match self {
-            Self::Nix => {
-                let output = Command::new("nix")
-                    .current_dir(repo_root)
-                    .args([
-                        "build",
-                        "--no-link",
-                        "--no-write-lock-file",
-                        "--print-out-paths",
-                        "./release#archive",
-                    ])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| spawn_failure("nix", error))?;
-                if !output.status.success() {
-                    return Err(Failure::cannot("build", "release archive")
-                        .command_failure("nix", &output)
-                        .hint(
-                            "run 'nix build ./release#archive' to inspect the release environment",
-                        ));
-                }
-                parse_utf8_output(&output.stdout, "release archive path")?
-            }
-            Self::Process { program } => {
-                let program_name = program.to_string_lossy().into_owned();
-                let output = Command::new(program)
-                    .current_dir(repo_root)
-                    .args([
-                        "build-archive",
-                        &repo_root.to_string_lossy(),
-                        version,
-                        target,
-                    ])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| spawn_failure(&program_name, error))?;
-                if !output.status.success() {
-                    return Err(Failure::cannot("build", "release archive")
-                        .command_failure(&program_name, &output));
-                }
-                parse_utf8_output(&output.stdout, "release archive path")?
-            }
-        };
+        let stdout = self.run(
+            repo_root,
+            &EnvironmentCommand {
+                nix_args: &[
+                    "build",
+                    "--no-link",
+                    "--no-write-lock-file",
+                    "--print-out-paths",
+                    "./release#archive",
+                ],
+                nix_env: None,
+                process_args: vec![
+                    "build-archive".to_owned(),
+                    repo_root.to_string_lossy().into_owned(),
+                    version.to_owned(),
+                    target.to_owned(),
+                ],
+                operation: "build",
+                failure_object: "release archive",
+                output_context: "release archive path",
+                hint: Some("run 'nix build ./release#archive' to inspect the release environment"),
+            },
+        )?;
         let lines: Vec<&str> = stdout.lines().filter(|line| !line.is_empty()).collect();
         if lines.len() != 1 {
             return Err(
@@ -142,42 +132,27 @@ impl ReleaseEnvironment {
 
     /// Computes the shared source fingerprint for the checkout.
     pub(crate) fn source_fingerprint(&self, repo_root: &Path) -> Result<String, Failure> {
-        let stdout = match self {
-            Self::Nix => {
-                let output = Command::new("nix")
-                    .current_dir(repo_root)
-                    .args([
-                        "eval",
-                        "--impure",
-                        "--raw",
-                        "--expr",
-                        FINGERPRINT_EXPRESSION,
-                    ])
-                    .env("NIX_MOAT_RELEASE_SOURCE_ROOT", repo_root)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| spawn_failure("nix", error))?;
-                if !output.status.success() {
-                    return Err(Failure::cannot("compute", "source fingerprint")
-                        .command_failure("nix", &output));
-                }
-                parse_utf8_output(&output.stdout, "source fingerprint")?
-            }
-            Self::Process { program } => {
-                let program_name = program.to_string_lossy().into_owned();
-                let output = Command::new(program)
-                    .current_dir(repo_root)
-                    .args(["source-fingerprint", &repo_root.to_string_lossy()])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| spawn_failure(&program_name, error))?;
-                if !output.status.success() {
-                    return Err(Failure::cannot("compute", "source fingerprint")
-                        .command_failure(&program_name, &output));
-                }
-                parse_utf8_output(&output.stdout, "source fingerprint")?
-            }
-        };
+        let stdout = self.run(
+            repo_root,
+            &EnvironmentCommand {
+                nix_args: &[
+                    "eval",
+                    "--impure",
+                    "--raw",
+                    "--expr",
+                    FINGERPRINT_EXPRESSION,
+                ],
+                nix_env: Some(("NIX_MOAT_RELEASE_SOURCE_ROOT", repo_root)),
+                process_args: vec![
+                    "source-fingerprint".to_owned(),
+                    repo_root.to_string_lossy().into_owned(),
+                ],
+                operation: "compute",
+                failure_object: "source fingerprint",
+                output_context: "source fingerprint",
+                hint: None,
+            },
+        )?;
         let fingerprint = stdout.trim();
         if fingerprint.len() != 64
             || !fingerprint
@@ -200,40 +175,26 @@ impl ReleaseEnvironment {
         repo_root: &Path,
         target: &str,
     ) -> Result<manifest::RuntimeRequirements, Failure> {
-        let stdout = match self {
-            Self::Nix => {
-                let output = Command::new("nix")
-                    .current_dir(repo_root)
-                    .args([
-                        "eval",
-                        "--impure",
-                        "--json",
-                        "./release#lib.releaseBaseline",
-                    ])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| spawn_failure("nix", error))?;
-                if !output.status.success() {
-                    return Err(Failure::cannot("evaluate", "release baseline")
-                        .command_failure("nix", &output));
-                }
-                parse_utf8_output(&output.stdout, "release baseline")?
-            }
-            Self::Process { program } => {
-                let program_name = program.to_string_lossy().into_owned();
-                let output = Command::new(program)
-                    .current_dir(repo_root)
-                    .args(["baseline", &repo_root.to_string_lossy()])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|error| spawn_failure(&program_name, error))?;
-                if !output.status.success() {
-                    return Err(Failure::cannot("evaluate", "release baseline")
-                        .command_failure(&program_name, &output));
-                }
-                parse_utf8_output(&output.stdout, "release baseline")?
-            }
-        };
+        let stdout = self.run(
+            repo_root,
+            &EnvironmentCommand {
+                nix_args: &[
+                    "eval",
+                    "--impure",
+                    "--json",
+                    "./release#lib.releaseBaseline",
+                ],
+                nix_env: None,
+                process_args: vec![
+                    "baseline".to_owned(),
+                    repo_root.to_string_lossy().into_owned(),
+                ],
+                operation: "evaluate",
+                failure_object: "release baseline",
+                output_context: "release baseline",
+                hint: None,
+            },
+        )?;
         let baseline: ReleaseBaseline = serde_json::from_str(&stdout).map_err(|error| {
             Failure::invalid("release baseline")
                 .cause(Detail::new(format!("returned invalid JSON: {error}")))
@@ -252,6 +213,40 @@ impl ReleaseEnvironment {
             baseline.libgcc_version,
             baseline.runtime_sonames,
         )
+    }
+
+    fn run(&self, repo_root: &Path, command: &EnvironmentCommand<'_>) -> Result<String, Failure> {
+        let (program_name, mut process) = match self {
+            Self::Nix => {
+                let mut process = Command::new("nix");
+                process.args(command.nix_args);
+                if let Some((key, value)) = command.nix_env {
+                    process.env(key, value);
+                }
+                ("nix".to_owned(), process)
+            }
+            Self::Process { program } => {
+                let program_name = program.to_string_lossy().into_owned();
+                let mut process = Command::new(program);
+                process.args(&command.process_args);
+                (program_name, process)
+            }
+        };
+        process.current_dir(repo_root).stdin(Stdio::null());
+        let output = process
+            .output()
+            .map_err(|error| spawn_failure(&program_name, error))?;
+        if !output.status.success() {
+            let mut failure = Failure::cannot(command.operation, command.failure_object)
+                .command_failure(&program_name, &output);
+            if matches!(self, Self::Nix)
+                && let Some(hint) = command.hint
+            {
+                failure = failure.hint(hint);
+            }
+            return Err(failure);
+        }
+        parse_utf8_output(&output.stdout, command.output_context)
     }
 }
 

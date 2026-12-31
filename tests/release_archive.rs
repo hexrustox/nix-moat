@@ -1,13 +1,20 @@
 //! Black-box checks for the pinned release archive produced by `release/flake.nix`.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
+
+use support::nix::{release_archive_builds_skipped, repository_root};
+use support::temp::TempDir;
+
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
+mod support;
 
 const ARCHIVE_ATTRIBUTE: &str = "./release#packages.x86_64-linux.archive";
 const EXPECTED_BINARIES: [&str; 4] = ["moat", "moat-ctl", "moat-launcher", "moat-server"];
@@ -17,10 +24,6 @@ const EXPECTED_ENTRIES: [&str; 4] = [
     "bin/moat-launcher",
     "bin/moat-server",
 ];
-
-fn repository_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
 
 fn assert_command_succeeded(output: &Output, context: &str) {
     assert!(
@@ -70,33 +73,6 @@ fn sha256sum(path: &Path) -> String {
         .next()
         .unwrap_or_else(|| panic!("{context}; expected hash token; actual stdout: {stdout:?}"))
         .to_owned()
-}
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("nix-moat-{label}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).unwrap_or_else(|error| {
-            panic!("input: temp directory {path:?}; expected created; actual error: {error}")
-        });
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 #[test]
@@ -151,11 +127,30 @@ fn release_environment_is_pinned_separately_from_development_nixpkgs() {
 }
 
 #[test]
+fn nextest_config_gives_archive_building_bins_long_timeout_without_retries() {
+    let config = fs::read_to_string(repository_root().join(".config/nextest.toml")).unwrap_or_else(
+        |error| panic!("input: .config/nextest.toml; expected readable; actual error: {error}"),
+    );
+    for binary in ["release_archive", "prebuilt_packages"] {
+        let override_block = format!(
+            "filter = \"binary({binary})\"\nretries = 0\nslow-timeout = {{ period = \"30m\", terminate-after = 1 }}"
+        );
+        assert!(
+            config.contains(&override_block),
+            "input: .config/nextest.toml; expected no-retry 30-minute override for binary {binary:?}; actual config:\n{config}"
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "archive metadata, entry layout, and ELF checks stay together in one executable-content check"
 )]
 fn release_archive_contains_exactly_four_dynamic_glibc_executables() {
+    if release_archive_builds_skipped() {
+        return;
+    }
     let archive_path = build_archive("build release archive");
     let bytes = fs::read(&archive_path).unwrap_or_else(|error| {
         panic!(
@@ -269,6 +264,9 @@ fn release_archive_contains_exactly_four_dynamic_glibc_executables() {
 
 #[test]
 fn rebuilding_release_archive_from_identical_inputs_yields_same_hash() {
+    if release_archive_builds_skipped() {
+        return;
+    }
     let archive_path = build_archive("build release archive twice: first build");
     let first_bytes = fs::read(&archive_path).unwrap_or_else(|error| {
         panic!(

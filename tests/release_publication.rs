@@ -7,36 +7,23 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use support::workspace::{Workspace, find_program_on_path};
+use support::release::{
+    ARCHIVE_FILE_NAME, BETA_TAG, BETA_URL, DIFFERENT_ASSET_BYTES, FIXTURE_ARCHIVE_BYTES,
+    FIXTURE_ARCHIVE_SRI, ReleaseState, STABLE_TAG, STABLE_URL, assert_failure_contains,
+    assert_success, initialize_repository, install_rejecting_release_environment,
+    install_stateful_release_host, manifest, prepare_release_command, read_calls, shell,
+};
+use support::workspace::Workspace;
 
 #[expect(
     dead_code,
     reason = "tests/support is shared across integration test crates that each use a subset"
 )]
 mod support;
-
-const MOAT_RELEASE_BIN: &str = env!("CARGO_BIN_EXE_moat-release");
-const BETA_TAG: &str = "v0.1.0-beta.1";
-const STABLE_TAG: &str = "v0.1.0";
-const ARCHIVE_FILE_NAME: &str = "nix-moat-0.1.0-x86_64-linux.tar.gz";
-const BETA_URL: &str = "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0-beta.1/nix-moat-0.1.0-x86_64-linux.tar.gz";
-const STABLE_URL: &str = "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0/nix-moat-0.1.0-x86_64-linux.tar.gz";
-const FIXTURE_FINGERPRINT: &str =
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const FIXTURE_ARCHIVE_BYTES: &str = "fixture beta release archive bytes\n";
-const DIFFERENT_ASSET_BYTES: &str = "different release asset bytes\n";
-const FIXTURE_ARCHIVE_SRI: &str = "sha256-iZb0JqR0F01/PG4o3/wqy/X+nrCprPCYqhiX+gzJWxs=";
-
-#[derive(Debug)]
-struct ReleaseState {
-    is_draft: bool,
-    is_prerelease: bool,
-    assets: BTreeMap<String, Vec<u8>>,
-}
 
 struct PublicationFixture {
     workspace: Workspace,
@@ -49,210 +36,29 @@ struct PublicationFixture {
 
 impl PublicationFixture {
     fn beta() -> Self {
-        Self::new("0.1.0", &default_manifest(BETA_URL), Some(BETA_TAG))
+        Self::new("0.1.0", &manifest(BETA_URL), Some(BETA_TAG))
     }
 
     fn stable() -> Self {
-        Self::new("0.1.0", &default_manifest(STABLE_URL), Some(STABLE_TAG))
+        Self::new("0.1.0", &manifest(STABLE_URL), Some(STABLE_TAG))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the fixture builder installs the complete multi-command fake release host and workspace repository"
-    )]
     fn new(cargo_version: &str, manifest: &Value, tag: Option<&str>) -> Self {
         let workspace = Workspace::new();
-        let sh = find_program_on_path("sh")
-            .unwrap_or_else(|| panic!("expected host shell 'sh' on PATH"));
-        let repo = workspace.create_project("repo");
-        fs::write(
-            repo.join("Cargo.toml"),
-            format!(
-                "[package]\nname = \"nix-moat\"\nversion = \"{cargo_version}\"\nedition = \"2024\"\n"
-            ),
-        )
-        .unwrap_or_else(|error| panic!("input: Cargo.toml; expected written; error: {error}"));
-        write_manifest(&repo, manifest);
-        run_git(
-            &repo,
-            &["init", "--quiet"],
-            "initialize fixture Git repository",
+        let repo = initialize_repository(
+            &workspace,
+            cargo_version,
+            Some(manifest),
+            "release manifest",
+            tag,
         );
-        run_git(
-            &repo,
-            &["config", "user.name", "Release Test"],
-            "configure Git user name",
-        );
-        run_git(
-            &repo,
-            &["config", "user.email", "release@example.invalid"],
-            "configure Git user email",
-        );
-        run_git(
-            &repo,
-            &["add", "Cargo.toml", "release/manifest.json"],
-            "stage fixture repository",
-        );
-        run_git(
-            &repo,
-            &["commit", "--quiet", "-m", "release manifest"],
-            "commit fixture repository",
-        );
-        if let Some(tag) = tag {
-            run_git(&repo, &["tag", tag], "create fixture release tag");
-        }
-
-        let host_log = workspace.root().join("host.log");
         let environment_log = workspace.root().join("environment.log");
-        let state_dir = workspace.root().join("host-state");
-        fs::write(&host_log, "").expect("host log should be creatable");
-        fs::write(&environment_log, "").expect("environment log should be creatable");
-        fs::create_dir_all(&state_dir).expect("host state directory should be creatable");
         let archive_path = workspace.root().join(format!("12345-{ARCHIVE_FILE_NAME}"));
         fs::write(&archive_path, FIXTURE_ARCHIVE_BYTES)
             .expect("fixture archive should be creatable");
-
-        let host_script = workspace.install_script(
-            "release-host",
-            &sh,
-            r#"printf '%s\n' "$*" >> "${FAKE_RELEASE_HOST_LOG:?}"
-state="${FAKE_RELEASE_HOST_STATE:?}"
-if [ "$1" != "release" ]; then
-  printf 'unexpected release host command: %s\n' "$1" >&2
-  exit 2
-fi
-shift
-action="$1"
-shift
-case "$action" in
-  view)
-    tag="$1"
-    dir="$state/releases/$tag"
-    if [ ! -f "$dir/draft" ]; then
-      printf 'release not found\n' >&2
-      exit 1
-    fi
-    if [ "$(cat "$dir/draft")" = "1" ]; then draft=true; else draft=false; fi
-    if [ "$(cat "$dir/prerelease")" = "1" ]; then prerelease=true; else prerelease=false; fi
-    printf '{"isDraft":%s,"isPrerelease":%s,"assets":[' "$draft" "$prerelease"
-    first=1
-    if [ -d "$dir/assets" ]; then
-      for asset in "$dir/assets"/*; do
-        [ -e "$asset" ] || continue
-        name="${asset##*/}"
-        if [ "$first" = "1" ]; then first=0; else printf ','; fi
-        printf '{"name":"%s"}' "$name"
-      done
-    fi
-    printf ']}\n'
-    ;;
-  create)
-    tag="$1"
-    shift
-    dir="$state/releases/$tag"
-    if [ -e "$dir" ]; then
-      printf 'release already exists\n' >&2
-      exit 1
-    fi
-    prerelease=0
-    for arg in "$@"; do
-      case "$arg" in
-        --prerelease|--prerelease=true) prerelease=1 ;;
-      esac
-    done
-    mkdir -p "$dir/assets"
-    printf '1\n' > "$dir/draft"
-    printf '%s\n' "$prerelease" > "$dir/prerelease"
-    ;;
-  upload)
-    tag="$1"
-    file="$2"
-    dir="$state/releases/$tag"
-    if [ ! -f "$dir/draft" ]; then
-      printf 'release not found\n' >&2
-      exit 1
-    fi
-    if [ "${FAKE_RELEASE_HOST_FAIL_UPLOAD:-0}" = "1" ]; then
-      printf 'simulated upload failure\n' >&2
-      exit 1
-    fi
-    name="${file##*/}"
-    if [ -e "$dir/assets/$name" ]; then
-      printf 'release asset already exists\n' >&2
-      exit 1
-    fi
-    if [ "${FAKE_RELEASE_HOST_CORRUPT_UPLOAD:-0}" = "1" ]; then
-      printf 'corrupted upload bytes\n' > "$dir/assets/$name"
-    else
-      cat "$file" > "$dir/assets/$name"
-    fi
-    ;;
-  download)
-    tag="$1"
-    shift
-    pattern=""
-    output_dir=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --pattern) pattern="$2"; shift 2 ;;
-        --dir) output_dir="$2"; shift 2 ;;
-        *) shift ;;
-      esac
-    done
-    source="$state/releases/$tag/assets/$pattern"
-    if [ ! -f "$source" ]; then
-      printf 'release asset not found\n' >&2
-      exit 1
-    fi
-    mkdir -p "$output_dir"
-    if [ "${FAKE_RELEASE_HOST_CORRUPT_DOWNLOAD:-0}" = "1" ]; then
-      printf 'corrupted download bytes\n' > "$output_dir/$pattern"
-    else
-      cat "$source" > "$output_dir/$pattern"
-    fi
-    ;;
-  edit)
-    tag="$1"
-    shift
-    dir="$state/releases/$tag"
-    if [ ! -f "$dir/draft" ]; then
-      printf 'release not found\n' >&2
-      exit 1
-    fi
-    if [ "${FAKE_RELEASE_HOST_FAIL_PUBLISH:-0}" = "1" ]; then
-      printf 'simulated publish failure\n' >&2
-      exit 1
-    fi
-    for arg in "$@"; do
-      case "$arg" in
-        --draft=false) printf '0\n' > "$dir/draft" ;;
-        --draft=true) printf '1\n' > "$dir/draft" ;;
-        --prerelease=true) printf '1\n' > "$dir/prerelease" ;;
-        --prerelease=false) printf '0\n' > "$dir/prerelease" ;;
-      esac
-    done
-    ;;
-  *)
-    printf 'unexpected release host action: %s\n' "$action" >&2
-    exit 2
-    ;;
-esac"#,
-        );
-        let environment_script = workspace.install_script(
-            "release-environment",
-            &sh,
-            r#"printf '%s\n' "$*" >> "${FAKE_RELEASE_ENVIRONMENT_LOG:?}"
-printf 'unexpected release environment call\n' >&2
-exit 7"#,
-        );
-        workspace.register_command_env("NIX_MOAT_RELEASE_HOST", host_script.as_os_str());
-        workspace.register_command_env(
-            "NIX_MOAT_RELEASE_ENVIRONMENT",
-            environment_script.as_os_str(),
-        );
-        workspace.register_command_env("FAKE_RELEASE_HOST_LOG", host_log.as_os_str());
-        workspace.register_command_env("FAKE_RELEASE_HOST_STATE", state_dir.as_os_str());
-        workspace.register_command_env("FAKE_RELEASE_ENVIRONMENT_LOG", environment_log.as_os_str());
+        let sh = shell();
+        let (host_log, state_dir) = install_stateful_release_host(&workspace, &sh);
+        install_rejecting_release_environment(&workspace, &sh, &environment_log);
         Self {
             workspace,
             repo,
@@ -264,22 +70,22 @@ exit 7"#,
     }
 
     fn run_publish(&self, tag: &str) -> Output {
-        self.workspace
-            .prepare_command(MOAT_RELEASE_BIN, &self.repo)
-            .arg("publish")
-            .arg(tag)
-            .arg(&self.archive_path)
-            .run("run moat-release publish")
+        prepare_release_command(
+            &self.workspace,
+            &self.repo,
+            &["publish", tag, self.archive_path.to_string_lossy().as_ref()],
+        )
+        .run("run moat-release publish")
     }
 
     fn run_publish_with_env(&self, tag: &str, name: &str, value: &str) -> Output {
-        self.workspace
-            .prepare_command(MOAT_RELEASE_BIN, &self.repo)
-            .arg("publish")
-            .arg(tag)
-            .arg(&self.archive_path)
-            .env(name, value)
-            .run("run moat-release publish with environment override")
+        prepare_release_command(
+            &self.workspace,
+            &self.repo,
+            &["publish", tag, self.archive_path.to_string_lossy().as_ref()],
+        )
+        .env(name, value)
+        .run("run moat-release publish with environment override")
     }
 
     fn clear_host_log(&self) {
@@ -295,37 +101,7 @@ exit 7"#,
     }
 
     fn release_state(&self, tag: &str) -> Option<ReleaseState> {
-        let directory = self.state_dir.join("releases").join(tag);
-        let draft = directory.join("draft");
-        if !draft.is_file() {
-            return None;
-        }
-        let is_draft = read_flag(&draft);
-        let is_prerelease = read_flag(&directory.join("prerelease"));
-        let mut assets = BTreeMap::new();
-        let assets_directory = directory.join("assets");
-        if let Ok(entries) = fs::read_dir(&assets_directory) {
-            for entry in entries {
-                let entry = entry.unwrap_or_else(|error| {
-                    panic!(
-                        "input: release state {assets_directory:?}; expected readable asset entry; error: {error}"
-                    )
-                });
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let bytes = fs::read(entry.path()).unwrap_or_else(|error| {
-                    panic!(
-                        "input: release asset {:?}; expected readable; error: {error}",
-                        entry.path()
-                    )
-                });
-                assets.insert(name, bytes);
-            }
-        }
-        Some(ReleaseState {
-            is_draft,
-            is_prerelease,
-            assets,
-        })
+        support::release::release_state(&self.state_dir, tag)
     }
 
     fn seed_release(
@@ -335,140 +111,7 @@ exit 7"#,
         is_prerelease: bool,
         asset: Option<(&str, &[u8])>,
     ) {
-        let directory = self.state_dir.join("releases").join(tag);
-        fs::create_dir_all(directory.join("assets"))
-            .expect("fixture release state directory should be creatable");
-        fs::write(
-            directory.join("draft"),
-            if is_draft { "1\n" } else { "0\n" },
-        )
-        .expect("fixture draft state should be writable");
-        fs::write(
-            directory.join("prerelease"),
-            if is_prerelease { "1\n" } else { "0\n" },
-        )
-        .expect("fixture prerelease state should be writable");
-        if let Some((name, bytes)) = asset {
-            fs::write(directory.join("assets").join(name), bytes)
-                .expect("fixture release asset should be writable");
-        }
-    }
-}
-
-fn read_flag(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| {
-            panic!("input: release state flag {path:?}; expected readable; error: {error}")
-        })
-        .trim()
-        == "1"
-}
-
-fn default_manifest(url: &str) -> Value {
-    json!({
-        "schemaVersion": 1,
-        "version": "0.1.0",
-        "target": "x86_64-linux",
-        "url": url,
-        "sha256": FIXTURE_ARCHIVE_SRI,
-        "sourceFingerprint": FIXTURE_FINGERPRINT,
-        "runtime": {
-            "minimumVersions": {
-                "glibc": "2.42",
-                "libgcc": "15.3.0"
-            },
-            "requiredSonames": [
-                "libc.so.6",
-                "libgcc_s.so.1"
-            ]
-        }
-    })
-}
-
-fn write_manifest(repo: &Path, manifest: &Value) {
-    let mut text = serde_json::to_string_pretty(manifest)
-        .unwrap_or_else(|error| panic!("input: manifest; expected JSON; error: {error}"));
-    text.push('\n');
-    fs::create_dir_all(repo.join("release")).expect("release directory should be creatable");
-    fs::write(repo.join("release/manifest.json"), text)
-        .expect("fixture release manifest should be writable");
-}
-
-fn sanitized_git_command() -> Command {
-    let mut command = Command::new("git");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(key);
-    }
-    command
-}
-
-fn run_git(repo: &Path, args: &[&str], context: &str) -> Output {
-    let output = sanitized_git_command()
-        .current_dir(repo)
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("{context}; expected git to spawn; error: {error}"));
-    assert!(
-        output.status.success(),
-        "{context}; expected success; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
-fn read_calls(path: &Path, tool: &str) -> Vec<String> {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| {
-            panic!("input: {tool} log {path:?}; expected readable; error: {error}")
-        })
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
-fn assert_success(output: &Output, context: &str) {
-    assert!(
-        output.status.success(),
-        "{context}; expected success; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn assert_failure_contains(output: &Output, expected: &[&str], context: &str) {
-    assert!(
-        !output.status.success(),
-        "{context}; expected failure; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for fragment in expected {
-        assert!(
-            stderr.contains(fragment),
-            "{context}; expected stderr containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for line in stderr.lines() {
-        if let Some(start) = line.find("moat-release:") {
-            assert!(
-                !line[start..].trim_end().ends_with('.'),
-                "{context}; expected no trailing period in error message; actual line: {line:?}"
-            );
-        }
+        support::release::seed_release_state(&self.state_dir, tag, is_draft, is_prerelease, asset);
     }
 }
 

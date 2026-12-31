@@ -78,7 +78,6 @@ let
               mkdir -p "$out/bin"
               install -m 0755 "$TMPDIR/unpacked/bin/${name}" "$out/bin/${name}"
             '';
-            passthru.prebuiltArchive = archive;
             meta = {
               inherit description;
               mainProgram = name;

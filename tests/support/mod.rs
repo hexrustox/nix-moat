@@ -8,6 +8,9 @@
 
 pub(crate) mod call_log;
 pub(crate) mod logged_tool;
+pub(crate) mod nix;
 pub(crate) mod polling;
 pub(crate) mod process;
+pub(crate) mod release;
+pub(crate) mod temp;
 pub(crate) mod workspace;

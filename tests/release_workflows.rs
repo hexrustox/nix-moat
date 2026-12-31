@@ -9,11 +9,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-const SHARED_NIX_CACHE_SETTINGS: [&str; 5] = [
-    "/home/runner/.cache/nix",
-    "/nix/store",
-    "/nix/var/nix/db",
-    "nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}",
+const SHARED_NIX_CACHE_SETTINGS: [&str; 3] = [
+    "path: |\n            /home/runner/.cargo\n            /home/runner/.cache/nix\n            /nix/store\n            /nix/var/nix/db\n            target",
+    "key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock', 'flake.nix', 'dev/flake.nix', 'release/flake.nix', 'Cargo.lock', 'Cargo.toml', 'src/**', 'lib/**', 'release/command/**') }}",
     "restore-keys: |\n            nix-moat-nix-store-v1-${{ runner.os }}-",
 ];
 
@@ -162,6 +160,10 @@ fn beta_workflow_checks_validates_builds_verifies_and_publishes_in_order() {
         !workflow.contains("if:"),
         "input: beta workflow; expected no conditional bypass around validation or publication; actual workflow:\n{workflow}"
     );
+    assert!(
+        !workflow.contains("NIX_MOAT_SKIP_RELEASE_ARCHIVE_TESTS"),
+        "input: beta workflow; expected repository checks to include release-archive-building tests on tags; actual workflow:\n{workflow}"
+    );
 }
 
 #[test]
@@ -299,6 +301,7 @@ fn cache_warmer_triggers_only_on_main_push_for_build_relevant_paths_with_pinned_
         "      - 'dev/flake.lock'",
         "      - 'dev/flake.nix'",
         "      - 'lib/**'",
+        "      - 'release/command/**'",
         "      - 'release/flake.lock'",
         "      - 'release/flake.nix'",
         "      - 'src/**'",
@@ -389,6 +392,7 @@ fn cache_warmer_warms_release_and_dev_inputs_using_shared_cache_without_test_gat
         "uses: actions/cache/restore@",
         "nix build --no-link --no-write-lock-file ./release#archive",
         "nix develop ./dev --command true",
+        "nix develop ./dev --command cargo build --locked --workspace",
         "uses: actions/cache/save@",
     ];
     let mut cursor = 0;

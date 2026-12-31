@@ -40,17 +40,17 @@ pub(crate) fn discover_root(cwd: &Path) -> Result<PathBuf, Failure> {
         .output()
         .map_err(|error| spawn_failure("git", error))?;
     if !output.status.success() {
-        return Err(Failure::cannot("resolve", "Git worktree root")
+        return Err(Failure::cannot("resolve", "git worktree root")
             .command_failure("git", &output)
             .hint("run 'moat-release' inside a nix-moat Git checkout"));
     }
     let stdout = String::from_utf8(output.stdout).map_err(|_| {
-        Failure::invalid("Git worktree root")
+        Failure::invalid("git worktree root")
             .cause(Detail::new("'git rev-parse' returned non-UTF-8 output"))
     })?;
     let root = stdout.trim();
     if root.is_empty() || root.contains(['\n', '\r']) {
-        return Err(Failure::invalid("Git worktree root").cause(Detail::new(
+        return Err(Failure::invalid("git worktree root").cause(Detail::new(
             "'git rev-parse' returned an empty or multiline path",
         )));
     }
@@ -77,7 +77,7 @@ pub(crate) fn ensure_clean_worktree(
     let output = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
     if !output.status.success() {
         return Err(
-            Failure::cannot("inspect", "Git worktree status").command_failure("git", &output)
+            Failure::cannot("inspect", "git worktree status").command_failure("git", &output)
         );
     }
     if !output.stdout.is_empty() {
@@ -94,8 +94,8 @@ pub(crate) fn cargo_package_version(root: &Path) -> Result<String, Failure> {
     let text = fs::read_to_string(&path)
         .map_err(|error| Failure::cannot("read", quote("Cargo.toml")).cause(error))?;
     parse_cargo_package_version(&text).ok_or_else(|| {
-        Failure::invalid(format!("Cargo manifest {}", quote("Cargo.toml")))
-            .cause(Detail::new("missing [package] version"))
+        Failure::invalid(format!("manifest {}", quote("Cargo.toml")))
+            .cause(Detail::new("missing '[package]' version"))
     })
 }
 
@@ -196,10 +196,10 @@ pub(crate) fn ensure_stable_tag_unused(root: &Path, tag: &str) -> Result<(), Fai
 fn list_tags(root: &Path) -> Result<Vec<String>, Failure> {
     let output = git(root, &["tag", "--list"])?;
     if !output.status.success() {
-        return Err(Failure::cannot("list", "Git tags").command_failure("git", &output));
+        return Err(Failure::cannot("list", "git tags").command_failure("git", &output));
     }
     let stdout = String::from_utf8(output.stdout).map_err(|_| {
-        Failure::invalid("Git tags")
+        Failure::invalid("git tags")
             .cause(Detail::new("'git tag --list' returned non-UTF-8 output"))
     })?;
     Ok(stdout.lines().map(|line| line.trim().to_owned()).collect())
@@ -210,17 +210,17 @@ pub(crate) fn rev_parse_head(root: &Path) -> Result<String, Failure> {
     let output = git(root, &["rev-parse", "HEAD"])?;
     if !output.status.success() {
         return Err(
-            Failure::cannot("resolve", "current Git commit").command_failure("git", &output)
+            Failure::cannot("resolve", "current git commit").command_failure("git", &output)
         );
     }
     let stdout = String::from_utf8(output.stdout).map_err(|_| {
-        Failure::invalid("current Git commit").cause(Detail::new(
+        Failure::invalid("current git commit").cause(Detail::new(
             "'git rev-parse HEAD' returned non-UTF-8 output",
         ))
     })?;
     let head = stdout.trim();
     if head.is_empty() {
-        return Err(Failure::invalid("current Git commit").cause(Detail::new(
+        return Err(Failure::invalid("current git commit").cause(Detail::new(
             "'git rev-parse HEAD' returned an empty commit id",
         )));
     }
@@ -265,8 +265,52 @@ pub(crate) fn create_tag(
 }
 
 /// Resets the current branch back to `original_head` after a failed release commit.
-pub(crate) fn rollback_commit(root: &Path, original_head: &str) {
+fn rollback_commit(root: &Path, original_head: &str) {
     let _ = git(root, &["reset", "--hard", "--quiet", original_head]);
+}
+
+/// Writes the release manifest, commits it, and creates a local tag, rolling back on failure.
+pub(crate) fn write_commit_and_tag(
+    root: &Path,
+    manifest_text: &str,
+    state_message: &str,
+    commit_message: &str,
+    tag_operation: &str,
+    tag: &str,
+) -> Result<(), Failure> {
+    let original_head = rev_parse_head(root)?;
+    let original_manifest = manifest::read_optional_manifest(root)?;
+    crate::print_state_message(state_message);
+    if let Err(failure) = manifest::write_manifest(root, manifest_text) {
+        let _ = manifest::restore_manifest(root, original_manifest.as_deref());
+        return Err(failure);
+    }
+    if let Err(failure) = commit_manifest(root, commit_message) {
+        let _ = git(
+            root,
+            &[
+                "reset",
+                "--quiet",
+                "HEAD",
+                "--",
+                manifest::MANIFEST_RELATIVE_PATH,
+            ],
+        );
+        let _ = manifest::restore_manifest(root, original_manifest.as_deref());
+        return Err(failure);
+    }
+    let new_head = match rev_parse_head(root) {
+        Ok(head) => head,
+        Err(failure) => {
+            rollback_commit(root, &original_head);
+            return Err(failure);
+        }
+    };
+    if let Err(failure) = create_tag(root, tag_operation, tag, &new_head) {
+        rollback_commit(root, &original_head);
+        return Err(failure);
+    }
+    Ok(())
 }
 
 /// Private temporary directory removed when dropped.
@@ -326,9 +370,9 @@ impl SourceSnapshot {
 
 /// Resolves the commit to validate for `tag`, using an explicit revision when given.
 ///
-/// Without an explicit commit, the local tag ref is used. A detached checkout
-/// without a local tag ref falls back to `HEAD`, which lets CI validate a tag
-/// checkout without relying on the tag ref being present locally.
+/// Without an explicit commit, the local tag ref must exist. Pass `--commit`
+/// in CI and pre-push checks when validating a pushed object id or a checkout
+/// without a local tag ref.
 pub(crate) fn resolve_release_commit(
     root: &Path,
     tag: &str,
@@ -337,11 +381,20 @@ pub(crate) fn resolve_release_commit(
     if let Some(commit) = explicit_commit {
         return resolve_commit(root, commit, tag);
     }
-    let tag_ref = format!("refs/tags/{tag}^{{commit}}");
-    if let Some(commit) = try_resolve_commit(root, &tag_ref)? {
+    let expression = format!("refs/tags/{tag}^{{commit}}");
+    if let Some(commit) = try_resolve_commit(root, &expression)? {
         return Ok(commit);
     }
-    resolve_commit(root, "HEAD", tag)
+    let output = git(root, &["rev-parse", "--verify", &expression])?;
+    Err(Failure::cannot(
+        "resolve",
+        format!("local tag ref for release tag {}", quote(tag)),
+    )
+    .command_failure("git", &output)
+    .hint(format!(
+        "create the local release tag or pass its commit with {} <commit>",
+        quote("--commit")
+    )))
 }
 
 fn resolve_commit(root: &Path, revision: &str, tag: &str) -> Result<String, Failure> {
@@ -355,7 +408,10 @@ fn resolve_commit(root: &Path, revision: &str, tag: &str) -> Result<String, Fail
         format!("tagged commit for release tag {}", quote(tag)),
     )
     .command_failure("git", &output)
-    .hint("pass a commit that contains the release tag's manifest with --commit <commit>"))
+    .hint(format!(
+        "pass a commit that contains the release tag's manifest with {} <commit>",
+        quote("--commit")
+    )))
 }
 
 fn try_resolve_commit(root: &Path, expression: &str) -> Result<Option<String>, Failure> {
