@@ -1,0 +1,40 @@
+name: Release cache warmer
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'lib/rust-version.nix'
+      - 'release/flake.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  warm-release-devshell:
+    name: Warm release devshell cache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@v36
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+
+      - name: Restore and save Nix cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /home/runner/.cache/nix
+            /nix/store
+            /nix/var/nix/db
+          key: nix-moat-release-nix-store-v1-${{ runner.os }}-${{ hashFiles('release/flake.lock', 'lib/rust-version.nix') }}
+          restore-keys: |
+            nix-moat-release-nix-store-v1-${{ runner.os }}-
+
+      - name: Warm release devshell
+        run: nix develop ./release --command true
