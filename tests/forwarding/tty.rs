@@ -1627,16 +1627,19 @@ fn server_applies_window_size_frame_while_output_credit_is_exhausted() {
     wait_until(
         WAIT_TIMEOUT,
         POLL_INTERVAL,
-        &format!("{context}; expected child WINCH trap to record resized dimensions"),
-        || match fs::read_to_string(&resized) {
-            Ok(contents) if contents.trim() == "33 111" => Ok(()),
-            Ok(contents) => Err(format!("resized-size contents: {contents:?}")),
-            Err(error) => Err(format!("resized-size read error: {error}")),
+        &format!(
+            "{context}; expected child WINCH trap to record resized dimensions and completion marker"
+        ),
+        || {
+            if !winch_seen.exists() {
+                return Err(format!("missing WINCH trap marker {winch_seen:?}"));
+            }
+            match fs::read_to_string(&resized) {
+                Ok(contents) if contents.trim() == "33 111" => Ok(()),
+                Ok(contents) => Err(format!("resized-size contents: {contents:?}")),
+                Err(error) => Err(format!("resized-size read error: {error}")),
+            }
         },
-    );
-    assert!(
-        winch_seen.exists(),
-        "{context}; expected WINCH trap marker {winch_seen:?} after resize"
     );
 
     stream
