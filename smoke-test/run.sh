@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
 # Source this script to keep your shell in the generated project:
-#   source smoke-test/run.sh
+#   source smoke-test/run.sh            # locally compiled binaries
+#   source smoke-test/run.sh prebuilt   # published prebuilt release binaries
 
 _smoke_test_setup() (
   set -euo pipefail
 
+  mode="${1:-local}"
   script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+  case "$mode" in
+    local)
+      template_file="$script_dir/local/flake.nix"
+      ;;
+    prebuilt)
+      template_file="$script_dir/prebuilt/flake.nix"
+      ;;
+    *)
+      printf 'usage: source %s [local|prebuilt]\n' "$script_dir/run.sh" >&2
+      exit 2
+      ;;
+  esac
   checkout="$(cd -- "$script_dir/.." && pwd -P)"
 
   encode_path() {
@@ -35,11 +49,11 @@ _smoke_test_setup() (
   }
 
   checkout_encoded="$(encode_path "$checkout")"
-  project="${TMPDIR:-/tmp}/nix-moat-smoke-test-$(printf '%s' "$checkout" | sha256sum | cut -c1-16)"
+  project="${TMPDIR:-/tmp}/nix-moat-smoke-test-${mode}-$(printf '%s' "$checkout" | sha256sum | cut -c1-16)"
 
   rm -rf "$project"
   mkdir -p "$project"
-  template="$(<"$script_dir/flake.nix")"
+  template="$(<"$template_file")"
   printf '%s\n' "${template//@NIX_MOAT_CHECKOUT@/$checkout_encoded}" >"$project/flake.nix"
 
   podman_options=(
@@ -82,7 +96,7 @@ _smoke_test_setup() (
 )
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
-  _smoke_test_project="$(_smoke_test_setup 3>&1 1>&2)" || {
+  _smoke_test_project="$(_smoke_test_setup "${1:-local}" 3>&1 1>&2)" || {
     unset -f _smoke_test_setup
     return 1
   }
@@ -92,8 +106,9 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 1
   }
   unset -v _smoke_test_project
+  trap 'podman volume rm -f nix_moat_smoke-test-store >/dev/null 2>&1 || true' EXIT
   return 0
 fi
 
-_smoke_test_setup 3>&1 1>&2
+_smoke_test_setup "${1:-local}" 3>&1 1>&2
 exit $?
