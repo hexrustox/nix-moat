@@ -155,3 +155,41 @@ _Avoid_: Watch hash, file checksum
 **Manual teardown**:
 The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files**, such as changes to **Podman creation options**, the **Log level** (`logLevel`), the **moat image**, or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
 _Avoid_: Reset, rebuild, cleanup
+
+### Release binaries
+
+**Prebuilt binary**:
+One of the four nix-moat executables (`moat`, `moat-ctl`, `moat-launcher`, `moat-server`) published in a **release archive** and consumed by default instead of compiled from the consuming checkout. It targets `x86_64-linux`, is dynamically linked against glibc and libgcc, and is packaged against the consumer's runtime libraries.
+_Avoid_: Released executable, downloaded binary
+
+**Release archive**:
+The deterministic gzip-compressed tar archive `nix-moat-<version>-x86_64-linux.tar.gz` containing exactly `bin/moat`, `bin/moat-ctl`, `bin/moat-launcher`, and `bin/moat-server` with no bundled shared libraries, fetched as a fixed-output input pinned by the **release manifest** hash.
+_Avoid_: Release tarball, binary bundle
+
+**Local compilation**:
+The opt-in binary source selected by `localCompile = true` and a caller-provided `rustOverlay` that builds the four nix-moat executables from source against the consumer's Nixpkgs and Rust toolchain instead of using the **release manifest**.
+_Avoid_: Source build, compiling from checkout
+
+**Release manifest**:
+The checked-in `release/manifest.json` recording a release's version, target, download URL, **release archive** SHA-256 SRI hash, **source fingerprint**, and **runtime-library boundary** requirements. It has no channel field; its URL tag carries the beta or stable channel.
+_Avoid_: Manifest file, release metadata
+
+**Source fingerprint**:
+The SHA-256 digest of `Cargo.toml`, `Cargo.lock`, `src/**`, `lib/**`, and `flake.nix`, shared by Nix evaluation and release tooling to ensure **prebuilt binaries** match the checkout. It excludes the **release manifest**, documentation, tests, smoke-test material, developer flake inputs, release tooling, and CI files.
+_Avoid_: Source hash, build hash
+
+**Release baseline**:
+The pinned older supported Nixpkgs and Rust environment in `release/flake.lock` used to build **prebuilt binaries**, independent of the development Nixpkgs. It sets the minimum glibc/libgcc runtime versions and required sonames recorded in the **release manifest**.
+_Avoid_: Release Nixpkgs, build baseline
+
+**Runtime-library boundary**:
+The requirement that a consumer Nixpkgs provides glibc and libgcc at or above the versions in the **release manifest** and provides every required soname, with the ELF interpreter and RPATH rewritten to those consumer libraries. Violations fail prebuilt selection with **local compilation** guidance.
+_Avoid_: ABI boundary, glibc check
+
+**Release tag**:
+An immutable Git tag naming a release: `v<version>-beta.1` for a beta or `v<version>` for a stable release, where `<version>` matches `Cargo.toml`. Each version has at most one beta tag; a replacement beta uses a new version.
+_Avoid_: Version tag, release marker
+
+**Stable promotion**:
+The local operation that verifies the published beta asset matches the **release manifest** hash, changes only the manifest URL from the beta tag to the stable tag, commits the manifest, and creates the stable **release tag**. The **release archive** bytes, hash, **source fingerprint**, and runtime requirements remain unchanged.
+_Avoid_: Stable release, beta conversion

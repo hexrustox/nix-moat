@@ -35,6 +35,12 @@ When changing `.rs` files, load the `rust-best-practices` skill.
 
 When working with `nix` or flakes, check the Nix manual. See `docs/agents/nix.md`.
 
+## Releases
+
+- Consumer guide for prebuilt binaries, local compilation, and runtime-library requirements: `docs/prebuilt-binaries.md`.
+- Maintainer release procedure: `release/README.md`.
+- Rationale and release contract: `docs/adr/0013-prebuilt-release-binaries.md`.
+
 ## Testing
 
 When writing tests in a TDD cycle, load the `writing-tests` skill.
