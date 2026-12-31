@@ -1,12 +1,15 @@
-//! Local release command for nix-moat.
+//! Release command for nix-moat.
 //!
 //! The release command creates immutable local release commits and tags without
 //! pushing or contacting the release host for operations that do not need it.
-//! Release tags are `v<version>` for stable releases and
-//! `v<version>-beta.1` for beta releases; see `release/README.md`.
+//! It also validates a built archive and publishes it through a draft release
+//! without overwriting existing assets. Release tags are `v<version>` for
+//! stable releases and `v<version>-beta.1` for beta releases; see
+//! `release/README.md`.
 
 use std::env;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -18,6 +21,7 @@ mod host;
 mod manifest;
 mod project;
 mod promote;
+mod publish;
 mod tag;
 mod validate;
 
@@ -38,6 +42,8 @@ enum CliCommand {
     Beta(BetaArgs),
     /// Verify a beta release asset, promote the manifest URL, and create the stable tag without pushing
     Promote(PromoteArgs),
+    /// Publish a verified release archive through a draft release without overwriting existing assets
+    Publish(PublishArgs),
     /// Validate a release tag, its manifest, and an archive rebuilt from its tagged source
     ValidateTag(ValidateTagArgs),
 }
@@ -52,6 +58,14 @@ struct BetaArgs {
 struct PromoteArgs {
     /// Stable release tag in v<version> form
     tag: String,
+}
+
+#[derive(Debug, Args)]
+struct PublishArgs {
+    /// Release tag in v<version>-beta.1 or v<version> form
+    tag: String,
+    /// Verified release archive built through the pinned release environment
+    archive: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -81,6 +95,7 @@ fn run(cli: &Cli) -> Result<(), Failure> {
     match &cli.command {
         CliCommand::Beta(args) => beta::run(&args.tag, &cwd),
         CliCommand::Promote(args) => promote::run(&args.tag, &cwd),
+        CliCommand::Publish(args) => publish::run(&args.tag, &args.archive, &cwd),
         CliCommand::ValidateTag(args) => validate::run(&args.tag, args.commit.as_deref(), &cwd),
     }
 }

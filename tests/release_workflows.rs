@@ -1,0 +1,157 @@
+//! Structural checks for release GitHub Actions workflows.
+//!
+//! GitHub-hosted execution is not simulated. These tests assert the thin
+//! workflow wiring around the shared release command: tag-only triggers,
+//! minimal normal-token permissions, pinned action revisions, GitHub Actions
+//! cache only, and ordered check, validation, build, verification, and
+//! publication steps.
+
+use std::fs;
+use std::path::PathBuf;
+
+fn repository_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read_workflow(name: &str) -> String {
+    let path = repository_root().join(".github/workflows").join(name);
+    fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("input: workflow {path:?}; expected readable; actual error: {error}")
+    })
+}
+
+fn assert_pinned_actions(workflow: &str, context: &str) {
+    let mut uses_lines = 0;
+    for line in workflow.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("uses:") else {
+            continue;
+        };
+        uses_lines += 1;
+        let reference = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or_else(|| panic!("{context}; expected action reference after uses:"));
+        let Some((action, revision)) = reference.split_once('@') else {
+            panic!(
+                "{context}; expected pinned action reference '<action>@<sha>'; actual: {reference:?}"
+            );
+        };
+        assert_eq!(
+            revision.len(),
+            40,
+            "{context}; input action {action:?}; expected full 40-character commit SHA; actual: {revision:?}"
+        );
+        assert!(
+            revision
+                .chars()
+                .all(|character| character.is_ascii_hexdigit()),
+            "{context}; input action {action:?}; expected hexadecimal commit SHA; actual: {revision:?}"
+        );
+    }
+    assert!(
+        uses_lines > 0,
+        "{context}; expected workflow to use pinned actions; actual uses count: {uses_lines}"
+    );
+}
+
+#[test]
+fn beta_workflow_triggers_only_on_beta_release_tags_with_pinned_actions_and_minimal_permissions() {
+    let workflow = read_workflow("beta-release.yml");
+
+    assert!(
+        workflow.contains("on:\n  push:\n    # Beta tags use v<version>-beta.1."),
+        "input: beta workflow trigger; expected push trigger with beta-release documentation; actual workflow:\n{workflow}"
+    );
+    assert!(
+        workflow.contains("    tags:\n      - 'v*-beta*'"),
+        "input: beta workflow triggers; expected beta release tag pattern only; actual workflow:\n{workflow}"
+    );
+    for forbidden in [
+        "pull_request",
+        "pull_request_target",
+        "workflow_dispatch",
+        "schedule:",
+        "branches:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden),
+            "input: beta workflow; expected no {forbidden:?} trigger or gate; actual workflow:\n{workflow}"
+        );
+    }
+    assert!(
+        workflow.contains("permissions:\n  contents: write\n"),
+        "input: beta workflow permissions; expected contents: write for release publication; actual workflow:\n{workflow}"
+    );
+    for forbidden_permission in [
+        "actions:",
+        "packages:",
+        "id-token:",
+        "pull-requests:",
+        "statuses:",
+        "security-events:",
+        "deployments:",
+        "issues:",
+    ] {
+        assert!(
+            !workflow.contains(forbidden_permission),
+            "input: beta workflow permissions; expected no {forbidden_permission:?} permission; actual workflow:\n{workflow}"
+        );
+    }
+    assert!(
+        workflow.contains("GH_TOKEN: ${{ github.token }}"),
+        "input: beta workflow publication token; expected the normal repository token; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("secrets.") && !workflow.contains("secrets["),
+        "input: beta workflow; expected no extra secrets; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.to_ascii_lowercase().contains("cachix"),
+        "input: beta workflow; expected no Cachix integration; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("substituters"),
+        "input: beta workflow; expected no external binary cache configuration; actual workflow:\n{workflow}"
+    );
+    assert_pinned_actions(&workflow, "input: beta workflow");
+}
+
+#[test]
+fn beta_workflow_checks_validates_builds_verifies_and_publishes_in_order() {
+    let workflow = read_workflow("beta-release.yml");
+
+    assert!(
+        workflow.contains("uses: actions/cache/restore@"),
+        "input: beta workflow cache; expected restore-only GitHub Actions cache usage; actual workflow:\n{workflow}"
+    );
+    assert!(
+        !workflow.contains("uses: actions/cache@"),
+        "input: beta workflow cache; expected no cache-saving action on a tag workflow; actual workflow:\n{workflow}"
+    );
+    assert!(
+        workflow.contains("uses: nixbuild/nix-quick-install-action@"),
+        "input: beta workflow Nix setup; expected pinned Nix installation action; actual workflow:\n{workflow}"
+    );
+    let command_order = [
+        "nix develop ./dev --command task check",
+        "validate-tag \"$RELEASE_TAG\" --commit \"$RELEASE_COMMIT\"",
+        "./release#archive",
+        "publish \"$RELEASE_TAG\" \"$ARCHIVE_PATH\"",
+    ];
+    let mut cursor = 0;
+    for command in command_order {
+        let position = workflow
+            .find(command)
+            .unwrap_or_else(|| panic!("input: beta workflow; expected command {command:?}"));
+        assert!(
+            position >= cursor,
+            "input: beta workflow; expected {command:?} after previous release phase; actual position {position}, previous {cursor}"
+        );
+        cursor = position;
+    }
+    assert!(
+        !workflow.contains("if:"),
+        "input: beta workflow; expected no conditional bypass around validation or publication; actual workflow:\n{workflow}"
+    );
+}
