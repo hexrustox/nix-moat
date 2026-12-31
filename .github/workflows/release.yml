@@ -26,6 +26,17 @@ jobs:
           nix_conf: |
             experimental-features = nix-command flakes
 
+      - name: Restore Nix cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/runner/.cache/nix
+            /nix/store
+            /nix/var/nix/db
+          key: nix-moat-release-nix-store-v1-${{ runner.os }}-${{ hashFiles('release/flake.lock', 'lib/rust-version.nix') }}
+          restore-keys: |
+            nix-moat-release-nix-store-v1-${{ runner.os }}-
+
       - name: Build release archive
         id: build
         run: |

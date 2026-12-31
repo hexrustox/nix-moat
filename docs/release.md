@@ -19,3 +19,9 @@ The task prompts for a new package version (without a leading `v`) and then:
 The task never pushes. On any failure it stops immediately, leaving any changes in the worktree without creating a commit or tag.
 
 Pushing the release commit and tag triggers `.github/workflows/release.yml`, which builds the same `./release#archive` output and publishes it as the GitHub release asset.
+
+## Release cache warmer
+
+`.github/workflows/cache-warmer.yml` runs on pushes to `main` that change `release/flake.lock` or `lib/rust-version.nix`. It enters the release devshell with `nix develop ./release --command true`, warming the pinned Nixpkgs dependencies and the rust-overlay Rust toolchain in the Nix store. The warmed `/home/runner/.cache/nix`, `/nix/store`, and `/nix/var/nix/db` paths are saved in the GitHub Actions cache under a key derived from those two inputs.
+
+`.github/workflows/release.yml` restores that cache before building the release archive, using the exact key with a prefix fallback to the newest previous release cache. It never saves the cache; only the warmer populates it.
