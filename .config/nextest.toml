@@ -17,6 +17,13 @@ filter = "binary(podman_e2e)"
 retries = 0
 slow-timeout = { period = "30m", terminate-after = 1 }
 
+# Building the pinned release archive compiles the four release binaries and
+# may need to populate the store; allow it to finish without retrying.
+[[profile.default.overrides]]
+filter = "binary(release_archive)"
+retries = 0
+slow-timeout = { period = "30m", terminate-after = 1 }
+
 # Opt-in stress runs repeat each test many times; disable retries so every
 # repetition must genuinely pass.
 [profile.stress]

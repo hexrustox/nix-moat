@@ -1,6 +1,7 @@
 { src }:
 let
   buildPlan = import ./build-plan.nix { inherit src; };
+  releaseArchive = import ./release-archive.nix { inherit src; };
   inherit (buildPlan)
     rustVersion
     imageName
@@ -16,6 +17,14 @@ let
 in
 {
   inherit mkPackages rustVersion;
+  inherit (releaseArchive)
+    mkArchive
+    archiveFileName
+    version
+    ;
+  mkReleaseArchive = releaseArchive.mkArchive;
+  releaseArchiveFileName = releaseArchive.archiveFileName;
+  releaseArchiveVersion = releaseArchive.version;
 
   mkMoat =
     {
