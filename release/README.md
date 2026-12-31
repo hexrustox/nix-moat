@@ -24,3 +24,29 @@ bin/moat-server
 ```
 
 The four executables are dynamically linked against the release glibc and libgcc, and the archive bundles no shared libraries. Ordering, ownership, timestamps, and gzip metadata are normalized for deterministic rebuilds. The archive build uses the same `mkCompiledBinaries` definition in `lib/binary-source.nix` as local compilation.
+
+## Release command
+
+The release tooling lives in `release/command/` and builds as the `moat-release` Cargo binary (`cargo run --bin moat-release -- ...`). It is outside the runtime source fingerprint, so changing release tooling does not invalidate released binaries.
+
+Release tags are immutable and follow one convention:
+
+- Beta tag: `v<version>-beta.1`, where `<version>` is the `Cargo.toml` package version.
+- Stable tag: `v<version>`.
+
+There is one beta tag per version. A bad beta is replaced by bumping the Cargo package version and creating a new beta, never by moving or reusing a tag. The release manifest is written to `release/manifest.json` and has no channel field; the beta or stable channel is carried by the download URL (`https://github.com/hexrustox/nix-moat/releases/download/<tag>/<archive-file-name>`). Stable promotion will change only that URL while preserving the hash, fingerprint, runtime requirements, and tested bytes.
+
+### Create a local beta
+
+```sh
+cargo run --locked --bin moat-release -- beta v0.1.0-beta.1
+```
+
+Beta creation requires a clean worktree (no modified or untracked files), an `x86_64-linux` host, a Cargo package version matching the tag, and no existing release tag for that version. It writes `release/manifest.json` with the beta URL, archive SHA-256 SRI hash, shared source fingerprint, and baseline runtime requirements, commits only the manifest with `chore(release): add beta manifest for <tag>`, and creates the beta tag locally. It never pushes and never contacts the release host. Failure before the commit or tag leaves no commit or tag behind.
+
+The archive is built through the pinned release environment (`./release#archive`). The source fingerprint is computed with `lib/source-fingerprint.nix`, shared with flake evaluation. Runtime minimum versions and required sonames come from `./release#lib.releaseBaseline`.
+
+### Replaceable boundaries
+
+- `NIX_MOAT_RELEASE_ENVIRONMENT`: optional executable replacing the release environment for tests. It is invoked with `build-archive <repo> <version> <target>` (prints the archive path), `baseline <repo>` (prints the release baseline JSON), or `source-fingerprint <repo>` (prints the 64-character SHA-256 hex fingerprint). When unset, the command uses Nix and the pinned `release/flake.nix`.
+- `NIX_MOAT_RELEASE_HOST`: optional executable replacing external release-host operations (defaults to `gh`). Beta creation never contacts this boundary; stable promotion and publication operations will use it.

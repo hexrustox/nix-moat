@@ -3,6 +3,10 @@ name = "nix-moat"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "moat-release"
+path = "release/command/main.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 digest-io = "0.1"
