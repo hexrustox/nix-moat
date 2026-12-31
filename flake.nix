@@ -1,5 +1,5 @@
 {
   outputs = _: {
-    lib.mkMoat = (import ./lib { src = ./.; }).mkMoat;
+    lib.mkMoat = (import ./lib).mkMoat;
   };
 }

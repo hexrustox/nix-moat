@@ -23,6 +23,7 @@
       devPackages = dev.packages.${system};
       mkMoatArgs = {
         inherit pkgs;
+        prebuilt = false;
         watchFiles = [ "flake.nix" ];
         podmanOptions = builtins.fromJSON (builtins.readFile ./podman-options.json);
       };
