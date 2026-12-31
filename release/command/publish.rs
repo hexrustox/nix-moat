@@ -12,10 +12,12 @@ use std::path::Path;
 
 use nix_moat::{Detail, Failure, quote};
 
+use crate::environment::ReleaseEnvironment;
 use crate::host::{ReleaseHost, ReleaseState};
 use crate::manifest;
 use crate::project::{self, TemporaryDirectory};
 use crate::tag::ReleaseTag;
+use crate::validate;
 
 /// Validates the release inputs and publishes the verified archive.
 pub(crate) fn run(tag_text: &str, archive_path: &Path, cwd: &Path) -> Result<(), Failure> {
@@ -90,6 +92,90 @@ pub(crate) fn run(tag_text: &str, archive_path: &Path, cwd: &Path) -> Result<(),
         tag_text,
         &asset_name,
         &staged_archive,
+        &manifest.sha256,
+    )
+}
+
+/// Verifies the stable release inputs and publishes the tested beta asset bytes.
+pub(crate) fn run_stable(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
+    let root = project::discover_root(cwd)?;
+    let tag = ReleaseTag::parse(tag_text).map_err(|detail| {
+        Failure::invalid(format!("stable release tag {}", quote(tag_text)))
+            .cause(Detail::new(detail))
+            .hint("use a stable release tag such as 'v0.1.0'")
+    })?;
+    let version = match &tag {
+        ReleaseTag::Stable { version } => version.clone(),
+        ReleaseTag::Beta { .. } => {
+            return Err(
+                Failure::invalid(format!("stable release tag {}", quote(tag_text)))
+                    .cause(Detail::new(
+                        "beta release tag cannot publish a stable release",
+                    ))
+                    .hint("use a stable release tag such as 'v0.1.0'"),
+            );
+        }
+    };
+
+    let cargo_version = project::cargo_package_version(&root)?;
+    if cargo_version != version {
+        return Err(
+            Failure::invalid(format!("stable release tag {}", quote(tag_text)))
+                .cause(Detail::new(format!(
+                    "Cargo package version {} does not match tag version {}",
+                    quote(&cargo_version),
+                    quote(&version)
+                )))
+                .hint(format!(
+                    "set the Cargo.toml package version to {} or choose a matching stable tag",
+                    quote(&version)
+                )),
+        );
+    }
+
+    let manifest_text = manifest::read_manifest_text(&root)?;
+    let manifest = manifest::parse_json(&manifest_text)?;
+    manifest::validate_for_release_tag(&manifest, &tag, tag_text, project::SUPPORTED_PLATFORM)?;
+    let archive_file_name = manifest::archive_file_name(&version, project::SUPPORTED_PLATFORM);
+
+    let environment = ReleaseEnvironment::from_env();
+    validate::validate_source_fingerprint(&manifest, &root, &environment)?;
+
+    let beta_tag = format!("v{version}-beta.1");
+    let staging = TemporaryDirectory::create()?;
+    let host = ReleaseHost::from_env();
+    crate::print_state_message("downloading beta release asset");
+    let downloaded_path = host.download_asset(&beta_tag, &archive_file_name, staging.path())?;
+    let downloaded_bytes = fs::read(&downloaded_path).map_err(|error| {
+        Failure::cannot(
+            "read",
+            format!(
+                "downloaded beta release asset {}",
+                quote(downloaded_path.display())
+            ),
+        )
+        .cause(error)
+        .hint("publish the beta release asset before publishing the stable release")
+    })?;
+    let actual_sha256 = manifest::sha256_sri_bytes(&downloaded_bytes);
+    if actual_sha256 != manifest.sha256 {
+        return Err(Failure::cannot(
+            "verify",
+            format!("beta release asset {}", quote(&archive_file_name)),
+        )
+        .cause(Detail::new(format!(
+            "downloaded hash {} does not match manifest hash {}",
+            quote(&actual_sha256),
+            quote(&manifest.sha256)
+        )))
+        .hint("the published beta asset does not match the pinned release manifest"));
+    }
+
+    publish_archive(
+        &tag,
+        tag_text,
+        &archive_file_name,
+        &downloaded_path,
         &manifest.sha256,
     )
 }

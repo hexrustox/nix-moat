@@ -5,7 +5,7 @@ use std::path::Path;
 use nix_moat::{Detail, Failure, quote};
 
 use crate::environment::ReleaseEnvironment;
-use crate::manifest::{self, MANIFEST_RELATIVE_PATH};
+use crate::manifest::{self, MANIFEST_RELATIVE_PATH, ReleaseManifest};
 use crate::project;
 use crate::tag::ReleaseTag;
 
@@ -45,21 +45,7 @@ pub(crate) fn run(
     manifest::validate_for_release_tag(&manifest, &tag, tag_text, project::SUPPORTED_PLATFORM)?;
 
     let environment = ReleaseEnvironment::from_env();
-    let source_fingerprint = environment.source_fingerprint(source_root)?;
-    if !manifest::fingerprint_matches(&manifest.source_fingerprint, &source_fingerprint) {
-        return Err(Failure::invalid(format!(
-            "release manifest {}",
-            quote(MANIFEST_RELATIVE_PATH)
-        ))
-        .cause(Detail::new(format!(
-            "source fingerprint {} does not match manifest fingerprint {}",
-            quote(&source_fingerprint),
-            quote(&manifest.source_fingerprint)
-        )))
-        .hint(
-            "rebuild the release manifest from the tagged source and review the fingerprint change",
-        ));
-    }
+    validate_source_fingerprint(&manifest, source_root, &environment)?;
 
     crate::print_state_message("building release archive");
     let archive_path =
@@ -76,6 +62,30 @@ pub(crate) fn run(
             quote(&manifest.sha256)
         )))
         .hint("rebuild the release archive through the pinned release environment and update the manifest"));
+    }
+    Ok(())
+}
+
+/// Verifies that the manifest source fingerprint matches `source_root`.
+pub(crate) fn validate_source_fingerprint(
+    manifest: &ReleaseManifest,
+    source_root: &Path,
+    environment: &ReleaseEnvironment,
+) -> Result<(), Failure> {
+    let source_fingerprint = environment.source_fingerprint(source_root)?;
+    if !manifest::fingerprint_matches(&manifest.source_fingerprint, &source_fingerprint) {
+        return Err(Failure::invalid(format!(
+            "release manifest {}",
+            quote(MANIFEST_RELATIVE_PATH)
+        ))
+        .cause(Detail::new(format!(
+            "source fingerprint {} does not match manifest fingerprint {}",
+            quote(&source_fingerprint),
+            quote(&manifest.source_fingerprint)
+        )))
+        .hint(
+            "rebuild the release manifest from the tagged source and review the fingerprint change",
+        ));
     }
     Ok(())
 }

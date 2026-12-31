@@ -1,0 +1,56 @@
+name: Stable release
+
+on:
+  push:
+    # Stable tags use v<version>. The broader stable pattern excludes beta tags
+    # so they never enter stable publication, while malformed stable-like release
+    # tags reach shared validation and fail closed.
+    tags:
+      - 'v*'
+      - '!v*-beta*'
+
+# Only release asset publication needs write access; use the normal token.
+permissions:
+  contents: write
+
+# Never run two publications for the same immutable tag concurrently.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-stable:
+    name: Verify and publish stable release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            sandbox = false
+
+      - name: Restore Nix cache from the default branch
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            /home/runner/.cache/nix
+            /nix/store
+            /nix/var/nix/db
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
+          restore-keys: |
+            nix-moat-nix-store-v1-${{ runner.os }}-
+
+      - name: Verify beta asset and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          nix develop ./dev --command cargo run --locked --quiet --bin moat-release -- \
+            publish-stable "$RELEASE_TAG"

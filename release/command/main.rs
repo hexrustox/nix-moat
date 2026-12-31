@@ -2,9 +2,10 @@
 //!
 //! The release command creates immutable local release commits and tags without
 //! pushing or contacting the release host for operations that do not need it.
-//! It also validates a built archive and publishes it through a draft release
-//! without overwriting existing assets. Release tags are `v<version>` for
-//! stable releases and `v<version>-beta.1` for beta releases; see
+//! It also validates a built archive, publishes a built beta archive, or
+//! publishes verified beta asset bytes to a stable release through a draft
+//! release without overwriting existing assets. Release tags are `v<version>`
+//! for stable releases and `v<version>-beta.1` for beta releases; see
 //! `release/README.md`.
 
 use std::env;
@@ -44,6 +45,8 @@ enum CliCommand {
     Promote(PromoteArgs),
     /// Publish a verified release archive through a draft release without overwriting existing assets
     Publish(PublishArgs),
+    /// Verify the tested beta asset and publish those identical bytes to a stable release
+    PublishStable(PublishStableArgs),
     /// Validate a release tag, its manifest, and an archive rebuilt from its tagged source
     ValidateTag(ValidateTagArgs),
 }
@@ -66,6 +69,12 @@ struct PublishArgs {
     tag: String,
     /// Verified release archive built through the pinned release environment
     archive: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct PublishStableArgs {
+    /// Stable release tag in v<version> form
+    tag: String,
 }
 
 #[derive(Debug, Args)]
@@ -96,6 +105,7 @@ fn run(cli: &Cli) -> Result<(), Failure> {
         CliCommand::Beta(args) => beta::run(&args.tag, &cwd),
         CliCommand::Promote(args) => promote::run(&args.tag, &cwd),
         CliCommand::Publish(args) => publish::run(&args.tag, &args.archive, &cwd),
+        CliCommand::PublishStable(args) => publish::run_stable(&args.tag, &cwd),
         CliCommand::ValidateTag(args) => validate::run(&args.tag, args.commit.as_deref(), &cwd),
     }
 }
