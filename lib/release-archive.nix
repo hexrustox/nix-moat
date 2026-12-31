@@ -6,8 +6,12 @@ let
     inherit (buildPlan) version rustVersion;
   };
 
-  target = "x86_64-linux";
-  archiveFileName = "nix-moat-${buildPlan.version}-${target}.tar.gz";
+  releaseManifest = import ./release-manifest.nix { inherit src; };
+  target = releaseManifest.supportedTarget;
+  archiveFileName = releaseManifest.archiveFileName {
+    version = buildPlan.version;
+    inherit target;
+  };
   binaryNames = [
     "moat"
     "moat-ctl"

@@ -1,5 +1,16 @@
 {
-  outputs = _: {
-    lib.mkMoat = (import ./lib { src = ./.; }).mkMoat;
-  };
+  outputs =
+    _:
+    let
+      lib = import ./lib { src = ./.; };
+    in
+    {
+      lib = {
+        inherit (lib)
+          mkMoat
+          sourceFingerprint
+          fingerprintSource
+          ;
+      };
+    };
 }

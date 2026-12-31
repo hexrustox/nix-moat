@@ -2,6 +2,7 @@
 let
   buildPlan = import ./build-plan.nix { inherit src; };
   releaseArchive = import ./release-archive.nix { inherit src; };
+  sourceFingerprintModule = import ./source-fingerprint.nix { inherit src; };
   inherit (buildPlan)
     rustVersion
     imageName
@@ -17,6 +18,8 @@ let
 in
 {
   inherit mkPackages rustVersion;
+  sourceFingerprint = sourceFingerprintModule.value;
+  fingerprintSource = sourceSrc: (import ./source-fingerprint.nix { src = sourceSrc; }).value;
   inherit (releaseArchive)
     mkArchive
     archiveFileName
