@@ -8,7 +8,7 @@ let
   archive = pkgs.fetchurl {
     name = archiveFileName;
     url = "https://github.com/hexrustox/nix-moat/releases/download/v${version}/${archiveFileName}";
-    hash = "sha256-OoplT32aopjonBi3R9wPEKbs/5lF0LxuMYWi7ry2tHU=";
+    hash = "sha256-haohG/e9LLta4vN/59gzXIXe4b0JWoz7hIZRM+KSOII=";
   };
 
   mkPackage =
