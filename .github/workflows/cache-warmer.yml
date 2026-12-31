@@ -1,0 +1,70 @@
+name: Cache warmer
+
+# Triggers only on main pushes that change inputs to the Nix store warmed for
+# tag workflows: the pinned release environment, development shell/tool
+# closure, and compiled archive derivation. Docs, tests, release tooling, and
+# manifest-only changes do not alter those Nix store inputs and do not trigger
+# a warm run.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'flake.lock'
+      - 'flake.nix'
+      - 'lib/**'
+      - 'src/**'
+      - 'dev/flake.lock'
+      - 'dev/flake.nix'
+      - 'release/flake.lock'
+      - 'release/flake.nix'
+
+# Read-only checkout access; caches use the normal GitHub Actions cache store
+# and no repository secrets or external binary cache.
+permissions:
+  contents: read
+
+jobs:
+  warm-cache:
+    name: Warm Nix cache from main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out default branch source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            sandbox = false
+
+      - name: Restore Nix cache
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            /home/runner/.cache/nix
+            /nix/store
+            /nix/var/nix/db
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
+          restore-keys: |
+            nix-moat-nix-store-v1-${{ runner.os }}-
+
+      - name: Warm release environment and archive dependencies
+        run: nix build --no-link --no-write-lock-file ./release#archive
+
+      - name: Warm development shell and tool closure
+        run: nix develop ./dev --command true
+
+      - name: Save Nix cache
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+        with:
+          path: |
+            /home/runner/.cache/nix
+            /nix/store
+            /nix/var/nix/db
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
