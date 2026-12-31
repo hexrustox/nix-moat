@@ -7,7 +7,8 @@
 #   "schemaVersion": 1,                       # optional; must be 1 when present
 #   "version": "<Cargo package version>",
 #   "target": "x86_64-linux",                 # optional; defaults to x86_64-linux
-#   "url": "<download URL ending in nix-moat-<version>-<target>.tar.gz>",
+#   "url": "https://github.com/hexrustox/nix-moat/releases/download/<tag>/nix-moat-<version>-<target>.tar.gz",
+#                                           # <tag> is v<version> or v<version>-beta.1
 #   "sha256": "sha256-<base64>",              # archive SRI hash
 #   "sourceFingerprint": "<hex or SRI>",      # lib/source-fingerprint.nix value
 #   "runtime": {
@@ -145,14 +146,24 @@ let
           version = manifest.version;
           target = manifest.target;
         };
+        expectedStableTag = "v${manifest.version}";
+        expectedBetaTag = "v${manifest.version}-beta.1";
+        releaseUrlMatch = builtins.match "https://github\\.com/hexrustox/nix-moat/releases/download/([^/]+)/([^/]+)" manifest.url;
         fingerprint = (import ./source-fingerprint.nix { inherit src; }).value;
       in
       if manifest.target != supportedTarget then
         reject "release manifest target '${manifest.target}' is not supported on platform '${system}'"
       else if manifest.version != version then
         reject "release manifest version '${manifest.version}' does not match Cargo package version '${version}'"
-      else if builtins.baseNameOf manifest.url != expectedArchiveFileName then
+      else if releaseUrlMatch == null then
+        invalid "field 'url' must be a GitHub release download URL ending with archive filename '${expectedArchiveFileName}'"
+      else if builtins.elemAt releaseUrlMatch 1 != expectedArchiveFileName then
         invalid "field 'url' must end with archive filename '${expectedArchiveFileName}'"
+      else if
+        builtins.elemAt releaseUrlMatch 0 != expectedStableTag
+        && builtins.elemAt releaseUrlMatch 0 != expectedBetaTag
+      then
+        invalid "field 'url' channel tag '${builtins.elemAt releaseUrlMatch 0}' must be '${expectedStableTag}' or '${expectedBetaTag}' for manifest version '${manifest.version}'"
       else if builtins.match "sha256-[A-Za-z0-9+/]+=*" manifest.sha256 == null then
         invalid "field 'sha256' must be an SRI SHA-256 hash"
       else if

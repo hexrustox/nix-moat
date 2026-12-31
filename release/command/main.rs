@@ -17,6 +17,7 @@ mod environment;
 mod host;
 mod manifest;
 mod project;
+mod promote;
 mod tag;
 
 #[derive(Debug, Parser)]
@@ -34,11 +35,19 @@ struct Cli {
 enum CliCommand {
     /// Build a beta release, commit its manifest, and create the beta tag without pushing
     Beta(BetaArgs),
+    /// Verify a beta release asset, promote the manifest URL, and create the stable tag without pushing
+    Promote(PromoteArgs),
 }
 
 #[derive(Debug, Args)]
 struct BetaArgs {
     /// Beta release tag in v<version>-beta.1 form
+    tag: String,
+}
+
+#[derive(Debug, Args)]
+struct PromoteArgs {
+    /// Stable release tag in v<version> form
     tag: String,
 }
 
@@ -59,5 +68,10 @@ fn run(cli: &Cli) -> Result<(), Failure> {
         .map_err(|error| Failure::cannot("resolve", "current directory").cause(error))?;
     match &cli.command {
         CliCommand::Beta(args) => beta::run(&args.tag, &cwd),
+        CliCommand::Promote(args) => promote::run(&args.tag, &cwd),
     }
+}
+
+pub(crate) fn print_state_message(phrase: &str) {
+    let _ = writeln!(io::stderr().lock(), "moat-release: {phrase}");
 }
