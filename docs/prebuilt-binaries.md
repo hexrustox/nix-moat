@@ -64,7 +64,8 @@ Before building a **prebuilt binary**, nix-moat verifies the consumer's runtime 
 A supported or newer consumer runtime (for example a current `nixpkgs-unstable` with glibc `2.44` and libgcc `16.2.0`) needs no Rust build and works normally. On a consumer Nixpkgs whose glibc or libgcc is missing or older than the manifest minimum, evaluation fails with an actionable `nix-moat:` error naming the library and version before any ELF loader error can occur at runtime. The error points to local compilation:
 
 ```text
-nix-moat: cannot use prebuilt binaries: consumer Nixpkgs runtime library 'glibc' version '2.31' is older than the release manifest minimum '2.42'; set localCompile = true and provide rustOverlay to compile locally
+nix-moat: cannot use prebuilt binaries: consumer Nixpkgs runtime library 'glibc' version '2.31' is older than the release manifest minimum '2.42'
+nix-moat: hint: set localCompile = true and provide rustOverlay to compile locally
 ```
 
 Set `localCompile = true` and provide your `rustOverlay` to recover. There is no automatic fallback to local compilation: the explicit opt-in keeps evaluation predictable and makes the need for a Rust toolchain visible.
@@ -79,7 +80,7 @@ In prebuilt mode, nix-moat validates the **release manifest** at `release/manife
 - an unsupported platform or manifest target other than `x86_64-linux`;
 - a manifest version that does not match the checkout's `Cargo.toml` package version;
 - a manifest URL that is not a GitHub release download URL for `v<version>` or `v<version>-beta.1` and the expected archive filename `nix-moat-<version>-x86_64-linux.tar.gz`;
-- a malformed or non-SRI `sha256`, missing runtime requirements, or an invalid manifest schema;
+- a malformed, non-canonical, or non-SRI `sha256`, missing runtime requirements, or an invalid manifest schema;
 - a **source fingerprint** that does not match the checkout.
 
 The **source fingerprint** is shared by Nix evaluation and release tooling (`lib/source-fingerprint.nix`) so a checkout cannot pass one and fail the other. It covers only runtime and library inputs:
@@ -89,7 +90,7 @@ The **source fingerprint** is shared by Nix evaluation and release tooling (`lib
 - `lib/**`;
 - `flake.nix` (the root flake API).
 
-It intentionally excludes the release manifest, documentation, tests, smoke-test material, developer flake inputs, release tooling, and CI files. Editing those files does not invalidate a matching manifest; editing Rust runtime source, Nix library behavior, or the root flake API does, so changed library code cannot silently pair with stale released executables. In that case either use the matching release or opt into local compilation.
+It intentionally excludes the release manifest, documentation, tests, smoke-test material, developer flake inputs, release tooling, and CI files. Editing those files does not invalidate a matching manifest; editing Rust runtime source, Nix library behavior, or the root flake API does, so changed library code cannot silently pair with stale prebuilt binaries. In that case either use the matching release or opt into local compilation.
 
 The manifest itself has these fields:
 
@@ -121,7 +122,8 @@ There is no channel field: the beta or stable channel is carried by the release 
 During the initial bootstrap period, before the first beta manifest is committed, `release/manifest.json` does not exist. Local compilation remains the supported path until that manifest exists. Prebuilt mode fails clearly instead of silently falling back:
 
 ```text
-nix-moat: cannot select prebuilt binaries: release manifest 'release/manifest.json' is missing; set localCompile = true and provide rustOverlay to compile locally
+nix-moat: cannot select prebuilt binaries: release manifest 'release/manifest.json' is missing
+nix-moat: hint: set localCompile = true and provide rustOverlay to compile locally
 ```
 
 For this repository's own development, smoke-test, and end-to-end fixtures, the dev flake, smoke-test template, and e2e fixture all set `localCompile = true` and provide their own `rust-overlay`, so they do not depend on published release binaries. A consuming project in the bootstrap period does the same until it pins a nix-moat revision that contains a release manifest.

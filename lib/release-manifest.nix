@@ -40,9 +40,11 @@ let
 
   invalid =
     detail:
-    throw "nix-moat: invalid release manifest '${relativePath}': ${detail}; ${localCompileGuidance}";
+    throw "nix-moat: invalid release manifest '${relativePath}': ${detail}\nnix-moat: hint: ${localCompileGuidance}";
 
-  reject = detail: throw "nix-moat: cannot use prebuilt binaries: ${detail}; ${localCompileGuidance}";
+  reject =
+    detail:
+    throw "nix-moat: cannot use prebuilt binaries: ${detail}\nnix-moat: hint: ${localCompileGuidance}";
 
   requireAttr =
     field: attrs:
@@ -75,7 +77,7 @@ let
 
   read =
     if !(builtins.pathExists manifestPath) then
-      throw "nix-moat: cannot select prebuilt binaries: release manifest '${relativePath}' is missing; ${localCompileGuidance}"
+      throw "nix-moat: cannot select prebuilt binaries: release manifest '${relativePath}' is missing\nnix-moat: hint: ${localCompileGuidance}"
     else
       let
         raw = builtins.readFile manifestPath;
@@ -98,14 +100,12 @@ let
           requiredSonames = requireStringList "runtime.requiredSonames" (
             requireAttr "requiredSonames" runtime
           );
-          validateMinimumVersion =
-            name: requireString "runtime.minimumVersions.${name}" (requireAttr name minimumVersions);
           validatedMinimumVersions = builtins.mapAttrs (
             name: value: requireString "runtime.minimumVersions.${name}" value
           ) minimumVersions;
         in
-        builtins.seq (validateMinimumVersion "glibc") (
-          builtins.seq (validateMinimumVersion "libgcc") {
+        builtins.seq validatedMinimumVersions.glibc (
+          builtins.seq validatedMinimumVersions.libgcc {
             schemaVersion = if parsed ? schemaVersion then parsed.schemaVersion else 1;
             inherit
               version
@@ -164,7 +164,7 @@ let
         && builtins.elemAt releaseUrlMatch 0 != expectedBetaTag
       then
         invalid "field 'url' channel tag '${builtins.elemAt releaseUrlMatch 0}' must be '${expectedStableTag}' or '${expectedBetaTag}' for manifest version '${manifest.version}'"
-      else if builtins.match "sha256-[A-Za-z0-9+/]+=*" manifest.sha256 == null then
+      else if builtins.match "sha256-[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=" manifest.sha256 == null then
         invalid "field 'sha256' must be an SRI SHA-256 hash"
       else if
         !(fingerprintMatches {

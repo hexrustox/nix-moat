@@ -1,10 +1,10 @@
 name: Cache warmer
 
-# Triggers only on main pushes that change inputs to the Nix store warmed for
-# tag workflows: the pinned release environment, development shell/tool
-# closure, and compiled archive derivation. Docs, tests, release tooling, and
-# manifest-only changes do not alter those Nix store inputs and do not trigger
-# a warm run.
+# Triggers only on main pushes that change inputs warmed for tag workflows:
+# the pinned release environment, development shell/tool closure, compiled
+# archive derivation, and compiled release tooling. Docs, tests, and
+# manifest-only changes do not alter those inputs and do not trigger a warm
+# run.
 on:
   push:
     branches:
@@ -18,6 +18,7 @@ on:
       - 'src/**'
       - 'dev/flake.lock'
       - 'dev/flake.nix'
+      - 'release/command/**'
       - 'release/flake.lock'
       - 'release/flake.nix'
 
@@ -47,10 +48,12 @@ jobs:
         uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
         with:
           path: |
+            /home/runner/.cargo
             /home/runner/.cache/nix
             /nix/store
             /nix/var/nix/db
-          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
+            target
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock', 'flake.nix', 'dev/flake.nix', 'release/flake.nix', 'Cargo.lock', 'Cargo.toml', 'src/**', 'lib/**', 'release/command/**') }}
           restore-keys: |
             nix-moat-nix-store-v1-${{ runner.os }}-
 
@@ -60,11 +63,16 @@ jobs:
       - name: Warm development shell and tool closure
         run: nix develop ./dev --command true
 
+      - name: Warm release tooling build
+        run: nix develop ./dev --command cargo build --locked --workspace
+
       - name: Save Nix cache
         uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
         with:
           path: |
+            /home/runner/.cargo
             /home/runner/.cache/nix
             /nix/store
             /nix/var/nix/db
-          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
+            target
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock', 'flake.nix', 'dev/flake.nix', 'release/flake.nix', 'Cargo.lock', 'Cargo.toml', 'src/**', 'lib/**', 'release/command/**') }}

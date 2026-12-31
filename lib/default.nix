@@ -2,7 +2,7 @@
 let
   buildPlan = import ./build-plan.nix { inherit src; };
   releaseArchive = import ./release-archive.nix { inherit src; };
-  sourceFingerprintModule = import ./source-fingerprint.nix { inherit src; };
+  sourceFingerprint = (import ./source-fingerprint.nix { inherit src; }).value;
   inherit (buildPlan)
     rustVersion
     imageName
@@ -17,14 +17,7 @@ let
     (buildPlan.mkBuildPlan pkgs { inherit localCompile rustOverlay; }).packages;
 in
 {
-  inherit mkPackages rustVersion;
-  sourceFingerprint = sourceFingerprintModule.value;
-  fingerprintSource = sourceSrc: (import ./source-fingerprint.nix { src = sourceSrc; }).value;
-  inherit (releaseArchive)
-    mkArchive
-    archiveFileName
-    version
-    ;
+  inherit mkPackages rustVersion sourceFingerprint;
   mkReleaseArchive = releaseArchive.mkArchive;
   releaseArchiveFileName = releaseArchive.archiveFileName;
   releaseArchiveVersion = releaseArchive.version;

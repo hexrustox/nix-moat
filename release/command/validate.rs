@@ -35,7 +35,8 @@ pub(crate) fn run(
                 quote(tag.version())
             )))
             .hint(format!(
-                "set the Cargo.toml package version to {} or choose a matching release tag",
+                "set the {} package version to {} or choose a matching release tag",
+                quote("Cargo.toml"),
                 quote(tag.version())
             )));
     }

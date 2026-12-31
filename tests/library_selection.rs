@@ -1,77 +1,16 @@
 //! Consumer flake seam checks for explicit prebuilt versus local binary sources.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde_json::Value;
 
-fn repository_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
+use support::nix::{PKGS_BINDING, assert_eval_fails, assert_eval_succeeds, repository_root};
 
-fn run_nix(expression: &str, json: bool) -> Output {
-    let mut command = Command::new("nix");
-    command
-        .current_dir(repository_root())
-        .args(["eval", "--impure"]);
-    command.arg(if json { "--json" } else { "--raw" });
-    command.args(["--expr", expression]);
-    command.output().unwrap_or_else(|error| {
-        panic!(
-            "failed to spawn `nix eval --expr`: input expression: {expression:?}; error: {error}"
-        )
-    })
-}
-
-fn assert_eval_fails(expression: &str, expected: &[&str], forbidden: &[&str], context: &str) {
-    let output = run_nix(expression, false);
-    assert!(
-        !output.status.success(),
-        "{context}; expected failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for fragment in expected {
-        assert!(
-            stderr.contains(fragment),
-            "{context}; expected stderr containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for fragment in forbidden {
-        assert!(
-            !stderr.contains(fragment),
-            "{context}; expected stderr not containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for line in stderr.lines() {
-        let trimmed = line.trim_end();
-        if let Some(start) = trimmed.find("nix-moat:") {
-            assert!(
-                !trimmed[start..].ends_with('.'),
-                "{context}; expected nix-moat message without a trailing period; actual line: {trimmed:?}"
-            );
-        }
-    }
-}
-
-fn assert_eval_succeeds(expression: &str, json: bool, context: &str) -> String {
-    let output = run_nix(expression, json);
-    assert!(
-        output.status.success(),
-        "{context}; expected successful evaluation; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
-}
-
-const PKGS_BINDING: &str = r#"
-  dev = builtins.getFlake (toString ./dev);
-  pkgs = import dev.inputs.nixpkgs { system = "x86_64-linux"; };
-"#;
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
+mod support;
 
 #[test]
 fn root_flake_exposes_library_without_a_rust_overlay_input() {
@@ -80,6 +19,9 @@ let flake = builtins.getFlake (toString ./.); in {
   inputs = builtins.attrNames flake.inputs;
   hasMkMoat = flake.lib ? mkMoat;
   mkMoatIsFunction = builtins.isFunction flake.lib.mkMoat;
+  hasSourceFingerprint = flake.lib ? sourceFingerprint;
+  sourceFingerprintIsString = builtins.isString flake.lib.sourceFingerprint;
+  hasFingerprintSourceAlias = flake.lib ? fingerprintSource;
 }
 ";
 
@@ -103,6 +45,21 @@ let flake = builtins.getFlake (toString ./.); in {
         value["mkMoatIsFunction"],
         Value::Bool(true),
         "input: root flake library; expected: lib.mkMoat is a function; actual: {value:?}"
+    );
+    assert_eq!(
+        value["hasSourceFingerprint"],
+        Value::Bool(true),
+        "input: root flake library; expected: canonical lib.sourceFingerprint exported; actual: {value:?}"
+    );
+    assert_eq!(
+        value["sourceFingerprintIsString"],
+        Value::Bool(true),
+        "input: root flake library; expected: lib.sourceFingerprint to be a digest string; actual: {value:?}"
+    );
+    assert_eq!(
+        value["hasFingerprintSourceAlias"],
+        Value::Bool(false),
+        "input: root flake library; expected: no duplicate fingerprintSource alias; actual: {value:?}"
     );
 }
 

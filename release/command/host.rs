@@ -194,24 +194,13 @@ impl ReleaseHost {
         asset_name: &str,
         directory: &Path,
     ) -> Result<PathBuf, Failure> {
-        let program_name = self.program_name();
-        let output = self
-            .download_command(tag, asset_name, directory)
-            .output()
-            .map_err(|error| spawn_failure(&program_name, error))?;
-        if !output.status.success() {
-            return Err(Failure::cannot(
-                "download",
-                format!(
-                    "beta release asset {} for tag {}",
-                    quote(asset_name),
-                    quote(tag)
-                ),
-            )
-            .command_failure(&program_name, &output)
-            .hint("publish the beta release asset before promoting the stable release"));
-        }
-        Ok(directory.join(asset_name))
+        self.download_asset_with_context(
+            tag,
+            asset_name,
+            directory,
+            "beta release asset",
+            "publish the beta release asset before promoting the stable release",
+        )
     }
 
     /// Downloads release asset `asset_name` for `tag` to verify publication.
@@ -221,6 +210,23 @@ impl ReleaseHost {
         asset_name: &str,
         directory: &Path,
     ) -> Result<PathBuf, Failure> {
+        self.download_asset_with_context(
+            tag,
+            asset_name,
+            directory,
+            "release asset",
+            "retry publication to resume the draft release",
+        )
+    }
+
+    fn download_asset_with_context(
+        &self,
+        tag: &str,
+        asset_name: &str,
+        directory: &Path,
+        subject: &str,
+        hint: &str,
+    ) -> Result<PathBuf, Failure> {
         let program_name = self.program_name();
         let output = self
             .download_command(tag, asset_name, directory)
@@ -229,10 +235,10 @@ impl ReleaseHost {
         if !output.status.success() {
             return Err(Failure::cannot(
                 "download",
-                format!("release asset {} for tag {}", quote(asset_name), quote(tag)),
+                format!("{subject} {} for tag {}", quote(asset_name), quote(tag)),
             )
             .command_failure(&program_name, &output)
-            .hint("retry publication to resume the draft release"));
+            .hint(hint));
         }
         Ok(directory.join(asset_name))
     }

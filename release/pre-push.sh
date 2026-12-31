@@ -35,5 +35,9 @@ if [ "$saw_ref" -eq 0 ]; then
 fi
 
 if [ "$run_checks" -eq 1 ]; then
+  # Ordinary branch pushes keep the existing check behavior and cost without
+  # rebuilding the release archive. Direct checks and tag workflows still run
+  # the archive-building tests.
+  export NIX_MOAT_SKIP_RELEASE_ARCHIVE_TESTS=1
   exec task check
 fi

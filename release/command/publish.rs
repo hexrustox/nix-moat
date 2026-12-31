@@ -36,7 +36,8 @@ pub(crate) fn run(tag_text: &str, archive_path: &Path, cwd: &Path) -> Result<(),
                 quote(tag.version())
             )))
             .hint(format!(
-                "set the Cargo.toml package version to {} or publish a matching release tag",
+                "set the {} package version to {} or publish a matching release tag",
+                quote("Cargo.toml"),
                 quote(tag.version())
             )));
     }
@@ -127,7 +128,8 @@ pub(crate) fn run_stable(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
                     quote(&version)
                 )))
                 .hint(format!(
-                    "set the Cargo.toml package version to {} or choose a matching stable tag",
+                    "set the {} package version to {} or choose a matching stable tag",
+                    quote("Cargo.toml"),
                     quote(&version)
                 )),
         );

@@ -5,7 +5,7 @@ use std::path::Path;
 use nix_moat::{Detail, Failure, quote};
 
 use crate::environment::ReleaseEnvironment;
-use crate::manifest::{self, MANIFEST_RELATIVE_PATH, ReleaseManifest};
+use crate::manifest::{self, ReleaseManifest};
 use crate::project;
 use crate::tag::ReleaseTag;
 
@@ -52,7 +52,8 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
                     quote(&version)
                 )))
                 .hint(format!(
-                    "set the Cargo.toml package version to {} or choose a matching beta tag",
+                    "set the {} package version to {} or choose a matching beta tag",
+                    quote("Cargo.toml"),
                     quote(&version)
                 )),
         );
@@ -60,8 +61,6 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
 
     project::ensure_tag_unused(&root, tag_text, &version)?;
 
-    let original_head = project::rev_parse_head(&root)?;
-    let original_manifest = manifest::read_optional_manifest(&root)?;
     let environment = ReleaseEnvironment::from_env();
 
     crate::print_state_message("building release archive");
@@ -81,31 +80,13 @@ pub(crate) fn run(tag_text: &str, cwd: &Path) -> Result<(), Failure> {
         runtime,
     };
     let manifest_text = manifest::render_json(&manifest)?;
-
-    crate::print_state_message("creating beta release");
-    if let Err(failure) = manifest::write_manifest(&root, &manifest_text) {
-        let _ = manifest::restore_manifest(&root, original_manifest.as_deref());
-        return Err(failure);
-    }
     let commit_message = format!("chore(release): add beta manifest for {tag_text}");
-    if let Err(failure) = project::commit_manifest(&root, &commit_message) {
-        let _ = project::git(
-            &root,
-            &["reset", "--quiet", "HEAD", "--", MANIFEST_RELATIVE_PATH],
-        );
-        let _ = manifest::restore_manifest(&root, original_manifest.as_deref());
-        return Err(failure);
-    }
-    let new_head = match project::rev_parse_head(&root) {
-        Ok(head) => head,
-        Err(failure) => {
-            project::rollback_commit(&root, &original_head);
-            return Err(failure);
-        }
-    };
-    if let Err(failure) = project::create_tag(&root, "create beta tag", tag_text, &new_head) {
-        project::rollback_commit(&root, &original_head);
-        return Err(failure);
-    }
-    Ok(())
+    project::write_commit_and_tag(
+        &root,
+        &manifest_text,
+        "creating beta release",
+        &commit_message,
+        "create beta tag",
+        tag_text,
+    )
 }

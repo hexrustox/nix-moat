@@ -39,10 +39,12 @@ jobs:
         uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
         with:
           path: |
+            /home/runner/.cargo
             /home/runner/.cache/nix
             /nix/store
             /nix/var/nix/db
-          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock') }}
+            target
+          key: nix-moat-nix-store-v1-${{ runner.os }}-${{ hashFiles('flake.lock', 'dev/flake.lock', 'release/flake.lock', 'flake.nix', 'dev/flake.nix', 'release/flake.nix', 'Cargo.lock', 'Cargo.toml', 'src/**', 'lib/**', 'release/command/**') }}
           restore-keys: |
             nix-moat-nix-store-v1-${{ runner.os }}-
 

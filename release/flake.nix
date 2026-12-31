@@ -41,7 +41,6 @@
         default = archive;
       };
       lib.sourceFingerprint = moat.sourceFingerprint;
-      lib.fingerprintSource = moat.fingerprintSource;
       lib.releaseBaseline = {
         target = system;
         nixpkgsBranch = "nixos-26.05";

@@ -24,6 +24,13 @@ filter = "binary(release_archive)"
 retries = 0
 slow-timeout = { period = "30m", terminate-after = 1 }
 
+# Prebuilt packaging checks also build the pinned release archive and prebuilt
+# package derivations on a cold store; give them the same allowance.
+[[profile.default.overrides]]
+filter = "binary(prebuilt_packages)"
+retries = 0
+slow-timeout = { period = "30m", terminate-after = 1 }
+
 # Opt-in stress runs repeat each test many times; disable retries so every
 # repetition must genuinely pass.
 [profile.stress]

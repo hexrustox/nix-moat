@@ -9,7 +9,6 @@
         inherit (lib)
           mkMoat
           sourceFingerprint
-          fingerprintSource
           ;
       };
     };

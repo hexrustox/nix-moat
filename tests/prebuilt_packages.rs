@@ -1,13 +1,23 @@
 //! Black-box checks for consuming the release manifest to build prebuilt packages.
 
-use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+
+use support::nix::{
+    PKGS_BINDING, assert_command_succeeded, assert_eval_fails, evaluate_json, evaluate_raw,
+    release_archive_builds_skipped, repository_root, run_nix_eval,
+};
+use support::temp::TempDir;
+
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
+mod support;
 
 const RELEASE_MANIFEST_PATH: &str = "release/manifest.json";
 const ARCHIVE_FILE_NAME: &str = "nix-moat-0.1.0-x86_64-linux.tar.gz";
@@ -15,112 +25,10 @@ const DUMMY_SRI_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 const BETA_URL: &str = "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0-beta.1/nix-moat-0.1.0-x86_64-linux.tar.gz";
 const STABLE_URL: &str = "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0/nix-moat-0.1.0-x86_64-linux.tar.gz";
 
-fn repository_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn run_command(mut command: Command, context: &str) -> Output {
     command.output().unwrap_or_else(|error| {
         panic!("{context}; expected command to spawn; actual error: {error}")
     })
-}
-
-fn assert_command_succeeded(output: &Output, context: &str) {
-    assert!(
-        output.status.success(),
-        "{context}; expected successful status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn run_nix_eval(expression: &str, json_output: bool) -> Output {
-    let mut command = Command::new("nix");
-    command
-        .current_dir(repository_root())
-        .args(["eval", "--impure"]);
-    command.arg(if json_output { "--json" } else { "--raw" });
-    command.args(["--expr", expression]);
-    run_command(command, "evaluate nix expression")
-}
-
-fn evaluate_raw(expression: &str, context: &str) -> String {
-    let output = run_nix_eval(expression, false);
-    assert_command_succeeded(&output, context);
-    String::from_utf8_lossy(&output.stdout).trim().to_owned()
-}
-
-fn evaluate_json(expression: &str, context: &str) -> Value {
-    let output = run_nix_eval(expression, true);
-    assert_command_succeeded(&output, context);
-    let text = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str(&text).unwrap_or_else(|error| {
-        panic!("{context}; expected valid JSON; actual stdout: {text:?}; error: {error}")
-    })
-}
-
-fn assert_eval_fails(expression: &str, expected: &[&str], forbidden: &[&str], context: &str) {
-    let output = run_nix_eval(expression, false);
-    assert!(
-        !output.status.success(),
-        "{context}; expected failing status; actual status: {:?}, stdout: {:?}, stderr: {:?}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    for fragment in expected {
-        assert!(
-            stderr.contains(fragment),
-            "{context}; expected stderr containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for fragment in forbidden {
-        assert!(
-            !stderr.contains(fragment),
-            "{context}; expected stderr not containing {fragment:?}; actual stderr: {stderr:?}"
-        );
-    }
-    for line in stderr.lines() {
-        let trimmed = line.trim_end();
-        if let Some(start) = trimmed.find("nix-moat:") {
-            assert!(
-                !trimmed[start..].ends_with('.'),
-                "{context}; expected nix-moat message without a trailing period; actual line: {trimmed:?}"
-            );
-        }
-    }
-}
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!(
-            "nix-moat-prebuilt-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap_or_else(|error| {
-            panic!("input: temp directory {path:?}; expected created; actual error: {error}")
-        });
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 fn copy_tree(source: &Path, destination: &Path) {
@@ -226,11 +134,6 @@ impl FixtureSource {
         })
     }
 }
-
-const PKGS_BINDING: &str = r#"
-  dev = builtins.getFlake (toString ./dev);
-  pkgs = import dev.inputs.nixpkgs { system = "x86_64-linux"; };
-"#;
 
 fn build_release_archive(context: &str) -> PathBuf {
     let mut command = Command::new("nix");
@@ -865,6 +768,90 @@ in (lib.mkPackages pkgs {{ }}).moat.drvPath
 }
 
 #[test]
+fn manifest_optional_schema_version_and_target_default_when_reading() {
+    for omitted in [
+        &["schemaVersion"][..],
+        &["target"][..],
+        &["schemaVersion", "target"][..],
+    ] {
+        let fixture = FixtureSource::new("optional-fields");
+        let fingerprint = fixture.source_fingerprint();
+        let mut manifest = FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+        let Some(object) = manifest.as_object_mut() else {
+            panic!("input: fixture manifest; expected object; actual: {manifest:?}");
+        };
+        for field in omitted {
+            object.remove(*field);
+        }
+        fixture.write_manifest(&manifest);
+        let source = fixture.source_expression();
+        let expression = format!(
+            r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{ }}).moat.drvPath
+"
+        );
+        let drv_path = evaluate_raw(
+            &expression,
+            &format!(
+                "manifest without optional fields {omitted:?} should select prebuilt packages"
+            ),
+        );
+        assert!(
+            drv_path.starts_with("/nix/store/"),
+            "input: omitted optional fields {omitted:?}; expected a derivation path; actual: {drv_path:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_near_miss_sri_hashes_reject_prebuilt_selection_with_hint_line() {
+    let fixture = FixtureSource::new("malformed-sri");
+    let fingerprint = fixture.source_fingerprint();
+    let source = fixture.source_expression();
+    let prebuilt_expression = format!(
+        r"
+let
+{PKGS_BINDING}
+  lib = import ./lib {{ src = {source}; }};
+in (lib.mkPackages pkgs {{ }}).moat.drvPath
+"
+    );
+    let base_manifest = FixtureSource::manifest("0.1.0", BETA_URL, DUMMY_SRI_HASH, &fingerprint);
+    let malformed_hashes = [
+        ("short digest", "sha256-a".to_owned()),
+        ("bad padding", "sha256-AAAA====".to_owned()),
+        ("short base64 length", format!("sha256-{}=", "A".repeat(42))),
+        (
+            "non-canonical final base64 character",
+            format!("sha256-{}B=", "A".repeat(42)),
+        ),
+    ];
+    for (case, malformed_hash) in malformed_hashes {
+        let mut manifest = base_manifest.clone();
+        manifest["sha256"] = json!(malformed_hash);
+        fixture.write_manifest(&manifest);
+        assert_eval_fails(
+            &prebuilt_expression,
+            &[
+                "invalid release manifest",
+                "sha256",
+                "SRI SHA-256",
+                "nix-moat: hint:",
+                "localCompile = true",
+                "rustOverlay",
+            ],
+            &[],
+            &format!(
+                "input: manifest sha256 {malformed_hash:?} ({case}); expected malformed SRI rejection with local compilation hint"
+            ),
+        );
+    }
+}
+
+#[test]
 fn prebuilt_checks_are_lazy_for_local_compilation_and_unrelated_outputs() {
     let fixture = FixtureSource::new("lazy");
     let fingerprint = fixture.source_fingerprint();
@@ -919,6 +906,9 @@ in (lib.mkPackages pkgs {{
 
 #[test]
 fn url_only_manifest_change_preserves_fingerprint_hash_and_selected_archive_bytes() {
+    if release_archive_builds_skipped() {
+        return;
+    }
     let archive = build_release_archive("build release archive for URL-only change check");
     let fixed_archive = add_fixed_archive_to_store(&archive);
     let fixture = FixtureSource::new("url-only");
@@ -993,6 +983,9 @@ in (lib.mkPackages pkgs {{ }}).moat.src
     reason = "runtime rewrite, metadata, execution, and image closure assertions stay together in one prebuilt packaging check"
 )]
 fn prebuilt_packages_rewrite_runtime_run_under_consumer_libraries_and_enter_image_closure() {
+    if release_archive_builds_skipped() {
+        return;
+    }
     let archive = build_release_archive("build release archive for prebuilt packaging check");
     add_fixed_archive_to_store(&archive);
     let fixture = FixtureSource::new("packaging");
@@ -1402,6 +1395,9 @@ in (lib.mkPackages pkgs {{ }}).moat.drvPath
 
 #[test]
 fn raw_archive_is_never_executed_before_runtime_rewrite() {
+    if release_archive_builds_skipped() {
+        return;
+    }
     let release_archive = build_release_archive("build release archive for raw archive check");
     let mutated_expression = format!(
         r#"

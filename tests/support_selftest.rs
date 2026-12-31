@@ -5,6 +5,10 @@
 
 #[path = "support_selftest/call_log.rs"]
 mod call_log_tests;
+#[expect(
+    dead_code,
+    reason = "tests/support is shared across integration test crates that each use a subset"
+)]
 mod support;
 #[path = "support_selftest/workspace.rs"]
 mod workspace_tests;
