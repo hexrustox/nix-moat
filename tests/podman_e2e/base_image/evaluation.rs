@@ -310,35 +310,41 @@ pub(super) fn verify_binary_source_selection(project: &Path) {
         (
             "default mkPackages missing release",
             ".#binarySourceCases.x86_64-linux.prebuiltDefaultMkPackages",
+            "prebuilt",
             None,
         ),
         (
             "default mkMoat missing release",
             ".#binarySourceCases.x86_64-linux.prebuiltDefaultMkMoat",
+            "prebuilt",
             None,
         ),
         (
             "mkPackages throwing prebuilt overlay",
             ".#binarySourceCases.x86_64-linux.prebuiltThrowingOverlayMkPackages",
+            "prebuilt",
             Some("prebuilt overlay must not be evaluated"),
         ),
         (
             "mkMoat throwing prebuilt overlay",
             ".#binarySourceCases.x86_64-linux.prebuiltThrowingOverlayMkMoat",
+            "prebuilt",
             Some("prebuilt overlay must not be evaluated"),
         ),
         (
             "mkPackages local missing overlay",
             ".#binarySourceCases.x86_64-linux.localMissingOverlayMkPackages",
+            "local",
             None,
         ),
         (
             "mkMoat local missing overlay",
             ".#binarySourceCases.x86_64-linux.localMissingOverlayMkMoat",
+            "local",
             None,
         ),
     ];
-    for (label, attribute, forbidden) in cases {
+    for (label, attribute, mode, forbidden) in cases {
         let output = run_nix(project, &["eval", "--raw", attribute]);
         assert!(
             !output.status.success(),
@@ -354,16 +360,16 @@ pub(super) fn verify_binary_source_selection(project: &Path) {
                 "fixture binary source case ({label}) should name {expected:?}; actual stderr: {stderr:?}"
             );
         }
-        if label.contains("missing release") {
-            assert!(
+        match mode {
+            "prebuilt" => assert!(
                 stderr.contains("release manifest"),
                 "fixture prebuilt case ({label}) should report the missing release manifest; actual stderr: {stderr:?}"
-            );
-        } else {
-            assert!(
+            ),
+            "local" => assert!(
                 stderr.contains("cannot compile locally"),
                 "fixture local compilation case ({label}) should report the missing overlay; actual stderr: {stderr:?}"
-            );
+            ),
+            other => panic!("fixture test case ({label}) has unknown mode {other:?}"),
         }
         if let Some(forbidden) = forbidden {
             assert!(
