@@ -1,5 +1,7 @@
 # Release build environment
 
+This is the maintainer guide for building, validating, and publishing nix-moat releases. Consumer behavior for prebuilt binaries, local compilation, and runtime-library requirements is documented in [`docs/prebuilt-binaries.md`](../docs/prebuilt-binaries.md); the architectural rationale is recorded in [`docs/adr/0013-prebuilt-release-binaries.md`](../docs/adr/0013-prebuilt-release-binaries.md).
+
 `release/flake.nix` defines the pinned x86_64-linux release baseline. It is separate from `dev/flake.nix`; `release/flake.lock` pins its inputs so development Nixpkgs updates do not move the release runtime baseline.
 
 ## Baseline
@@ -27,7 +29,7 @@ The four executables are dynamically linked against the release glibc and libgcc
 
 ## Release command
 
-The release tooling lives in `release/command/` and builds as the `moat-release` Cargo binary (`cargo run --bin moat-release -- ...`). It is outside the runtime source fingerprint, so changing release tooling does not invalidate released binaries. The binary exposes beta creation, stable promotion, shared release-tag validation, retry-safe archive publication, and stable publication from the tested beta asset as separate operations; the pre-push entry script routes release tags to the same validation command used by CI.
+The release tooling lives in `release/command/` and builds as the `moat-release` Cargo binary (`cargo run --locked --bin moat-release -- ...`). Release tooling source is outside the runtime source fingerprint, so changing release tooling does not invalidate released binaries (`Cargo.toml` itself is fingerprinted because it is a runtime input). The binary exposes beta creation, stable promotion, shared release-tag validation, retry-safe archive publication, and stable publication from the tested beta asset as separate operations; the pre-push entry script routes release tags to the same validation command used by CI.
 
 Release tags are immutable and follow one convention:
 
@@ -35,6 +37,45 @@ Release tags are immutable and follow one convention:
 - Stable tag: `v<version>`.
 
 There is one beta tag per version. A bad beta is replaced by bumping the Cargo package version and creating a new beta, never by moving or reusing a tag. The release manifest is written to `release/manifest.json` and has no channel field; the beta or stable channel is carried by the download URL (`https://github.com/hexrustox/nix-moat/releases/download/<tag>/<archive-file-name>`). The URL tag must be the manifest version's stable tag (`v<version>`) or beta tag (`v<version>-beta.1`). Stable promotion changes only that URL while preserving the hash, fingerprint, runtime requirements, and tested bytes.
+
+The manifest schema is:
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "0.1.0",
+  "target": "x86_64-linux",
+  "url": "https://github.com/hexrustox/nix-moat/releases/download/v0.1.0-beta.1/nix-moat-0.1.0-x86_64-linux.tar.gz",
+  "sha256": "sha256-<base64>",
+  "sourceFingerprint": "<64-character SHA-256 hex>",
+  "runtime": {
+    "minimumVersions": {
+      "glibc": "2.42",
+      "libgcc": "15.3.0"
+    },
+    "requiredSonames": [
+      "libc.so.6",
+      "libgcc_s.so.1"
+    ]
+  }
+}
+```
+
+`schemaVersion` is optional when reading and must be `1`; beta creation always writes it. `target` is optional when reading and defaults to `x86_64-linux`; beta creation always writes it. `sha256` must be an SRI SHA-256 hash, `sourceFingerprint` accepts the 64-character SHA-256 hex digest (or its SRI form), and `runtime.minimumVersions` must include `glibc` and `libgcc` with a non-empty `runtime.requiredSonames` list. Packaging rejects unknown required sonames or unknown runtime-library names instead of leaving them unresolved.
+
+The shared source fingerprint is computed by `lib/source-fingerprint.nix` and covers `Cargo.toml`, `Cargo.lock`, `flake.nix`, and all regular files under `src/` and `lib/`. It excludes `release/manifest.json`, release tooling, documentation, tests, smoke-test material, developer flake inputs, and CI files. The release command calls the same fingerprint implementation used by flake evaluation, so local validation and CI cannot disagree about whether a checkout matches the manifest. Evaluation uses the manifest to validate platform, version, URL/channel, archive filename, hash format, fingerprint, and consumer runtime libraries; maintainers should treat all of those fields as part of the release contract.
+
+## Release procedure
+
+A release is created and promoted locally, then pushed for CI publication:
+
+1. Update `Cargo.toml` to the new version and commit all source changes.
+2. Create the local beta with `moat-release beta v<version>-beta.1`. This writes and commits `release/manifest.json`, builds the archive through the pinned release environment, and creates the beta tag locally.
+3. Push the beta commit and tag to the repository. This triggers the beta-tag workflow, which runs `task check`, shared tag validation, an archive rebuild, and retry-safe publication of the verified bytes as a draft prerelease turned public prerelease.
+4. Once the beta release asset exists and has been accepted, create the local stable promotion with `moat-release promote v<version>`. Promotion downloads the beta asset through the release host boundary, verifies its bytes against the manifest hash, changes only the manifest URL to the stable tag, and creates the stable tag locally.
+5. Push the stable manifest commit and stable tag. The stable-tag workflow verifies the shared rules, downloads the beta asset, and publishes those identical bytes to the stable release without rebuilding or running repository checks.
+
+Release commands never push; pushing the manifest commits and tags is always a separate maintainer action. The pre-push hook validates any pushed tag ref through the shared validation command, and ordinary branch pushes still run `task check` without rebuilding a release archive.
 
 ### Create a local beta
 
@@ -73,7 +114,7 @@ The command exports the tagged commit into a clean temporary Git snapshot before
 cargo run --locked --bin moat-release -- publish v0.1.0-beta.1 <archive-path>
 ```
 
-`publish` is the CI publication operation used after shared tag validation and a release archive build. It requires a clean checkout whose `Cargo.toml`, `release/manifest.json`, tag, target, and archive filename agree, then copies the built archive under the manifest's archive filename and verifies its SHA-256 SRI hash before contacting the release host. The archive path may be a Nix store output whose basename has a store hash prefix; publication stages the bytes under the exact manifest asset filename.
+`publish` is the CI publication operation used after shared tag validation and a release archive build. It validates that the checkout's `Cargo.toml`, `release/manifest.json`, tag, target, channel, and archive filename agree, then copies the built archive under the manifest's archive filename and verifies its SHA-256 SRI hash before contacting the release host. The archive path may be a Nix store output whose basename has a store hash prefix; publication stages the bytes under the exact manifest asset filename.
 
 Publication is retry-safe and never exposes a partial public release:
 
@@ -101,7 +142,7 @@ After verifying the beta bytes, it publishes those identical bytes to the stable
 
 `.github/workflows/cache-warmer.yml` triggers only on `push` to `main` when build-relevant paths change: `flake.nix`/`flake.lock`, `dev/flake.nix`/`dev/flake.lock`, `release/flake.nix`/`release/flake.lock`, `Cargo.toml`/`Cargo.lock`, `src/**`, and `lib/**`. Those inputs determine the pinned release environment, the development shell/tool closure, and the compiled archive derivation. Documentation, tests, smoke-test material, release tooling, manifest-only changes, and other workflow edits do not alter what the warmer populates and do not trigger it. There is no pull-request, tag, or scheduled trigger.
 
-The warmer uses the same pinned actions, minimal `contents: read` permission, and normal repository token as the release workflows with no extra secrets and no external binary cache. It restores the shared GitHub Actions cache, warms only the release archive dependencies (`nix build --no-link --no-write-lock-file ./release#archive`) and development shell/tool closure (`nix develop ./dev --command true`), and saves the same cache paths under the shared key. It does not run `task check` or any other test gate and does not build or publish release artifacts, so pull requests and ordinary main pushes gain no test or publication gate.
+The warmer uses the same pinned actions, minimal `contents: read` permission, and normal repository token as the release workflows with no extra secrets and no external binary cache. It restores the shared GitHub Actions cache, warms the release archive and its dependencies (`nix build --no-link --no-write-lock-file ./release#archive`) plus the development shell/tool closure (`nix develop ./dev --command true`), and saves the same cache paths under the shared key. It does not run `task check` or any other test gate and never publishes a release; building the archive derivation only populates the store cache, so pull requests and ordinary main pushes gain no test or publication gate.
 
 ### Beta-tag workflow
 
@@ -119,5 +160,5 @@ The workflow runs no repository checks (`task check`) and builds no release arch
 
 ### Replaceable boundaries
 
-- `NIX_MOAT_RELEASE_ENVIRONMENT`: optional executable replacing the release environment for tests. It is invoked with `build-archive <repo> <version> <target>` (prints the archive path), `baseline <repo>` (prints the release baseline JSON), or `source-fingerprint <repo>` (prints the 64-character SHA-256 hex fingerprint). Release-tag validation passes its clean tagged snapshot path as `<repo>`. When unset, the command uses Nix and the pinned `release/flake.nix`. Beta creation, promotion, publication, stable publication, and validation contact this boundary only for archive builds, baseline reads, or fingerprint computation; archive publication never rebuilds or recomputes the fingerprint, and stable publication verifies the fingerprint without rebuilding an archive.
+- `NIX_MOAT_RELEASE_ENVIRONMENT`: optional executable replacing the release environment for tests. It is invoked with `build-archive <repo> <version> <target>` (prints the archive path), `baseline <repo>` (prints the release baseline JSON), or `source-fingerprint <repo>` (prints the 64-character SHA-256 hex fingerprint). Release-tag validation passes its clean tagged snapshot path as `<repo>`. When unset, the command uses Nix and the pinned `release/flake.nix`. Beta creation and release-tag validation use this boundary for archive builds, baseline reads, or fingerprint computation; promotion contacts only the release host, archive publication never rebuilds or recomputes the fingerprint, and stable publication verifies the fingerprint without rebuilding an archive.
 - `NIX_MOAT_RELEASE_HOST`: optional executable replacing `gh` for external release-host operations. Stable promotion invokes it as `<host> release download <beta-tag> --pattern <archive-file-name> --dir <directory> --clobber`, the same arguments as `gh release download`, and expects the asset to be written as `<directory>/<archive-file-name>`. Archive and stable publication use the same `gh` command family: `release view <tag> --json isDraft,isPrerelease,assets`, `release create <tag> --draft --verify-tag --title <tag> --notes <notes> [--prerelease]`, `release upload <tag> <asset-path>` without `--clobber`, `release download <tag> --pattern <asset> --dir <directory> --clobber` to verify bytes, and `release edit <tag> --draft=false --prerelease=<bool>`. Beta creation and release-tag validation never contact this boundary; only operations that need the release host use it.
