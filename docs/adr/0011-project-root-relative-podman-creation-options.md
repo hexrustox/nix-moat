@@ -1,5 +1,7 @@
 # Project-root-relative paths in Podman creation options
 
+> **Freshness clauses superseded by ADR-0013:** The **options fingerprint** is replaced by the **container fingerprint**, which hashes the **moat image** identity together with the verbatim **Podman creation options** in configured order. The path-resolution decisions below still apply.
+
 Relative host paths in **Podman creation options** resolve from the **project root**. `moat-ctl` runs `podman create` with the **project root** as its working directory, so Podman itself interprets relative paths across every creation option and syntax, such as env and label files, volumes, mounts, and secrets, without nix-moat parsing or rewriting option values. Podman creation options stay verbatim and in configured order, and the **options fingerprint** remains derived from those verbatim configured strings; equivalent relative and absolute spellings are not normalized. Absolute host paths and container-side paths are unaffected, and a relative path containing `..` may resolve outside the **project root**. Only `podman create` uses this working directory; path validity is left to Podman.
 
 ## Considered Options

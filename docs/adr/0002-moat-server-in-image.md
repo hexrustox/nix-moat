@@ -1,5 +1,7 @@
 # Moat server in the moat image
 
+> **Image freshness clauses superseded by ADR-0013:** The **moat image** identity is part of the **container fingerprint**, so **moat image** and server updates recreate the container automatically, discarding container state while preserving a valid cache, instead of requiring **manual teardown**. The server-in-image decision still applies.
+
 The **moat server** is supplied by the **moat image**, alongside the **moat launcher** and nix-moat's other binaries, rather than by the project's **moat devshell**. After restoring or generating the **moat devshell cache** and sourcing the devshell environment, the launcher executes the image-owned server directly and never resolves it from the devshell `PATH`. The project owns the complete **moat devshell** definition; `mkMoat` does not construct it or supply its packages or hook. Keeping the server in the image keeps infrastructure aligned with the launcher and prevents a project devshell from shadowing it, at the cost that image and server changes take effect only after **manual teardown**.
 
 ## Considered Options
