@@ -98,9 +98,6 @@ pub const COMMAND_WRAPPER_PACKAGES_ENV: &str = OwnedVariable::CommandWrapperPack
 /// Environment variable carrying the moat server liveness probe timeout.
 pub const PROBE_TIMEOUT_ENV: &str = OwnedVariable::ProbeTimeout.name();
 
-/// Environment variable carrying the moat server log level.
-pub const LOG_LEVEL_ENV: &str = OwnedVariable::LogLevel.name();
-
 /// Remedy hint for failures caused by missing or malformed host-provided
 /// configuration or identity.
 pub const HOST_DEVSHELL_HINT: &str = "enter the host devshell";

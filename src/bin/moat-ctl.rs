@@ -21,11 +21,9 @@ use nix_moat::{
     exit::exit_code_from_status,
     host_path::{HostBinPath, compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
-    log_level::LogLevel,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     owned_environment::{
-        HOST_DEVSHELL_HINT, LAUNCHER_CONFIG_ENV, LOG_LEVEL_ENV, OwnedEnvironment, OwnedVariable,
-        Owner,
+        HOST_DEVSHELL_HINT, LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner,
     },
     podman,
     project_identity::{
@@ -90,7 +88,6 @@ struct Config {
     derivation: OsString,
     watch_files: Vec<OsString>,
     moat_dev_shell_name: String,
-    log_level: LogLevel,
     host_bin_paths: Vec<HostBinPath>,
     podman_create_options: Vec<OsString>,
 }
@@ -407,7 +404,6 @@ fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
         derivation: OsString::from(config.image_drv()),
         watch_files: config.watch_files().iter().map(OsString::from).collect(),
         moat_dev_shell_name: config.moat_dev_shell_name().to_owned(),
-        log_level: config.log_level(),
         host_bin_paths: config.host_bin_paths().to_vec(),
         podman_create_options: config
             .podman_create_options()
@@ -681,16 +677,10 @@ impl StartTransaction<'_> {
             STARTUP_HANDSHAKE_LABEL.to_owned(),
             STARTUP_HANDSHAKE_VERSION.to_owned(),
         ));
-        let environment = vec![
-            (
-                LAUNCHER_CONFIG_ENV.to_owned(),
-                self.launcher_config.to_json()?,
-            ),
-            (
-                LOG_LEVEL_ENV.to_owned(),
-                self.config.log_level.as_str().to_owned(),
-            ),
-        ];
+        let environment = [(
+            LAUNCHER_CONFIG_ENV.to_owned(),
+            self.launcher_config.to_json()?,
+        )];
         podman::create(&podman::CreateRequest {
             container: self.container.as_str(),
             project_root: self.root,
