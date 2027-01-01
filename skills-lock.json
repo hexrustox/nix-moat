@@ -35,6 +35,13 @@
       "source": "mattpocock/skills",
       "sourceType": "github"
     },
+    "find-low-value-tests": {
+      "commit": "cf27188c8e3eacdc6b320c38aeaf76d4be7d7d23",
+      "computedHash": "e3f3cc9e1a3a7bff57a5407042781e6888eff6fcc68e34c938b34f22ba537949",
+      "skillPath": "skills/find-low-value-tests/SKILL.md",
+      "source": "hexrustox/skills",
+      "sourceType": "github"
+    },
     "grill-me": {
       "commit": "688f28b1fffc493a91d0d92f4a41ec1a8a853194",
       "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9",
@@ -99,7 +106,7 @@
       "sourceType": "github"
     },
     "replace-library": {
-      "commit": "a7ca3f7a7354a452e01d33d7036af5ac5bd58050",
+      "commit": "cf27188c8e3eacdc6b320c38aeaf76d4be7d7d23",
       "computedHash": "7076da74a2205d8ee2f1f859dcce324099ab8310a0ad3a1f3e85ea1277013fa0",
       "skillPath": "skills/replace-library/SKILL.md",
       "source": "hexrustox/skills",
@@ -204,7 +211,7 @@
       "sourceType": "github"
     },
     "writing-tests": {
-      "commit": "a7ca3f7a7354a452e01d33d7036af5ac5bd58050",
+      "commit": "cf27188c8e3eacdc6b320c38aeaf76d4be7d7d23",
       "computedHash": "64ca1174b07b823f41db19047b7a915e4f0d05d0492504b9e6c3171293c554bf",
       "skillPath": "skills/writing-tests/SKILL.md",
       "source": "hexrustox/skills",
