@@ -82,7 +82,6 @@ fn podman_create_options_are_forwarded_verbatim_in_order_between_managed_flags_a
             ExpectedCreate::new(&project, &container)
                 .fingerprint(Some(&moat_dev_shell_fingerprint))
                 .options(&options)
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", &container]),
         ],

@@ -102,11 +102,11 @@ fn publish_runtime_wrappers(environment: &OwnedEnvironment) -> Result<(), Failur
 }
 
 fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let config = parse_config(environment)?;
-    let server_path = configured_server_path(environment)?;
-    let watch_files = WatchFiles::new(&config.watch_files)?;
     let root =
         env::current_dir().map_err(|error| Failure::cannot("read", "project root").cause(error))?;
+    let config = parse_config(&root)?;
+    let server_path = configured_server_path(environment)?;
+    let watch_files = WatchFiles::new(&config.watch_files)?;
     let moat_dir = root.join(MOAT_DIR);
     ensure_moat_dir(&moat_dir)
         .map_err(|error| Failure::cannot("prepare", quote(moat_dir.display())).cause(error))?;
@@ -146,12 +146,8 @@ fn configured_server_path(environment: &OwnedEnvironment) -> Result<OsString, Fa
         .map_err(PresenceFailure::into_failure)
 }
 
-fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
-    let value = environment
-        .required(OwnedVariable::LauncherConfig)
-        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))?;
-    let config = LauncherConfig::parse(value.as_bytes())
-        .map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
+fn parse_config(root: &Path) -> Result<Config, Failure> {
+    let config = LauncherConfig::load(root).map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
 
     Ok(Config {
         moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().clone(),

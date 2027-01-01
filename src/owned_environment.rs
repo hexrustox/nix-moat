@@ -25,8 +25,6 @@ pub enum OwnedVariable {
     ClientConfig,
     /// Control configuration consumed by `moat-ctl`.
     CtlConfig,
-    /// Launcher configuration consumed by the **moat launcher**.
-    LauncherConfig,
     /// Canonical **project root** exported by the **host devshell**.
     ProjectRoot,
     /// **Moat container** name exported by the **host devshell**.
@@ -48,7 +46,6 @@ impl OwnedVariable {
         match self {
             Self::ClientConfig => "__NIX_MOAT_CLIENT_CONFIG",
             Self::CtlConfig => "__NIX_MOAT_CTL_CONFIG",
-            Self::LauncherConfig => "__NIX_MOAT_LAUNCHER_CONFIG",
             Self::ProjectRoot => "__NIX_MOAT_PROJECT_ROOT",
             Self::Container => "__NIX_MOAT_CONTAINER",
             Self::ServerPath => "__NIX_MOAT_SERVER_PATH",
@@ -79,9 +76,6 @@ pub const CLIENT_CONFIG_ENV: &str = OwnedVariable::ClientConfig.name();
 
 /// Environment variable carrying the host control configuration.
 pub const CTL_CONFIG_ENV: &str = OwnedVariable::CtlConfig.name();
-
-/// Environment variable carrying the moat launcher configuration.
-pub const LAUNCHER_CONFIG_ENV: &str = OwnedVariable::LauncherConfig.name();
 
 /// Environment variable carrying the project root exported by the host devshell.
 pub const PROJECT_ROOT_ENV: &str = OwnedVariable::ProjectRoot.name();
@@ -161,10 +155,6 @@ pub const OWNERSHIP_MANIFEST: &[VariableOwnership] = &[
     VariableOwnership {
         variable: OwnedVariable::CtlConfig,
         owners: &[Owner::MoatCtl],
-    },
-    VariableOwnership {
-        variable: OwnedVariable::LauncherConfig,
-        owners: &[Owner::MoatLauncher],
     },
     VariableOwnership {
         variable: OwnedVariable::ProjectRoot,
@@ -427,7 +417,7 @@ mod tests {
 
     #[test]
     fn ownership_manifest_names_every_variable_and_its_owners() {
-        let expected: [(&str, OwnedVariable, &[Owner]); 9] = [
+        let expected: [(&str, OwnedVariable, &[Owner]); 8] = [
             (
                 "__NIX_MOAT_CLIENT_CONFIG",
                 OwnedVariable::ClientConfig,
@@ -437,11 +427,6 @@ mod tests {
                 "__NIX_MOAT_CTL_CONFIG",
                 OwnedVariable::CtlConfig,
                 &[Owner::MoatCtl],
-            ),
-            (
-                "__NIX_MOAT_LAUNCHER_CONFIG",
-                OwnedVariable::LauncherConfig,
-                &[Owner::MoatLauncher],
             ),
             (
                 "__NIX_MOAT_PROJECT_ROOT",
@@ -512,14 +497,19 @@ mod tests {
                 .any(|entry| entry.variable().name() == "__NIX_MOAT_COMMAND_WRAPPER_DIR"),
             "removed __NIX_MOAT_COMMAND_WRAPPER_DIR must not appear in the ownership manifest"
         );
+        assert!(
+            !OWNERSHIP_MANIFEST
+                .iter()
+                .any(|entry| entry.variable().name() == "__NIX_MOAT_LAUNCHER_CONFIG"),
+            "removed __NIX_MOAT_LAUNCHER_CONFIG must not appear in the ownership manifest"
+        );
     }
 
     #[test]
     fn capture_selects_only_owned_variables_and_removes_them_immediately() {
-        let all_variables: [(&str, &[u8]); 9] = [
+        let all_variables: [(&str, &[u8]); 8] = [
             ("__NIX_MOAT_CLIENT_CONFIG", b"client"),
             ("__NIX_MOAT_CTL_CONFIG", b"ctl"),
-            ("__NIX_MOAT_LAUNCHER_CONFIG", b"launcher"),
             ("__NIX_MOAT_PROJECT_ROOT", b"/project"),
             ("__NIX_MOAT_CONTAINER", b"container"),
             ("__NIX_MOAT_SERVER_PATH", b"/bin/moat-server"),
@@ -553,7 +543,6 @@ mod tests {
                 Owner::MoatLauncher,
                 &[
                     "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
-                    "__NIX_MOAT_LAUNCHER_CONFIG",
                     "__NIX_MOAT_SERVER_PATH",
                 ],
             ),
@@ -718,7 +707,6 @@ mod tests {
         let expected = [
             (OwnedVariable::ClientConfig, "__NIX_MOAT_CLIENT_CONFIG"),
             (OwnedVariable::CtlConfig, "__NIX_MOAT_CTL_CONFIG"),
-            (OwnedVariable::LauncherConfig, "__NIX_MOAT_LAUNCHER_CONFIG"),
             (OwnedVariable::ProjectRoot, "__NIX_MOAT_PROJECT_ROOT"),
             (OwnedVariable::Container, "__NIX_MOAT_CONTAINER"),
             (OwnedVariable::ServerPath, "__NIX_MOAT_SERVER_PATH"),

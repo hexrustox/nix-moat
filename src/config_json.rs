@@ -9,12 +9,17 @@ pub(crate) fn parse<T>(environment_variable: &str, value: &[u8]) -> Result<T, Fa
 where
     T: DeserializeOwned,
 {
-    let text = std::str::from_utf8(value).map_err(|_| {
-        environment_variable_failure(
-            environment_variable,
-            Detail::new("value is not valid UTF-8"),
-        )
-    })?;
+    parse_with(value, |detail| {
+        environment_variable_failure(environment_variable, detail)
+    })
+}
+
+pub(crate) fn parse_with<T>(value: &[u8], wrap: impl Fn(Detail) -> Failure) -> Result<T, Failure>
+where
+    T: DeserializeOwned,
+{
+    let text =
+        std::str::from_utf8(value).map_err(|_| wrap(Detail::new("value is not valid UTF-8")))?;
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let value = T::deserialize(ObjectDeserializer {
         inner: &mut deserializer,
@@ -23,9 +28,7 @@ where
         deserializer.end()?;
         Ok(value)
     });
-    parsed.map_err(|error| {
-        environment_variable_failure(environment_variable, Detail::new(error.to_string()))
-    })
+    parsed.map_err(|error| wrap(Detail::new(error.to_string())))
 }
 
 /// Enforces a top-level JSON object while preserving the target type's own

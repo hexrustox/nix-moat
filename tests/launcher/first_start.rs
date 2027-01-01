@@ -258,11 +258,12 @@ fn first_start_publishes_env_closure_profile_and_metadata() {
             "closure-paths",
             "command-wrapper-binaries",
             "env.sh",
+            "launcher-config.json",
             "metadata",
             "profile",
             "profile.export",
         ],
-        "published cache and runtime wrappers must contain only the expected files and leave no staging directory behind"
+        "published cache, launcher configuration, and runtime wrappers must contain only the expected files and leave no staging directory behind"
     );
 }
 

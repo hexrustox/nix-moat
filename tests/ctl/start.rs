@@ -134,7 +134,6 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
             string_args(&["load", "-i", IMAGE_PATH]),
             ExpectedCreate::new(&project, &container)
                 .fingerprint(Some(&expected))
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", &container]),
         ],
@@ -273,9 +272,14 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
     );
     assert_stdout_empty(&output, "start must not print exports");
     assert_no_podman_wait_call(&workspace, "start of a stopped legacy container");
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "start without a handshake must still write the launcher configuration file before starting"
+    );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "start without a handshake must not create .nix-moat"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "start without a handshake must not create the startup handshake socket"
     );
     assert!(
         workspace.container_running(&container),

@@ -53,6 +53,61 @@ fn cache_hit_sources_cached_environment_without_evaluating_devshell() {
 }
 
 #[test]
+fn configuration_file_changes_with_matching_fingerprint_reuse_cache_and_leave_metadata_unchanged() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
+    let metadata_path = workspace.project.join(".nix-moat/metadata");
+    let metadata_before =
+        fs::read(&metadata_path).expect("primed cache metadata should be readable");
+    let config_path = workspace.launcher_config_path();
+
+    let rewritten_config = workspace
+        .launcher_with_optional_fingerprint_and_name_and_store_paths(
+            "renamed-shell",
+            Some(MOAT_DEV_SHELL_FINGERPRINT),
+            &["flake.nix", "flake.nix", "flake.nix"],
+            &profile_target,
+            &closure_path,
+        )
+        .run("moat-launcher should reuse cache with rewritten configuration");
+
+    assert_success(
+        &rewritten_config,
+        "input: configuration file with changed devshell name and duplicate watch files but matching fingerprint; expected: cache reuse succeeds",
+    );
+    let config_contents =
+        fs::read(&config_path).expect("launcher configuration file should remain readable");
+    assert!(
+        String::from_utf8_lossy(&config_contents).contains(r#""moatDevShellName":"renamed-shell""#),
+        "input: rewritten launcher configuration; expected: changed devshell name preserved; actual: {:?}",
+        String::from_utf8_lossy(&config_contents)
+    );
+    assert!(
+        workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
+        "input: matching fingerprint configuration file change; expected: no nix or nix-store calls; actual nix: {:?}, nix-store: {:?}",
+        workspace.nix.calls(),
+        workspace.nix_store.calls()
+    );
+    assert_eq!(
+        fs::read(&metadata_path).expect("cache metadata should remain readable"),
+        metadata_before,
+        "input: configuration file change with matching fingerprint; expected: cache metadata unchanged"
+    );
+    assert_eq!(
+        workspace.archive_calls().len(),
+        0,
+        "input: matching fingerprint configuration file change; expected: no new evaluation snapshot; actual nix calls: {:?}",
+        workspace.nix.calls()
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "input: matching fingerprint configuration file change; expected: moat-server started from restored cache"
+    );
+}
+
+#[test]
 fn fresh_container_cache_hit_restores_store_objects_profile_and_gc_root_without_evaluating() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();

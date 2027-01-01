@@ -28,13 +28,20 @@ fn fresh_entry_passes_configured_moat_devshell_name_to_launcher() {
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
     assert!(
-        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
-        "create must pass the configured moat devshell name in launcher configuration; actual create args: {create:?}"
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "create must not pass launcher configuration in the container creation environment; actual create args: {create:?}"
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(expected_config),
+        "launcher configuration file must record the configured moat devshell name"
     );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(expected_config),
-        "created container environment must record the configured moat devshell name"
+        None,
+        "created container environment must not record the configured moat devshell name"
     );
 }
 
@@ -71,9 +78,9 @@ fn fresh_entry_passes_watch_files_fingerprint_and_configured_name_to_launcher() 
         &["flake.lock"],
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(expected_config.clone()),
-        "created container environment must pass the configured name, watch-file fingerprint, and watch files"
+        Workspace::launcher_config(&project),
+        Some(expected_config),
+        "launcher configuration file must contain the configured name, watch-file fingerprint, and watch files"
     );
     let create = workspace
         .podman_lifecycle_calls()
@@ -81,8 +88,15 @@ fn fresh_entry_passes_watch_files_fingerprint_and_configured_name_to_launcher() 
         .find(|call| call.first().is_some_and(|arg| arg == "create"))
         .expect("fresh entry must create a container");
     assert!(
-        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
-        "create must pass the configured name and watch-file fingerprint to the launcher; actual create args: {create:?}"
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "create must not pass the configured name and watch-file fingerprint in the container environment; actual create args: {create:?}"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "created container environment must not contain the configured name or watch-file fingerprint"
     );
 }
 
@@ -238,9 +252,7 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            ExpectedCreate::new(&project, &container)
-                .name("my-moat")
-                .build(),
+            ExpectedCreate::new(&project, &container).build(),
             string_args(&["start", &container]),
         ],
         "empty watch files with a configured moat devshell name must stop, remove, recreate without a fingerprint label, and start"
@@ -251,13 +263,18 @@ fn empty_watch_files_with_configured_name_omit_fingerprint_and_always_recreate()
         "empty watch files must omit the fingerprint label regardless of the configured name"
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        Workspace::launcher_config(&project),
         Some(launcher_config_json_with_devshell_name(
             "my-moat",
             None,
             &[]
         )),
-        "empty watch files must pass an explicit empty fingerprint state and the configured name to the launcher"
+        "empty watch files must write an explicit empty fingerprint state and the configured name to the launcher configuration file"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "empty watch files must not pass launcher configuration in the container environment"
     );
 }
 
@@ -301,8 +318,10 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
     );
     let expected_config = launcher_config_json(Some(&expected), &["b.lock", "a.lock", "a.lock"]);
     assert!(
-        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}")),
-        "launcher configuration must receive the authoritative fingerprint and every configured watch file in configured order; actual: {create:?}"
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "create must not pass launcher configuration in the container environment; actual: {create:?}"
     );
     assert_eq!(
         workspace.container_label(&container),
@@ -310,9 +329,9 @@ fn fresh_entry_passes_all_configured_watch_files_to_launcher() {
         "container label must record the normalized fingerprint"
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        Workspace::launcher_config(&project),
         Some(expected_config),
-        "container environment must preserve configured watch-file order"
+        "launcher configuration file must preserve the authoritative fingerprint and every configured watch file in configured order"
     );
 }
 
@@ -354,16 +373,21 @@ fn fresh_entry_serializes_json_special_characters_safely_in_launcher_config() {
     );
     let expected_config = launcher_config_json(Some(&expected_fingerprint), &watch_files);
     assert!(
-        workspace
-            .podman_lifecycle_calls()
+        !workspace.podman_lifecycle_calls().iter().any(|call| call
             .iter()
-            .any(|call| call.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={expected_config}"))),
-        "create must pass a valid JSON environment value with escaped special characters"
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG"))),
+        "create must not pass launcher configuration in the container environment; actual calls: {:?}",
+        workspace.podman_lifecycle_calls()
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(expected_config),
+        "launcher configuration file must store the exact JSON with escaped special characters"
     );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(expected_config),
-        "container environment must store the exact JSON launcher configuration"
+        None,
+        "created container environment must not contain launcher configuration"
     );
     assert_eq!(
         workspace.container_label(&container),
@@ -817,7 +841,6 @@ fn existing_running_container_with_missing_moat_dev_shell_fingerprint_label_is_r
             string_args(&["load", "-i", IMAGE_PATH]),
             ExpectedCreate::new(&project, &container)
                 .fingerprint(Some(&expected))
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", &container]),
         ],
@@ -979,7 +1002,6 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
             string_args(&["load", "-i", IMAGE_PATH]),
             ExpectedCreate::new(&project, &container)
                 .fingerprint(Some(&expected))
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", &container]),
         ],
@@ -989,6 +1011,172 @@ fn existing_stopped_container_with_mismatching_moat_dev_shell_fingerprint_label_
         workspace.container_label(&container),
         Some(expected),
         "recreated container must carry the new moat devshell fingerprint"
+    );
+}
+
+#[test]
+fn launcher_config_is_written_atomically_before_creating_container() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let expected_config = launcher_config_json(Some(&fingerprint), &["flake.lock"]);
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .env("FAKE_PODMAN_FAIL_CREATE", "1")
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "input: container creation failure after launcher configuration write; expected: create failure",
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(expected_config),
+        "input: container creation failure; expected launcher configuration written before create; actual file contents: {:?}",
+        Workspace::launcher_config(&project)
+    );
+    assert_no_launcher_config_staging_files(&project);
+    assert!(
+        !workspace.container_exists(&container),
+        "input: container creation failure; expected no container created"
+    );
+}
+
+#[test]
+fn launcher_config_is_written_atomically_before_starting_existing_container() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    workspace.set_current_container(&container, false, &fingerprint);
+    let expected_config = launcher_config_json(Some(&fingerprint), &["flake.lock"]);
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .env("FAKE_PODMAN_FAIL_START", "1")
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "input: container start failure after launcher configuration write; expected: start failure",
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(expected_config),
+        "input: container start failure; expected launcher configuration written before start; actual file contents: {:?}",
+        Workspace::launcher_config(&project)
+    );
+    assert_no_launcher_config_staging_files(&project);
+    assert!(
+        workspace.container_exists(&container) && !workspace.container_running(&container),
+        "input: container start failure; expected stopped container preserved"
+    );
+}
+
+#[test]
+fn launcher_config_is_replaced_atomically_before_recreating_container() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "new-lock").expect("watch file should be writable");
+    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("new-lock"))]);
+    workspace.set_current_container(&container, true, &"0".repeat(64));
+    fs::create_dir_all(project.join(".nix-moat")).expect("moat directory should be creatable");
+    fs::write(
+        Workspace::launcher_config_path(&project),
+        "stale launcher configuration content that must be replaced",
+    )
+    .expect("stale launcher configuration should be writable");
+    let expected_config = launcher_config_json(Some(&expected), &["flake.lock"]);
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .env("FAKE_PODMAN_FAIL_STOP", "1")
+        .run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "input: outdated container stop failure after launcher configuration write; expected: stop failure",
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(expected_config),
+        "input: outdated container stop failure; expected launcher configuration replaced before refresh; actual file contents: {:?}",
+        Workspace::launcher_config(&project)
+    );
+    assert_no_launcher_config_staging_files(&project);
+    assert!(
+        workspace.container_exists(&container) && workspace.container_running(&container),
+        "input: outdated container stop failure; expected running container preserved"
+    );
+}
+
+#[test]
+fn launcher_config_write_failure_aborts_before_container_creation_and_cleans_staging_files() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let config_path = Workspace::launcher_config_path(&project);
+    fs::create_dir_all(&config_path)
+        .expect("directory blocking launcher configuration publish should be creatable");
+    fs::write(config_path.join("occupied"), "occupied")
+        .expect("blocking directory entry should be writable");
+
+    let output = workspace.command(&project).run("moat-ctl should run");
+
+    assert_failure(
+        &output,
+        "input: launcher configuration publish failure; expected: moat-ctl failure",
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-ctl: cannot publish launcher configuration file '{}': ",
+        config_path.display()
+    );
+    assert!(
+        stderr.starts_with(&expected_prefix),
+        "input: launcher configuration publish failure; expected prefix {expected_prefix:?}; actual stderr: {stderr:?}"
+    );
+    assert_no_launcher_config_staging_files(&project);
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![string_args(&["container", "exists", &container])],
+        "input: launcher configuration publish failure; expected no container mutation; actual calls: {:?}",
+        workspace.podman_lifecycle_calls()
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "input: launcher configuration publish failure; expected no nix-store calls; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert!(
+        !workspace.container_exists(&container),
+        "input: launcher configuration publish failure; expected no container created"
+    );
+    assert_startup_socket_removed(&project, "launcher configuration publish failure cleanup");
+}
+
+fn assert_no_launcher_config_staging_files(project: &Path) {
+    let moat_dir = project.join(".nix-moat");
+    let staging: Vec<String> = fs::read_dir(&moat_dir)
+        .unwrap_or_else(|error| panic!("moat directory {moat_dir:?} should be readable: {error}"))
+        .filter_map(|entry| {
+            let name = entry
+                .expect("moat directory entry should be readable")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            name.contains(".staging-").then_some(name)
+        })
+        .collect();
+    assert!(
+        staging.is_empty(),
+        "input: project {}; expected no launcher configuration staging files; actual: {staging:?}",
+        project.display()
     );
 }
 
@@ -1044,7 +1232,6 @@ fn changed_watch_file_content_recreates_running_container() {
             string_args(&["load", "-i", IMAGE_PATH]),
             ExpectedCreate::new(&project, &container)
                 .fingerprint(Some(&expected))
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", &container]),
         ],

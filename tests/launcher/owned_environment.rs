@@ -11,7 +11,6 @@ use std::process::Output;
 use crate::harness::{LAUNCHER_BIN, Workspace, assert_failure, assert_mode, assert_success};
 use crate::support::process::run_command;
 
-const LAUNCHER_CONFIG_ENV: &str = "__NIX_MOAT_LAUNCHER_CONFIG";
 const SERVER_PATH_ENV: &str = "__NIX_MOAT_SERVER_PATH";
 const PACKAGES_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES";
 const RUNTIME_DIR_NAME: &str = "command-wrapper-binaries";
@@ -112,26 +111,32 @@ fn run_internal_publication(workspace: &Workspace, environment: &[(&str, &str)])
 }
 
 #[test]
-fn launcher_ignores_legacy_namespace_configuration() {
+fn launcher_ignores_legacy_namespace_and_environment_configuration() {
     let workspace = Workspace::new();
     let legacy_config = r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat"}"#;
+    let expected_path = workspace.launcher_config_path();
     let output = workspace
         .launcher_without_config()
         .env("NIX_MOAT_LAUNCHER_CONFIG", legacy_config)
+        .env("__NIX_MOAT_LAUNCHER_CONFIG", legacy_config)
         .env("NIX_MOAT_SERVER_PATH", "/legacy/moat-server")
         .env("NIX_MOAT_COMMAND_WRAPPER_PACKAGES", "[]")
-        .run("moat-launcher should ignore legacy namespace configuration");
+        .run("moat-launcher should ignore legacy and environment launcher configuration");
 
-    let context =
-        "input: missing __NIX_MOAT_LAUNCHER_CONFIG with valid legacy launcher configuration";
+    let context = "input: missing launcher configuration file with valid legacy and environment launcher configuration";
     assert_failure(&output, context);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        concat!(
-            "moat-launcher: invalid environment variable __NIX_MOAT_LAUNCHER_CONFIG: value is not set\n",
-            "moat-launcher: hint: enter the host devshell\n",
-        ),
-        "{context}; expected legacy configuration ignored and missing private configuration reported"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-launcher: cannot read launcher configuration file '{}': ",
+        expected_path.display()
+    );
+    assert!(
+        stderr.starts_with(&expected_prefix),
+        "{context}; expected file-oriented read failure; expected prefix {expected_prefix:?}; actual: {stderr:?}"
+    );
+    assert!(
+        stderr.ends_with("moat-launcher: hint: enter the host devshell\n"),
+        "{context}; expected host-devshell hint; actual: {stderr:?}"
     );
     assert!(
         workspace.nix.calls().is_empty()
@@ -139,6 +144,28 @@ fn launcher_ignores_legacy_namespace_configuration() {
             && workspace.server_log().is_empty()
             && workspace.hook_log().is_empty(),
         "{context}; expected no tools invoked or server started"
+    );
+}
+
+#[test]
+fn launcher_reads_project_configuration_file_instead_of_environment() {
+    let workspace = Workspace::new();
+    let config = r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat"}"#;
+    workspace.write_launcher_config(config.as_bytes());
+    let output = workspace
+        .base_command()
+        .env("__NIX_MOAT_LAUNCHER_CONFIG", "{not valid")
+        .run("moat-launcher should ignore the environment value and use the file");
+
+    assert_success(
+        &output,
+        "input: valid launcher configuration file with invalid __NIX_MOAT_LAUNCHER_CONFIG; expected: startup succeeds from the file",
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "input: valid launcher configuration file; expected: moat-server started; actual log: {:?}",
+        workspace.server_log()
     );
 }
 
@@ -200,35 +227,38 @@ fn unset_server_path_defaults_to_bin_moat_server() {
 }
 
 #[test]
-fn empty_launcher_config_fails_with_uniform_empty_cause_and_host_devshell_hint() {
+fn empty_launcher_config_file_fails_with_file_oriented_error_and_host_devshell_hint() {
     let workspace = Workspace::new();
+    let expected_path = workspace.launcher_config_path();
     let output = workspace
-        .launcher()
-        .env(LAUNCHER_CONFIG_ENV, "")
-        .run("moat-launcher should reject empty launcher configuration");
+        .launcher_with_raw_config(b"")
+        .run("moat-launcher should reject empty launcher configuration file");
 
     assert_failure(
         &output,
-        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: startup failure",
+        "input: zero-byte launcher configuration file; expected: startup failure",
     );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        concat!(
-            "moat-launcher: invalid environment variable __NIX_MOAT_LAUNCHER_CONFIG: value is empty\n",
-            "moat-launcher: hint: enter the host devshell\n",
-        ),
-        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: uniform empty cause and host-devshell hint"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-launcher: invalid launcher configuration file '{}': ",
+        expected_path.display()
+    );
+    assert!(
+        stderr.starts_with(&expected_prefix)
+            && stderr.contains("moat-launcher: hint: enter the host devshell"),
+        "input: zero-byte launcher configuration file; expected file-oriented validation failure and host-devshell hint; expected prefix {expected_prefix:?}; actual: {stderr:?}"
     );
     assert!(
         workspace.nix.calls().is_empty()
             && workspace.nix_store.calls().is_empty()
             && workspace.server_log().is_empty()
             && workspace.hook_log().is_empty(),
-        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: no tools invoked or server started"
+        "input: zero-byte launcher configuration file; expected: no tools invoked or server started"
     );
+    let moat_dir = workspace.project.join(".nix-moat");
     assert!(
-        !workspace.project.join(".nix-moat").exists(),
-        "input: zero-byte __NIX_MOAT_LAUNCHER_CONFIG; expected: .nix-moat not created"
+        !moat_dir.join("metadata").exists() && !moat_dir.join("env.sh").exists(),
+        "input: zero-byte launcher configuration file; expected: no cache artifacts created"
     );
 }
 
@@ -257,28 +287,32 @@ fn empty_server_path_fails_with_uniform_empty_cause_before_invoking_tools() {
         "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: no tools invoked or server started"
     );
     assert!(
-        !workspace.project.join(".nix-moat").exists(),
-        "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: .nix-moat not created"
+        !workspace
+            .project
+            .join(".nix-moat")
+            .join("metadata")
+            .exists(),
+        "input: zero-byte __NIX_MOAT_SERVER_PATH; expected: no cache artifacts created"
     );
 }
 
 #[test]
-fn internal_publication_ignores_launcher_config_and_empty_server_path() {
+fn internal_publication_ignores_launcher_configuration_file_and_empty_server_path() {
     let valid_config = r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"moat"}"#;
-    let cases = [
+    let cases: [(&str, Option<&[u8]>, &str); 3] = [
         (
-            "malformed __NIX_MOAT_LAUNCHER_CONFIG with configured server path",
-            "{",
+            "malformed launcher configuration file with configured server path",
+            Some(b"{"),
             "/unused/moat-server",
         ),
         (
-            "empty __NIX_MOAT_LAUNCHER_CONFIG with configured server path",
-            "",
+            "missing launcher configuration file with configured server path",
+            None,
             "/unused/moat-server",
         ),
         (
-            "empty __NIX_MOAT_SERVER_PATH with valid launcher config",
-            valid_config,
+            "empty __NIX_MOAT_SERVER_PATH with valid launcher configuration file",
+            Some(valid_config.as_bytes()),
             "",
         ),
     ];
@@ -287,15 +321,14 @@ fn internal_publication_ignores_launcher_config_and_empty_server_path() {
         let workspace = Workspace::new();
         fs::create_dir_all(workspace.project.join(".nix-moat"))
             .expect("project moat directory should be creatable");
+        if let Some(contents) = launcher_config {
+            workspace.write_launcher_config(contents);
+        }
         let package = create_package_with_tool(&workspace, "internal", "internal-tool");
         let packages = packages_json(&[package.as_path()]);
         let output = run_internal_publication(
             &workspace,
-            &[
-                (LAUNCHER_CONFIG_ENV, launcher_config),
-                (SERVER_PATH_ENV, server_path),
-                (PACKAGES_ENV, &packages),
-            ],
+            &[(SERVER_PATH_ENV, server_path), (PACKAGES_ENV, &packages)],
         );
 
         assert_success(
@@ -359,18 +392,10 @@ fn internal_publication_ignores_unset_launcher_config_and_server_path() {
 #[test]
 fn internal_publication_rejects_unset_or_empty_package_list() {
     let cases = [
-        (
-            "unset",
-            vec![(LAUNCHER_CONFIG_ENV, "{"), (SERVER_PATH_ENV, "")],
-            "value is not set",
-        ),
+        ("unset", vec![(SERVER_PATH_ENV, "")], "value is not set"),
         (
             "empty",
-            vec![
-                (LAUNCHER_CONFIG_ENV, "{"),
-                (SERVER_PATH_ENV, ""),
-                (PACKAGES_ENV, ""),
-            ],
+            vec![(SERVER_PATH_ENV, ""), (PACKAGES_ENV, "")],
             "value is empty",
         ),
     ];
@@ -405,18 +430,13 @@ fn internal_publication_accepts_empty_package_array_and_ignores_other_branch_val
     let workspace = Workspace::new();
     fs::create_dir_all(workspace.project.join(".nix-moat"))
         .expect("project moat directory should be creatable");
-    let output = run_internal_publication(
-        &workspace,
-        &[
-            (LAUNCHER_CONFIG_ENV, "{"),
-            (SERVER_PATH_ENV, ""),
-            (PACKAGES_ENV, "[]"),
-        ],
-    );
+    workspace.write_launcher_config(b"{");
+    let output =
+        run_internal_publication(&workspace, &[(SERVER_PATH_ENV, ""), (PACKAGES_ENV, "[]")]);
 
     assert_success(
         &output,
-        "input: internal publication with [] package list and invalid launcher config/server path; expected: success",
+        "input: internal publication with [] package list and invalid launcher configuration file/server path; expected: success",
     );
     assert!(
         output.stderr.is_empty(),

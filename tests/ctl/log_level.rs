@@ -92,18 +92,21 @@ fn fresh_entry_records_configured_log_level_in_container_environment() {
             .build();
         assert_eq!(
             create, expected,
-            "{context}: create must pass __NIX_MOAT_LOG_LEVEL as a separate environment entry alongside launcher configuration; actual create args: {create:?}"
+            "{context}: create must pass __NIX_MOAT_LOG_LEVEL as a separate environment entry; actual create args: {create:?}"
         );
         assert_eq!(
             workspace.container_env(&container, "__NIX_MOAT_LOG_LEVEL"),
             Some(log_level.to_owned()),
             "{context}: created container must record the configured level"
         );
-        let launcher_config = workspace
-            .container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG")
-            .unwrap_or_else(|| {
-                panic!("{context}: created container must record launcher configuration")
-            });
+        assert_eq!(
+            workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+            None,
+            "{context}: created container must not record launcher configuration in its environment"
+        );
+        let launcher_config = Workspace::launcher_config(&project).unwrap_or_else(|| {
+            panic!("{context}: fresh entry must write launcher configuration file")
+        });
         assert_eq!(
             launcher_config,
             launcher_config_json(None, &[]),
@@ -246,7 +249,6 @@ fn changing_log_level_reuses_existing_container_without_changing_freshness() {
         create,
         ExpectedCreate::new(&project, &container)
             .fingerprint(Some(&fingerprint))
-            .watch_files(&["flake.lock"])
             .log_level("info")
             .build(),
         "initial create must use the watch-file fingerprint and separate info log level environment entry"

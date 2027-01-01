@@ -35,9 +35,14 @@ fn nested_selector_spellings_canonicalize_in_launcher_config() {
         let expected_config =
             launcher_config_json_with_devshell_name(canonical, Some(&fingerprint), &["flake.lock"]);
         assert_eq!(
-            workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+            Workspace::launcher_config(&project),
             Some(expected_config),
-            "nested selector {configured:?} must pass canonical {canonical:?} to the launcher"
+            "nested selector {configured:?} must write canonical {canonical:?} to the launcher configuration file"
+        );
+        assert_eq!(
+            workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+            None,
+            "nested selector {configured:?} must not pass launcher configuration in the container environment"
         );
     }
 }
