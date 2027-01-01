@@ -246,11 +246,22 @@ fn ctl_config_serializes_special_characters_safely() {
         "special-character watch files must fingerprint normally"
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        Workspace::launcher_config(&project),
         Some(launcher_config_json(
             Some(&expected_moat_dev_shell_fingerprint),
             &watch_files
         )),
-        "container environment must preserve the special-character watch files in order"
+        "launcher configuration file must preserve the special-character watch files in order"
+    );
+    assert!(
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "create must not pass launcher configuration in the container environment; actual create args: {create:?}"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "created container must not record launcher configuration in its environment"
     );
 }

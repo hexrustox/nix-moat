@@ -985,9 +985,14 @@ fn existing_stopped_v1_container_starts_without_waiting() {
         &[&format!("starting moat container '{container}'")],
         "input: stopped v1 container; expected: start succeeds without waiting",
     );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "input: stopped v1 container; expected launcher configuration file written before start"
+    );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "input: stopped v1 container; expected: no .nix-moat startup socket directory; actual: path exists"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "input: stopped v1 container; expected no .nix-moat startup socket; actual: path exists"
     );
     assert_no_podman_wait_call(
         &workspace,
@@ -1190,9 +1195,14 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
         &[&format!("starting moat container '{container}'")],
         "input: stopped legacy container; expected: start succeeds without waiting",
     );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "input: stopped legacy container; expected launcher configuration file written before start"
+    );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "input: stopped legacy container; expected: no .nix-moat startup socket directory; actual: path exists"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "input: stopped legacy container; expected no .nix-moat startup socket; actual: path exists"
     );
     assert_no_podman_wait_call(
         &workspace,

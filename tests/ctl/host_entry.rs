@@ -100,9 +100,14 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
         "fresh entry must label the container with the startup handshake version v2"
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        Workspace::launcher_config(&project),
         Some(launcher_config_json(None, &[])),
-        "fresh entry with empty watchFiles must pass an explicit empty moat devshell fingerprint state"
+        "fresh entry with empty watchFiles must write the launcher configuration file with an explicit empty moat devshell fingerprint state"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "fresh entry must not pass launcher configuration in the container creation environment"
     );
     assert_startup_socket_removed(&project, "fresh entry handshake");
 }
@@ -143,8 +148,15 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
     );
     let config = launcher_config_json(Some(&fingerprint), &["flake.lock"]);
     assert!(
-        create.contains(&format!("__NIX_MOAT_LAUNCHER_CONFIG={config}")),
-        "create must pass the current computed moat devshell fingerprint and watch files in launcher configuration; actual create args: {create:?}"
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "create must not pass launcher configuration in the container creation environment; actual create args: {create:?}"
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(config),
+        "fresh entry must write the current computed moat devshell fingerprint and watch files in the launcher configuration file"
     );
     assert_eq!(
         workspace.container_label(&container),
@@ -153,8 +165,8 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
     );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
-        Some(config),
-        "created container environment must record the launcher configuration"
+        None,
+        "created container environment must not record the launcher configuration"
     );
     assert_startup_socket_removed(&project, "fresh entry with a watch file after handshake");
 }
@@ -279,6 +291,11 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
         ],
         "initial container creation should succeed",
     );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(None, &[])),
+        "initial creation must write the launcher configuration file alongside the cached devshell"
+    );
     let container_state = workspace.state_dir.join(&container);
     fs::remove_dir_all(&container_state)
         .expect("manual teardown should remove the container state");
@@ -309,6 +326,11 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
         "fresh container after manual teardown must be running"
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(None, &[])),
+        "fresh container creation must rewrite the launcher configuration file without altering the cached devshell"
     );
     cache.assert_intact("fresh container creation after manual teardown");
 }
@@ -550,9 +572,14 @@ fi
         "second manual invocation must use the refreshed watch-files configuration"
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        Workspace::launcher_config(&project),
         Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
-        "second manual invocation must create the container with the refreshed launcher configuration"
+        "second manual invocation must write the refreshed launcher configuration file"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "second manual invocation must not pass launcher configuration in the container environment"
     );
     workspace.assert_children_did_not_inherit_consumed_environment("manual invocations");
 }

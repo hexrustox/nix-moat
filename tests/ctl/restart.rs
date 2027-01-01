@@ -134,9 +134,14 @@ fn restart_stops_running_current_legacy_container_then_starts_without_waiting() 
     );
     assert_stdout_empty(&output, "restart must not print export assignments");
     assert_no_podman_wait_call(&workspace, "restart of a running current legacy container");
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "restart without a handshake must still write the launcher configuration file before starting"
+    );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "restart without a handshake must not create .nix-moat"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "restart without a handshake must not create the startup handshake socket"
     );
     assert!(
         workspace.container_exists(&container) && workspace.container_running(&container),
@@ -190,7 +195,6 @@ fn restart_stops_running_stale_container_then_recreates_once_and_preserves_cache
             string_args(&["load", "-i", IMAGE_PATH]),
             ExpectedCreate::new(&project, &container)
                 .fingerprint(Some(&expected))
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", &container]),
         ],
@@ -416,7 +420,6 @@ fn restart_honors_container_override_and_canonicalized_project_root() {
             string_args(&["load", "-i", IMAGE_PATH]),
             ExpectedCreate::new(&project, override_container)
                 .fingerprint(Some(&fingerprint))
-                .watch_files(&["flake.lock"])
                 .build(),
             string_args(&["start", override_container]),
         ],

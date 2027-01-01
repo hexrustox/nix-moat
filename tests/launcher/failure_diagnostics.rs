@@ -47,7 +47,7 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
             && !moat_dir.join("profile.export").exists(),
         "failed generation must leave no published cache files"
     );
-    let entries: Vec<_> = fs::read_dir(&moat_dir)
+    let mut entries: Vec<_> = fs::read_dir(&moat_dir)
         .expect(".nix-moat should be readable")
         .map(|entry| {
             entry
@@ -57,10 +57,11 @@ fn failed_generation_leaves_no_usable_cache_and_does_not_start_moat_server() {
                 .into_owned()
         })
         .collect();
+    entries.sort();
     assert_eq!(
         entries,
-        vec![".gitignore".to_owned()],
-        "failed generation must clean up staging files; actual entries: {entries:?}"
+        vec![".gitignore".to_owned(), "launcher-config.json".to_owned()],
+        "failed generation must clean up staging files while leaving the launcher configuration; actual entries: {entries:?}"
     );
 }
 
@@ -110,7 +111,7 @@ fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() 
             && !moat_dir.join("profile.export").exists(),
         "failed print-dev-env must leave no published cache files"
     );
-    let entries: Vec<_> = fs::read_dir(&moat_dir)
+    let mut entries: Vec<_> = fs::read_dir(&moat_dir)
         .expect(".nix-moat should be readable")
         .map(|entry| {
             entry
@@ -120,10 +121,11 @@ fn failed_print_dev_env_leaves_no_usable_cache_and_does_not_start_moat_server() 
                 .into_owned()
         })
         .collect();
+    entries.sort();
     assert_eq!(
         entries,
-        vec![".gitignore".to_owned()],
-        "failed print-dev-env must discard staging files; actual entries: {entries:?}"
+        vec![".gitignore".to_owned(), "launcher-config.json".to_owned()],
+        "failed print-dev-env must discard staging files while leaving the launcher configuration; actual entries: {entries:?}"
     );
 }
 

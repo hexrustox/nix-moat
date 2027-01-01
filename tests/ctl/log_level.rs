@@ -12,7 +12,7 @@ fn config_without_log_level() -> serde_json::Value {
 }
 
 #[test]
-fn container_creation_passes_no_log_level_environment_entry() {
+fn container_creation_passes_no_log_level_or_launcher_config_environment_entry() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -43,7 +43,7 @@ fn container_creation_passes_no_log_level_environment_entry() {
     assert_eq!(
         create,
         ExpectedCreate::new(&project, &container).build(),
-        "{context}: create must pass only launcher configuration in the container environment"
+        "{context}: create must pass no launcher configuration or log-level environment entry"
     );
     assert!(
         !create
@@ -51,10 +51,26 @@ fn container_creation_passes_no_log_level_environment_entry() {
             .any(|arg| arg.contains("__NIX_MOAT_LOG_LEVEL")),
         "{context}: create must not pass a log-level environment entry; actual create args: {create:?}"
     );
+    assert!(
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "{context}: create must not pass a launcher configuration environment entry; actual create args: {create:?}"
+    );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LOG_LEVEL"),
         None,
         "{context}: created container must not record a log-level environment entry"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "{context}: created container must not record a launcher configuration environment entry"
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(None, &[])),
+        "{context}: fresh entry must write the launcher configuration file"
     );
 }
 

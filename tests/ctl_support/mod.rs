@@ -16,9 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    INVALID_MOAT_DEV_SHELL_SELECTOR_CASES, SERVER_READY_FRAME, STARTUP_HANDSHAKE_LABEL,
-    STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH, launcher_config_json_with_devshell_name,
-    sha256_hex,
+    INVALID_MOAT_DEV_SHELL_SELECTOR_CASES, LAUNCHER_CONFIG_PATH, SERVER_READY_FRAME,
+    STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+    launcher_config_json_with_devshell_name, sha256_hex,
 };
 use crate::support::logged_tool::LoggedTool;
 use crate::support::polling::{wait_until, wait_until_default};
@@ -383,6 +383,14 @@ impl Workspace {
         fs::read_to_string(self.state_dir.join(name).join(format!("env.{key}")))
             .ok()
             .map(|value| value.strip_suffix('\n').unwrap_or(&value).to_owned())
+    }
+
+    pub(crate) fn launcher_config_path(project: &Path) -> PathBuf {
+        project.join(LAUNCHER_CONFIG_PATH)
+    }
+
+    pub(crate) fn launcher_config(project: &Path) -> Option<String> {
+        fs::read_to_string(Self::launcher_config_path(project)).ok()
     }
 
     pub(crate) fn container_running(&self, name: &str) -> bool {
@@ -1083,29 +1091,20 @@ pub(crate) fn shell_quote(value: &str) -> String {
 }
 
 pub(crate) struct ExpectedCreate<'a> {
-    moat_dev_shell_name: &'a str,
     project: &'a Path,
     container: &'a str,
     moat_dev_shell_fingerprint: Option<&'a str>,
     options: &'a [&'a str],
-    watch_files: &'a [&'a str],
 }
 
 impl<'a> ExpectedCreate<'a> {
     pub(crate) fn new(project: &'a Path, container: &'a str) -> Self {
         Self {
-            moat_dev_shell_name: "moat",
             project,
             container,
             moat_dev_shell_fingerprint: None,
             options: &[],
-            watch_files: &[],
         }
-    }
-
-    pub(crate) fn name(mut self, moat_dev_shell_name: &'a str) -> Self {
-        self.moat_dev_shell_name = moat_dev_shell_name;
-        self
     }
 
     pub(crate) fn fingerprint(mut self, moat_dev_shell_fingerprint: Option<&'a str>) -> Self {
@@ -1115,11 +1114,6 @@ impl<'a> ExpectedCreate<'a> {
 
     pub(crate) fn options(mut self, options: &'a [&'a str]) -> Self {
         self.options = options;
-        self
-    }
-
-    pub(crate) fn watch_files(mut self, watch_files: &'a [&'a str]) -> Self {
-        self.watch_files = watch_files;
         self
     }
 
@@ -1133,14 +1127,6 @@ impl<'a> ExpectedCreate<'a> {
             .moat_dev_shell_fingerprint
             .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
         let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
-        let launcher_config = format!(
-            "__NIX_MOAT_LAUNCHER_CONFIG={}",
-            launcher_config_json_with_devshell_name(
-                self.moat_dev_shell_name,
-                self.moat_dev_shell_fingerprint,
-                self.watch_files
-            )
-        );
         let mut args = string_args(&[
             "create",
             "--name",
@@ -1156,12 +1142,7 @@ impl<'a> ExpectedCreate<'a> {
             args.push("--label".to_owned());
             args.push(label.clone());
         }
-        args.extend(string_args(&[
-            "--label",
-            &handshake_label,
-            "--env",
-            &launcher_config,
-        ]));
+        args.extend(string_args(&["--label", &handshake_label]));
         args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
         args
     }

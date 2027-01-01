@@ -1,9 +1,13 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Test-owned project-local paths. Tests deliberately do not import these from
+/// production code, so production path drift fails tests.
+pub(crate) const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
+pub(crate) const LAUNCHER_CONFIG_PATH: &str = ".nix-moat/launcher-config.json";
+
 /// Test-owned startup handshake wire facts. Tests deliberately do not import
 /// these from production code, so production wire drift fails tests.
-pub(crate) const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
 pub(crate) const STARTUP_HANDSHAKE_LABEL: &str = "nix-moat.startup-handshake";
 pub(crate) const STARTUP_HANDSHAKE_VERSION: &str = "v2";
 pub(crate) const LAUNCHER_STATE_KIND: u8 = 0x01;

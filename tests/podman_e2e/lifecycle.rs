@@ -1404,12 +1404,24 @@ pub(crate) fn verify_moat_devshell_name_change_requires_manual_refresh(
         &preserved_cache,
         &format!("{name_only_context}; existing moat devshell cache must remain valid"),
     );
-    let reused_launcher_config = workspace
-        .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
-        .unwrap_or_else(|| panic!("reused moat container should record launcher configuration"));
+    let launcher_config_path = workspace.project.join(".nix-moat/launcher-config.json");
+    let reused_launcher_config =
+        fs::read_to_string(&launcher_config_path).unwrap_or_else(|error| {
+            panic!(
+                "reused moat container project should record launcher configuration at {}: {error}",
+                launcher_config_path.display()
+            )
+        });
     assert!(
         reused_launcher_config.contains(r#""moatDevShellName":"moat""#),
-        "reused moat container must keep its previous moat devshell selector; actual launcher configuration: {reused_launcher_config:?}"
+        "reused moat container project must keep its previous moat devshell selector in the launcher configuration file; actual launcher configuration: {reused_launcher_config:?}"
+    );
+    assert!(
+        workspace
+            .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
+            .is_none(),
+        "reused moat container must not carry launcher configuration in its creation environment; actual environment value: {:?}",
+        workspace.container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
     );
 
     workspace.podman_ok(
@@ -1471,12 +1483,22 @@ exit 0
         "host-wrappers-alt devshell entry after manual teardown and cache deletion",
         "new moat container must be running",
     );
-    let launcher_config = workspace
-        .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
-        .unwrap_or_else(|| panic!("recreated moat container should record launcher configuration"));
+    let launcher_config = fs::read_to_string(&launcher_config_path).unwrap_or_else(|error| {
+        panic!(
+            "recreated moat container project should record launcher configuration at {}: {error}",
+            launcher_config_path.display()
+        )
+    });
     assert!(
         launcher_config.contains(r#""moatDevShellName":"moat-alt""#),
-        "recreated moat container launcher configuration should select the changed moat devshell name; actual launcher configuration: {launcher_config:?}"
+        "recreated moat container launcher configuration file should select the changed moat devshell name; actual launcher configuration: {launcher_config:?}"
+    );
+    assert!(
+        workspace
+            .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
+            .is_none(),
+        "recreated moat container must not carry launcher configuration in its creation environment; actual environment value: {:?}",
+        workspace.container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
     );
 
     let stdout = output_text(&output.stdout);

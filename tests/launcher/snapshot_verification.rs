@@ -57,7 +57,7 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
         "launcher must leave the live project root unchanged on mismatch"
     );
     let moat_dir = workspace.project.join(".nix-moat");
-    let entries: Vec<_> = fs::read_dir(&moat_dir)
+    let mut entries: Vec<_> = fs::read_dir(&moat_dir)
         .expect(".nix-moat should be readable")
         .map(|entry| {
             entry
@@ -67,9 +67,10 @@ fn snapshot_fingerprint_mismatch_fails_closed_without_starting_server() {
                 .into_owned()
         })
         .collect();
+    entries.sort();
     assert_eq!(
         entries,
-        vec![".gitignore".to_owned()],
+        vec![".gitignore".to_owned(), "launcher-config.json".to_owned()],
         "mismatch must discard the unpublished cache candidate; actual entries: {entries:?}"
     );
 }
@@ -158,6 +159,7 @@ fn snapshot_fingerprint_mismatch_preserves_published_cache() {
             "closure-paths".to_owned(),
             "command-wrapper-binaries".to_owned(),
             "env.sh".to_owned(),
+            "launcher-config.json".to_owned(),
             "metadata".to_owned(),
             "profile".to_owned(),
             "profile.export".to_owned(),

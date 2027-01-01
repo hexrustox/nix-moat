@@ -22,9 +22,7 @@ use nix_moat::{
     host_path::{HostBinPath, compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
-    owned_environment::{
-        HOST_DEVSHELL_HINT, LAUNCHER_CONFIG_ENV, OwnedEnvironment, OwnedVariable, Owner,
-    },
+    owned_environment::{HOST_DEVSHELL_HINT, OwnedEnvironment, OwnedVariable, Owner},
     podman,
     project_identity::{
         ContainerName, ProjectIdentity, resolve_management_container, resolve_management_identity,
@@ -606,6 +604,9 @@ impl StartTransaction<'_> {
             HandshakeMode::Required => Some(StartupSocket::acquire(self.root)?),
             HandshakeMode::None => None,
         };
+        if !matches!(decision.action, LifecycleAction::NoAction) {
+            self.launcher_config.write_to_project_root(self.root)?;
+        }
         if decision.stop_running_first {
             stop_management_container(self.container)?;
         }
@@ -677,10 +678,7 @@ impl StartTransaction<'_> {
             STARTUP_HANDSHAKE_LABEL.to_owned(),
             STARTUP_HANDSHAKE_VERSION.to_owned(),
         ));
-        let environment = [(
-            LAUNCHER_CONFIG_ENV.to_owned(),
-            self.launcher_config.to_json()?,
-        )];
+        let environment: Vec<(String, String)> = Vec::new();
         podman::create(&podman::CreateRequest {
             container: self.container.as_str(),
             project_root: self.root,
