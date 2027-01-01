@@ -13,21 +13,18 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{CommandFactory, Parser};
 use nix_moat::client_config::ClientConfig;
+use nix_moat::client_connection::{connect_and_handshake, protocol_failure};
 use nix_moat::env_spec::EnvSpec;
 use nix_moat::exit::{exit_code_from_code, mirror_signal, raise_default_signal};
 use nix_moat::owned_environment::{HOST_DEVSHELL_HINT, OwnedEnvironment, OwnedVariable, Owner};
 use nix_moat::project_identity::resolve_project_root;
-use nix_moat::protocol::{
-    self, ClientFrame, ClientFrameWriter, CommandFrame, EnvOverride, ExitStatusFrame, FrameKind,
-    FrameReadError, ProtocolError, ServerFrame,
-};
+use nix_moat::protocol::{self, ClientFrame, CommandFrame, EnvOverride, ExitStatusFrame};
 use nix_moat::{Detail, Failure, SOCKET_PATH, quote};
 
 use local_terminal::{LocalTerminal, LocalTerminalGuard};
@@ -242,22 +239,10 @@ fn forward(
         .validate()
         .map_err(|error| Failure::cannot("encode", "command frame").cause(error))?;
 
-    let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|error| {
-        Failure::cannot("connect to socket", quote(SOCKET_PATH))
-            .cause(error)
-            .hint("start the host devshell to launch the moat server")
-    })?;
-    let write_stream = stream
-        .try_clone()
-        .map_err(|error| Failure::cannot("prepare", "moat server connection").cause(error))?;
-    let writer = Arc::new(ClientFrameWriter::new(write_stream));
-
-    writer
-        .send(&ClientFrame::Hello {
-            version: protocol::PROTOCOL_VERSION,
-        })
-        .map_err(|error| protocol_failure("send", "moat client hello", error))?;
-    perform_handshake(&mut stream, protocol::PROTOCOL_VERSION)?;
+    let connection =
+        connect_and_handshake(Path::new(SOCKET_PATH), "moat client", incompatible_server)?;
+    let stream = connection.stream;
+    let writer = Arc::new(connection.writer);
 
     let signal_watchers = session::install_signal_watchers()?;
     if let Err(error) = writer.send(&command_frame) {
@@ -312,58 +297,6 @@ fn resolve_command_cwd(host_cwd: &Path, requested: Option<&Path>) -> PathBuf {
     resolved
 }
 
-fn perform_handshake(stream: &mut UnixStream, client_version: u32) -> Result<(), Failure> {
-    let frame = match protocol::read_server_frame_with_context(stream) {
-        Ok(Some(frame)) => frame,
-        Ok(None) => {
-            return Err(incompatible_server(
-                "moat server closed without a valid protocol hello".to_owned(),
-            ));
-        }
-        Err(FrameReadError::Framing(ProtocolError::Io(error))) => {
-            return Err(Failure::cannot("receive", "moat server hello").cause(error));
-        }
-        Err(FrameReadError::Framing(error)) => {
-            return Err(incompatible_server(format!(
-                "moat server protocol hello is invalid: {error}"
-            )));
-        }
-        Err(FrameReadError::InvalidFrame { kind, error }) => {
-            let cause = match kind {
-                FrameKind::ServerHello => {
-                    format!("moat server protocol hello is invalid: {error}")
-                }
-                FrameKind::Error => format!("moat server handshake error is invalid: {error}"),
-                kind => format!(
-                    "unexpected frame kind 0x{:02x} during handshake",
-                    kind.wire_kind()
-                ),
-            };
-            return Err(incompatible_server(cause));
-        }
-    };
-    match frame {
-        ServerFrame::Hello {
-            version: server_version,
-        } => {
-            if server_version != client_version {
-                return Err(incompatible_server(format!(
-                    "moat server protocol version {server_version} does not match moat client version {client_version}"
-                )));
-            }
-            Ok(())
-        }
-        ServerFrame::Error(error) => Err(incompatible_server(format!(
-            "moat server rejected handshake: {}",
-            error.message
-        ))),
-        frame => Err(incompatible_server(format!(
-            "unexpected frame kind 0x{:02x} during handshake",
-            frame.kind().wire_kind()
-        ))),
-    }
-}
-
 fn incompatible_server(cause: String) -> Failure {
     Failure::cannot(
         "start",
@@ -374,14 +307,6 @@ fn incompatible_server(cause: String) -> Failure {
     )
     .cause(Detail::new(cause))
     .hint("perform manual teardown to update the moat server")
-}
-
-fn protocol_failure(action: &str, object: impl Into<String>, error: ProtocolError) -> Failure {
-    let failure = Failure::cannot(action, object);
-    match error {
-        ProtocolError::Io(error) => failure.cause(error),
-        error => failure.cause(error),
-    }
 }
 
 fn finish_with_status(status: ExitStatusFrame) -> ExitCode {

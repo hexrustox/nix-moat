@@ -18,6 +18,65 @@ use crate::startup_handshake::{
 
 const CONTAINER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Outcome of consuming one pending startup handshake connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingHandshake {
+    /// The connection sent no handshake bytes.
+    Ignored,
+    /// The launcher reported a state message phrase.
+    State {
+        /// Single-line phrase reported by the launcher.
+        phrase: String,
+    },
+    /// The server reported readiness.
+    Ready,
+}
+
+/// Receives and classifies one pending startup handshake connection.
+///
+/// Uses the same diagnostics as [`wait_for_server_start`] for invalid
+/// handshakes and handshake adapter failures.
+///
+/// # Errors
+///
+/// Returns a [`Failure`] when the handshake is invalid or receiving it fails.
+pub fn receive_pending_handshake(stream: UnixStream) -> Result<PendingHandshake, Failure> {
+    match classify_handshake(startup_handshake::receive(stream)) {
+        HandshakeClassification::Ignored => Ok(PendingHandshake::Ignored),
+        HandshakeClassification::State { phrase } => Ok(PendingHandshake::State { phrase }),
+        HandshakeClassification::Ready => Ok(PendingHandshake::Ready),
+        HandshakeClassification::Invalid { reason } => {
+            Err(handshake_failure("verify").cause(Detail::new(reason)))
+        }
+        HandshakeClassification::ConfigureTimeout(error) => {
+            Err(startup_socket_failure("prepare").cause(error))
+        }
+        HandshakeClassification::Read(error) => Err(handshake_failure("read").cause(error)),
+    }
+}
+
+enum HandshakeClassification {
+    Ignored,
+    State { phrase: String },
+    Ready,
+    Invalid { reason: String },
+    ConfigureTimeout(io::Error),
+    Read(io::Error),
+}
+
+fn classify_handshake(result: Result<HandshakeOutcome, ReceiveError>) -> HandshakeClassification {
+    match result {
+        Ok(HandshakeOutcome::Ignored) => HandshakeClassification::Ignored,
+        Ok(HandshakeOutcome::State { phrase }) => HandshakeClassification::State { phrase },
+        Ok(HandshakeOutcome::Ready) => HandshakeClassification::Ready,
+        Ok(HandshakeOutcome::Invalid { reason }) => HandshakeClassification::Invalid { reason },
+        Err(ReceiveError::ConfigureTimeout(error)) => {
+            HandshakeClassification::ConfigureTimeout(error)
+        }
+        Err(ReceiveError::Read(error)) => HandshakeClassification::Read(error),
+    }
+}
+
 /// Semantic event observed by the server-start wait loop.
 #[derive(Debug)]
 enum Event {
@@ -520,15 +579,15 @@ fn shutdown_active(active: &Mutex<Option<UnixStream>>) {
 }
 
 fn handshake_event(result: Result<HandshakeOutcome, ReceiveError>) -> Event {
-    match result {
-        Ok(HandshakeOutcome::Ignored) => Event::Ignored,
-        Ok(HandshakeOutcome::State { phrase }) => Event::State { phrase },
-        Ok(HandshakeOutcome::Ready) => Event::Ready,
-        Ok(HandshakeOutcome::Invalid { reason }) => Event::Invalid { reason },
-        Err(ReceiveError::ConfigureTimeout(error)) => {
+    match classify_handshake(result) {
+        HandshakeClassification::Ignored => Event::Ignored,
+        HandshakeClassification::State { phrase } => Event::State { phrase },
+        HandshakeClassification::Ready => Event::Ready,
+        HandshakeClassification::Invalid { reason } => Event::Invalid { reason },
+        HandshakeClassification::ConfigureTimeout(error) => {
             Event::Failed(AdapterFailure::HandshakeConfigureTimeout(error))
         }
-        Err(ReceiveError::Read(error)) => Event::Failed(AdapterFailure::HandshakeRead(error)),
+        HandshakeClassification::Read(error) => Event::Failed(AdapterFailure::HandshakeRead(error)),
     }
 }
 

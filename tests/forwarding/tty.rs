@@ -1702,7 +1702,7 @@ fn server_rejects_window_size_frame_before_command_and_keeps_serving() {
     );
     wait_for_stderr_contains(
         &server,
-        "expected command frame",
+        "expected command or control request frame",
         &format!("{context}; server must log rejected pre-command frame"),
     );
 

@@ -167,6 +167,7 @@ fn cache_preparation_regenerates_missing_cache_without_starting_server() {
     let output = workspace
         .launcher()
         .arg("--prepare-cache")
+        .arg(&workspace.project)
         .run("moat-launcher should prepare cache");
 
     assert_success(
@@ -246,6 +247,7 @@ fn cache_preparation_restores_matching_cache_without_sourcing_or_starting_server
             &closure_path,
         )
         .arg("--prepare-cache")
+        .arg(&workspace.project)
         .run("moat-launcher should prepare cache");
 
     assert_success(
@@ -320,6 +322,7 @@ fn cache_preparation_failure_preserves_existing_cache_and_starts_no_server() {
         .launcher_with_watch_files(new_fingerprint, WATCH_FILES)
         .env("FAKE_NIX_FAIL", "1")
         .arg("--prepare-cache")
+        .arg(&workspace.project)
         .run("moat-launcher should fail cache preparation");
 
     assert_failure(
@@ -354,6 +357,133 @@ fn cache_preparation_failure_preserves_existing_cache_and_starts_no_server() {
         fs::read_link(moat_dir.join("profile")).expect("profile GC root should remain readable"),
         profile_target_before,
         "input: failed cache preparation; expected: existing profile GC root unchanged"
+    );
+}
+
+#[test]
+fn cache_preparation_requires_project_root_and_rejects_undocumented_aliases() {
+    let workspace = Workspace::new();
+
+    let missing_root = workspace
+        .launcher()
+        .arg("--prepare-cache")
+        .run("moat-launcher should reject cache preparation without a project root");
+    assert_failure(
+        &missing_root,
+        "input: --prepare-cache without project root; expected: usage failure",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&missing_root.stderr),
+        "moat-launcher: cannot prepare moat devshell cache: missing project root argument\n",
+        "missing project root must produce the standard launcher diagnostic"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "",
+        "missing project root must not start moat-server"
+    );
+
+    for alias in ["prepare-cache", "--cache-preparation"] {
+        let workspace = Workspace::new();
+        let output = workspace
+            .launcher()
+            .arg(alias)
+            .arg(&workspace.project)
+            .run("moat-launcher should ignore undocumented cache-preparation aliases");
+        assert_success(
+            &output,
+            &format!("input: undocumented alias {alias:?}; expected: normal launcher run"),
+        );
+        assert_eq!(
+            workspace.server_log(),
+            "started\n",
+            "undocumented alias {alias:?} must not enter cache-preparation mode and must start moat-server"
+        );
+    }
+}
+
+#[test]
+fn failed_publication_during_cache_preparation_preserves_previous_cache() {
+    let workspace = Workspace::new();
+    let (profile_target, closure_path) = workspace.create_store_paths();
+    workspace.prime_cache(MOAT_DEV_SHELL_FINGERPRINT, &profile_target, &closure_path);
+    let moat_dir = workspace.project.join(".nix-moat");
+    let preserved: Vec<(&str, Vec<u8>)> = ["metadata", "env.sh", "closure-paths", "profile.export"]
+        .into_iter()
+        .map(|name| {
+            (
+                name,
+                fs::read(moat_dir.join(name)).unwrap_or_else(|error| {
+                    panic!("cache file {name} should be readable: {error}")
+                }),
+            )
+        })
+        .collect();
+    let profile_target_before =
+        fs::read_link(moat_dir.join("profile")).expect("profile GC root should be readable");
+    workspace.clear_logs();
+    let new_flake = "{}\n# new publication failure\n";
+    fs::write(workspace.project.join("flake.nix"), new_flake)
+        .expect("refreshed flake.nix should be writable");
+    let new_fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(new_flake))]);
+
+    let prepared = workspace
+        .launcher_with_watch_files(&new_fingerprint, WATCH_FILES)
+        .env("FAKE_NIX_STORE_FAIL_ADD_ROOT", "1")
+        .arg("--prepare-cache")
+        .arg(&workspace.project)
+        .run("moat-launcher should fail cache publication");
+
+    assert_failure(
+        &prepared,
+        "input: cache preparation failing during GC-root publication; expected: preparation failure",
+    );
+    let stderr = String::from_utf8_lossy(&prepared.stderr);
+    assert!(
+        stderr.starts_with("moat-launcher: cannot register moat devshell GC root ")
+            && stderr.contains("fake nix-store add-root failure"),
+        "failure during publication must report the publication step; actual stderr: {stderr:?}"
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "",
+        "failed cache preparation must not start moat-server"
+    );
+    for (name, expected) in preserved {
+        assert_eq!(
+            fs::read(moat_dir.join(name)).expect("cache file should remain readable"),
+            expected,
+            "failure during publication must preserve existing cache file {name}"
+        );
+    }
+    assert_eq!(
+        fs::read_link(moat_dir.join("profile")).expect("profile GC root should remain readable"),
+        profile_target_before,
+        "failure during publication must preserve the existing profile GC root"
+    );
+
+    workspace.clear_logs();
+    let restored = workspace
+        .launcher_with_fingerprint_and_store_paths(
+            MOAT_DEV_SHELL_FINGERPRINT,
+            &profile_target,
+            &closure_path,
+        )
+        .run("moat-launcher should restore the preserved cache");
+    assert_success(
+        &restored,
+        "preserved previous cache must remain restorable after failed publication",
+    );
+    assert!(
+        workspace.nix.calls().is_empty() && workspace.nix_store.calls().is_empty(),
+        "preserved previous cache must restore without evaluation or store work; actual nix: {:?}, nix-store: {:?}",
+        workspace.nix.calls(),
+        workspace.nix_store.calls()
+    );
+    assert_eq!(
+        workspace.server_log(),
+        "started\n",
+        "launcher must start from the preserved previous cache"
     );
 }
 
@@ -440,6 +570,7 @@ fn refreshed_launcher_restores_new_cache_sources_environment_and_republishes_wra
         )
         .env("FAKE_NIX_ENV_EXTRA", &extra)
         .arg("--prepare-cache")
+        .arg(&workspace.project)
         .run("moat-launcher should prepare the new cache");
     assert_success(
         &prepared,

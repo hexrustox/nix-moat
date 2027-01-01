@@ -886,7 +886,7 @@ fn handshake_and_command_read_timeouts_are_fixed_ten_seconds_independent_of_prob
     }
     wait_for_stderr_contains(
         &slow_drip_server,
-        "read timed out waiting for command frame",
+        "read timed out waiting for command or control request frame",
         "input: probe disabled slow-drip handshake and command frame; expected deadline timeout log",
     );
 

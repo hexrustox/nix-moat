@@ -54,14 +54,6 @@ pub struct EnvironmentSnapshot {
 }
 
 impl EnvironmentSnapshot {
-    /// Captures the current process environment.
-    #[must_use]
-    pub fn capture() -> Self {
-        Self {
-            entries: env::vars_os().collect(),
-        }
-    }
-
     /// Captures process environment entries accepted by `keep`.
     #[must_use]
     pub fn capture_filtered(mut keep: impl FnMut(&OsStr) -> bool) -> Self {
@@ -72,13 +64,14 @@ impl EnvironmentSnapshot {
         }
     }
 
-    /// Creates a snapshot from raw name/value byte pairs.
+    /// Creates a snapshot from raw name/value byte pairs for tests.
     ///
     /// # Errors
     ///
     /// Returns [`EncodeError::TooLarge`] when the entry count or a field
     /// exceeds a 32-bit length prefix.
-    pub fn from_raw_entries(
+    #[cfg(test)]
+    fn from_raw_entries(
         entries: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
     ) -> Result<Self, EncodeError> {
         let mut snapshot = Self::default();
@@ -95,8 +88,9 @@ impl EnvironmentSnapshot {
         Ok(snapshot)
     }
 
-    /// Returns the snapshot entries in captured order.
-    pub fn entries(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+    /// Returns the snapshot entries in captured order for tests.
+    #[cfg(test)]
+    fn entries(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         self.entries
             .iter()
             .map(|(key, value)| (key.as_os_str(), value.as_os_str()))

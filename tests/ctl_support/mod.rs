@@ -71,7 +71,24 @@ pub(crate) enum ServerReply {
     Current,
     RefreshAccepted,
     RefreshAcceptedWithLauncherState(String),
-    Failed(String),
+    RefreshAcceptedWithReadyBeforeResponse,
+    Failed(ServerFailure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServerFailure {
+    Detail(String),
+    Command {
+        program: String,
+        status: ServerCommandStatus,
+        stderr: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerCommandStatus {
+    Exited(i32),
+    Signaled(i32),
 }
 
 struct ArmedServer {
@@ -844,17 +861,40 @@ fn decode_control_request_desired(payload: &[u8]) -> Result<Option<String>, Stri
     }
 }
 
+fn push_test_field(payload: &mut Vec<u8>, bytes: &[u8]) {
+    let length = u32::try_from(bytes.len()).expect("test field length fits u32");
+    payload.extend_from_slice(&length.to_le_bytes());
+    payload.extend_from_slice(bytes);
+}
+
 fn control_response_payload(reply: &ServerReply) -> Vec<u8> {
     match reply {
         ServerReply::Current => vec![0],
-        ServerReply::RefreshAccepted | ServerReply::RefreshAcceptedWithLauncherState(_) => vec![1],
-        ServerReply::Failed(message) => {
-            let length =
-                u32::try_from(message.len()).expect("test failure message length fits u32");
-            let mut payload = Vec::with_capacity(5 + message.len());
-            payload.push(2);
-            payload.extend_from_slice(&length.to_le_bytes());
-            payload.extend_from_slice(message.as_bytes());
+        ServerReply::RefreshAccepted
+        | ServerReply::RefreshAcceptedWithLauncherState(_)
+        | ServerReply::RefreshAcceptedWithReadyBeforeResponse => vec![1],
+        ServerReply::Failed(failure) => {
+            let mut payload = vec![2];
+            match failure {
+                ServerFailure::Detail(message) => {
+                    payload.push(0);
+                    push_test_field(&mut payload, message.as_bytes());
+                }
+                ServerFailure::Command {
+                    program,
+                    status,
+                    stderr,
+                } => {
+                    let (kind, value) = match status {
+                        ServerCommandStatus::Exited(code) => (1, *code),
+                        ServerCommandStatus::Signaled(signal) => (2, *signal),
+                    };
+                    payload.push(kind);
+                    push_test_field(&mut payload, program.as_bytes());
+                    payload.extend_from_slice(&value.to_le_bytes());
+                    push_test_field(&mut payload, stderr);
+                }
+            }
             payload
         }
     }
@@ -968,16 +1008,7 @@ fn handle_fake_server_connection(
             .flush()
             .map_err(|error| format!("flushing fake launcher state failed: {error}"))?;
     }
-    write_protocol_frame(
-        stream,
-        CONTROL_RESPONSE_KIND,
-        &control_response_payload(&reply),
-    )
-    .map_err(|error| format!("writing control response failed: {error}"))?;
-    if matches!(
-        reply,
-        ServerReply::RefreshAccepted | ServerReply::RefreshAcceptedWithLauncherState(_)
-    ) {
+    let send_ready = || -> Result<(), String> {
         let startup_path = project.join(STARTUP_SOCKET_PATH);
         let mut startup = UnixStream::connect(&startup_path).map_err(|error| {
             format!(
@@ -989,7 +1020,23 @@ fn handle_fake_server_connection(
             .map_err(|error| format!("writing fake replacement readiness failed: {error}"))?;
         startup
             .flush()
-            .map_err(|error| format!("flushing fake replacement readiness failed: {error}"))?;
+            .map_err(|error| format!("flushing fake replacement readiness failed: {error}"))
+    };
+    if matches!(reply, ServerReply::RefreshAcceptedWithReadyBeforeResponse) {
+        send_ready()?;
+    }
+    write_protocol_frame(
+        stream,
+        CONTROL_RESPONSE_KIND,
+        &control_response_payload(&reply),
+    )
+    .map_err(|error| format!("writing control response failed: {error}"))?;
+    if matches!(
+        reply,
+        ServerReply::RefreshAccepted | ServerReply::RefreshAcceptedWithLauncherState(_)
+    ) {
+        thread::sleep(Duration::from_millis(50));
+        send_ready()?;
     }
     Ok(())
 }

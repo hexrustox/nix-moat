@@ -139,6 +139,18 @@ impl CommandFailure {
             status,
         }
     }
+
+    /// Creates a command failure for a program reported to have exited with `code`.
+    #[must_use]
+    pub fn exited(program: impl Into<String>, code: i32) -> Self {
+        Self::new(program, ExitStatus::from_raw(code << 8))
+    }
+
+    /// Creates a command failure for a program reported terminated by `signal`.
+    #[must_use]
+    pub fn signaled(program: impl Into<String>, signal: i32) -> Self {
+        Self::new(program, ExitStatus::from_raw(signal))
+    }
 }
 
 #[expect(

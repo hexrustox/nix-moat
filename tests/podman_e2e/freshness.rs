@@ -432,7 +432,7 @@ fn verify_failed_cache_regeneration_preserves_old_server(
     );
     let failed_stderr = output_text(&failed.stderr);
     assert!(
-        failed_stderr.contains("moat-ctl: cannot refresh moat server environment"),
+        failed_stderr.contains("moat-ctl: cannot refresh moat devshell environment"),
         "{failure_context}; expected host error reporting the failed server refresh; actual stderr: {failed_stderr:?}"
     );
     assert!(

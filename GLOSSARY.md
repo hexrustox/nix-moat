@@ -149,7 +149,7 @@ Project-provided setup commands for the **host devshell**.
 _Avoid_: Host hook, post-start script
 
 **Watch files**:
-Project-root-relative paths whose existence and content determine the **moat devshell fingerprint**, and therefore whether the **moat devshell cache** is current and a running **moat server**'s **moat devshell environment** must refresh. They do not affect the **container fingerprint** or container recreation. With no watch files there is no fingerprint, so the cache is always stale and every host entry refreshes the server environment, while the container remains current unless its own **container fingerprint** is outdated.
+Project-root-relative paths whose existence and content determine the **moat devshell fingerprint**, and therefore whether the **moat devshell cache** is current and a running **moat server**'s **moat devshell environment** must refresh. They do not affect the **container fingerprint** or container recreation. With no watch files there is no fingerprint, so the cache is always stale and every host entry refreshes the **moat devshell environment**, while the container remains current unless its own **container fingerprint** is outdated.
 _Avoid_: Watched files, watch list, tracked files
 
 **Podman creation options**:

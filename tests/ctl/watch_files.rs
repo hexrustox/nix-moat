@@ -422,6 +422,43 @@ fn changed_watch_file_content_refreshes_running_server_without_recreating_contai
 }
 
 #[test]
+fn refresh_accepted_after_ready_observed_does_not_print_waiting_state() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "new-content").expect("flake.lock should be writable");
+    workspace.set_current_container(&container, true, &default_container_fingerprint());
+    workspace.arm_server_replies(
+        &project,
+        vec![ServerReply::RefreshAcceptedWithReadyBeforeResponse],
+    );
+
+    let output = workspace
+        .command_with_watch_files(&project, &["flake.lock"])
+        .run("moat-ctl should run");
+
+    assert_success_with_stderr(
+        &output,
+        "",
+        "readiness already observed before the refresh response must not announce a wait that will not happen",
+    );
+    let observations = workspace.server_observations();
+    assert_eq!(
+        observations.len(),
+        1,
+        "refresh reconciliation must send one control request"
+    );
+    assert_eq!(
+        observations[0].desired_fingerprint,
+        Some(expected_moat_dev_shell_fingerprint(&[(
+            "flake.lock",
+            Some("new-content")
+        )])),
+        "refresh reconciliation must request the current moat devshell fingerprint"
+    );
+}
+
+#[test]
 fn cache_miss_refresh_relays_launcher_state_before_waiting_for_server() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
