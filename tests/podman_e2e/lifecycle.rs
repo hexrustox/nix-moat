@@ -82,7 +82,7 @@ pub(crate) fn assert_lifecycle_work(
     );
 }
 
-fn run_host_devshell_script(
+pub(crate) fn run_host_devshell_script(
     workspace: &TestWorkspace,
     shell: &str,
     marker: &str,
@@ -318,24 +318,6 @@ pub(crate) fn verify_running_container_reuse(
     );
     assert_container_reused_while_running(workspace, container, container_id, context);
     invocation
-}
-
-pub(crate) fn verify_running_container_reuse_in_shell(
-    workspace: &TestWorkspace,
-    shell: &str,
-    marker: &str,
-    container: &str,
-    container_id: &str,
-    context: &str,
-) {
-    let _phase = Phase::new(format!("verify_running_container_reuse/{shell}"));
-    let _ = run_host_entry(
-        workspace,
-        shell,
-        marker,
-        &format!("{context}; host devshell entry should succeed"),
-    );
-    assert_container_reused_while_running(workspace, container, container_id, context);
 }
 
 fn stop_container_for_restart(workspace: &TestWorkspace, container: &str) {
@@ -1413,8 +1395,8 @@ pub(crate) fn verify_moat_devshell_name_change_requires_manual_refresh(
             )
         });
     assert!(
-        reused_launcher_config.contains(r#""moatDevShellName":"moat""#),
-        "reused moat container project must keep its previous moat devshell selector in the launcher configuration file; actual launcher configuration: {reused_launcher_config:?}"
+        reused_launcher_config.contains(r#""moatDevShellName":"moat-alt""#),
+        "reused moat container project must record the current moat devshell selector in the launcher configuration file; actual launcher configuration: {reused_launcher_config:?}"
     );
     assert!(
         workspace

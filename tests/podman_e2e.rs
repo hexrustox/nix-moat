@@ -2,7 +2,12 @@
 //!
 //! `end_to_end` exercises the host devshell lifecycle, container reuse and
 //! restart, manual teardown, moat devshell cache restoration, command wrappers,
-//! forwarded environment, fixture package forwarding, and cleanup.
+//! forwarded environment, fixture package forwarding, cleanup, and the two
+//! independent freshness axes: watch-file refresh preserving container identity
+//! and filesystem state, active-command interruption, failed cache regeneration
+//! preserving the old server, empty watch files refreshing without container
+//! recreation, and container recreation with cached devshell reuse after moat
+//! image or Podman creation option changes.
 //! `base_image` exercises the optional base image and resulting moat image
 //! contract, environment and filesystem isolation, archive validation,
 //! deterministic builds, and base-backed container lifecycle.
@@ -46,6 +51,8 @@ mod base_image;
 mod end_to_end;
 #[path = "podman_e2e/fixture.rs"]
 mod fixture;
+#[path = "podman_e2e/freshness.rs"]
+mod freshness;
 #[path = "podman_e2e/harness.rs"]
 mod harness;
 #[path = "podman_e2e/lifecycle.rs"]

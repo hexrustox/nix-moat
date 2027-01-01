@@ -115,8 +115,9 @@ impl Drop for LoadCompletion<'_> {
 pub(crate) fn run() {
     // Workflow: this single rootless Podman workflow checks the base-image
     // evaluation contract, builds and inspects resulting moat images, verifies
-    // container environment and filesystem isolation, and exercises the
-    // manual-teardown lifecycle after a base image change.
+    // container environment and filesystem isolation, and exercises automatic
+    // container recreation with cache reuse after a base image change plus
+    // manual teardown of the base-backed container.
     let _root_phase = Phase::new("base_image");
     check_prerequisites("rootless Podman base image check");
     let workspace = TestWorkspace::new();
