@@ -20,6 +20,8 @@ const IMAGE_TAG_ATTR: &str = ".#packages.x86_64-linux.image.imageTag";
 const FIXTURE_MOAT_PACKAGE_PATHS_ATTR: &str = ".#fixtureMoatPackagePaths.x86_64-linux";
 const FIXTURE_CHECKOUT_PLACEHOLDER: &str = "@NIX_MOAT_CHECKOUT@";
 const FIXTURE_CHECKOUT_STATE_PATH: &str = ".nix-moat/fixture-checkout-state.json";
+pub(crate) const FIXTURE_WATCH_FILE: &str = "fixture-watch.txt";
+pub(crate) const INITIAL_FIXTURE_WATCH_CONTENT: &str = "version-one\n";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvaluatedFixture {
@@ -645,6 +647,11 @@ pub(crate) fn materialize_fixture(project: &Path, podman_options: &[String]) -> 
     .expect("fixture podman-options.json should be writable");
     fs::write(project.join(".gitignore"), ".nix-moat/\n")
         .expect("fixture .gitignore should be writable");
+    fs::write(
+        project.join(FIXTURE_WATCH_FILE),
+        INITIAL_FIXTURE_WATCH_CONTENT,
+    )
+    .expect("fixture watch file should be writable");
 
     run_git(project, &["init", "-q"], "git init should succeed");
     run_git(

@@ -7,6 +7,7 @@ use std::thread;
 use crate::fixture::{
     EvaluatedFixture, evaluate_image_ref, materialize_fixture, verify_fixture_checkout_unchanged,
 };
+use crate::freshness::verify_independent_freshness_axes;
 use crate::harness::{
     IMAGE_PACKAGE_ATTR, Phase, TestWorkspace, build_package_image, check_prerequisites,
     container_name, ensure_shared_store_volume, load_image_package, run_quiet_podman,
@@ -43,6 +44,7 @@ pub(crate) fn run() {
     verify_package_command_wrapper_host_devshell(&workspace, &container);
     verify_contributed_command_wrapper_change_uses_existing_cache(&workspace, &container);
     verify_moat_devshell_name_change_requires_manual_refresh(&workspace, &container);
+    verify_independent_freshness_axes(&workspace, &container);
 
     // Cleanup owns the per-run moat container through TestWorkspace tracking;
     // drop the workspace explicitly so the success path verifies removal.
