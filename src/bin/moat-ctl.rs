@@ -18,6 +18,7 @@ use nix_moat::{
     Detail, Failure, MOAT_DIR, SOCKET_PATH,
     container_fingerprint::{CONTAINER_FINGERPRINT_LABEL, ContainerFingerprint},
     ctl_config::CtlConfig,
+    devshell_cache::{DevshellCache, DevshellCacheFreshness},
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
     forwarding,
@@ -307,11 +308,11 @@ fn run_restart(environment: &OwnedEnvironment) -> Result<(), Failure> {
 fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let config = load_control_config(environment)?;
     let identity = resolve_required_identity(environment)?;
-    let _devshell_fingerprint = compute_fingerprint(&config, identity.project_root())?;
+    let devshell_fingerprint = compute_fingerprint(&config, identity.project_root())?;
     let container_fingerprint = compute_container_fingerprint(&config)?;
     let container = identity.container();
     let state = inspect_management_container(container)?;
-    let freshness = match state {
+    let container_freshness = match state {
         ManagementContainerState::Absent => None,
         ManagementContainerState::Stopped | ManagementContainerState::Running => Some(
             if container_is_current(container, &container_fingerprint)? {
@@ -321,6 +322,12 @@ fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
             },
         ),
     };
+    let cache = DevshellCache::new(identity.project_root().join(MOAT_DIR));
+    let devshell_cache_freshness = match cache.freshness(&devshell_fingerprint) {
+        DevshellCacheFreshness::Absent => None,
+        DevshellCacheFreshness::Current => Some("current"),
+        DevshellCacheFreshness::Stale => Some("stale"),
+    };
     let mut output = String::new();
     let _ = writeln!(
         output,
@@ -329,8 +336,11 @@ fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
     );
     let _ = writeln!(output, "container: {container}");
     let _ = writeln!(output, "state: {}", state.as_str());
-    if let Some(freshness) = freshness {
-        let _ = writeln!(output, "freshness: {freshness}");
+    if let Some(freshness) = container_freshness {
+        let _ = writeln!(output, "container-freshness: {freshness}");
+    }
+    if let Some(freshness) = devshell_cache_freshness {
+        let _ = writeln!(output, "devshell-cache-freshness: {freshness}");
     }
     write_stdout(output.as_bytes(), "status output")
 }
