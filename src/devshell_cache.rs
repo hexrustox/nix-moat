@@ -50,6 +50,18 @@ const CLOSURE_PATHS_FILE: &str = CLOSURE_PATHS.file;
 const PROFILE_EXPORT_FILE: &str = PROFILE_EXPORT.file;
 const CACHE_ARTIFACTS: [CacheArtifact; 3] = [ENV_SCRIPT, CLOSURE_PATHS, PROFILE_EXPORT];
 
+/// Read-only freshness classification of a project's **moat devshell cache**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevshellCacheFreshness {
+    /// No cache state exists in the cache directory.
+    Absent,
+    /// The cache matches the expected moat devshell fingerprint and its
+    /// artifacts are intact.
+    Current,
+    /// Cache state exists but is stale, fingerprint-mismatched, or corrupt.
+    Stale,
+}
+
 /// Moat devshell cache bound to one project cache directory.
 #[derive(Debug)]
 pub struct DevshellCache {
@@ -80,6 +92,36 @@ impl DevshellCache {
         let cached = self.lookup(moat_dev_shell_fingerprint)?;
         restore_cached_environment(&cached, store).ok()?;
         Some(UsableEnvironment::for_cache_dir(&self.directory))
+    }
+
+    /// Inspects cache freshness without mutating cache state, realizing Nix
+    /// store paths, or invoking store commands.
+    ///
+    /// Returns [`DevshellCacheFreshness::Absent`] when no cache state exists,
+    /// [`DevshellCacheFreshness::Current`] when cache lookup and integrity
+    /// validation would succeed for the expected fingerprint, and
+    /// [`DevshellCacheFreshness::Stale`] otherwise.
+    #[must_use]
+    pub fn freshness(
+        &self,
+        moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
+    ) -> DevshellCacheFreshness {
+        if !self.has_cache_state() {
+            return DevshellCacheFreshness::Absent;
+        }
+        if self.lookup(moat_dev_shell_fingerprint).is_some() {
+            DevshellCacheFreshness::Current
+        } else {
+            DevshellCacheFreshness::Stale
+        }
+    }
+
+    fn has_cache_state(&self) -> bool {
+        CACHE_ARTIFACTS
+            .iter()
+            .map(|artifact| artifact.file)
+            .chain([METADATA_FILE, PROFILE_ROOT_FILE])
+            .any(|file| fs::symlink_metadata(self.directory.join(file)).is_ok())
     }
 
     fn lookup(
