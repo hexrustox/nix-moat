@@ -218,6 +218,10 @@ impl Session {
                     self.stop.store(true, Ordering::Release);
                     return Err(unexpected_server_frame_failure(FrameKind::ServerHello));
                 }
+                ServerFrame::ControlResponse(_) => {
+                    self.stop.store(true, Ordering::Release);
+                    return Err(unexpected_server_frame_failure(FrameKind::ControlResponse));
+                }
             }
         }
     }

@@ -1750,8 +1750,11 @@ fn server_rejects_protocol_v1_client_as_incompatible_and_keeps_serving() {
     drop(stream);
     wait_for_stderr_contains(
         &server,
-        "client protocol version 1 does not match server version 2",
-        &format!("{context}; server must log v2 strict mismatch"),
+        &format!(
+            "client protocol version 1 does not match server version {}",
+            wire::VERSION
+        ),
+        &format!("{context}; server must log strict version mismatch"),
     );
 
     let output = run_command(

@@ -4,6 +4,7 @@
 mod child_io;
 
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs::{self, Permissions};
@@ -13,9 +14,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::{Child, Command, ExitCode, ExitStatus};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -36,20 +37,27 @@ const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_PROBE_TIMEOUT_SECONDS: &str = "10";
 
+use nix_moat::environment_snapshot::EnvironmentSnapshot;
 use nix_moat::forwarding::{self, ByteQueue, ByteQueueItem, CreditAllowance, CreditWindow};
 use nix_moat::log_level::LogLevel;
+use nix_moat::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
 use nix_moat::protocol::{
-    self, ClientFrame, CommandFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameKind,
-    FrameReadError, ProtocolError, ServerFrame, ServerFrameWriter,
+    self, ClientFrame, CommandFrame, ControlOutcome, ControlRequestFrame, ErrorFrame,
+    ExitStatusFrame, ForwardErrorKind, FrameKind, FrameReadError, ProtocolError, ServerFrame,
+    ServerFrameWriter,
 };
 use nix_moat::{
-    MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir,
+    MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir, quote,
     startup_handshake::notify_server_ready,
 };
 
+const CACHE_PREPARATION_ARG: &str = "--prepare-cache";
+const MAX_LAUNCHER_STDERR_BYTES: usize = 32 * 1024;
+
 static SHUTDOWN_SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RECEIVED_SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static REFRESH_ACCEPTED: AtomicBool = AtomicBool::new(false);
 
 enum StartupCause {
     Io(io::Error),
@@ -100,6 +108,9 @@ fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
     let log_level = log_level_from_configuration(environment)?;
     let _ = LOG_THRESHOLD.set(log_level);
     let probe_timeout = probe_timeout_from_configuration(environment)?;
+    let loaded_fingerprint = loaded_fingerprint_from_configuration(environment)?;
+    let base_environment = base_environment_from_configuration(environment)?;
+    let project_root = startup(env::current_dir(), "read project root")?;
     startup(become_child_subreaper(), "become child subreaper")?;
     let reaper = Arc::new(startup(ProcessReaper::start(), "start child reaper")?);
     let mut signals = startup(
@@ -145,8 +156,22 @@ fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
         format_args!("listening on {}", log_path(socket_path)),
     );
     let registry = Arc::new(CommandRegistry::new());
-    let signal = match serve(&listener, &reaper, &registry, &mut signals, probe_timeout) {
-        Ok(signal) => signal,
+    let runtime = Arc::new(RefreshRuntime {
+        loaded_fingerprint,
+        base_environment,
+        project_root,
+        reaper: Arc::clone(&reaper),
+        reconcile: Mutex::new(()),
+    });
+    let outcome = match serve(
+        &listener,
+        &reaper,
+        &registry,
+        &runtime,
+        &mut signals,
+        probe_timeout,
+    ) {
+        Ok(outcome) => outcome,
         Err(error) => {
             log(
                 LogLevel::Error,
@@ -156,15 +181,198 @@ fn run(environment: &OwnedEnvironment) -> Result<ExitCode, StartupFailure> {
             return Ok(ExitCode::FAILURE);
         }
     };
+    match outcome {
+        ServeOutcome::Signal(signal) => {
+            log(
+                LogLevel::Info,
+                None,
+                format_args!("shutting down on signal {signal}"),
+            );
+            drop(listener);
+            remove_command_socket(socket_path);
+            shutdown_commands(&registry, signal);
+            Ok(ExitCode::SUCCESS)
+        }
+        ServeOutcome::RefreshAccepted => {
+            remove_command_socket(socket_path);
+            drop(listener);
+            shutdown_commands(&registry, libc::SIGTERM);
+            exec_sibling_launcher(&runtime);
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn loaded_fingerprint_from_configuration(
+    environment: &OwnedEnvironment,
+) -> Result<MoatDevShellFingerprint, StartupFailure> {
+    let operation = "read loaded moat devshell fingerprint configuration";
+    let value = environment
+        .default_when_unset(
+            OwnedVariable::LoadedMoatDevShellFingerprint,
+            OsStr::new(r#"{"state":"empty"}"#),
+        )
+        .map_err(|failure| StartupFailure {
+            operation,
+            cause: StartupCause::Presence(failure),
+        })?;
+    serde_json::from_slice(value.as_bytes()).map_err(|error| StartupFailure {
+        operation,
+        cause: StartupCause::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("loaded moat devshell fingerprint is invalid: {error}"),
+        )),
+    })
+}
+
+fn base_environment_from_configuration(
+    environment: &OwnedEnvironment,
+) -> Result<EnvironmentSnapshot, StartupFailure> {
+    let operation = "read base environment configuration";
+    let value = environment
+        .default_when_unset(OwnedVariable::BaseEnvironment, OsStr::new("AAAAAA=="))
+        .map_err(|failure| StartupFailure {
+            operation,
+            cause: StartupCause::Presence(failure),
+        })?;
+    EnvironmentSnapshot::decode(&value).map_err(|error| StartupFailure {
+        operation,
+        cause: StartupCause::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("base environment snapshot is invalid: {error}"),
+        )),
+    })
+}
+
+struct RefreshRuntime {
+    loaded_fingerprint: MoatDevShellFingerprint,
+    base_environment: EnvironmentSnapshot,
+    project_root: PathBuf,
+    reaper: Arc<ProcessReaper>,
+    reconcile: Mutex<()>,
+}
+
+impl RefreshRuntime {
+    fn fingerprint_is_current(&self, desired: &MoatDevShellFingerprint) -> bool {
+        matches!(
+            (&self.loaded_fingerprint, desired),
+            (
+                MoatDevShellFingerprint::Active(loaded),
+                MoatDevShellFingerprint::Active(desired)
+            ) if loaded == desired
+        )
+    }
+
+    fn prepare_cache(&self) -> Result<(), String> {
+        let launcher = sibling_launcher_path();
+        let launcher_display = quote(launcher.to_string_lossy());
+        let mut command = Command::new(&launcher);
+        command
+            .arg(CACHE_PREPARATION_ARG)
+            .arg(&self.project_root)
+            .current_dir(&self.project_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        self.base_environment.apply_cleared(&mut command);
+        let (mut child, status_receiver) = self
+            .reaper
+            .spawn(&mut command)
+            .map_err(|error| format!("cannot run {launcher_display}: {error}"))?;
+        let stderr = child.stderr.take();
+        drop(child);
+        let reader = thread::Builder::new()
+            .name("moat-refresh-launcher-stderr".to_owned())
+            .spawn(move || read_launcher_stderr(stderr));
+        let reader = reader.ok();
+        let status = status_receiver
+            .recv()
+            .map_err(|_| format!("process reaper stopped before {launcher_display} exited"))?;
+        let stderr = reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        let stderr_text = stderr_text.trim_end();
+        let outcome = match status.code() {
+            Some(code) => format!("exited with status {code}"),
+            None => match status.signal() {
+                Some(signal) => format!("terminated by signal {signal}"),
+                None => "ended unsuccessfully".to_owned(),
+            },
+        };
+        if stderr_text.is_empty() {
+            Err(format!("{launcher_display} {outcome}"))
+        } else {
+            Err(format!("{launcher_display} {outcome}: {stderr_text}"))
+        }
+    }
+}
+
+fn sibling_launcher_path() -> PathBuf {
+    if let Some(argument_zero) = env::args_os().next() {
+        let path = PathBuf::from(&argument_zero);
+        if path.is_absolute()
+            || path
+                .parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty())
+        {
+            return path.with_file_name("moat-launcher");
+        }
+    }
+    env::current_exe().map_or_else(
+        |_| PathBuf::from("/bin/moat-launcher"),
+        |path| path.with_file_name("moat-launcher"),
+    )
+}
+
+fn read_launcher_stderr(stderr: Option<std::process::ChildStderr>) -> Vec<u8> {
+    let Some(mut stderr) = stderr else {
+        return Vec::new();
+    };
+    let mut captured = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(bytes_read) => {
+                let remaining = MAX_LAUNCHER_STDERR_BYTES.saturating_sub(captured.len());
+                let take = remaining.min(bytes_read);
+                captured.extend_from_slice(&buffer[..take]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn wake_refresh_accepted() {
+    REFRESH_ACCEPTED.store(true, Ordering::SeqCst);
+    forwarding::notify_signal_pipe(SHUTDOWN_SIGNAL_WAKE_FD.load(Ordering::SeqCst), 2);
+}
+
+fn refresh_accepted() -> bool {
+    REFRESH_ACCEPTED.load(Ordering::SeqCst)
+}
+
+fn exec_sibling_launcher(runtime: &RefreshRuntime) {
+    let launcher = sibling_launcher_path();
+    let mut command = Command::new(&launcher);
+    command.current_dir(&runtime.project_root);
+    runtime.base_environment.apply_cleared(&mut command);
+    let error = command.exec();
     log(
-        LogLevel::Info,
+        LogLevel::Error,
         None,
-        format_args!("shutting down on signal {signal}"),
+        format_args!(
+            "failed to exec sibling moat-launcher {}: {}",
+            log_path(&launcher),
+            log_text(&error.to_string())
+        ),
     );
-    drop(listener);
-    remove_command_socket(socket_path);
-    shutdown_commands(&registry, signal);
-    Ok(ExitCode::SUCCESS)
 }
 
 fn log_level_from_configuration(
@@ -282,18 +490,27 @@ fn received_shutdown_signal() -> Option<i32> {
     (signal != 0).then_some(signal)
 }
 
+enum ServeOutcome {
+    Signal(i32),
+    RefreshAccepted,
+}
+
 fn serve(
     listener: &UnixListener,
     reaper: &Arc<ProcessReaper>,
     registry: &Arc<CommandRegistry>,
+    runtime: &Arc<RefreshRuntime>,
     signals: &mut ShutdownSignals,
     probe_timeout: Option<Duration>,
-) -> io::Result<i32> {
+) -> io::Result<ServeOutcome> {
     let listener_fd = listener.as_raw_fd();
     let signal_fd = signals.poll_fd();
     loop {
         if let Some(signal) = received_shutdown_signal() {
-            return Ok(signal);
+            return Ok(ServeOutcome::Signal(signal));
+        }
+        if refresh_accepted() {
+            return Ok(ServeOutcome::RefreshAccepted);
         }
         let mut poll_fds = [
             libc::pollfd {
@@ -311,20 +528,31 @@ fn serve(
         if poll_fds[1].revents != 0 {
             signals.drain();
             if let Some(signal) = received_shutdown_signal() {
-                return Ok(signal);
+                return Ok(ServeOutcome::Signal(signal));
+            }
+            if refresh_accepted() {
+                return Ok(ServeOutcome::RefreshAccepted);
             }
         }
         if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             loop {
                 if let Some(signal) = received_shutdown_signal() {
-                    return Ok(signal);
+                    return Ok(ServeOutcome::Signal(signal));
+                }
+                if refresh_accepted() {
+                    return Ok(ServeOutcome::RefreshAccepted);
                 }
                 match listener.accept() {
                     Ok((stream, _address)) => {
+                        if refresh_accepted() {
+                            drop(stream);
+                            return Ok(ServeOutcome::RefreshAccepted);
+                        }
                         if let Err(error) = spawn_connection(
                             stream,
                             Arc::clone(reaper),
                             Arc::clone(registry),
+                            Arc::clone(runtime),
                             probe_timeout,
                         ) {
                             log(
@@ -708,11 +936,12 @@ fn spawn_connection(
     stream: UnixStream,
     reaper: Arc<ProcessReaper>,
     registry: Arc<CommandRegistry>,
+    runtime: Arc<RefreshRuntime>,
     probe_timeout: Option<Duration>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("moat-connection".to_owned())
-        .spawn(move || handle_connection(stream, &reaper, &registry, probe_timeout))
+        .spawn(move || handle_connection(stream, &reaper, &registry, &runtime, probe_timeout))
         .map(|_handle| ())
 }
 
@@ -762,6 +991,7 @@ fn handle_connection(
     mut stream: UnixStream,
     reaper: &ProcessReaper,
     registry: &CommandRegistry,
+    runtime: &RefreshRuntime,
     probe_timeout: Option<Duration>,
 ) {
     let request_deadline = Instant::now() + HANDSHAKE_READ_TIMEOUT;
@@ -804,7 +1034,7 @@ fn handle_connection(
             return;
         }
         Err(FrameReadError::InvalidFrame { kind, error }) => {
-            if kind == FrameKind::Command {
+            if matches!(kind, FrameKind::Command | FrameKind::ControlRequest) {
                 log_rejected_protocol_error(&error);
             } else {
                 log(
@@ -816,26 +1046,84 @@ fn handle_connection(
             return;
         }
     };
-    let ClientFrame::Command(command) = frame else {
-        log(
-            LogLevel::Warning,
-            None,
-            format_args!("rejected connection: malformed frame: expected command frame"),
-        );
-        return;
-    };
-    if let Err(error) = stream.set_read_timeout(None) {
-        log(
-            LogLevel::Warning,
-            None,
-            format_args!(
-                "rejected connection: failed to clear connection read timeout: {}",
-                log_text(&error.to_string())
-            ),
+    match frame {
+        ClientFrame::Command(command) => {
+            if let Err(error) = stream.set_read_timeout(None) {
+                log(
+                    LogLevel::Warning,
+                    None,
+                    format_args!(
+                        "rejected connection: failed to clear connection read timeout: {}",
+                        log_text(&error.to_string())
+                    ),
+                );
+                return;
+            }
+            execute_forwarded_command(stream, &writer, &command, reaper, registry, probe_timeout);
+        }
+        ClientFrame::ControlRequest(request) => {
+            handle_control_request(&writer, &request, runtime);
+        }
+        _ => {
+            log(
+                LogLevel::Warning,
+                None,
+                format_args!("rejected connection: malformed frame: expected command frame"),
+            );
+        }
+    }
+}
+
+fn handle_control_request(
+    writer: &ServerFrameWriter<UnixStream>,
+    request: &ControlRequestFrame,
+    runtime: &RefreshRuntime,
+) {
+    let _guard = runtime
+        .reconcile
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if refresh_accepted() {
+        send_control_failure(
+            writer,
+            "moat devshell environment refresh is already accepted".to_owned(),
         );
         return;
     }
-    execute_forwarded_command(stream, &writer, &command, reaper, registry, probe_timeout);
+    if runtime.fingerprint_is_current(&request.desired_fingerprint) {
+        let _ = writer.send(&ServerFrame::ControlResponse(ControlOutcome::Current));
+        return;
+    }
+    match runtime.prepare_cache() {
+        Ok(()) => {
+            log(
+                LogLevel::Info,
+                None,
+                format_args!("accepted moat devshell environment refresh"),
+            );
+            let _ = writer.send(&ServerFrame::ControlResponse(
+                ControlOutcome::RefreshAccepted,
+            ));
+            wake_refresh_accepted();
+        }
+        Err(detail) => {
+            log(
+                LogLevel::Error,
+                None,
+                format_args!(
+                    "failed to refresh moat devshell environment: {}",
+                    log_text(&detail)
+                ),
+            );
+            send_control_failure(writer, detail);
+        }
+    }
+}
+
+fn send_control_failure(writer: &ServerFrameWriter<UnixStream>, message: String) {
+    let _ = writer.send(&ServerFrame::ControlResponse(ControlOutcome::Failed {
+        message,
+    }));
 }
 
 fn log_rejected_protocol_error(error: &ProtocolError) {
@@ -2310,7 +2598,7 @@ fn process_input_frame(
         }
         ClientFrame::Pong => {}
         ClientFrame::Credit(credit) => context.output_credits.grant(credit),
-        ClientFrame::Hello { .. } | ClientFrame::Command(_) => {
+        ClientFrame::Hello { .. } | ClientFrame::Command(_) | ClientFrame::ControlRequest(_) => {
             reject_client_frame(
                 "rejected frame during command: malformed frame: unexpected frame kind".to_owned(),
                 context.connection,

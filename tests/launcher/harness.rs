@@ -334,6 +334,16 @@ impl Workspace {
                         value, "<unset>",
                         "{context}: {process} must not inherit __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual log: {contents:?}"
                     );
+                } else if let Some(value) = line.strip_prefix("loaded-fingerprint=") {
+                    assert_ne!(
+                        value, "<unset>",
+                        "{context}: {process} must inherit __NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT; actual log: {contents:?}"
+                    );
+                } else if let Some(value) = line.strip_prefix("base-environment=") {
+                    assert_ne!(
+                        value, "<unset>",
+                        "{context}: {process} must inherit __NIX_MOAT_BASE_ENVIRONMENT; actual log: {contents:?}"
+                    );
                 } else {
                     panic!(
                         "{context}: {process} wrote an unexpected environment log line: {line:?}"
@@ -676,6 +686,8 @@ if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${__NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
   printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
   printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'loaded-fingerprint=%s\n' "${__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'base-environment=%s\n' "${__NIX_MOAT_BASE_ENVIRONMENT-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
 fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
 if [ "${FAKE_SERVER_WAIT_FOR_RELEASE:-0}" = "1" ]; then
