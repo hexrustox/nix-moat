@@ -87,7 +87,10 @@ in
         package: builtins.unsafeDiscardStringContext "${package}"
       ) commandWrapperPackages;
       moatDevShellHook =
-        "export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
+        "export __NIX_MOAT_LOG_LEVEL="
+        + lib.escapeShellArg validatedLogLevel
+        + "\n"
+        + "export __NIX_MOAT_COMMAND_WRAPPER_PACKAGES="
         + lib.escapeShellArg (builtins.toJSON commandWrapperPackagePaths)
         + "\n";
 
@@ -109,7 +112,6 @@ in
           ;
         watchFiles = validatedWatchFiles;
         moatDevShellName = validatedMoatDevShellName;
-        logLevel = validatedLogLevel;
         hostBinPaths = map builtins.unsafeDiscardStringContext configuredHostBinPaths;
         podmanCreateOptions = validatedPodmanOptions;
       };
