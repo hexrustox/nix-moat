@@ -5,6 +5,10 @@
 //! Startup handshake responses are armed explicitly per test through the
 //! scripted responder in `ctl_support`.
 
+#[expect(
+    dead_code,
+    reason = "tests/common is shared across integration test crates that each use a subset"
+)]
 mod common;
 mod ctl_support;
 #[expect(
@@ -23,6 +27,8 @@ mod config;
 mod direnv_watch_files;
 #[path = "ctl/errors.rs"]
 mod errors;
+#[path = "ctl/freshness.rs"]
+mod freshness;
 #[path = "ctl/harness.rs"]
 mod harness;
 #[path = "ctl/host_entry.rs"]
@@ -72,17 +78,20 @@ use std::time::Duration;
 use common::{
     LAUNCHER_STATE_KIND, MAX_HANDSHAKE_PAYLOAD, SERVER_READY_FRAME, SERVER_READY_KIND,
     STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
-    expected_moat_dev_shell_fingerprint, handshake_frame, launcher_config_json_with_devshell_name,
-    launcher_state_frame,
+    expected_container_fingerprint, expected_moat_dev_shell_fingerprint, handshake_frame,
+    launcher_config_json_with_devshell_name, launcher_state_frame,
 };
 use ctl_support::{
-    EMPTY_MOAT_DEV_SHELL_FINGERPRINT, ExpectedCreate, HandshakeReaction, IMAGE_DRV, IMAGE_PATH,
-    IMAGE_REF, MOAT_CTL_BIN, REMOVED_WRAPPER_DIR_ENV, Workspace, assert_failure,
-    assert_startup_socket_removed, assert_stdout_empty, assert_success, assert_success_with_states,
-    assert_success_with_stderr, base_ctl_config_value, connect_startup_socket, ctl_config_json,
-    expected_command_wrapper_dir, expected_container_name, expected_host_output_bytes,
-    expected_stdout, invalid_ctl_config_cases, launcher_config_json, project_id,
-    seed_devshell_cache, shell_quote, string_args, wait_for_process_exit, wait_for_startup_socket,
+    CONTAINER_FINGERPRINT_LABEL, EMPTY_MOAT_DEV_SHELL_FINGERPRINT, ExpectedCreate,
+    HandshakeReaction, IMAGE_DRV, IMAGE_PATH, IMAGE_REF, MOAT_CTL_BIN,
+    MOAT_DEV_SHELL_FINGERPRINT_LABEL, REMOVED_WRAPPER_DIR_ENV, ServerReply, Workspace,
+    assert_failure, assert_startup_socket_removed, assert_stdout_empty, assert_success,
+    assert_success_with_states, assert_success_with_stderr, base_ctl_config_value,
+    connect_startup_socket, container_fingerprint_for_options, ctl_config_json,
+    default_container_fingerprint, expected_command_wrapper_dir, expected_container_name,
+    expected_host_output_bytes, expected_stdout, invalid_ctl_config_cases, launcher_config_json,
+    project_id, seed_devshell_cache, shell_quote, string_args, wait_for_process_exit,
+    wait_for_startup_socket,
 };
 use support::polling::wait_until_default;
 use support::process::{ChildIo, OutputTarget, RunningChild, StdinInput};

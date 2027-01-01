@@ -25,8 +25,6 @@ pub enum OwnedVariable {
     ClientConfig,
     /// Control configuration consumed by `moat-ctl`.
     CtlConfig,
-    /// Launcher configuration consumed by the **moat launcher**.
-    LauncherConfig,
     /// Canonical **project root** exported by the **host devshell**.
     ProjectRoot,
     /// **Moat container** name exported by the **host devshell**.
@@ -39,6 +37,10 @@ pub enum OwnedVariable {
     ProbeTimeout,
     /// Log level consumed by the **moat server**.
     LogLevel,
+    /// Moat devshell fingerprint loaded by the **moat server**.
+    LoadedMoatDevShellFingerprint,
+    /// Encoded base environment captured by the **moat server**.
+    BaseEnvironment,
 }
 
 impl OwnedVariable {
@@ -48,13 +50,14 @@ impl OwnedVariable {
         match self {
             Self::ClientConfig => "__NIX_MOAT_CLIENT_CONFIG",
             Self::CtlConfig => "__NIX_MOAT_CTL_CONFIG",
-            Self::LauncherConfig => "__NIX_MOAT_LAUNCHER_CONFIG",
             Self::ProjectRoot => "__NIX_MOAT_PROJECT_ROOT",
             Self::Container => "__NIX_MOAT_CONTAINER",
             Self::ServerPath => "__NIX_MOAT_SERVER_PATH",
             Self::CommandWrapperPackages => "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
             Self::ProbeTimeout => "__NIX_MOAT_PROBE_TIMEOUT",
             Self::LogLevel => "__NIX_MOAT_LOG_LEVEL",
+            Self::LoadedMoatDevShellFingerprint => "__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT",
+            Self::BaseEnvironment => "__NIX_MOAT_BASE_ENVIRONMENT",
         }
     }
 
@@ -80,9 +83,6 @@ pub const CLIENT_CONFIG_ENV: &str = OwnedVariable::ClientConfig.name();
 /// Environment variable carrying the host control configuration.
 pub const CTL_CONFIG_ENV: &str = OwnedVariable::CtlConfig.name();
 
-/// Environment variable carrying the moat launcher configuration.
-pub const LAUNCHER_CONFIG_ENV: &str = OwnedVariable::LauncherConfig.name();
-
 /// Environment variable carrying the project root exported by the host devshell.
 pub const PROJECT_ROOT_ENV: &str = OwnedVariable::ProjectRoot.name();
 
@@ -98,8 +98,12 @@ pub const COMMAND_WRAPPER_PACKAGES_ENV: &str = OwnedVariable::CommandWrapperPack
 /// Environment variable carrying the moat server liveness probe timeout.
 pub const PROBE_TIMEOUT_ENV: &str = OwnedVariable::ProbeTimeout.name();
 
-/// Environment variable carrying the moat server log level.
-pub const LOG_LEVEL_ENV: &str = OwnedVariable::LogLevel.name();
+/// Environment variable carrying the moat devshell fingerprint loaded by the moat server.
+pub const LOADED_DEVSHELL_FINGERPRINT_ENV: &str =
+    OwnedVariable::LoadedMoatDevShellFingerprint.name();
+
+/// Environment variable carrying the encoded base environment captured by the moat server.
+pub const BASE_ENVIRONMENT_ENV: &str = OwnedVariable::BaseEnvironment.name();
 
 /// Remedy hint for failures caused by missing or malformed host-provided
 /// configuration or identity.
@@ -163,10 +167,6 @@ pub const OWNERSHIP_MANIFEST: &[VariableOwnership] = &[
         owners: &[Owner::MoatCtl],
     },
     VariableOwnership {
-        variable: OwnedVariable::LauncherConfig,
-        owners: &[Owner::MoatLauncher],
-    },
-    VariableOwnership {
         variable: OwnedVariable::ProjectRoot,
         owners: &[Owner::MoatClient, Owner::MoatCtl],
     },
@@ -188,6 +188,14 @@ pub const OWNERSHIP_MANIFEST: &[VariableOwnership] = &[
     },
     VariableOwnership {
         variable: OwnedVariable::LogLevel,
+        owners: &[Owner::MoatServer],
+    },
+    VariableOwnership {
+        variable: OwnedVariable::LoadedMoatDevShellFingerprint,
+        owners: &[Owner::MoatServer],
+    },
+    VariableOwnership {
+        variable: OwnedVariable::BaseEnvironment,
         owners: &[Owner::MoatServer],
     },
 ];
@@ -427,7 +435,7 @@ mod tests {
 
     #[test]
     fn ownership_manifest_names_every_variable_and_its_owners() {
-        let expected: [(&str, OwnedVariable, &[Owner]); 9] = [
+        let expected: [(&str, OwnedVariable, &[Owner]); 10] = [
             (
                 "__NIX_MOAT_CLIENT_CONFIG",
                 OwnedVariable::ClientConfig,
@@ -437,11 +445,6 @@ mod tests {
                 "__NIX_MOAT_CTL_CONFIG",
                 OwnedVariable::CtlConfig,
                 &[Owner::MoatCtl],
-            ),
-            (
-                "__NIX_MOAT_LAUNCHER_CONFIG",
-                OwnedVariable::LauncherConfig,
-                &[Owner::MoatLauncher],
             ),
             (
                 "__NIX_MOAT_PROJECT_ROOT",
@@ -471,6 +474,16 @@ mod tests {
             (
                 "__NIX_MOAT_LOG_LEVEL",
                 OwnedVariable::LogLevel,
+                &[Owner::MoatServer],
+            ),
+            (
+                "__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT",
+                OwnedVariable::LoadedMoatDevShellFingerprint,
+                &[Owner::MoatServer],
+            ),
+            (
+                "__NIX_MOAT_BASE_ENVIRONMENT",
+                OwnedVariable::BaseEnvironment,
                 &[Owner::MoatServer],
             ),
         ];
@@ -512,20 +525,30 @@ mod tests {
                 .any(|entry| entry.variable().name() == "__NIX_MOAT_COMMAND_WRAPPER_DIR"),
             "removed __NIX_MOAT_COMMAND_WRAPPER_DIR must not appear in the ownership manifest"
         );
+        assert!(
+            !OWNERSHIP_MANIFEST
+                .iter()
+                .any(|entry| entry.variable().name() == "__NIX_MOAT_LAUNCHER_CONFIG"),
+            "removed __NIX_MOAT_LAUNCHER_CONFIG must not appear in the ownership manifest"
+        );
     }
 
     #[test]
     fn capture_selects_only_owned_variables_and_removes_them_immediately() {
-        let all_variables: [(&str, &[u8]); 9] = [
+        let all_variables: [(&str, &[u8]); 10] = [
             ("__NIX_MOAT_CLIENT_CONFIG", b"client"),
             ("__NIX_MOAT_CTL_CONFIG", b"ctl"),
-            ("__NIX_MOAT_LAUNCHER_CONFIG", b"launcher"),
             ("__NIX_MOAT_PROJECT_ROOT", b"/project"),
             ("__NIX_MOAT_CONTAINER", b"container"),
             ("__NIX_MOAT_SERVER_PATH", b"/bin/moat-server"),
             ("__NIX_MOAT_COMMAND_WRAPPER_PACKAGES", b"[]"),
             ("__NIX_MOAT_PROBE_TIMEOUT", b"7"),
             ("__NIX_MOAT_LOG_LEVEL", b"warning"),
+            (
+                "__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT",
+                br#"{"state":"empty"}"#,
+            ),
+            ("__NIX_MOAT_BASE_ENVIRONMENT", b"AAAAAA=="),
         ];
         let mut entries = all_variables.to_vec();
         let unowned: [(&str, &[u8]); 4] = [
@@ -553,13 +576,17 @@ mod tests {
                 Owner::MoatLauncher,
                 &[
                     "__NIX_MOAT_COMMAND_WRAPPER_PACKAGES",
-                    "__NIX_MOAT_LAUNCHER_CONFIG",
                     "__NIX_MOAT_SERVER_PATH",
                 ],
             ),
             (
                 Owner::MoatServer,
-                &["__NIX_MOAT_LOG_LEVEL", "__NIX_MOAT_PROBE_TIMEOUT"],
+                &[
+                    "__NIX_MOAT_BASE_ENVIRONMENT",
+                    "__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT",
+                    "__NIX_MOAT_LOG_LEVEL",
+                    "__NIX_MOAT_PROBE_TIMEOUT",
+                ],
             ),
         ];
 
@@ -718,7 +745,6 @@ mod tests {
         let expected = [
             (OwnedVariable::ClientConfig, "__NIX_MOAT_CLIENT_CONFIG"),
             (OwnedVariable::CtlConfig, "__NIX_MOAT_CTL_CONFIG"),
-            (OwnedVariable::LauncherConfig, "__NIX_MOAT_LAUNCHER_CONFIG"),
             (OwnedVariable::ProjectRoot, "__NIX_MOAT_PROJECT_ROOT"),
             (OwnedVariable::Container, "__NIX_MOAT_CONTAINER"),
             (OwnedVariable::ServerPath, "__NIX_MOAT_SERVER_PATH"),
@@ -728,6 +754,14 @@ mod tests {
             ),
             (OwnedVariable::ProbeTimeout, "__NIX_MOAT_PROBE_TIMEOUT"),
             (OwnedVariable::LogLevel, "__NIX_MOAT_LOG_LEVEL"),
+            (
+                OwnedVariable::LoadedMoatDevShellFingerprint,
+                "__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT",
+            ),
+            (
+                OwnedVariable::BaseEnvironment,
+                "__NIX_MOAT_BASE_ENVIRONMENT",
+            ),
         ];
         for (variable, name) in expected {
             assert_eq!(

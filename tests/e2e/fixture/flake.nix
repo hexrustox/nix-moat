@@ -123,6 +123,48 @@
             printf '#!/bin/sh\nprintf "split-tool\\n"\n' > $bin/bin/moat-e2e-split-tool
             chmod 755 $bin/bin/moat-e2e-split-tool
           '';
+      fixtureWatchValue = lib.strings.trim (builtins.readFile ./fixture-watch.txt);
+      fixtureWatchedPackage = pkgs.writeShellScriptBin "moat-e2e-watched-tool" ''
+        printf 'watched-tool:%s env:%s\n' ${lib.escapeShellArg fixtureWatchValue} "''${MOAT_E2E_WATCHED_ENV-unset}"
+      '';
+      fixtureStateTool = pkgs.writeShellScriptBin "moat-e2e-state-tool" ''
+        case "''${1-}" in
+          write)
+            mkdir -p "$(dirname "$2")"
+            printf '%s' "$3" > "$2"
+            ;;
+          read)
+            if [ -f "$2" ]; then
+              cat "$2"
+            else
+              printf 'absent\n'
+            fi
+            ;;
+          exists)
+            if [ -f "$2" ]; then
+              printf 'present\n'
+            else
+              printf 'absent\n'
+            fi
+            ;;
+          *)
+            printf 'usage: moat-e2e-state-tool <write|read|exists> <path> [value]\n' >&2
+            exit 2
+            ;;
+        esac
+      '';
+      fixtureActiveTool = pkgs.writeShellScriptBin "moat-e2e-active-tool" ''
+        started=$1
+        terminated=$2
+        trap 'printf "term\n" > "$terminated"; exit 0' TERM
+        : > "$started"
+        while :; do sleep 0.1; done
+      '';
+      freshnessMoatShellHook =
+        if fixtureWatchValue == "broken" then
+          throw "fixture watched input is broken"
+        else
+          "export MOAT_E2E_WATCHED_ENV=${lib.escapeShellArg fixtureWatchValue}";
       mkFixtureMoat = extra: nix-moat.lib.mkMoat (mkMoatArgs // extra);
       moat = mkFixtureMoat { };
       moatWithForwardEnv = mkFixtureMoat {
@@ -295,6 +337,22 @@
       moatWithMissingConfigBase = mkFixtureMoat { image = missingConfigArchive; };
       moatWithMultiImageBase = mkFixtureMoat { image = multiImageArchive; };
       moatWithMissingLayerBase = mkFixtureMoat { image = missingLayerArchive; };
+      freshnessMoat = mkFixtureMoat {
+        moatDevShellName = "freshness";
+        watchFiles = [ "fixture-watch.txt" ];
+        commandWrappers = [ fixtureWatchedPackage ];
+      };
+      freshnessEmptyMoat = mkFixtureMoat {
+        moatDevShellName = "freshness";
+        watchFiles = [ ];
+        commandWrappers = [ fixtureWatchedPackage ];
+      };
+      freshnessAltImageMoat = mkFixtureMoat {
+        moatDevShellName = "freshness";
+        watchFiles = [ "fixture-watch.txt" ];
+        commandWrappers = [ fixtureWatchedPackage ];
+        image = baseImage;
+      };
       managedStoreCollision = builtins.unsafeDiscardStringContext "${pkgs.bash}";
       mkBaseRoot =
         name: marker:
@@ -494,6 +552,17 @@
         packages = [ fixtureHostPackage ];
         shellHook = extraHostShellHook;
       };
+      freshnessMoatDevShell = composeMoatDevShell freshnessMoat.moatDevShell {
+        packages = [
+          fixtureStateTool
+          fixtureActiveTool
+          pkgs.coreutils
+        ];
+        shellHook = freshnessMoatShellHook;
+      };
+      freshnessHostShell = composeHostDevShell freshnessMoat.hostDevShell { };
+      freshnessEmptyHostShell = composeHostDevShell freshnessEmptyMoat.hostDevShell { };
+      freshnessAltImageHostShell = composeHostDevShell freshnessAltImageMoat.hostDevShell { };
       packagePath = package: builtins.unsafeDiscardStringContext "${package}";
       packagePaths = map packagePath;
       controlConfigFromMoat =
@@ -539,10 +608,14 @@
         host-package-wrappers = packageCommandWrapperHostShell;
         host-wrappers-alt = changedCommandWrapperHostShell;
         host-contributed-change = changedContributedCommandWrapperHostShell;
+        host-freshness = freshnessHostShell;
+        host-freshness-empty = freshnessEmptyHostShell;
+        host-freshness-alt-image = freshnessAltImageHostShell;
         moat = composedMoatShell;
         moat-alt = composeMoatDevShell moatWithChangedMoatDevshellCommandWrappers.moatDevShell {
           packages = [ fixtureProjectDevshellTool ];
         };
+        freshness = freshnessMoatDevShell;
       };
       fixtureMoatPackagePaths.${system} = [
         (builtins.unsafeDiscardStringContext fixtureMoatPackage.outPath)
@@ -595,6 +668,12 @@
         info = controlConfigFromMoat (mkFixtureMoat {
           logLevel = "info";
         });
+      };
+      logLevelMoatDevShellHooks.${system} = {
+        default = moat.moatDevShell.shellHook;
+        error = (mkFixtureMoat { logLevel = "error"; }).moatDevShell.shellHook;
+        warning = (mkFixtureMoat { logLevel = "warning"; }).moatDevShell.shellHook;
+        info = (mkFixtureMoat { logLevel = "info"; }).moatDevShell.shellHook;
       };
       commandWrapperConfigs.${system} = {
         default = controlConfigFromMoat moat;
@@ -840,16 +919,16 @@
         defaultImageTag = moat.image.imageTag;
       };
       invalidLogLevelArguments.${system} = {
-        nonString = (mkFixtureMoat { logLevel = 42; }).hostDevShell.shellHook;
-        nullValue = (mkFixtureMoat { logLevel = null; }).hostDevShell.shellHook;
-        listValue = (mkFixtureMoat { logLevel = [ "info" ]; }).hostDevShell.shellHook;
-        empty = (mkFixtureMoat { logLevel = ""; }).hostDevShell.shellHook;
-        uppercase = (mkFixtureMoat { logLevel = "INFO"; }).hostDevShell.shellHook;
-        mixedCase = (mkFixtureMoat { logLevel = "Warning"; }).hostDevShell.shellHook;
-        unsupported = (mkFixtureMoat { logLevel = "debug"; }).hostDevShell.shellHook;
-        leadingWhitespace = (mkFixtureMoat { logLevel = " info"; }).hostDevShell.shellHook;
-        trailingWhitespace = (mkFixtureMoat { logLevel = "warning "; }).hostDevShell.shellHook;
-        context = (mkFixtureMoat { logLevel = "${pkgs.hello}"; }).hostDevShell.shellHook;
+        nonString = (mkFixtureMoat { logLevel = 42; }).moatDevShell.shellHook;
+        nullValue = (mkFixtureMoat { logLevel = null; }).moatDevShell.shellHook;
+        listValue = (mkFixtureMoat { logLevel = [ "info" ]; }).moatDevShell.shellHook;
+        empty = (mkFixtureMoat { logLevel = ""; }).moatDevShell.shellHook;
+        uppercase = (mkFixtureMoat { logLevel = "INFO"; }).moatDevShell.shellHook;
+        mixedCase = (mkFixtureMoat { logLevel = "Warning"; }).moatDevShell.shellHook;
+        unsupported = (mkFixtureMoat { logLevel = "debug"; }).moatDevShell.shellHook;
+        leadingWhitespace = (mkFixtureMoat { logLevel = " info"; }).moatDevShell.shellHook;
+        trailingWhitespace = (mkFixtureMoat { logLevel = "warning "; }).moatDevShell.shellHook;
+        context = (mkFixtureMoat { logLevel = "${pkgs.hello}"; }).moatDevShell.shellHook;
       };
       invalidPlainStringArguments.${system} = {
         forwardEnvNonList =

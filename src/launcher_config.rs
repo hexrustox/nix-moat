@@ -1,12 +1,26 @@
 //! Shared strict JSON configuration for `moat-launcher`.
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config_json;
 use crate::devshell_name::MoatDevShellSelector;
 use crate::failure::{Detail, Failure, quote};
 use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
-use crate::owned_environment::LAUNCHER_CONFIG_ENV;
+use crate::{MOAT_DIR, ensure_gitignore, ensure_moat_dir};
+
+/// File name of the project-local launcher configuration under `.nix-moat/`.
+pub const LAUNCHER_CONFIG_FILE: &str = "launcher-config.json";
+
+/// Returns the project-local launcher configuration path under `.nix-moat/`.
+#[must_use]
+pub fn launcher_config_path(project_root: &Path) -> PathBuf {
+    project_root.join(MOAT_DIR).join(LAUNCHER_CONFIG_FILE)
+}
 
 /// Validated launcher configuration shared by `moat-ctl` and `moat-launcher`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,15 +107,69 @@ impl LauncherConfig {
         &self.moat_dev_shell_name
     }
 
-    /// Strictly parses launcher configuration JSON bytes.
+    /// Strictly parses launcher configuration JSON bytes read from `path`.
     ///
     /// # Errors
     ///
-    /// Returns an error naming [`LAUNCHER_CONFIG_ENV`] when the input is not
-    /// valid UTF-8, is malformed JSON, has unknown, missing, duplicate, or
-    /// wrongly typed fields, has trailing data, or violates a string constraint.
-    pub fn parse(value: &[u8]) -> Result<Self, Failure> {
-        config_json::parse(LAUNCHER_CONFIG_ENV, value)
+    /// Returns a file-oriented error naming `path` when the input is not valid
+    /// UTF-8, is malformed JSON, has unknown, missing, duplicate, or wrongly
+    /// typed fields, has trailing data, or violates a string constraint.
+    pub fn parse_file(path: &Path, value: &[u8]) -> Result<Self, Failure> {
+        config_json::parse_with(value, |detail| {
+            Failure::invalid(format!(
+                "launcher configuration file {}",
+                quote(path.display())
+            ))
+            .cause(detail)
+        })
+    }
+
+    /// Reads and strictly parses the launcher configuration file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a file-oriented error when the file cannot be read or its
+    /// contents fail validation.
+    pub fn read_file(path: &Path) -> Result<Self, Failure> {
+        let value = fs::read(path).map_err(|error| {
+            Failure::cannot(
+                "read",
+                format!("launcher configuration file {}", quote(path.display())),
+            )
+            .cause(error)
+        })?;
+        Self::parse_file(path, &value)
+    }
+
+    /// Reads and validates the project-local launcher configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns a file-oriented error when the project-local file is missing,
+    /// unreadable, or invalid.
+    pub fn load(project_root: &Path) -> Result<Self, Failure> {
+        Self::read_file(&launcher_config_path(project_root))
+    }
+
+    /// Atomically writes this configuration to the project-local file.
+    ///
+    /// Prepares `.nix-moat/`, stages the JSON in a private sibling file, and
+    /// renames it over the destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `.nix-moat/` cannot be prepared, the JSON cannot
+    /// be serialized, the staging file cannot be created or written, or the
+    /// staged file cannot be renamed over the destination.
+    pub fn write_to_project_root(&self, project_root: &Path) -> Result<(), Failure> {
+        let moat_dir = project_root.join(MOAT_DIR);
+        ensure_moat_dir(&moat_dir)
+            .map_err(|error| Failure::cannot("prepare", quote(moat_dir.display())).cause(error))?;
+        let gitignore = moat_dir.join(".gitignore");
+        ensure_gitignore(&gitignore)
+            .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
+        let contents = self.to_json()?;
+        write_atomic(&launcher_config_path(project_root), contents.as_bytes())
     }
 
     /// Serializes this configuration to strict JSON.
@@ -113,6 +181,58 @@ impl LauncherConfig {
         serde_json::to_string(self)
             .map_err(|error| Failure::cannot("serialize", "launcher configuration").cause(error))
     }
+}
+
+fn write_atomic(destination: &Path, contents: &[u8]) -> Result<(), Failure> {
+    let destination_path = format!(
+        "launcher configuration file {}",
+        quote(destination.display())
+    );
+    let staging_path = |staging: &Path| {
+        format!(
+            "launcher configuration staging file {}",
+            quote(staging.display())
+        )
+    };
+    let destination_failure = |action: &str| Failure::cannot(action, destination_path.clone());
+    let staging_failure =
+        |action: &str, staging: &Path| Failure::cannot(action, staging_path(staging));
+    let parent = destination.parent().ok_or_else(|| {
+        destination_failure("write").cause(Detail::new("path has no parent directory"))
+    })?;
+    let file_name = destination.file_name().map_or_else(
+        || "launcher-config".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let process_id = std::process::id();
+    for attempt in 0..1_000 {
+        let staging = parent.join(format!(".{file_name}.staging-{process_id}-{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)
+        {
+            Ok(mut file) => {
+                let write_result = file.write_all(contents);
+                drop(file);
+                if let Err(error) = write_result {
+                    let _ = fs::remove_file(&staging);
+                    return Err(staging_failure("write", &staging).cause(error));
+                }
+                if let Err(error) = fs::rename(&staging, destination) {
+                    let _ = fs::remove_file(&staging);
+                    return Err(destination_failure("publish").cause(error));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(staging_failure("create", &staging).cause(error));
+            }
+        }
+    }
+    Err(destination_failure("write").cause(Detail::new("could not create a unique staging file")))
 }
 
 #[derive(Deserialize)]
@@ -173,13 +293,21 @@ impl<T> RequiredValue<T> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fs;
+    use std::path::Path;
 
-    use super::LauncherConfig;
+    use super::{LauncherConfig, launcher_config_path};
+    use crate::failure::quote;
     use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
-    use crate::owned_environment::LAUNCHER_CONFIG_ENV;
     use crate::test_support::{
-        NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
+        NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES, TempDir,
     };
+
+    const TEST_PATH: &str = "/project/.nix-moat/launcher-config.json";
+
+    fn parse(value: &[u8]) -> Result<LauncherConfig, crate::Failure> {
+        LauncherConfig::parse_file(Path::new(TEST_PATH), value)
+    }
 
     fn active(value: &str) -> MoatDevShellFingerprint {
         MoatDevShellFingerprint::Active(value.to_owned())
@@ -204,7 +332,7 @@ mod tests {
             "active fingerprint must serialize as an explicit tagged object"
         );
         assert_eq!(
-            LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
+            parse(json.as_bytes()).expect("serialized configuration should parse"),
             config
         );
         assert_eq!(
@@ -233,7 +361,7 @@ mod tests {
             "Empty must serialize as an explicit tagged state without null or fingerprint content"
         );
         assert_eq!(
-            LauncherConfig::parse(json.as_bytes()).expect("serialized configuration should parse"),
+            parse(json.as_bytes()).expect("serialized configuration should parse"),
             config
         );
     }
@@ -246,11 +374,11 @@ mod tests {
         ];
 
         for json in legacy {
-            let error = LauncherConfig::parse(json.as_bytes())
-                .expect_err("legacy fingerprint shapes must be rejected");
+            let error =
+                parse(json.as_bytes()).expect_err("legacy fingerprint shapes must be rejected");
             assert!(
                 error.to_string().starts_with(&format!(
-                    "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+                    "invalid launcher configuration file '{TEST_PATH}': "
                 )),
                 "legacy shape must render one environment-variable summary; actual: {error}"
             );
@@ -259,15 +387,14 @@ mod tests {
 
     #[test]
     fn launcher_config_rejects_old_fingerprint_field_name() {
-        let error = LauncherConfig::parse(
-            br#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#,
-        )
-        .expect_err("old fingerprint field name must be rejected");
+        let error =
+            parse(br#"{"watchFilesFingerprint":null,"watchFiles":[],"moatDevShellName":"moat"}"#)
+                .expect_err("old fingerprint field name must be rejected");
         let message = error.to_string();
 
         assert!(
             message.starts_with(&format!(
-                "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+                "invalid launcher configuration file '{TEST_PATH}': "
             )),
             "parse failure must render one environment-variable summary; actual: {message:?}"
         );
@@ -305,12 +432,12 @@ mod tests {
         ];
 
         for (label, value, field) in cases {
-            let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
+            let error = parse(value.as_bytes()).expect_err(label);
             let detail = format!("missing field '{field}'");
 
             assert_eq!(
                 error.to_string(),
-                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {detail}"),
+                format!("invalid launcher configuration file '{TEST_PATH}': {detail}"),
                 "{label} must report the first absent field in schema order"
             );
             assert_eq!(
@@ -345,7 +472,7 @@ mod tests {
         ];
 
         for (label, value, expected_detail) in cases {
-            let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
+            let error = parse(value.as_bytes()).expect_err(label);
             let message = error.to_string();
             let cause = error
                 .source()
@@ -354,7 +481,7 @@ mod tests {
 
             assert!(
                 message.starts_with(&format!(
-                    "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+                    "invalid launcher configuration file '{TEST_PATH}': "
                 )),
                 "{label} must render one environment-variable summary; actual: {message:?}"
             );
@@ -367,7 +494,7 @@ mod tests {
 
     #[test]
     fn launcher_config_parse_reports_validation_as_single_cause() {
-        let error = LauncherConfig::parse(
+        let error = parse(
             br#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":["flake.lock"],"moatDevShellName":"moat"}"#,
         )
         .expect_err("empty fingerprint with watch files must be rejected");
@@ -375,7 +502,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "invalid environment variable {LAUNCHER_CONFIG_ENV}: moatDevShellFingerprint must be active when watchFiles is non-empty"
+                "invalid launcher configuration file '{TEST_PATH}': moatDevShellFingerprint must be active when watchFiles is non-empty"
             ),
             "validation error must render one environment summary and one validation cause"
         );
@@ -420,9 +547,9 @@ mod tests {
         ];
 
         for (label, value, expected_cause) in invalid_cases {
-            let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
+            let error = parse(value.as_bytes()).expect_err(label);
             let summary =
-                format!("invalid environment variable {LAUNCHER_CONFIG_ENV}: {expected_cause}");
+                format!("invalid launcher configuration file '{TEST_PATH}': {expected_cause}");
             let message = error.to_string();
 
             assert!(
@@ -523,11 +650,11 @@ mod tests {
         ];
 
         for (label, value, expected_detail) in invalid_cases {
-            let error = LauncherConfig::parse(value.as_bytes()).expect_err(label);
+            let error = parse(value.as_bytes()).expect_err(label);
             let message = error.to_string();
             assert!(
                 message.starts_with(&format!(
-                    "invalid environment variable {LAUNCHER_CONFIG_ENV}: "
+                    "invalid launcher configuration file '{TEST_PATH}': "
                 )),
                 "{label} must render one environment-variable summary; actual: {message:?}"
             );
@@ -550,7 +677,7 @@ mod tests {
             let value = format!(
                 r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{name}"}}"#
             );
-            let config = LauncherConfig::parse(value.as_bytes())
+            let config = parse(value.as_bytes())
                 .unwrap_or_else(|error| panic!("name {name:?} must be accepted: {error}"));
             assert_eq!(
                 config.moat_dev_shell_name(),
@@ -566,7 +693,7 @@ mod tests {
             let value = format!(
                 r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{configured}"}}"#
             );
-            let config = LauncherConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+            let config = parse(value.as_bytes()).unwrap_or_else(|error| {
                 panic!("selector {configured:?} must be accepted: {error}")
             });
             assert_eq!(
@@ -590,7 +717,7 @@ mod tests {
             let value = format!(
                 r#"{{"moatDevShellFingerprint":{{"state":"empty"}},"watchFiles":[],"moatDevShellName":"{configured}"}}"#
             );
-            let config = LauncherConfig::parse(value.as_bytes()).unwrap_or_else(|error| {
+            let config = parse(value.as_bytes()).unwrap_or_else(|error| {
                 panic!("selector {configured:?} must be accepted: {error}")
             });
             assert_eq!(
@@ -621,6 +748,90 @@ mod tests {
             error.to_string(),
             "invalid launcher configuration: moatDevShellName must be a devshell name matching \"[A-Za-z_][A-Za-z0-9_'-]*\" or a project-root-relative selector starting with './' and optionally ending with '#<name>', where <name> matches the same pattern",
             "direct validation must render a structured launcher configuration failure"
+        );
+    }
+
+    #[test]
+    fn launcher_config_round_trips_through_project_local_file() {
+        let temp = TempDir::new();
+        let config = LauncherConfig::new(
+            "my-moat".to_owned(),
+            active("fingerprint"),
+            vec!["b.lock".to_owned(), "a.lock".to_owned()],
+        )
+        .expect("test configuration should be valid");
+        let expected_json = config.to_json().expect("configuration should serialize");
+
+        config
+            .write_to_project_root(&temp.path)
+            .expect("launcher configuration should be written");
+
+        let path = launcher_config_path(&temp.path);
+        assert_eq!(
+            fs::read_to_string(&path).expect("launcher configuration file should be readable"),
+            expected_json,
+            "input: {config:?}; expected: written JSON at {}; actual differs",
+            path.display()
+        );
+        assert_eq!(
+            LauncherConfig::load(&temp.path)
+                .expect("written launcher configuration should load")
+                .to_json()
+                .expect("loaded configuration should serialize"),
+            expected_json,
+            "input: {config:?}; expected: loaded configuration to round-trip through {}",
+            path.display()
+        );
+        let mut entries: Vec<String> = fs::read_dir(temp.path.join(crate::MOAT_DIR))
+            .expect("moat directory should be readable")
+            .map(|entry| {
+                entry
+                    .expect("moat directory entry should be readable")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![".gitignore".to_owned(), "launcher-config.json".to_owned()],
+            "input: project root {}; expected: only gitignore and launcher configuration after atomic publish; actual entries: {entries:?}",
+            temp.path.display()
+        );
+    }
+
+    #[test]
+    fn launcher_config_reports_file_oriented_read_and_validation_errors() {
+        let temp = TempDir::new();
+        let path = launcher_config_path(&temp.path);
+
+        let missing = LauncherConfig::load(&temp.path).expect_err("missing file must fail");
+        assert!(
+            missing.to_string().starts_with(&format!(
+                "cannot read launcher configuration file {}: ",
+                quote(path.display())
+            )),
+            "input: missing {}; expected: file-oriented read failure; actual: {missing}",
+            path.display()
+        );
+
+        fs::create_dir_all(temp.path.join(crate::MOAT_DIR))
+            .expect("moat directory should be creatable");
+        fs::write(&path, b"{").expect("malformed launcher configuration should be writable");
+        let malformed = LauncherConfig::load(&temp.path).expect_err("malformed file must fail");
+        assert!(
+            malformed.to_string().starts_with(&format!(
+                "invalid launcher configuration file {}: ",
+                quote(path.display())
+            )),
+            "input: malformed {}; expected: file-oriented validation failure; actual: {malformed}",
+            path.display()
+        );
+        assert!(
+            !malformed.to_string().contains("environment variable"),
+            "input: malformed {}; expected: file-oriented failure without environment wording; actual: {malformed}",
+            path.display()
         );
     }
 }

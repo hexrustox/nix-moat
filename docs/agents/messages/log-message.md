@@ -22,7 +22,7 @@ Write each event as one line in one of these forms:
 
 ## Emission
 
-The configured minimum **Log level** determines which **Log messages** are written; see **Log level** in `GLOSSARY.md` for its accepted values, ordering, scope, central filtering, and when a changed `logLevel` takes effect (**manual teardown**).
+The configured minimum **Log level** determines which **Log messages** are written; see **Log level** in `GLOSSARY.md` for its accepted values, ordering, scope, central filtering, and how a changed `logLevel` follows **moat devshell cache** freshness.
 
 - Write a line only when its level is at or above the configured minimum **Log level**. Do not write filtered lines at all.
 - A condition earns a line independently of the configured minimum **Log level**. Assign its level by cause and let the configured threshold decide whether it is written.
@@ -30,8 +30,8 @@ The configured minimum **Log level** determines which **Log messages** are writt
 
 ### Levels
 
-- `ERROR`: the **moat server** failed at work it owns, or cleanup is incomplete.
-- `WARNING`: the **moat server** handled an unexpected external or **moat client** condition, or forced cleanup.
+- `ERROR`: the **moat server** failed at work it owns, including work delegated to an external command it invoked, or cleanup is incomplete.
+- `WARNING`: the **moat server** handled an unexpected external or **moat client** condition that it does not own, or forced cleanup.
 - `INFO`: expected **moat server** and command lifecycle events, including start failures caused by the requested working directory or executable.
 - Select the level by who or what caused the condition, not only by severity. Log a user's missing working directory as an `INFO` command outcome even though the command failed. Log malformed **moat client** traffic as a `WARNING` even when the **moat server** rejects it cleanly.
 - Do not add another level such as `DEBUG`.

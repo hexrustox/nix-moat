@@ -862,13 +862,7 @@ pub(super) fn verify_log_level_configs(project: &Path) {
             "fixture logLevel control configurations should be a JSON object; actual: {value:?}"
         );
     };
-    let cases = [
-        ("default", "info"),
-        ("error", "error"),
-        ("warning", "warning"),
-        ("info", "info"),
-    ];
-    for (name, expected) in cases {
+    for name in ["default", "error", "warning", "info"] {
         let config = configs
             .get(name)
             .and_then(Value::as_object)
@@ -877,10 +871,48 @@ pub(super) fn verify_log_level_configs(project: &Path) {
                     "logLevel configuration '{name}' should be a JSON object; actual configs: {configs:?}"
                 )
             });
+        assert!(
+            !config.contains_key("logLevel"),
+            "logLevel configuration '{name}' must not carry a logLevel field; expected: absent; actual config: {config:?}"
+        );
+    }
+}
+
+pub(super) fn verify_log_level_devshell_exports(project: &Path) {
+    let _phase = Phase::new("verify_log_level_devshell_exports");
+    let output = run_nix(
+        project,
+        &["eval", "--json", ".#logLevelMoatDevShellHooks.x86_64-linux"],
+    );
+    assert_success(
+        &output,
+        "fixture logLevel moat devshell hooks should be evaluable",
+    );
+    let text = output_text(&output.stdout);
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|error| {
+        panic!(
+            "fixture logLevel moat devshell hooks should be valid JSON; expected: JSON object; actual stdout: {text:?}; error: {error}"
+        )
+    });
+    let Value::Object(hooks) = value else {
+        panic!("fixture logLevel moat devshell hooks should be a JSON object; actual: {value:?}");
+    };
+    let cases = [
+        ("default", "info"),
+        ("error", "error"),
+        ("warning", "warning"),
+        ("info", "info"),
+    ];
+    for (name, expected) in cases {
+        let hook = hooks.get(name).and_then(Value::as_str).unwrap_or_else(|| {
+            panic!(
+                "logLevel moat devshell hook '{name}' should be a string; actual hooks: {hooks:?}"
+            )
+        });
         assert_eq!(
-            config.get("logLevel").and_then(Value::as_str),
-            Some(expected),
-            "logLevel configuration '{name}' should preserve the canonical logLevel {expected:?}; actual config: {config:?}"
+            shell_string_export(hook, "__NIX_MOAT_LOG_LEVEL"),
+            expected,
+            "logLevel moat devshell hook '{name}' should export the canonical logLevel {expected:?}; actual hook: {hook:?}"
         );
     }
 }
@@ -1128,7 +1160,7 @@ fn verify_command_wrapper_package_paths(project: &Path) {
     }
 }
 
-fn shell_export_json(hook: &str, variable: &str) -> Value {
+fn shell_string_export(hook: &str, variable: &str) -> String {
     let prefix = format!("export {variable}=");
     let line = hook
         .lines()
@@ -1144,7 +1176,11 @@ fn shell_export_json(hook: &str, variable: &str) -> Value {
     } else {
         quoted
     };
-    let unescaped = inner.replace("'\\''", "'");
+    inner.replace("'\\''", "'")
+}
+
+fn shell_export_json(hook: &str, variable: &str) -> Value {
+    let unescaped = shell_string_export(hook, variable);
     serde_json::from_str(&unescaped).unwrap_or_else(|error| {
         panic!(
             "shell export for {variable} should be a JSON value; actual value: {unescaped:?}; error: {error}"

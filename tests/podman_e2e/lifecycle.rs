@@ -82,7 +82,7 @@ pub(crate) fn assert_lifecycle_work(
     );
 }
 
-fn run_host_devshell_script(
+pub(crate) fn run_host_devshell_script(
     workspace: &TestWorkspace,
     shell: &str,
     marker: &str,
@@ -318,24 +318,6 @@ pub(crate) fn verify_running_container_reuse(
     );
     assert_container_reused_while_running(workspace, container, container_id, context);
     invocation
-}
-
-pub(crate) fn verify_running_container_reuse_in_shell(
-    workspace: &TestWorkspace,
-    shell: &str,
-    marker: &str,
-    container: &str,
-    container_id: &str,
-    context: &str,
-) {
-    let _phase = Phase::new(format!("verify_running_container_reuse/{shell}"));
-    let _ = run_host_entry(
-        workspace,
-        shell,
-        marker,
-        &format!("{context}; host devshell entry should succeed"),
-    );
-    assert_container_reused_while_running(workspace, container, container_id, context);
 }
 
 fn stop_container_for_restart(workspace: &TestWorkspace, container: &str) {
@@ -1404,12 +1386,24 @@ pub(crate) fn verify_moat_devshell_name_change_requires_manual_refresh(
         &preserved_cache,
         &format!("{name_only_context}; existing moat devshell cache must remain valid"),
     );
-    let reused_launcher_config = workspace
-        .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
-        .unwrap_or_else(|| panic!("reused moat container should record launcher configuration"));
+    let launcher_config_path = workspace.project.join(".nix-moat/launcher-config.json");
+    let reused_launcher_config =
+        fs::read_to_string(&launcher_config_path).unwrap_or_else(|error| {
+            panic!(
+                "reused moat container project should record launcher configuration at {}: {error}",
+                launcher_config_path.display()
+            )
+        });
     assert!(
-        reused_launcher_config.contains(r#""moatDevShellName":"moat""#),
-        "reused moat container must keep its previous moat devshell selector; actual launcher configuration: {reused_launcher_config:?}"
+        reused_launcher_config.contains(r#""moatDevShellName":"moat-alt""#),
+        "reused moat container project must record the current moat devshell selector in the launcher configuration file; actual launcher configuration: {reused_launcher_config:?}"
+    );
+    assert!(
+        workspace
+            .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
+            .is_none(),
+        "reused moat container must not carry launcher configuration in its creation environment; actual environment value: {:?}",
+        workspace.container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
     );
 
     workspace.podman_ok(
@@ -1471,12 +1465,22 @@ exit 0
         "host-wrappers-alt devshell entry after manual teardown and cache deletion",
         "new moat container must be running",
     );
-    let launcher_config = workspace
-        .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
-        .unwrap_or_else(|| panic!("recreated moat container should record launcher configuration"));
+    let launcher_config = fs::read_to_string(&launcher_config_path).unwrap_or_else(|error| {
+        panic!(
+            "recreated moat container project should record launcher configuration at {}: {error}",
+            launcher_config_path.display()
+        )
+    });
     assert!(
         launcher_config.contains(r#""moatDevShellName":"moat-alt""#),
-        "recreated moat container launcher configuration should select the changed moat devshell name; actual launcher configuration: {launcher_config:?}"
+        "recreated moat container launcher configuration file should select the changed moat devshell name; actual launcher configuration: {launcher_config:?}"
+    );
+    assert!(
+        workspace
+            .container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
+            .is_none(),
+        "recreated moat container must not carry launcher configuration in its creation environment; actual environment value: {:?}",
+        workspace.container_env(container, "__NIX_MOAT_LAUNCHER_CONFIG")
     );
 
     let stdout = output_text(&output.stdout);

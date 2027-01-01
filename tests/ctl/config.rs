@@ -195,6 +195,7 @@ fn ctl_config_serializes_special_characters_safely() {
         ("quoted \"name\".lock", Some("content-1")),
         ("spaced name.lock", Some("content-0")),
     ]);
+    let expected_container_label = expected_container_fingerprint(image_drv, image_path, &options);
     workspace.arm_ready_once(&project);
     let output = workspace
         .command_with_config(
@@ -242,15 +243,26 @@ fn ctl_config_serializes_special_characters_safely() {
     }
     assert_eq!(
         workspace.container_label(&container),
-        Some(expected_moat_dev_shell_fingerprint.clone()),
-        "special-character watch files must fingerprint normally"
+        Some(expected_container_label),
+        "special-character image and Podman option values must fingerprint into the container label"
     );
     assert_eq!(
-        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        Workspace::launcher_config(&project),
         Some(launcher_config_json(
             Some(&expected_moat_dev_shell_fingerprint),
             &watch_files
         )),
-        "container environment must preserve the special-character watch files in order"
+        "launcher configuration file must preserve the special-character watch files in order"
+    );
+    assert!(
+        !create
+            .iter()
+            .any(|arg| arg.contains("__NIX_MOAT_LAUNCHER_CONFIG")),
+        "create must not pass launcher configuration in the container environment; actual create args: {create:?}"
+    );
+    assert_eq!(
+        workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+        None,
+        "created container must not record launcher configuration in its environment"
     );
 }

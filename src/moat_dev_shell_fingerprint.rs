@@ -11,7 +11,9 @@ use crate::failure::{Detail, Failure, quote};
 ///
 /// `Active` holds a non-empty single-line fingerprint value. `Empty` means no
 /// watch files are configured, so no fingerprint is present and the moat
-/// container and moat devshell cache are always stale.
+/// devshell cache and the loaded **moat devshell environment** of a running
+/// **moat server** are always stale. The moat container is governed separately
+/// by its **container fingerprint**.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", content = "fingerprint", rename_all = "lowercase")]
 pub enum MoatDevShellFingerprint {

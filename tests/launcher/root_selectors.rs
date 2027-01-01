@@ -106,19 +106,22 @@ fn equivalent_root_selector_spellings_and_changed_name_reuse_cache() {
 #[test]
 fn invalid_root_selector_fails_before_tooling_or_cache_actions() {
     let workspace = Workspace::new();
+    let expected_path = workspace.launcher_config_path();
     let output = workspace
-        .launcher_without_config()
-        .env(
-            "__NIX_MOAT_LAUNCHER_CONFIG",
-            r#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"./#"}"#,
+        .launcher_with_raw_config(
+            br#"{"moatDevShellFingerprint":{"state":"empty"},"watchFiles":[],"moatDevShellName":"./#"}"#,
         )
         .run("moat-launcher should run");
 
     assert_failure(&output, "empty root selector name must fail startup");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected_prefix = format!(
+        "moat-launcher: invalid launcher configuration file '{}': ",
+        expected_path.display()
+    );
     assert!(
-        stderr.contains("__NIX_MOAT_LAUNCHER_CONFIG"),
-        "invalid selector error must name __NIX_MOAT_LAUNCHER_CONFIG; actual: {stderr:?}"
+        stderr.starts_with(&expected_prefix),
+        "invalid selector error must name the launcher configuration file; expected prefix {expected_prefix:?}; actual: {stderr:?}"
     );
     assert_selector_error_describes_accepted_forms(&stderr, "invalid selector error");
     assert!(
@@ -128,8 +131,9 @@ fn invalid_root_selector_fails_before_tooling_or_cache_actions() {
             && workspace.hook_log().is_empty(),
         "invalid selector must fail before invoking tools or starting moat-server"
     );
+    let moat_dir = workspace.project.join(".nix-moat");
     assert!(
-        !workspace.project.join(".nix-moat").exists(),
+        !moat_dir.join("metadata").exists() && !moat_dir.join("env.sh").exists(),
         "invalid selector must fail before touching the moat devshell cache"
     );
 }

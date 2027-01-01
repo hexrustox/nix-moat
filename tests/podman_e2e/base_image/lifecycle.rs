@@ -1,5 +1,5 @@
-//! Host devshell and manual-teardown lifecycle checks for base-backed moat
-//! containers.
+//! Host devshell recreation and manual-teardown lifecycle checks for
+//! base-backed moat containers.
 
 use std::time::Duration;
 
@@ -7,10 +7,10 @@ use crate::harness::{
     FIXTURE_MOAT_TOOL, Phase, SERVER_READY_TIMEOUT, TestWorkspace, container_name, output_text,
 };
 use crate::lifecycle::{
-    MoatDevshellCacheSnapshot, MoatInvocation, assert_fixture_moat_invocation_succeeded,
-    assert_fixture_moat_invocations_logged, assert_moat_devshell_cache_restored,
-    run_host_entry_with_moat_command, snapshot_moat_devshell_cache,
-    verify_manual_teardown_recreates_container_in_shell, verify_running_container_reuse_in_shell,
+    LifecycleWork, MoatDevshellCacheSnapshot, MoatInvocation,
+    assert_fixture_moat_invocation_succeeded, assert_fixture_moat_invocations_logged,
+    assert_lifecycle_work, assert_moat_devshell_cache_restored, run_host_entry_with_moat_command,
+    snapshot_moat_devshell_cache, verify_manual_teardown_recreates_container_in_shell,
     verify_stopped_container_restart_in_shell, wait_for_server_ready,
 };
 
@@ -122,51 +122,91 @@ pub(super) fn verify_base_image_manual_teardown_lifecycle(
     let preserved_cache =
         snapshot_moat_devshell_cache(&workspace.project, "before base image change");
 
-    verify_updated_image_running_reuse(workspace, &container, &identity, &preserved_cache);
-    verify_updated_image_stopped_restart(workspace, &container, &identity, &preserved_cache);
-    let teardown_invocation = verify_manual_teardown_after_base_change(
+    let recreated_invocation = verify_updated_image_recreates_container(
         workspace,
         &container,
         &identity,
+        alternate_image_ref,
         &preserved_cache,
     );
-    verify_recreated_container_identity(workspace, &container, &identity, alternate_image_ref);
+    let updated_identity = ContainerIdentity::inspect(workspace, &container);
+    verify_updated_image_stopped_restart(
+        workspace,
+        &container,
+        &updated_identity,
+        &preserved_cache,
+    );
+    let teardown_invocation = verify_manual_teardown_after_base_change(
+        workspace,
+        &container,
+        &updated_identity,
+        &preserved_cache,
+    );
+    verify_recreated_container_identity(
+        workspace,
+        &container,
+        &updated_identity,
+        alternate_image_ref,
+    );
     let socket = workspace.project.join(".nix-moat/server.sock");
     wait_for_server_ready(workspace, &container, &socket, SERVER_READY_TIMEOUT);
     assert_moat_devshell_cache_restored(
         &workspace.project,
         &preserved_cache,
-        "the next host devshell entry after manual teardown must create a container from the updated moat image while preserving the valid moat devshell cache",
+        "the host devshell entries that recreate the base-backed container must preserve the valid moat devshell cache",
+    );
+    assert_fixture_moat_invocation_succeeded(
+        &recreated_invocation,
+        &format!(
+            "moat client should forward a command to the image-owned moat server in a container recreated from the updated moat image; input: shell 'host-base-alternate', command '{FIXTURE_MOAT_TOOL}'"
+        ),
     );
     verify_recreated_base_content_and_forwarding(workspace, &container, &teardown_invocation);
 }
 
-fn verify_updated_image_running_reuse(
+fn verify_updated_image_recreates_container(
     workspace: &TestWorkspace,
     container: &str,
     identity: &ContainerIdentity,
+    alternate_image_ref: &str,
     preserved_cache: &MoatDevshellCacheSnapshot,
-) {
-    let _phase = Phase::new("verify_updated_image_running_reuse");
-    verify_running_container_reuse_in_shell(
+) -> MoatInvocation {
+    let _phase = Phase::new("verify_updated_image_recreates_container");
+    let context = "entering host devshell with an updated moat image while the existing moat container is running";
+    let invocation = run_host_entry_with_moat_command(
         workspace,
         "host-base-alternate",
         "updated-base-running",
-        container,
-        &identity.id,
-        "entering host devshell with an updated moat image while the existing moat container is running",
+        "updated-base-recreate",
+        &[FIXTURE_MOAT_TOOL],
+        &format!("{context}; host devshell entry should succeed"),
     );
-    let reused_image_name = workspace.inspect_container(container, "{{.ImageName}}");
+    assert_lifecycle_work(workspace, context, LifecycleWork::CREATE_FROM_IMAGE);
+    let recreated = ContainerIdentity::inspect(workspace, container);
+    assert_ne!(
+        recreated.id, identity.id,
+        "{context}; updated moat image must recreate the container; expected id different from {:?}; actual id: {:?}",
+        identity.id, recreated.id
+    );
+    let running = workspace.inspect_container(container, "{{.State.Running}}");
     assert_eq!(
-        reused_image_name, identity.image_name,
-        "existing moat container must keep running the old moat image until manual teardown; input: updated host-base-alternate devshell; expected old image: {:?}; actual image: {reused_image_name:?}",
-        identity.image_name
+        running, "true",
+        "{context}; recreated moat container should be running; actual running: {running}"
+    );
+    assert!(
+        recreated.image_name.ends_with(alternate_image_ref),
+        "{context}; recreated moat container must use the updated base-image moat image; expected ImageName ending with {alternate_image_ref:?}; actual image name: {:?}",
+        recreated.image_name
     );
     assert_moat_devshell_cache_restored(
         &workspace.project,
         preserved_cache,
-        "entering host devshell with an updated moat image must preserve the existing moat devshell cache",
+        "entering host devshell with an updated moat image must preserve the existing valid moat devshell cache",
     );
+    let socket = workspace.project.join(".nix-moat/server.sock");
+    wait_for_server_ready(workspace, container, &socket, SERVER_READY_TIMEOUT);
+    verify_recreated_base_content_and_forwarding(workspace, container, &invocation);
+    invocation
 }
 
 fn verify_updated_image_stopped_restart(
@@ -182,12 +222,12 @@ fn verify_updated_image_stopped_restart(
         "updated-base-restart",
         container,
         &identity.id,
-        "entering host devshell with an updated moat image and stopped moat container",
+        "entering host devshell with a stopped moat container whose moat image is current",
     );
     let restarted_image_name = workspace.inspect_container(container, "{{.ImageName}}");
     assert_eq!(
         restarted_image_name, identity.image_name,
-        "restarted moat container must keep running the old moat image until manual teardown; input: updated host-base-alternate devshell with stopped container; expected old image: {:?}; actual image: {restarted_image_name:?}",
+        "restarted moat container must keep running the current updated moat image; input: host-base-alternate devshell with stopped container; expected image: {:?}; actual image: {restarted_image_name:?}",
         identity.image_name
     );
     let socket = workspace.project.join(".nix-moat/server.sock");
@@ -195,7 +235,7 @@ fn verify_updated_image_stopped_restart(
     assert_moat_devshell_cache_restored(
         &workspace.project,
         preserved_cache,
-        "restarting the existing moat container after entering host devshell with an updated moat image must preserve the existing moat devshell cache",
+        "restarting the existing current moat container must preserve the existing moat devshell cache",
     );
 }
 
@@ -213,11 +253,11 @@ fn verify_manual_teardown_after_base_change(
         "updated-base",
         container,
         &identity.id,
-        "entering host devshell with an updated moat image after manual teardown",
+        "entering host devshell after manual teardown of the base-backed moat container",
     );
     assert_eq!(
         teardown_cache, *preserved_cache,
-        "manual teardown must preserve the moat devshell cache from before the base image change; input: existing cache; expected preserved snapshot: {preserved_cache:?}; actual cache snapshot: {teardown_cache:?}"
+        "manual teardown must preserve the moat devshell cache; input: existing cache; expected preserved snapshot: {preserved_cache:?}; actual cache snapshot: {teardown_cache:?}"
     );
     invocation
 }
@@ -232,12 +272,12 @@ fn verify_recreated_container_identity(
     let recreated = ContainerIdentity::inspect(workspace, container);
     assert!(
         recreated.image_name.ends_with(alternate_image_ref),
-        "after manual teardown the host devshell must create a container from the updated moat image with nix-moat name and deterministic tag; input: updated host-base-alternate devshell; expected ImageName ending with {alternate_image_ref:?}; actual image name: {:?}",
+        "after manual teardown the host devshell must create a container from the current updated moat image with nix-moat name and deterministic tag; input: host-base-alternate devshell; expected ImageName ending with {alternate_image_ref:?}; actual image name: {:?}",
         recreated.image_name
     );
-    assert_ne!(
+    assert_eq!(
         recreated.image_name, old_identity.image_name,
-        "after manual teardown the new moat container must use the updated moat image instead of the old image; expected old image: {:?}; actual new image: {:?}",
+        "after manual teardown the new moat container must use the same current updated moat image; expected image: {:?}; actual new image: {:?}",
         old_identity.image_name, recreated.image_name
     );
     assert!(

@@ -13,6 +13,7 @@ fn root_selector_spellings_canonicalize_in_launcher_config() {
         let container = expected_container_name("project", &project);
         fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
         let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+        let container_fingerprint = default_container_fingerprint();
 
         workspace.arm_ready_once(&project);
         let output = workspace
@@ -29,15 +30,20 @@ fn root_selector_spellings_canonicalize_in_launcher_config() {
         );
         assert_eq!(
             workspace.container_label(&container),
-            Some(fingerprint.clone()),
-            "root selector {configured:?} must record the watch-file fingerprint"
+            Some(container_fingerprint),
+            "root selector {configured:?} must record the container fingerprint, not the watch-file fingerprint"
         );
         let expected_config =
             launcher_config_json_with_devshell_name(canonical, Some(&fingerprint), &["flake.lock"]);
         assert_eq!(
-            workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+            Workspace::launcher_config(&project),
             Some(expected_config),
-            "root selector {configured:?} must pass canonical {canonical:?} to the launcher"
+            "root selector {configured:?} must write canonical {canonical:?} to the launcher configuration file"
+        );
+        assert_eq!(
+            workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
+            None,
+            "root selector {configured:?} must not pass launcher configuration in the container environment"
         );
     }
 }
@@ -48,7 +54,7 @@ fn equivalent_root_selector_spellings_and_changed_name_reuse_container() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint = default_container_fingerprint();
 
     workspace.arm_ready_once(&project);
     let first = workspace
@@ -64,9 +70,10 @@ fn equivalent_root_selector_spellings_and_changed_name_reuse_container() {
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(fingerprint.clone()),
-        "bare-name container must record the watch-file fingerprint"
+        Some(container_fingerprint.clone()),
+        "bare-name container must record the container fingerprint"
     );
+    workspace.arm_server_current(&project);
     workspace.clear_logs();
 
     for configured in ["./#moat", "./", "./#default"] {
@@ -97,8 +104,8 @@ fn equivalent_root_selector_spellings_and_changed_name_reuse_container() {
     }
     assert_eq!(
         workspace.container_label(&container),
-        Some(fingerprint),
-        "reused container must keep its watch-file fingerprint label"
+        Some(container_fingerprint),
+        "reused container must keep its container fingerprint label"
     );
 }
 

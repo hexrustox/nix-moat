@@ -51,8 +51,9 @@ fn shell_hook_ignores_inherited_wrapper_directory_and_leaves_it_unowned() {
     let wrapper_dir_log = workspace.root().join("wrapper-dir.log");
     fs::write(&wrapper_dir_log, "").expect("wrapper dir log should be writable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    workspace.arm_server_current(&project);
 
     let output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
@@ -63,7 +64,13 @@ fn shell_hook_ignores_inherited_wrapper_directory_and_leaves_it_unowned() {
     assert_success_with_states(
         &output,
         &[],
-        "reusing a running current container should succeed silently",
+        "reconciling a running current container with a current server should succeed silently",
+    );
+    let observations = workspace.server_observations();
+    assert_eq!(
+        observations.len(),
+        1,
+        "shell-hook must reconcile the running server once; actual observations: {observations:?}"
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),

@@ -19,6 +19,8 @@ mod support;
 mod cache_invalidation;
 #[path = "launcher/cache_metadata.rs"]
 mod cache_metadata;
+#[path = "launcher/cache_preparation.rs"]
+mod cache_preparation;
 #[path = "launcher/cache_restoration.rs"]
 mod cache_restoration;
 #[path = "launcher/config_validation.rs"]

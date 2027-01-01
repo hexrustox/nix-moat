@@ -133,8 +133,8 @@ fn container_exit_during_labeled_stopped_start_fails_with_container_status_and_c
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
     workspace.set_container_label_for(
         &container,
         STARTUP_HANDSHAKE_LABEL,
@@ -973,7 +973,8 @@ fn existing_stopped_v1_container_starts_without_waiting() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
     workspace.set_container_label_for(&container, STARTUP_HANDSHAKE_LABEL, "v1");
 
     let output = workspace
@@ -985,9 +986,14 @@ fn existing_stopped_v1_container_starts_without_waiting() {
         &[&format!("starting moat container '{container}'")],
         "input: stopped v1 container; expected: start succeeds without waiting",
     );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "input: stopped v1 container; expected launcher configuration file written before start"
+    );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "input: stopped v1 container; expected: no .nix-moat startup socket directory; actual: path exists"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "input: stopped v1 container; expected no .nix-moat startup socket; actual: path exists"
     );
     assert_no_podman_wait_call(
         &workspace,
@@ -996,18 +1002,20 @@ fn existing_stopped_v1_container_starts_without_waiting() {
 }
 
 #[test]
-fn existing_running_v2_container_returns_immediately_without_waiting() {
+fn existing_running_v2_container_reconciles_current_server_without_waiting() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
     workspace.set_container_label_for(
         &container,
         STARTUP_HANDSHAKE_LABEL,
         STARTUP_HANDSHAKE_VERSION,
     );
+    workspace.arm_server_current(&project);
 
     let output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
@@ -1016,15 +1024,20 @@ fn existing_running_v2_container_returns_immediately_without_waiting() {
     assert_success_with_states(
         &output,
         &[],
-        "input: running v2 container; expected: immediate success with no state messages",
+        "input: running v2 container with current server; expected: immediate success with no state messages",
     );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "input: running v2 container; expected: no .nix-moat startup socket directory; actual: path exists"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "input: running v2 container; expected: startup handshake socket removed after reconciliation"
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "input: running v2 container; expected: launcher configuration written before reconciliation"
     );
     assert_no_podman_wait_call(
         &workspace,
-        "input: running v2 container; expected: no podman wait",
+        "input: running v2 container with current server; expected: no podman wait",
     );
 }
 
@@ -1134,8 +1147,8 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
     workspace.set_container_label_for(
         &container,
         STARTUP_HANDSHAKE_LABEL,
@@ -1173,13 +1186,14 @@ fn existing_stopped_labeled_container_waits_for_handshake() {
 }
 
 #[test]
-fn existing_stopped_legacy_container_starts_without_waiting() {
+fn existing_stopped_container_without_handshake_starts_without_waiting() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
 
     let output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
@@ -1190,9 +1204,14 @@ fn existing_stopped_legacy_container_starts_without_waiting() {
         &[&format!("starting moat container '{container}'")],
         "input: stopped legacy container; expected: start succeeds without waiting",
     );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "input: stopped legacy container; expected launcher configuration file written before start"
+    );
     assert!(
-        !project.join(".nix-moat").exists(),
-        "input: stopped legacy container; expected: no .nix-moat startup socket directory; actual: path exists"
+        !project.join(STARTUP_SOCKET_PATH).exists(),
+        "input: stopped legacy container; expected no .nix-moat startup socket; actual: path exists"
     );
     assert_no_podman_wait_call(
         &workspace,

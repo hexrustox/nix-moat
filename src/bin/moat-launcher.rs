@@ -15,14 +15,16 @@ use std::process::{Command, ExitCode, Stdio};
 
 use nix_moat::{
     Detail, Failure, MOAT_DIR,
-    devshell_cache::{DevshellCache, NixDevshellStore, StagedCache},
+    devshell_cache::{DevshellCache, NixDevshellStore, StagedCache, UsableEnvironment},
     devshell_name::MoatDevShellSelector,
     ensure_gitignore, ensure_moat_dir,
+    environment_snapshot::EnvironmentSnapshot,
     evaluation_snapshot::{EvaluationSnapshot, NixSnapshotStore},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
     owned_environment::{
-        HOST_DEVSHELL_HINT, OwnedEnvironment, OwnedVariable, Owner, PresenceFailure,
+        BASE_ENVIRONMENT_ENV, HOST_DEVSHELL_HINT, LOADED_DEVSHELL_FINGERPRINT_ENV,
+        OWNERSHIP_MANIFEST, OwnedEnvironment, OwnedVariable, Owner, PresenceFailure,
     },
     quote, spawn_failure,
     startup_handshake::notify_launcher_state,
@@ -31,6 +33,7 @@ use nix_moat::{
 
 const DEFAULT_SERVER_PATH: &str = "/bin/moat-server";
 const GENERATING_CACHE_STATE: &str = "generating moat devshell cache";
+const CACHE_PREPARATION_ARG: &str = "--prepare-cache";
 const INTERNAL_PUBLISH_FD: i32 = 9;
 const INTERNAL_PUBLISH_TOKEN: &[u8] = b"nix-moat-internal-publish-runtime-wrappers\n";
 
@@ -45,7 +48,11 @@ fn main() -> ExitCode {
     let result = if internal_publish_requested() {
         publish_runtime_wrappers(&environment)
     } else {
-        run(&environment)
+        match launch_request() {
+            Ok(LaunchRequest::PrepareCache(project_root)) => prepare_cache_only(&project_root),
+            Ok(LaunchRequest::Run) => run(&environment),
+            Err(failure) => Err(failure),
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -55,6 +62,26 @@ fn main() -> ExitCode {
             ExitCode::from(failure.exit_code())
         }
     }
+}
+
+enum LaunchRequest {
+    Run,
+    PrepareCache(PathBuf),
+}
+
+fn launch_request() -> Result<LaunchRequest, Failure> {
+    let mut arguments = env::args_os().skip(1);
+    let Some(first) = arguments.next() else {
+        return Ok(LaunchRequest::Run);
+    };
+    if first != CACHE_PREPARATION_ARG {
+        return Ok(LaunchRequest::Run);
+    }
+    let project_root = arguments.next().ok_or_else(|| {
+        Failure::cannot("prepare", "moat devshell cache")
+            .cause(Detail::new("missing project root argument"))
+    })?;
+    Ok(LaunchRequest::PrepareCache(PathBuf::from(project_root)))
 }
 
 fn internal_publish_requested() -> bool {
@@ -102,11 +129,36 @@ fn publish_runtime_wrappers(environment: &OwnedEnvironment) -> Result<(), Failur
 }
 
 fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
-    let config = parse_config(environment)?;
-    let server_path = configured_server_path(environment)?;
-    let watch_files = WatchFiles::new(&config.watch_files)?;
+    let base_environment = capture_base_environment();
     let root =
         env::current_dir().map_err(|error| Failure::cannot("read", "project root").cause(error))?;
+    let config = parse_config(&root)?;
+    let server_path = configured_server_path(environment)?;
+    let usable = prepare_cache(&root, &config)?;
+    exec_server(
+        usable.env_script_path(),
+        &server_path,
+        &root,
+        &config.moat_dev_shell_fingerprint,
+        &base_environment,
+    )
+}
+
+fn prepare_cache_only(project_root: &Path) -> Result<(), Failure> {
+    let config = parse_config(project_root)?;
+    prepare_cache(project_root, &config).map(|_usable| ())
+}
+
+fn capture_base_environment() -> EnvironmentSnapshot {
+    EnvironmentSnapshot::capture_filtered(|key| {
+        !OWNERSHIP_MANIFEST
+            .iter()
+            .any(|entry| entry.variable().name().as_bytes() == key.as_bytes())
+    })
+}
+
+fn prepare_cache(root: &Path, config: &Config) -> Result<UsableEnvironment, Failure> {
+    let watch_files = WatchFiles::new(&config.watch_files)?;
     let moat_dir = root.join(MOAT_DIR);
     ensure_moat_dir(&moat_dir)
         .map_err(|error| Failure::cannot("prepare", quote(moat_dir.display())).cause(error))?;
@@ -115,29 +167,28 @@ fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
         .map_err(|error| Failure::cannot("prepare", quote(gitignore.display())).cause(error))?;
 
     let cache = DevshellCache::new(&moat_dir);
-    let store = NixDevshellStore::new(&root);
+    let store = NixDevshellStore::new(root);
     if let Some(usable) = cache.restore(&config.moat_dev_shell_fingerprint, &store) {
-        return exec_server(usable.env_script_path(), &server_path, &root);
+        return Ok(usable);
     }
 
     notify_launcher_state(GENERATING_CACHE_STATE);
     let staged = cache.stage()?;
     let snapshot = EvaluationSnapshot::create(
-        &root,
+        root,
         &watch_files,
         &config.moat_dev_shell_fingerprint,
         staged.scratch_dir(),
         &NixSnapshotStore,
     )?;
     let profile_target =
-        generate_cache(&root, snapshot.path(), &staged, &config.moat_dev_shell_name)?;
-    let usable = cache.publish(
+        generate_cache(root, snapshot.path(), &staged, &config.moat_dev_shell_name)?;
+    cache.publish(
         staged,
         &config.moat_dev_shell_fingerprint,
         &profile_target,
         &store,
-    )?;
-    exec_server(usable.env_script_path(), &server_path, &root)
+    )
 }
 
 fn configured_server_path(environment: &OwnedEnvironment) -> Result<OsString, Failure> {
@@ -146,12 +197,8 @@ fn configured_server_path(environment: &OwnedEnvironment) -> Result<OsString, Fa
         .map_err(PresenceFailure::into_failure)
 }
 
-fn parse_config(environment: &OwnedEnvironment) -> Result<Config, Failure> {
-    let value = environment
-        .required(OwnedVariable::LauncherConfig)
-        .map_err(|failure| failure.into_failure().hint(HOST_DEVSHELL_HINT))?;
-    let config = LauncherConfig::parse(value.as_bytes())
-        .map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
+fn parse_config(root: &Path) -> Result<Config, Failure> {
+    let config = LauncherConfig::load(root).map_err(|failure| failure.hint(HOST_DEVSHELL_HINT))?;
 
     Ok(Config {
         moat_dev_shell_fingerprint: config.moat_dev_shell_fingerprint().clone(),
@@ -302,7 +349,18 @@ fn configure_internal_publish_handoff(handoff_fd: i32) -> io::Result<()> {
     Ok(())
 }
 
-fn exec_server(env_script: &Path, server_path: &OsStr, project_root: &Path) -> Result<(), Failure> {
+fn exec_server(
+    env_script: &Path,
+    server_path: &OsStr,
+    project_root: &Path,
+    loaded_fingerprint: &MoatDevShellFingerprint,
+    base_environment: &EnvironmentSnapshot,
+) -> Result<(), Failure> {
+    let loaded_fingerprint = serde_json::to_string(loaded_fingerprint)
+        .map_err(|error| Failure::cannot("encode", "moat devshell fingerprint").cause(error))?;
+    let base_environment = base_environment
+        .encode()
+        .map_err(|error| Failure::cannot("encode", "base environment snapshot").cause(error))?;
     let launcher_path = env::current_exe()
         .map_err(|error| Failure::cannot("locate", "moat-launcher executable").cause(error))?;
     let (reader, mut writer) = io::pipe().map_err(|error| {
@@ -362,7 +420,9 @@ exec "$__nix_moat_server_path"
         .arg(env_script)
         .arg(server_path)
         .arg(project_root)
-        .arg(launcher_path);
+        .arg(launcher_path)
+        .env(LOADED_DEVSHELL_FINGERPRINT_ENV, loaded_fingerprint)
+        .env(BASE_ENVIRONMENT_ENV, base_environment);
     // SAFETY: the child callback only invokes async-signal-safe dup2 and fcntl
     // on descriptors created before fork, then returns any OS error to exec.
     unsafe {

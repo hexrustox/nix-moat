@@ -50,6 +50,18 @@ const CLOSURE_PATHS_FILE: &str = CLOSURE_PATHS.file;
 const PROFILE_EXPORT_FILE: &str = PROFILE_EXPORT.file;
 const CACHE_ARTIFACTS: [CacheArtifact; 3] = [ENV_SCRIPT, CLOSURE_PATHS, PROFILE_EXPORT];
 
+/// Read-only freshness classification of a project's **moat devshell cache**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevshellCacheFreshness {
+    /// No cache state exists in the cache directory.
+    Absent,
+    /// The cache matches the expected moat devshell fingerprint and its
+    /// artifacts are intact.
+    Current,
+    /// Cache state exists but is stale, fingerprint-mismatched, or corrupt.
+    Stale,
+}
+
 /// Moat devshell cache bound to one project cache directory.
 #[derive(Debug)]
 pub struct DevshellCache {
@@ -80,6 +92,36 @@ impl DevshellCache {
         let cached = self.lookup(moat_dev_shell_fingerprint)?;
         restore_cached_environment(&cached, store).ok()?;
         Some(UsableEnvironment::for_cache_dir(&self.directory))
+    }
+
+    /// Inspects cache freshness without mutating cache state, realizing Nix
+    /// store paths, or invoking store commands.
+    ///
+    /// Returns [`DevshellCacheFreshness::Absent`] when no cache state exists,
+    /// [`DevshellCacheFreshness::Current`] when cache lookup and integrity
+    /// validation would succeed for the expected fingerprint, and
+    /// [`DevshellCacheFreshness::Stale`] otherwise.
+    #[must_use]
+    pub fn freshness(
+        &self,
+        moat_dev_shell_fingerprint: &MoatDevShellFingerprint,
+    ) -> DevshellCacheFreshness {
+        if !self.has_cache_state() {
+            return DevshellCacheFreshness::Absent;
+        }
+        if self.lookup(moat_dev_shell_fingerprint).is_some() {
+            DevshellCacheFreshness::Current
+        } else {
+            DevshellCacheFreshness::Stale
+        }
+    }
+
+    fn has_cache_state(&self) -> bool {
+        CACHE_ARTIFACTS
+            .iter()
+            .map(|artifact| artifact.file)
+            .chain([METADATA_FILE, PROFILE_ROOT_FILE])
+            .any(|file| fs::symlink_metadata(self.directory.join(file)).is_ok())
     }
 
     fn lookup(
@@ -117,15 +159,17 @@ impl DevshellCache {
     /// resulting usable environment.
     ///
     /// Writes staged metadata with artifact checksums, omitting the fingerprint
-    /// line for `Empty`, invalidates existing metadata, publishes artifacts
-    /// derived from the artifact table, registers the profile GC root through
-    /// `store`, and publishes metadata last.
+    /// line for `Empty`, backs up the previous cache entries, publishes
+    /// artifacts derived from the artifact table, registers the profile GC root
+    /// through `store`, and publishes metadata last. If any step fails, all
+    /// previously published entries are removed and the backed-up cache entries
+    /// are restored.
     ///
     /// # Errors
     ///
-    /// Returns an error when hashing or writing staged metadata, invalidating
-    /// metadata, publishing an artifact or metadata, or GC-root registration
-    /// through `store` fails.
+    /// Returns an error when hashing or writing staged metadata, backing up or
+    /// restoring previous cache entries, publishing an artifact or metadata, or
+    /// GC-root registration through `store` fails.
     pub fn publish(
         &self,
         staged: StagedCache,
@@ -134,27 +178,161 @@ impl DevshellCache {
         store: &impl DevshellStore,
     ) -> Result<UsableEnvironment, Failure> {
         staged.write_metadata(moat_dev_shell_fingerprint, profile_target)?;
-        let metadata = self.directory.join(METADATA_FILE);
-        match fs::remove_file(&metadata) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Failure::cannot(
-                    "invalidate cache metadata",
-                    quote(metadata.display()),
+        let published_files = published_cache_files();
+        check_publish_destinations(&self.directory, &published_files)?;
+        let backup_directory = staged.directory.join(".previous");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&backup_directory)
+            .map_err(|error| {
+                Failure::cannot(
+                    "prepare cache publication backup",
+                    quote(backup_directory.display()),
                 )
-                .cause(error));
+                .cause(error)
+            })?;
+        let mut backup = CacheBackup::default();
+        for &file in &published_files {
+            if let Err(error) = backup.move_aside(&self.directory, &backup_directory, file) {
+                let restore = backup.restore(&self.directory, &backup_directory);
+                drop(staged);
+                return Err(with_restore_error(error, restore));
             }
         }
 
-        for artifact in &CACHE_ARTIFACTS {
-            publish_file(&staged.directory, &self.directory, artifact.file)?;
+        let publish_result = (|| -> Result<(), Failure> {
+            for artifact in &CACHE_ARTIFACTS {
+                publish_file(&staged.directory, &self.directory, artifact.file)?;
+            }
+            store.register_gc_root(&self.directory.join(PROFILE_ROOT_FILE), profile_target)?;
+            publish_file(&staged.directory, &self.directory, METADATA_FILE)?;
+            Ok(())
+        })();
+
+        match publish_result {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&backup_directory);
+                drop(staged);
+                Ok(UsableEnvironment::for_cache_dir(&self.directory))
+            }
+            Err(error) => {
+                for &file in &published_files {
+                    remove_cache_entry(&self.directory.join(file));
+                }
+                let restore = backup.restore(&self.directory, &backup_directory);
+                drop(staged);
+                Err(with_restore_error(error, restore))
+            }
         }
-        store.register_gc_root(&self.directory.join(PROFILE_ROOT_FILE), profile_target)?;
-        let result = publish_file(&staged.directory, &self.directory, METADATA_FILE);
-        drop(staged);
-        result?;
-        Ok(UsableEnvironment::for_cache_dir(&self.directory))
+    }
+}
+
+fn published_cache_files() -> Vec<&'static str> {
+    CACHE_ARTIFACTS
+        .iter()
+        .map(|artifact| artifact.file)
+        .chain([METADATA_FILE, PROFILE_ROOT_FILE])
+        .collect()
+}
+
+fn check_publish_destinations(cache_dir: &Path, files: &[&str]) -> Result<(), Failure> {
+    for &file in files {
+        let destination = cache_dir.join(file);
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                return Err(Failure::cannot(
+                    "publish cache file",
+                    format!("{} to {}", quote(file), quote(destination.display())),
+                )
+                .cause(Detail::new("destination is a directory")));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(
+                    Failure::cannot("inspect cache path", quote(destination.display()))
+                        .cause(error),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct CacheBackup {
+    moved: Vec<&'static str>,
+}
+
+impl CacheBackup {
+    fn move_aside(
+        &mut self,
+        cache_dir: &Path,
+        backup_dir: &Path,
+        file: &'static str,
+    ) -> Result<(), Failure> {
+        let source = cache_dir.join(file);
+        match fs::symlink_metadata(&source) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(
+                    Failure::cannot("inspect cache file", quote(source.display())).cause(error),
+                );
+            }
+        }
+        let backup = backup_dir.join(file);
+        fs::rename(&source, &backup).map_err(|error| {
+            Failure::cannot(
+                "back up cache file",
+                format!("{} to {}", quote(source.display()), quote(backup.display())),
+            )
+            .cause(error)
+        })?;
+        self.moved.push(file);
+        Ok(())
+    }
+
+    fn restore(&self, cache_dir: &Path, backup_dir: &Path) -> Result<(), Failure> {
+        for &file in self.moved.iter().rev() {
+            let source = backup_dir.join(file);
+            let destination = cache_dir.join(file);
+            fs::rename(&source, &destination).map_err(|error| {
+                Failure::cannot(
+                    "restore cache file",
+                    format!(
+                        "{} to {}",
+                        quote(source.display()),
+                        quote(destination.display())
+                    ),
+                )
+                .cause(error)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_cache_entry(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+fn with_restore_error(error: Failure, restore: Result<(), Failure>) -> Failure {
+    match restore {
+        Ok(()) => error,
+        Err(restore_error) => {
+            Failure::cannot("restore", "previous moat devshell cache").cause(Detail::new(format!(
+                "{error}; cache restoration failed: {restore_error}"
+            )))
+        }
     }
 }
 
@@ -732,15 +910,6 @@ fn cache_file_matches(path: &Path, expected_sha256: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::error::Error;
-    use std::fs;
-    use std::io::Write;
-    use std::os::unix::fs::symlink;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::{
         CACHE_ARTIFACTS, CLOSURE_PATHS_FILE, DevshellCache, DevshellStore, ENV_SCRIPT_FILE,
         METADATA_FILE, PROFILE_EXPORT_FILE, PROFILE_ROOT_FILE, StagedCache, remove_gc_root_entry,
@@ -749,6 +918,14 @@ mod tests {
     use crate::failure::{Detail, Failure, quote};
     use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
     use crate::sha256_hex;
+    use crate::test_support::TempDir;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
 
     const FINGERPRINT: &str = "known-moat-devshell-fingerprint";
     const PROFILE_TARGET: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-profile";
@@ -761,38 +938,6 @@ mod tests {
 
     fn empty() -> MoatDevShellFingerprint {
         MoatDevShellFingerprint::Empty
-    }
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let base = std::env::temp_dir();
-            for _ in 0..1_000 {
-                let id = NEXT.fetch_add(1, Ordering::Relaxed);
-                let path = base.join(format!(
-                    "nix-moat-devshell-cache-test-{}-{id}",
-                    std::process::id()
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        panic!("failed to create temp cache directory under {base:?}: {error}");
-                    }
-                }
-            }
-            panic!("failed to create unique temp cache directory under {base:?}");
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
     }
 
     fn write_artifact(cache_dir: &Path, file: &str, contents: &[u8]) -> String {
@@ -1992,27 +2137,30 @@ mod tests {
     }
 
     #[test]
-    fn failed_gc_root_registration_aborts_publication_without_valid_metadata() {
-        let temp = TempDir::new();
-        write_valid_cache(&temp.path, FINGERPRINT);
-        let cache = DevshellCache::new(&temp.path);
+    fn failed_gc_root_registration_preserves_previous_cache() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        let before = CacheFilesSnapshot::capture(fixture.cache_dir())
+            .expect("previous cache snapshot should be capturable");
+        let old_profile_root = fs::read_link(fixture.profile_root_path())
+            .expect("previous profile GC root should be readable");
+        let new_profile = fixture.temp.path.join("store").join("new-profile");
+        let new_closure = fixture.temp.path.join("store").join("new-closure");
+        fs::create_dir_all(&new_profile).expect("new profile fixture should be creatable");
+        fs::create_dir_all(&new_closure).expect("new closure fixture should be creatable");
         let staged = prepare_staged_cache(
-            &cache,
+            &fixture.cache,
             b"new environment script",
-            &[PathBuf::from(CLOSURE_A)],
+            std::slice::from_ref(&new_closure),
             b"new profile export",
         );
         let staging_dir = staged.scratch_dir().to_path_buf();
         let store = FakeDevshellStore::new().failing_register("gc root registration failed");
-        let gc_root = temp.path.join(PROFILE_ROOT_FILE);
+        let gc_root = fixture.profile_root_path();
 
-        let error = cache
-            .publish(
-                staged,
-                &active("new-fingerprint"),
-                Path::new(PROFILE_TARGET),
-                &store,
-            )
+        let error = fixture
+            .cache
+            .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect_err("a failing GC-root registration must abort publication");
 
         let actual_error = error.to_string();
@@ -2025,36 +2173,60 @@ mod tests {
             "input: publish under new-fingerprint with failing GC-root registration; expected: {expected_error:?}; actual: {actual_error:?}"
         );
         let actual = store.register_requests();
-        let expected = vec![(gc_root, PathBuf::from(PROFILE_TARGET))];
+        let expected = vec![(gc_root.clone(), new_profile)];
         assert_eq!(
             actual, expected,
             "input: publish under new-fingerprint; expected: GC-root registration requests {expected:?}; actual: {actual:?}"
         );
-        let metadata_exists = temp.path.join(METADATA_FILE).exists();
-        assert!(
-            !metadata_exists,
-            "input: failed GC-root registration during publication; expected: metadata absent; actual: present = {metadata_exists}"
+        let after = CacheFilesSnapshot::capture(fixture.cache_dir())
+            .expect("cache snapshot after failed publication should be capturable");
+        assert_eq!(
+            after, before,
+            "input: failed GC-root registration during publication; expected: previous cache files restored exactly"
         );
-        let store = FakeDevshellStore::new();
-        let new_restore = cache.restore(&active("new-fingerprint"), &store);
-        let old_restore = cache.restore(&active(FINGERPRINT), &store);
-        assert!(
-            new_restore.is_none() && old_restore.is_none(),
-            "input: restore after failed publication under new-fingerprint or {FINGERPRINT}; expected: None for both; actual: new = {new_restore:?}, old = {old_restore:?}"
+        assert_eq!(
+            fs::read_link(&gc_root).expect("profile GC root should remain readable"),
+            old_profile_root,
+            "input: failed GC-root registration during publication; expected: previous profile GC root restored"
         );
-        assert_no_store_operations(&store, "failed publication restore");
-        let staging_exists = staging_dir.exists();
+        let restore_store = FakeDevshellStore::new();
+        let old_restore = fixture
+            .cache
+            .restore(&active(FINGERPRINT), &restore_store)
+            .expect("previous cache must remain usable after a failed publication");
+        let actual_script = old_restore.env_script_path().to_path_buf();
+        let expected_script = fixture.cache_dir().join(ENV_SCRIPT_FILE);
+        assert_eq!(
+            actual_script,
+            expected_script,
+            "input: previous cache restore after failed publication; expected: environment script {}; actual: {}",
+            expected_script.display(),
+            actual_script.display()
+        );
+        assert_no_store_operations(
+            &restore_store,
+            "previous cache restore after failed publication",
+        );
+        let new_restore = fixture
+            .cache
+            .restore(&active("new-fingerprint"), &restore_store);
         assert!(
-            !staging_exists,
-            "input: failed GC-root registration with staging {}; expected: staging directory removed; actual: still exists = {staging_exists}",
+            new_restore.is_none(),
+            "input: restore under failed new-fingerprint; expected: None; actual: {new_restore:?}"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "input: failed GC-root registration with staging {}; expected: staging directory removed; actual: still exists",
             staging_dir.display()
         );
     }
 
     #[test]
-    fn publication_invalidates_old_metadata_before_replacing_artifacts() {
+    fn publish_rejects_directory_destination_before_modifying_previous_cache_entries() {
         let temp = TempDir::new();
         write_valid_cache(&temp.path, FINGERPRINT);
+        let metadata_before =
+            fs::read(temp.path.join(METADATA_FILE)).expect("metadata fixture should be readable");
         fs::remove_file(temp.path.join(ENV_SCRIPT_FILE))
             .expect("old environment script should be removable");
         fs::create_dir(temp.path.join(ENV_SCRIPT_FILE))
@@ -2076,7 +2248,7 @@ mod tests {
                 Path::new(PROFILE_TARGET),
                 &store,
             )
-            .expect_err("publication must fail when an artifact cannot be replaced");
+            .expect_err("publication must fail when a destination is a directory");
         let message = error.to_string();
 
         assert!(
@@ -2085,56 +2257,53 @@ mod tests {
             temp.path.join(ENV_SCRIPT_FILE).display(),
             ENV_SCRIPT_FILE
         );
-        let actual = store.register_requests();
         assert!(
-            actual.is_empty(),
-            "input: failed artifact publication; expected: no GC-root registration requests; actual: {actual:?}"
+            store.register_requests().is_empty(),
+            "input: blocked destination; expected: no GC-root registration requests; actual: {:?}",
+            store.register_requests()
         );
-        let metadata_exists = temp.path.join(METADATA_FILE).exists();
-        assert!(
-            !metadata_exists,
-            "input: artifact publication attempted after old metadata existed; expected: metadata invalidated before artifact replacement; actual: present = {metadata_exists}"
+        assert_eq!(
+            fs::read(temp.path.join(METADATA_FILE)).expect("metadata should remain readable"),
+            metadata_before,
+            "input: blocked destination; expected: previous metadata left untouched"
         );
         let actual = fs::read_to_string(temp.path.join(CLOSURE_PATHS_FILE)).ok();
         let expected = Some(format!("{CLOSURE_A}\n{CLOSURE_B}\n"));
         assert_eq!(
             actual, expected,
-            "input: publication failed replacing {ENV_SCRIPT_FILE}; expected: later artifacts remain {expected:?}; actual: {actual:?}"
+            "input: blocked destination; expected: later previous artifacts remain {expected:?}; actual: {actual:?}"
         );
-        let restore_store = FakeDevshellStore::new();
-        let new_restore = cache.restore(&active("new-fingerprint"), &restore_store);
-        let old_restore = cache.restore(&active(FINGERPRINT), &restore_store);
         assert!(
-            new_restore.is_none() && old_restore.is_none(),
-            "input: restore after failed artifact publication under new-fingerprint or {FINGERPRINT}; expected: None for both; actual: new = {new_restore:?}, old = {old_restore:?}"
-        );
-        assert_no_store_operations(&restore_store, "failed artifact publication restore");
-        let staging_exists = staging_dir.exists();
-        assert!(
-            !staging_exists,
-            "input: failed artifact publication with staging {}; expected: staging directory removed; actual: still exists = {staging_exists}",
+            !staging_dir.exists(),
+            "input: failed destination check with staging {}; expected: staging directory removed; actual: still exists",
             staging_dir.display()
         );
     }
 
     #[test]
-    fn failed_metadata_publication_leaves_no_valid_metadata() {
-        let temp = TempDir::new();
-        write_valid_cache(&temp.path, FINGERPRINT);
-        let cache = DevshellCache::new(&temp.path);
-        let new_profile = temp.path.join("store").join("new-profile");
+    fn failed_metadata_publication_preserves_previous_cache() {
+        let fixture = RestorableCache::new();
+        fixture.make_restorable(FINGERPRINT);
+        let before = CacheFilesSnapshot::capture(fixture.cache_dir())
+            .expect("previous cache snapshot should be capturable");
+        let old_profile_root = fs::read_link(fixture.profile_root_path())
+            .expect("previous profile GC root should be readable");
+        let new_profile = fixture.temp.path.join("store").join("new-profile");
+        let new_closure = fixture.temp.path.join("store").join("new-closure");
         fs::create_dir_all(&new_profile).expect("new profile fixture should be creatable");
+        fs::create_dir_all(&new_closure).expect("new closure fixture should be creatable");
         let staged = prepare_staged_cache(
-            &cache,
+            &fixture.cache,
             b"new environment script",
-            &[PathBuf::from(CLOSURE_A)],
+            std::slice::from_ref(&new_closure),
             b"new profile export",
         );
         let staging_dir = staged.scratch_dir().to_path_buf();
-        let metadata_path = temp.path.join(METADATA_FILE);
+        let metadata_path = fixture.cache_dir().join(METADATA_FILE);
         let store = FakeDevshellStore::new().blocking_metadata_publication(&metadata_path);
 
-        let error = cache
+        let error = fixture
+            .cache
             .publish(staged, &active("new-fingerprint"), &new_profile, &store)
             .expect_err("blocked metadata publication must fail");
         let message = error.to_string();
@@ -2146,23 +2315,51 @@ mod tests {
             METADATA_FILE
         );
         let actual = store.register_requests();
-        let expected = vec![(temp.path.join(PROFILE_ROOT_FILE), new_profile)];
+        let expected = vec![(fixture.profile_root_path(), new_profile)];
         assert_eq!(
             actual, expected,
             "input: blocked metadata publication; expected: GC-root registration requests {expected:?}; actual: {actual:?}"
         );
-        let restore_store = FakeDevshellStore::new();
-        let new_restore = cache.restore(&active("new-fingerprint"), &restore_store);
-        let old_restore = cache.restore(&active(FINGERPRINT), &restore_store);
-        assert!(
-            new_restore.is_none() && old_restore.is_none(),
-            "input: restore after failed metadata publication under new-fingerprint or {FINGERPRINT}; expected: None for both; actual: new = {new_restore:?}, old = {old_restore:?}"
+        let after = CacheFilesSnapshot::capture(fixture.cache_dir())
+            .expect("cache snapshot after failed publication should be capturable");
+        assert_eq!(
+            after, before,
+            "input: failed metadata publication; expected: previous cache files restored exactly"
         );
-        assert_no_store_operations(&restore_store, "failed metadata publication restore");
-        let staging_exists = staging_dir.exists();
+        assert_eq!(
+            fs::read_link(fixture.profile_root_path())
+                .expect("profile GC root should remain readable"),
+            old_profile_root,
+            "input: failed metadata publication; expected: previous profile GC root restored"
+        );
+        let restore_store = FakeDevshellStore::new();
+        let old_restore = fixture
+            .cache
+            .restore(&active(FINGERPRINT), &restore_store)
+            .expect("previous cache must remain usable after a failed metadata publication");
+        let actual_script = old_restore.env_script_path().to_path_buf();
+        let expected_script = fixture.cache_dir().join(ENV_SCRIPT_FILE);
+        assert_eq!(
+            actual_script,
+            expected_script,
+            "input: previous cache restore after failed metadata publication; expected: environment script {}; actual: {}",
+            expected_script.display(),
+            actual_script.display()
+        );
+        assert_no_store_operations(
+            &restore_store,
+            "previous cache restore after failed metadata publication",
+        );
+        let new_restore = fixture
+            .cache
+            .restore(&active("new-fingerprint"), &restore_store);
         assert!(
-            !staging_exists,
-            "input: failed metadata publication with staging {}; expected: staging directory removed; actual: still exists = {staging_exists}",
+            new_restore.is_none(),
+            "input: restore under failed new-fingerprint; expected: None; actual: {new_restore:?}"
+        );
+        assert!(
+            !staging_dir.exists(),
+            "input: failed metadata publication with staging {}; expected: staging directory removed; actual: still exists",
             staging_dir.display()
         );
     }

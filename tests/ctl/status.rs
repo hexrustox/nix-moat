@@ -1,9 +1,9 @@
-//! `moat-ctl status` reporting for container freshness and runtime state.
+//! `moat-ctl status` reporting for container and devshell cache freshness and runtime state.
 
 use super::*;
 
 #[test]
-fn status_reports_absent_container_without_freshness_or_runtime_state() {
+fn status_reports_absent_container_without_container_freshness_or_cache_state() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -22,7 +22,7 @@ fn status_reports_absent_container_without_freshness_or_runtime_state() {
             "project_root: {}\ncontainer: {container}\nstate: absent\n",
             project.display()
         ),
-        "status of an absent container must print ordered fields without freshness"
+        "status of an absent container without cache state must omit both freshness fields"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -47,7 +47,8 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
     let cache = seed_devshell_cache(&project, &fingerprint);
     let startup_socket = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
@@ -66,10 +67,10 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "project_root: {}\ncontainer: {container}\nstate: running\nfreshness: current\n",
+            "project_root: {}\ncontainer: {container}\nstate: running\ncontainer-freshness: current\ndevshell-cache-freshness: current\n",
             project.display()
         ),
-        "status of a running current container must print all four ordered fields"
+        "status of a running current container with a current cache must print all five ordered fields"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -79,11 +80,11 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
         ],
-        "status must inspect state and the watch-file fingerprint without mutating the container"
+        "status must inspect state and the container fingerprint without mutating the container"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -111,11 +112,12 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
 }
 
 #[test]
-fn status_reports_stopped_stale_container_for_empty_watch_files() {
+fn status_reports_stopped_current_container_from_container_fingerprint() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_current_container(&container, false, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
 
     let output = workspace
         .command_for("status", &project, &[])
@@ -123,23 +125,29 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
 
     assert_success(
         &output,
-        "status of a stopped container with empty watch files must succeed with silent stderr",
+        "status of a stopped current container must succeed with silent stderr",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "project_root: {}\ncontainer: {container}\nstate: stopped\nfreshness: stale\n",
+            "project_root: {}\ncontainer: {container}\nstate: stopped\ncontainer-freshness: current\n",
             project.display()
         ),
-        "empty watch files must report stale even when labels match empty fingerprints"
+        "container freshness must be reported from the container fingerprint label"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
+                &container,
+            ]),
         ],
-        "empty watch files must be stale without inspecting fingerprint labels"
+        "stopped container freshness must inspect the container fingerprint label without mutating it"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -153,14 +161,14 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
 }
 
 #[test]
-fn status_reports_stale_when_watch_files_fingerprint_label_is_mismatched_or_missing() {
+fn status_reports_stale_when_container_fingerprint_label_is_mismatched_or_missing() {
     let wrong_fingerprint = "0".repeat(64);
     let cases = [
         (
-            "mismatched moat devshell fingerprint",
+            "mismatched container fingerprint",
             Some(wrong_fingerprint.as_str()),
         ),
-        ("missing moat devshell fingerprint", None),
+        ("missing container fingerprint", None),
     ];
     for (case, label) in cases {
         let workspace = Workspace::new();
@@ -183,10 +191,10 @@ fn status_reports_stale_when_watch_files_fingerprint_label_is_mismatched_or_miss
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             format!(
-                "project_root: {}\ncontainer: {container}\nstate: running\nfreshness: stale\n",
+                "project_root: {}\ncontainer: {container}\nstate: running\ncontainer-freshness: stale\n",
                 project.display()
             ),
-            "{case} must report freshness stale"
+            "{case} must report container freshness stale"
         );
         assert_eq!(
             workspace.podman_lifecycle_calls(),
@@ -196,11 +204,11 @@ fn status_reports_stale_when_watch_files_fingerprint_label_is_mismatched_or_miss
                 string_args(&[
                     "inspect",
                     "--format",
-                    "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                    "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                     &container,
                 ]),
             ],
-            "{case} must inspect only the watch-file fingerprint label without mutating the container"
+            "{case} must inspect only the container fingerprint label without mutating the container"
         );
     }
 }
@@ -293,9 +301,9 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint = default_container_fingerprint();
     let override_container = "management-target";
-    workspace.set_current_container(override_container, true, &fingerprint);
+    workspace.set_current_container(override_container, true, &container_fingerprint);
 
     let output = workspace
         .command_for("status", &other_project, &["flake.lock"])
@@ -310,7 +318,7 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "project_root: {}\ncontainer: {override_container}\nstate: running\nfreshness: current\n",
+            "project_root: {}\ncontainer: {override_container}\nstate: running\ncontainer-freshness: current\n",
             project.display()
         ),
         "status must print the canonical project root and container override"
@@ -543,15 +551,288 @@ fn status_reports_inspect_failure_without_printing_fields() {
     );
 }
 
+fn cache_state_snapshot(project: &Path) -> Vec<(String, Vec<u8>)> {
+    let moat_dir = project.join(".nix-moat");
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&moat_dir)
+        .unwrap_or_else(|error| panic!("cache directory {moat_dir:?} should be readable: {error}"))
+    {
+        let entry = entry.unwrap_or_else(|error| panic!("cache entry should be readable: {error}"));
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).unwrap_or_else(|error| {
+            panic!("cache entry {path:?} metadata should be readable: {error}")
+        });
+        let contents = if metadata.file_type().is_symlink() {
+            fs::read_link(&path)
+                .unwrap_or_else(|error| {
+                    panic!("cache symlink {path:?} should be readable: {error}")
+                })
+                .as_os_str()
+                .as_bytes()
+                .to_vec()
+        } else if metadata.is_file() {
+            fs::read(&path)
+                .unwrap_or_else(|error| panic!("cache file {path:?} should be readable: {error}"))
+        } else {
+            continue;
+        };
+        entries.push((name, contents));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries
+}
+
+#[test]
+fn status_reports_current_container_with_stale_cache_when_watch_file_changes() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "changed").expect("watch file should be writable");
+    let cached_fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    let cache = seed_devshell_cache(&project, &cached_fingerprint);
+
+    let output = workspace
+        .command_for("status", &project, &["flake.lock"])
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "status must succeed with silent stderr for a current container and stale cache",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "project_root: {}\ncontainer: {container}\nstate: running\ncontainer-freshness: current\ndevshell-cache-freshness: stale\n",
+            project.display()
+        ),
+        "container freshness must come from the container fingerprint label independently of watch files"
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
+                &container,
+            ]),
+        ],
+        "status must only inspect container state without mutating a current container"
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "status must not invoke nix-store for a stale cache; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    cache.assert_intact("status of a current container with a stale cache");
+}
+
+#[test]
+fn status_reports_current_container_with_stale_cache_for_empty_watch_files() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    let cache = seed_devshell_cache(&project, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
+
+    let output = workspace
+        .command_for("status", &project, &[])
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "status with empty watch files and cache state must succeed with silent stderr",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "project_root: {}\ncontainer: {container}\nstate: running\ncontainer-freshness: current\ndevshell-cache-freshness: stale\n",
+            project.display()
+        ),
+        "empty watch files must report devshell cache freshness stale whenever cache state exists"
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "status with empty watch files must not invoke nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    cache.assert_intact("status with empty watch files");
+}
+
+#[test]
+fn status_reports_stale_corrupt_cache_without_mutating_cache_files() {
+    let cases = [
+        "tampered artifact",
+        "malformed metadata",
+        "missing artifact",
+    ];
+    for case in cases {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let container = expected_container_name("project", &project);
+        fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+        let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+        let container_fingerprint = default_container_fingerprint();
+        workspace.set_current_container(&container, true, &container_fingerprint);
+        seed_devshell_cache(&project, &fingerprint);
+        let moat_dir = project.join(".nix-moat");
+        match case {
+            "tampered artifact" => fs::write(moat_dir.join("env.sh"), "tampered\n")
+                .expect("cache artifact should be writable"),
+            "malformed metadata" => fs::write(moat_dir.join("metadata"), "not cache metadata\n")
+                .expect("cache metadata should be writable"),
+            "missing artifact" => fs::remove_file(moat_dir.join("env.sh"))
+                .expect("cache artifact should be removable"),
+            _ => unreachable!("unknown corrupt cache case {case}"),
+        }
+        let before = cache_state_snapshot(&project);
+
+        let output = workspace
+            .command_for("status", &project, &["flake.lock"])
+            .run("moat-ctl should run");
+
+        assert_success(
+            &output,
+            &format!("{case}: status must inspect corrupt cache successfully with silent stderr"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!(
+                "project_root: {}\ncontainer: {container}\nstate: running\ncontainer-freshness: current\ndevshell-cache-freshness: stale\n",
+                project.display()
+            ),
+            "{case}: corrupt cache state must report devshell-cache-freshness stale"
+        );
+        assert!(
+            workspace.nix_store_calls().is_empty(),
+            "{case}: status must not invoke nix-store; actual: {:?}",
+            workspace.nix_store_calls()
+        );
+        let after = cache_state_snapshot(&project);
+        assert_eq!(
+            after, before,
+            "{case}: status must not modify any cache state"
+        );
+    }
+}
+
+#[test]
+fn status_reports_devshell_cache_freshness_after_manual_teardown() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
+    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    let cache = seed_devshell_cache(&project, &fingerprint);
+
+    let teardown = workspace
+        .command_for("teardown", &project, &["flake.lock"])
+        .run("moat-ctl should run");
+    assert_success_with_states(
+        &teardown,
+        &[
+            &format!("stopping moat container '{container}'"),
+            &format!("removing moat container '{container}'"),
+        ],
+        "manual teardown of a running container should stop and remove it",
+    );
+    assert!(
+        !workspace.container_exists(&container),
+        "manual teardown must remove the moat container before status runs"
+    );
+    workspace.clear_logs();
+
+    let output = workspace
+        .command_for("status", &project, &["flake.lock"])
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "status after manual teardown must succeed with silent stderr",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "project_root: {}\ncontainer: {container}\nstate: absent\ndevshell-cache-freshness: current\n",
+            project.display()
+        ),
+        "status after manual teardown must omit container freshness and report cache freshness"
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![string_args(&["container", "exists", &container])],
+        "status after manual teardown must only check container existence"
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "status after manual teardown must not invoke nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    cache.assert_intact("status after manual teardown");
+}
+
+#[test]
+fn status_reports_stale_cache_for_absent_container_without_mutating_cache() {
+    let workspace = Workspace::new();
+    let project = workspace.create_project("project");
+    let container = expected_container_name("project", &project);
+    fs::write(project.join("flake.lock"), "changed").expect("watch file should be writable");
+    let cached_fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let cache = seed_devshell_cache(&project, &cached_fingerprint);
+    let before = cache_state_snapshot(&project);
+
+    let output = workspace
+        .command_for("status", &project, &["flake.lock"])
+        .run("moat-ctl should run");
+
+    assert_success(
+        &output,
+        "status of an absent container with a stale cache must succeed with silent stderr",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "project_root: {}\ncontainer: {container}\nstate: absent\ndevshell-cache-freshness: stale\n",
+            project.display()
+        ),
+        "absent container must omit container freshness while reporting stale cache freshness"
+    );
+    assert_eq!(
+        workspace.podman_lifecycle_calls(),
+        vec![string_args(&["container", "exists", &container])],
+        "status of an absent container with a stale cache must only check container existence"
+    );
+    assert!(
+        workspace.nix_store_calls().is_empty(),
+        "status of an absent container with a stale cache must not invoke nix-store; actual: {:?}",
+        workspace.nix_store_calls()
+    );
+    assert_eq!(
+        cache_state_snapshot(&project),
+        before,
+        "status of an absent container must not modify stale cache state"
+    );
+    cache.assert_intact("status of an absent container with a stale cache");
+}
+
 #[test]
 fn status_ignores_configured_podman_create_options_and_legacy_options_label() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint =
+        expected_container_fingerprint(IMAGE_DRV, IMAGE_PATH, &["--read-only"]);
     let options = ["--read-only"];
-    workspace.set_current_container(&container, true, &fingerprint);
+    workspace.set_current_container(&container, true, &container_fingerprint);
     workspace.set_container_label_for(&container, "nix-moat.options-fingerprint", &"0".repeat(64));
 
     let output = workspace
@@ -572,10 +853,10 @@ fn status_ignores_configured_podman_create_options_and_legacy_options_label() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "project_root: {}\ncontainer: {container}\nstate: running\nfreshness: current\n",
+            "project_root: {}\ncontainer: {container}\nstate: running\ncontainer-freshness: current\n",
             project.display()
         ),
-        "status freshness must depend only on the watch-file fingerprint"
+        "status container freshness must include configured Podman creation options"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -585,7 +866,7 @@ fn status_ignores_configured_podman_create_options_and_legacy_options_label() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
         ],

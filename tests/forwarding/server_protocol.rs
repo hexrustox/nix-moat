@@ -76,9 +76,14 @@ fn server_rejects_client_version_mismatch_and_bad_magic_with_logs() {
         "server must close without executing on bad magic; actual: {response:?}"
     );
 
+    let expected_version_mismatch = format!(
+        "client protocol version {} does not match server version {}",
+        wire::VERSION + 1,
+        wire::VERSION
+    );
     wait_for_stderr_contains(
         &server,
-        "client protocol version 3 does not match server version 2",
+        &expected_version_mismatch,
         "server must log client version mismatch",
     );
     wait_for_stderr_contains(

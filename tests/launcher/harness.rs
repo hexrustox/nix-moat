@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
-use crate::common::{expected_moat_dev_shell_fingerprint, launcher_config_json_with_devshell_name};
+use crate::common::{
+    LAUNCHER_CONFIG_PATH, expected_moat_dev_shell_fingerprint,
+    launcher_config_json_with_devshell_name,
+};
 use crate::support::logged_tool::LoggedTool;
 use crate::support::workspace::{
     PreparedCommand, Workspace as SharedWorkspace, find_program_on_path,
@@ -110,6 +113,33 @@ impl Workspace {
     }
 
     pub(crate) fn launcher_without_config(&self) -> PreparedCommand<'_> {
+        let path = self.project.join(LAUNCHER_CONFIG_PATH);
+        let _ = fs::remove_file(path);
+        self.base_command()
+    }
+
+    pub(crate) fn launcher_config_path(&self) -> PathBuf {
+        self.project.join(LAUNCHER_CONFIG_PATH)
+    }
+
+    pub(crate) fn write_launcher_config(&self, bytes: &[u8]) {
+        let path = self.launcher_config_path();
+        let moat_dir = path
+            .parent()
+            .expect("launcher configuration path should have a parent");
+        fs::create_dir_all(moat_dir).unwrap_or_else(|error| {
+            panic!("launcher configuration directory {moat_dir:?} should be creatable: {error}")
+        });
+        fs::write(&path, bytes).unwrap_or_else(|error| {
+            panic!(
+                "launcher configuration file {} should be writable: {error}",
+                path.display()
+            )
+        });
+    }
+
+    pub(crate) fn launcher_with_raw_config(&self, bytes: &[u8]) -> PreparedCommand<'_> {
+        self.write_launcher_config(bytes);
         self.base_command()
     }
 
@@ -165,10 +195,10 @@ impl Workspace {
         fingerprint: Option<&str>,
         watch_files: &[&str],
     ) -> PreparedCommand<'_> {
-        self.base_command().env(
-            "__NIX_MOAT_LAUNCHER_CONFIG",
-            launcher_config_json_with_devshell_name(moat_dev_shell_name, fingerprint, watch_files),
-        )
+        let config =
+            launcher_config_json_with_devshell_name(moat_dev_shell_name, fingerprint, watch_files);
+        self.write_launcher_config(config.as_bytes());
+        self.base_command()
     }
 
     pub(crate) fn launcher_with_fingerprint_and_store_paths(
@@ -303,6 +333,16 @@ impl Workspace {
                     assert_eq!(
                         value, "<unset>",
                         "{context}: {process} must not inherit __NIX_MOAT_COMMAND_WRAPPER_PACKAGES; actual log: {contents:?}"
+                    );
+                } else if let Some(value) = line.strip_prefix("loaded-fingerprint=") {
+                    assert_ne!(
+                        value, "<unset>",
+                        "{context}: {process} must inherit __NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT; actual log: {contents:?}"
+                    );
+                } else if let Some(value) = line.strip_prefix("base-environment=") {
+                    assert_ne!(
+                        value, "<unset>",
+                        "{context}: {process} must inherit __NIX_MOAT_BASE_ENVIRONMENT; actual log: {contents:?}"
                     );
                 } else {
                     panic!(
@@ -646,6 +686,8 @@ if [ -n "${FAKE_SERVER_ENV_LOG:-}" ]; then
   printf 'launcher-config=%s\n' "${__NIX_MOAT_LAUNCHER_CONFIG-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
   printf 'server-path=%s\n' "${__NIX_MOAT_SERVER_PATH-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
   printf 'package-list=%s\n' "${__NIX_MOAT_COMMAND_WRAPPER_PACKAGES-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'loaded-fingerprint=%s\n' "${__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
+  printf 'base-environment=%s\n' "${__NIX_MOAT_BASE_ENVIRONMENT-<unset>}" >> "$FAKE_SERVER_ENV_LOG"
 fi
 printf 'started\n' >> "$FAKE_SERVER_LOG"
 if [ "${FAKE_SERVER_WAIT_FOR_RELEASE:-0}" = "1" ]; then
