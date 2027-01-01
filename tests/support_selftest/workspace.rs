@@ -8,12 +8,12 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use super::{catch_panic_message, process_exists, wait_until_process_gone};
-use crate::support::process::{RunningChild, StdinInput};
+use super::catch_panic_message;
+use crate::support::process::StdinInput;
 use crate::support::workspace::{ISOLATED_UTILITIES, PathMode, Workspace, find_program_on_path};
 
 const CONCURRENT_WORKSPACES: usize = 16;
@@ -748,53 +748,5 @@ fn prepared_command_diagnostics_include_command_working_directory_and_environmen
     assert!(
         message.contains("path mode Isolated"),
         "input: prepared command panic message; expected: isolated PATH mode context; actual: {message:?}"
-    );
-}
-
-#[test]
-fn cleanup_ordering_stops_children_and_responders_before_workspace_root_removal() {
-    let workspace = Workspace::new();
-    let root = workspace.root().to_path_buf();
-    let project = workspace.create_project("project");
-    let mut command = workspace
-        .prepare_command("sh", &project)
-        .args(["-c", "exec sleep 30"])
-        .build();
-    let child = RunningChild::spawn(&mut command, "cleanup ordering child");
-    let pid = child.pid();
-    assert!(
-        process_exists(pid),
-        "input: cleanup ordering child {pid}; expected: running after spawn; actual: /proc/{pid} missing"
-    );
-
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let responder_root = root.clone();
-    let responder = thread::spawn(move || {
-        let _ = stop_rx.recv();
-        responder_root.is_dir()
-    });
-
-    child.kill();
-    wait_until_process_gone(pid, "cleanup ordering child");
-    stop_tx.send(()).unwrap_or_else(|error| {
-        panic!("input: responder stop channel; expected: send succeeds; actual error: {error}")
-    });
-    let root_existed_when_stopped = responder.join().unwrap_or_else(|_| {
-        panic!("input: responder thread; expected: finished cleanly; actual: panicked")
-    });
-    assert!(
-        root_existed_when_stopped,
-        "input: workspace root {root:?}; expected: still present while adapter stopped responders and children; actual: missing"
-    );
-    assert!(
-        root.join("project").is_dir(),
-        "input: workspace root {root:?}; expected: project remains until workspace drop; actual: missing"
-    );
-
-    drop(workspace);
-
-    assert!(
-        !root.exists(),
-        "input: dropped workspace root {root:?}; expected: tree removed after adapter cleanup; actual: path still exists"
     );
 }

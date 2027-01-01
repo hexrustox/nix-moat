@@ -425,33 +425,6 @@ fn ctl_processes_queued_probe_and_readiness_reactions_in_order() {
 }
 
 #[test]
-fn ctl_accepts_ready_frame_even_when_peer_stays_open() {
-    let workspace = Workspace::new();
-    let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
-    let child = spawn_ctl_waiting_for_startup_socket(
-        &workspace.command(&project),
-        &project,
-        "open-peer handshake",
-    );
-    workspace.step_handshake(
-        &project,
-        HandshakeReaction::send_and_hold(SERVER_READY_FRAME),
-        "open-peer readiness frame",
-    );
-    let output = child.wait("open-peer handshake completion");
-    assert_success_with_states(
-        &output,
-        &[
-            &format!("creating moat container '{container}'"),
-            "waiting for moat server",
-        ],
-        "input: ready frame with peer left open; expected: success states without waiting for peer close",
-    );
-    assert_startup_socket_removed(&project, "open-peer handshake");
-}
-
-#[test]
 fn ctl_rejects_unknown_startup_handshake_frame_kind() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");

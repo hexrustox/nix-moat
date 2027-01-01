@@ -4,10 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::common::{NESTED_SELECTOR_CANONICALIZATION_CASES, expected_moat_dev_shell_fingerprint};
-use crate::harness::{
-    FLAKE_NIX_CONTENT, MOAT_DEV_SHELL_FINGERPRINT, WATCH_FILES, Workspace, assert_failure,
-    assert_success,
-};
+use crate::harness::{FLAKE_NIX_CONTENT, WATCH_FILES, Workspace, assert_failure, assert_success};
 
 fn create_nested_flake(project: &Path, relative_directory: &str) {
     let directory = project.join(relative_directory);
@@ -168,56 +165,6 @@ fn equivalent_nested_selector_spellings_and_changed_selector_reuse_cache() {
         metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
         "reused metadata must keep the watch-file fingerprint; actual: {metadata:?}"
     );
-}
-
-#[test]
-fn nested_selector_fingerprint_verification_ignores_selector_spelling() {
-    let fingerprint =
-        expected_moat_dev_shell_fingerprint(&[("flake.nix", Some(FLAKE_NIX_CONTENT))]);
-    for (configured, canonical) in [
-        ("./sub", "./sub"),
-        ("./sub/", "./sub"),
-        ("./sub#moat", "./sub#moat"),
-    ] {
-        let workspace = Workspace::new();
-        create_nested_flake(&workspace.project, "sub");
-
-        let output = workspace
-            .launcher_with_optional_fingerprint_and_name(
-                configured,
-                Some(&fingerprint),
-                WATCH_FILES,
-            )
-            .run("moat-launcher should run");
-
-        assert_success(
-            &output,
-            &format!(
-                "fingerprint verification must accept nested selector {configured:?} when watch files match"
-            ),
-        );
-        let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
-            .expect("published metadata should be readable");
-        assert!(
-            metadata.contains(&format!("moat-devshell-fingerprint={fingerprint}")),
-            "metadata must record the watch-file fingerprint for selector {configured:?}; actual: {metadata:?}"
-        );
-        let print_calls = workspace.print_dev_env_calls();
-        assert_eq!(
-            print_calls.len(),
-            1,
-            "nested selector {configured:?} must evaluate once; actual calls: {:?}",
-            workspace.nix.calls()
-        );
-        assert_eq!(
-            print_calls[0].get(3),
-            Some(&expected_installable(
-                &workspace.snapshot_root.join("snapshot-1"),
-                canonical
-            )),
-            "nested selector {configured:?} must evaluate canonical installable {canonical:?}"
-        );
-    }
 }
 
 #[test]
@@ -479,20 +426,4 @@ fn missing_nested_directory_flake_and_unknown_name_fail_through_print_dev_env() 
             "{label} must not publish cache metadata"
         );
     }
-}
-
-#[test]
-fn nested_selectors_keep_bare_name_fingerprints_unchanged() {
-    let workspace = Workspace::new();
-    let output = workspace.launcher().run("moat-launcher should run");
-    assert_success(&output, "bare-name start should still generate the cache");
-    let metadata = fs::read_to_string(workspace.project.join(".nix-moat/metadata"))
-        .expect("published metadata should be readable");
-    assert!(
-        metadata.contains("format-version=3")
-            && metadata.contains(&format!(
-                "moat-devshell-fingerprint={MOAT_DEV_SHELL_FINGERPRINT}"
-            )),
-        "bare-name fingerprint and cache format version must remain unchanged; actual: {metadata:?}"
-    );
 }

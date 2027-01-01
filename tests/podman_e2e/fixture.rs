@@ -23,7 +23,7 @@ const FIXTURE_CHECKOUT_STATE_PATH: &str = ".nix-moat/fixture-checkout-state.json
 pub(crate) const FIXTURE_WATCH_FILE: &str = "fixture-watch.txt";
 pub(crate) const INITIAL_FIXTURE_WATCH_CONTENT: &str = "version-one\n";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EvaluatedFixture {
     pub(crate) image_ref: String,
     pub(crate) fixture_moat_package_paths: Vec<String>,
@@ -84,18 +84,6 @@ impl EvaluatedFixture {
     pub(crate) fn evaluate_with_image_ref(project: &Path, image_ref: &str) -> Self {
         let _phase = Phase::new("evaluate_fixture");
         evaluate_fixture_cached(project, Some(image_ref))
-    }
-
-    pub(crate) fn encode_context(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|error| {
-            panic!("evaluated fixture context should encode as JSON: {error}")
-        })
-    }
-
-    pub(crate) fn decode_context(json: &str) -> Self {
-        serde_json::from_str(json).unwrap_or_else(|error| {
-            panic!("evaluated fixture context should decode from JSON: {error}")
-        })
     }
 }
 
@@ -1050,23 +1038,6 @@ mod tests {
         assert_eq!(
             options, expected,
             "input: checkout path {checkout:?}; expected read-only same-path bind mount options: {expected:?}; actual: {options:?}"
-        );
-    }
-
-    #[test]
-    fn evaluated_fixture_context_round_trips() {
-        let fixture = EvaluatedFixture {
-            image_ref: "localhost/fixture:image".to_owned(),
-            fixture_moat_package_paths: vec![
-                "/nix/store/44444444444444444444444444444444-moat-package".to_owned(),
-            ],
-        };
-
-        let encoded = fixture.encode_context();
-        let decoded = EvaluatedFixture::decode_context(&encoded);
-        assert_eq!(
-            decoded, fixture,
-            "evaluated fixture context should round-trip; input: {encoded:?}; expected: {fixture:?}; actual: {decoded:?}"
         );
     }
 

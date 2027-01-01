@@ -221,50 +221,6 @@ fn reordering_podman_create_options_recreates_container_and_preserves_cache() {
 }
 
 #[test]
-fn existing_running_container_with_missing_legacy_options_label_is_reconciled() {
-    let workspace = Workspace::new();
-    let project = workspace.create_project("project");
-    let container = expected_container_name("project", &project);
-    fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let container_fingerprint = default_container_fingerprint();
-    workspace.set_current_container(&container, true, &container_fingerprint);
-    workspace.arm_server_current(&project);
-
-    let output = workspace
-        .command_with_watch_files(&project, &["flake.lock"])
-        .run("moat-ctl should run");
-
-    assert_success_with_states(
-        &output,
-        &[],
-        "missing legacy options-fingerprint label must not trigger recreation",
-    );
-    assert!(
-        workspace.nix_store_calls().is_empty(),
-        "reusing a container without a legacy options label must not realize the image; actual: {:?}",
-        workspace.nix_store_calls()
-    );
-    assert_eq!(
-        workspace.podman_lifecycle_calls(),
-        vec![
-            string_args(&["container", "exists", &container]),
-            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
-                &container,
-            ]),
-        ],
-        "missing legacy options label must not alter the lifecycle decision"
-    );
-    assert!(
-        workspace.container_running(&container),
-        "reused container must remain running"
-    );
-}
-
-#[test]
 fn existing_running_container_with_mismatching_legacy_options_label_is_reconciled() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");

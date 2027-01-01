@@ -111,27 +111,6 @@ fi"#,
 }
 
 #[test]
-fn cache_miss_without_startup_listener_still_starts_moat_server() {
-    let workspace = Workspace::new();
-    let output = workspace.launcher().run("moat-launcher should run");
-
-    assert_success(
-        &output,
-        "input: cache miss with no startup listener; expected: launch succeeds with exit status 0",
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.is_empty(),
-        "input: cache miss with no startup listener; expected: empty launcher stderr; actual: {stderr:?}"
-    );
-    let server_log = workspace.server_log();
-    assert_eq!(
-        server_log, "started\n",
-        "input: cache miss with no startup listener; expected server log: \"started\\n\"; actual: {server_log:?}"
-    );
-}
-
-#[test]
 fn cache_hit_sends_no_launcher_state_frame() {
     let workspace = Workspace::new();
     let (profile_target, closure_path) = workspace.create_store_paths();

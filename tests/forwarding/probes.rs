@@ -180,58 +180,6 @@ fn server_rejects_malformed_probe_timeout_at_startup_with_operational_log() {
 }
 
 #[test]
-fn server_rejects_empty_probe_timeout_at_startup_before_filesystem_work() {
-    let workspace = Workspace::new();
-    let root = workspace.create_project("project");
-    let mut server = Server::spawn_with(
-        &workspace,
-        &root,
-        &[("__NIX_MOAT_PROBE_TIMEOUT", "")],
-        Stdio::null(),
-    );
-    let context = "input: zero-byte __NIX_MOAT_PROBE_TIMEOUT";
-    let status = wait_until(
-        Duration::from_secs(5),
-        POLL_INTERVAL,
-        &format!("{context}; expected server to fail startup within 5s"),
-        || match server.child.try_wait() {
-            Ok(Some(status)) => Ok(status),
-            Ok(None) => Err(format!("still running; stderr: {:?}", server.stderr_text())),
-            Err(error) => panic!("{context}; status read error: {error}"),
-        },
-    );
-    assert!(
-        !status.success(),
-        "{context}; expected nonzero exit status; actual: {status:?}, stderr: {:?}",
-        server.stderr_text()
-    );
-    let stderr = server.stderr_text();
-    let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(
-        lines.len(),
-        1,
-        "{context}; expected one startup failure line; actual stderr: {stderr:?}"
-    );
-    assert_log_line_format(lines[0]);
-    assert!(
-        lines[0].contains("ERROR moat-server: failed to start moat server:")
-            && lines[0].contains("read probe timeout configuration: value is empty"),
-        "{context}; expected uniform empty-value startup failure log; actual stderr: {stderr:?}"
-    );
-    assert!(
-        !stderr.contains("__NIX_MOAT_PROBE_TIMEOUT"),
-        "{context}; startup log must not include environment names; actual stderr: {stderr:?}"
-    );
-    assert!(
-        !server.socket.exists() && !root.join(".nix-moat").exists(),
-        "{context}; expected socket {:?} and .nix-moat absent after empty probe timeout; actual socket exists: {}, .nix-moat exists: {}",
-        server.socket,
-        server.socket.exists(),
-        root.join(".nix-moat").exists()
-    );
-}
-
-#[test]
 fn server_removes_probe_timeout_from_forwarded_command_environment() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");

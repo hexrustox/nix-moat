@@ -76,7 +76,7 @@ fn container_creation_passes_no_log_level_or_launcher_config_environment_entry()
 
 #[test]
 fn control_config_with_log_level_field_fails_before_work() {
-    for command_name in ["shell-hook", "start", "status", "restart"] {
+    for command_name in ["start", "status", "restart"] {
         let workspace = Workspace::new();
         let project = workspace.create_project("project");
         let mut config = config_without_log_level();

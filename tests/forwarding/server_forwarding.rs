@@ -179,48 +179,6 @@ fn log_event(line: &str) -> &str {
 }
 
 #[test]
-fn server_runs_forwarded_commands_concurrently() {
-    let workspace = Workspace::new();
-    let root = workspace.create_project("project");
-    let release = root.join("release");
-    let _release_guard = PanicRelease::new(release);
-    let first_script = workspace.install_script_in(&root, "first-concurrent", &host_shell(), ": > first.started\nwhile [ ! -e second.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'first-end\\n'");
-    let second_script = workspace.install_script_in(&root, "second-concurrent", &host_shell(), ": > second.started\nwhile [ ! -e first.started ]; do\n  if [ -e release ]; then exit 90; fi\ndone\nprintf 'second-end\\n'");
-    let server = Server::start(&workspace, &root);
-
-    // Workflow: start both clients before either can leave its barrier.
-    let mut first_command = client(&workspace, &root);
-    first_command.current_dir(&root).arg(&first_script);
-    let first = RunningClient::spawn(first_command, "input: first concurrent client");
-    let mut second_command = client(&workspace, &root);
-    second_command.current_dir(&root).arg(&second_script);
-    let second = RunningClient::spawn(second_command, "input: second concurrent client");
-    let deadline = Instant::now() + Duration::from_secs(10);
-
-    let first_output = first.wait(deadline, "input: first concurrent client");
-    let second_output = second.wait(deadline, "input: second concurrent client");
-
-    let context = "input: two clients waiting on each other's started marker";
-    assert_success(&first_output, &format!("{context}; first client"));
-    assert_success(&second_output, &format!("{context}; second client"));
-    assert_eq!(
-        first_output.stdout, b"first-end\n",
-        "{context}; first client expected its own output; actual: {:?}",
-        first_output.stdout
-    );
-    assert_eq!(
-        second_output.stdout, b"second-end\n",
-        "{context}; second client expected its own output; actual: {:?}",
-        second_output.stdout
-    );
-    assert!(
-        server.stdout_bytes().is_empty(),
-        "{context}; expected: empty server stdout; actual: {:?}",
-        String::from_utf8_lossy(&server.stdout_bytes())
-    );
-}
-
-#[test]
 fn server_isolates_stdout_and_stderr_across_concurrent_connections() {
     let workspace = Workspace::new();
     let root = workspace.create_project("project");

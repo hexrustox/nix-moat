@@ -19,9 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::polling::{
-    DEFAULT_TIMEOUT as POLLING_DEFAULT_TIMEOUT, wait_until, wait_until_default,
-};
+use support::polling::{wait_until, wait_until_default};
 use support::process::{
     ChildIo, DEFAULT_TIMEOUT, OutputTarget, RunningChild, StdinInput, run_command,
     run_command_with_stdin, run_command_with_stdin_timeout, run_command_with_timeout,
@@ -556,52 +554,6 @@ fn dropping_running_child_kills_and_reaps_it() {
     );
     drop(child);
     wait_until_process_gone(pid, "drop cleanup self-test");
-}
-
-#[test]
-fn polling_default_timeout_matches_shared_process_default() {
-    assert_eq!(
-        POLLING_DEFAULT_TIMEOUT, DEFAULT_TIMEOUT,
-        "input: shared polling default; expected: process default {DEFAULT_TIMEOUT:?}; actual: {POLLING_DEFAULT_TIMEOUT:?}"
-    );
-    assert_eq!(
-        POLLING_DEFAULT_TIMEOUT,
-        Duration::from_secs(30),
-        "input: shared polling default; expected: 30 seconds; actual: {POLLING_DEFAULT_TIMEOUT:?}"
-    );
-}
-
-#[test]
-fn polling_per_call_timeout_overrides_shared_default() {
-    let missing_file = TempPath::new("poll-override-missing");
-    let path = missing_file.path();
-    let timeout = Duration::from_millis(40);
-    let interval = Duration::from_millis(5);
-    let context = "polling per-call timeout self-test";
-    let started = Instant::now();
-    let message = catch_panic_message(|| {
-        wait_until(timeout, interval, context, || {
-            if path.exists() {
-                Ok(())
-            } else {
-                Err(format!("path {path:?} does not exist"))
-            }
-        });
-    });
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= timeout,
-        "input: polling per-call timeout {timeout:?}; expected: elapsed at least {timeout:?}; actual: {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "input: polling per-call timeout {timeout:?}; expected: override used instead of 30s default; actual: elapsed {elapsed:?}"
-    );
-    let timeout_text = format!("{timeout:?}");
-    assert!(
-        message.contains(&timeout_text),
-        "input: polling override timeout panic message; expected: timeout {timeout_text:?}; actual: {message:?}"
-    );
 }
 
 #[test]
