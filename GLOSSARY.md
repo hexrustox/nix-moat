@@ -15,25 +15,33 @@ The developer's machine and environment outside a **moat container**; it supplie
 _Avoid_: Outer system, base environment
 
 **Moat container**:
-The persistent rootless Podman container that holds a project's **moat**. nix-moat replaces it automatically when its **moat devshell fingerprint** is outdated, preserving the **moat devshell cache** but discarding container state; changing the **Log level** (`logLevel`), **moat devshell name**, or **Podman creation options** instead requires **manual teardown**, and changing the name also requires deleting the cache.
+The persistent rootless Podman container that holds a project's **moat**. nix-moat replaces it automatically when its **container fingerprint** no longer matches the `nix-moat.container-fingerprint` label, preserving the **moat devshell cache** but discarding container state. A changed **moat devshell fingerprint** does not recreate the container: it refreshes the **moat devshell cache** and updates the **moat devshell environment** of a running **moat server** in place. **Manual teardown** remains the explicit escape hatch.
 _Avoid_: Pod, VM, sandbox
+
+**Container fingerprint**:
+The digest over the **moat image**'s content identity and all configured **Podman creation options** verbatim in configured order. It is stored in the `nix-moat.container-fingerprint` label and determines whether the **moat container** is current: a missing or mismatched label makes the container stale and causes recreation on the next lifecycle command, discarding container state while preserving a valid **moat devshell cache**. It uses the **moat image**'s derivation and store identity rather than image reference spelling, and is independent of **watch files**, the **moat devshell name**, and the **Log level**.
+_Avoid_: Devshell fingerprint, image tag fingerprint, options hash
 
 ### Devshells and processes
 
 **Host devshell**:
-The devshell entered on the **host** for a project, providing the **moat client** and **command wrappers** alongside the project's own **host packages** and setup. Entering it establishes the project's **project identity** and ensures the **moat container** is running before commands are forwarded into the **moat devshell**.
+The devshell entered on the **host** for a project, providing the **moat client** and **command wrappers** alongside the project's own **host packages** and setup. Entering it establishes the project's **project identity**, ensures the **moat container** is current and running, and reconciles a running **moat server** with the current **moat devshell environment** before commands are forwarded into the **moat devshell**.
 _Avoid_: Outer shell, wrapper shell
 
 **Moat devshell**:
 The project-defined devshell selected by the **moat devshell name** and run inside the **moat container**, providing the environment and packages for **forwarded commands** but not the **moat server**. It is evaluated from the **evaluation snapshot**, and its selector does not affect the **moat devshell fingerprint**.
 _Avoid_: Inner devshell, container shell
 
+**Moat devshell environment**:
+The environment produced by the **moat devshell** and stored in the **moat devshell cache**, in which the **moat server** runs and which **forwarded commands** inherit before **forwarded environment** overlays. It includes the **Log level** exported by the **moat devshell** hook, and a running **moat server** adopts a refreshed **moat devshell environment** in place when the **moat devshell fingerprint** changes.
+_Avoid_: Inner environment, shell environment
+
 **Moat launcher**:
-The process started inside the **moat container** that prepares the **moat devshell** before the **moat server** runs. It restores or regenerates the **moat devshell cache** and makes **runtime command wrappers** available, reporting progress as **State messages**.
+The process started inside the **moat container** that prepares the **moat devshell environment** before the **moat server** runs. It reads the project-local launcher configuration file written by `moat-ctl`, restores or regenerates the **moat devshell cache**, publishes **runtime command wrappers**, and reports progress as **State messages**. During a live refresh, the **moat server** runs it in cache-preparation mode and then re-executes it in place to start the refreshed **moat server**.
 _Avoid_: Entrypoint, wrapper, cache manager
 
 **Moat devshell cache**:
-The project-scoped cache of the **moat devshell** environment, owned by the **moat launcher** and preserved across **moat container** recreation and **manual teardown**. It is valid when it matches the **moat devshell fingerprint**, does not depend on the **moat devshell name**, and is regenerated when stale or deleted.
+The project-scoped cache of the **moat devshell environment**, owned by the **moat launcher** and preserved across **moat container** recreation and **manual teardown**. It is valid when it matches the **moat devshell fingerprint** and its artifacts are intact, does not depend on the **moat devshell name**, and is regenerated when stale or deleted. A changed **moat devshell fingerprint** regenerates the cache and refreshes the **moat devshell environment** of a running **moat server** in place without recreating the container.
 _Avoid_: Devshell snapshot, environment blob, Nix store cache
 
 **Evaluation snapshot**:
@@ -45,15 +53,15 @@ The host-side executable that sends one **forwarded command** to the **moat serv
 _Avoid_: CLI, wrapper, proxy
 
 **Moat server**:
-The foreground process inside the **moat container** that accepts concurrent **forwarded commands** and runs each in the **moat devshell** environment. It forwards streams, signals, and exit outcomes, provides a pseudo-terminal for **TTY mode**, and cleans up each command's processes before returning the outcome.
+The foreground process inside the **moat container** that accepts concurrent **forwarded commands** and runs each in the **moat devshell environment**. It forwards streams, signals, and exit outcomes, provides a pseudo-terminal for **TTY mode**, and cleans up each command's processes before returning the outcome. It applies the **Log level** threshold centrally and adopts a refreshed **moat devshell environment** in place: a reconcile request matching its loaded **moat devshell fingerprint** stays silent, otherwise it prepares the cache first and, after success, stops accepting commands, cleans up active commands, and re-executes the **moat launcher** to start a new server; a failed preparation leaves it serving the old environment.
 _Avoid_: Daemon, agent, runner
 
 **Server-start handshake**:
-The exchange over the **startup handshake socket** by which the **moat launcher** reports **State messages** and the **moat server** announces readiness to a waiting `moat-ctl`. `moat-ctl` relays those messages to the **host devshell** while waiting for readiness.
+The exchange over the **startup handshake socket** by which the **moat launcher** reports **State messages** and the **moat server** announces readiness to a waiting `moat-ctl`. It covers readiness after container start and after an accepted in-place server refresh; `moat-ctl` relays those messages to the **host devshell** while waiting for readiness.
 _Avoid_: Health check, readiness probe
 
 **Server-start wait**:
-The host-side wait in `moat-ctl` for the **server-start handshake** after starting a **moat container**, while also watching for container exit. It succeeds when readiness is observed before exit and fails with the container's exit status if the container exits first.
+The host-side wait in `moat-ctl` for the **server-start handshake** after starting, creating, or recreating a **moat container** or after the **moat server** accepts an in-place refresh, while also watching for container exit. It succeeds when readiness is observed before exit and fails with the container's exit status if the container exits first.
 _Avoid_: Readiness probe, startup timeout
 
 **Startup handshake socket**:
@@ -69,7 +77,7 @@ A single operational event written by the **moat server** to the **moat containe
 _Avoid_: Log line, status message, audit event
 
 **Log level**:
-The configured minimum level for emitted **Log messages**, one of `error`, `warning`, or `info`, corresponding to the **Log message** levels ordered `ERROR` > `WARNING` > `INFO`. It acts only as a threshold on **Moat server** **Log messages**; it does not change event classification or affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior. The **moat server** applies the threshold centrally to every **Log message**: emitters assign each line's level by cause and do not check the threshold or suppress qualifying lines locally. The threshold is recorded when the **moat container** is created, so changing `logLevel` on an existing **moat container** takes effect only after **manual teardown**.
+The configured minimum level for emitted **Log messages**, one of `error`, `warning`, or `info`, corresponding to the **Log message** levels ordered `ERROR` > `WARNING` > `INFO`. It acts only as a threshold on **Moat server** **Log messages**; it does not change event classification or affect **State messages**, user-facing error messages, **Moat launcher** output, or **forwarded command** behavior. The **moat server** applies the threshold centrally to every **Log message**: emitters assign each line's level by cause and do not check the threshold or suppress qualifying lines locally. The threshold is part of the **moat devshell environment**: the **moat devshell** hook exports it for the **moat server**, so a changed `logLevel` follows **moat devshell cache** freshness: the next **host devshell** entry or `moat-ctl start` updates a running **moat server** in place without recreating the **moat container**. A `logLevel` change that does not change the **moat devshell fingerprint** requires deleting the **moat devshell cache** and restarting the container, not **manual teardown**.
 _Avoid_: Verbosity, log verbosity, debug level
 
 **Forwarded command**:
@@ -103,7 +111,7 @@ An optional project-supplied image beneath the **moat image** that provides cont
 _Avoid_: Parent image, upstream image, base layer, root filesystem
 
 **Moat image**:
-The image used to create a **moat container**, providing Nix and nix-moat itself along with minimal bootstrap tools, but none of the project's packages or source. It sits above an optional **base image**.
+The image used to create a **moat container**, providing Nix and nix-moat itself along with minimal bootstrap tools, but none of the project's packages or source. It sits above an optional **base image**. Its immutable derivation and store identity are part of the **container fingerprint**, so rebuilding it, including through a **base image** or nix-moat change, recreates the container automatically while preserving a valid **moat devshell cache**.
 _Avoid_: Docker image, container image
 
 ### Configuration and lifecycle
@@ -133,7 +141,7 @@ A package contributed to the **moat devshell** by a command-wrapper definition, 
 _Avoid_: Contributed package, wrapper package
 
 **Moat devshell name**:
-The selector for the **moat devshell**. It is not part of the **moat devshell fingerprint**, so changing it requires **manual teardown** and deleting the **moat devshell cache**.
+The selector for the **moat devshell**. It is not part of the **container fingerprint** or the **moat devshell fingerprint**, so changing it reuses the container and cache; deleting the **moat devshell cache** and restarting the container is required to regenerate the **moat devshell environment**.
 _Avoid_: Devshell output, shell name
 
 **Host shellHook**:
@@ -141,19 +149,19 @@ Project-provided setup commands for the **host devshell**.
 _Avoid_: Host hook, post-start script
 
 **Watch files**:
-Project-root-relative paths whose existence and content determine the **moat devshell fingerprint**, and therefore whether the **moat container** is current and the **moat devshell cache** applies. With no watch files there is no fingerprint, so the container is always recreated and the cache is always stale.
+Project-root-relative paths whose existence and content determine the **moat devshell fingerprint**, and therefore whether the **moat devshell cache** is current and a running **moat server**'s **moat devshell environment** must refresh. They do not affect the **container fingerprint** or container recreation. With no watch files there is no fingerprint, so the cache is always stale and every host entry refreshes the server environment, while the container remains current unless its own **container fingerprint** is outdated.
 _Avoid_: Watched files, watch list, tracked files
 
 **Podman creation options**:
-Extra options passed to Podman when creating a **moat container**, beyond nix-moat's managed creation options. Relative host paths in them resolve from the **project root**.
+Extra options passed to Podman when creating a **moat container**, beyond nix-moat's managed creation options. Relative host paths in them resolve from the **project root**. They are hashed verbatim and in configured order as part of the **container fingerprint**, so reordering, editing, or duplicating entries recreates the container while preserving a valid **moat devshell cache**.
 _Avoid_: Podman flags, extra args, container options
 
 **Moat devshell fingerprint**:
-A value derived from the **watch files** and their existence and content, recorded on a **moat container** and in **moat devshell cache** metadata to determine whether each is current. It ignores the ordering and exact duplicates of **watch files** and the **moat devshell name**; it is absent when there are no watch files, and absence never matches.
+A value derived from the **watch files** and their existence and content, recorded in **moat devshell cache** metadata and the project-local launcher configuration file to determine whether the cache and the **moat devshell environment** loaded by a running **moat server** are current. It ignores the ordering and exact duplicates of **watch files** and the **moat devshell name**; it is absent when there are no watch files, and absence never matches. It is not stored on or compared against the **moat container**.
 _Avoid_: Watch hash, file checksum
 
 **Manual teardown**:
-The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the escape hatch for changes not captured by **watch files**, such as changes to **Podman creation options**, the **Log level** (`logLevel`), the **moat image**, or nix-moat itself, and changing the **moat devshell name** also requires deleting the cache.
+The explicit removal of a project's **moat container**, preserving the **moat devshell cache**, after which the next **host devshell** entry creates a fresh container. It is the container escape hatch: use it to discard container state or to replace an incompatible **moat server**. Changes to the **moat image**, **Podman creation options**, or **Log level** do not require it. A changed **moat devshell name** and devshell inputs not covered by **watch files** require deleting the **moat devshell cache** and restarting the container.
 _Avoid_: Reset, rebuild, cleanup
 
 ### Release

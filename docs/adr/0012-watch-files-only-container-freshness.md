@@ -1,5 +1,7 @@
 # Moat container freshness depends only on watch files
 
+> **Superseded by ADR-0013:** **Moat container** freshness now depends on the **container fingerprint** (**moat image** identity and **Podman creation options**), while **watch files** drive **moat devshell cache** and running **moat server** environment freshness. Old containers without the new label are still recreated once naturally.
+
 Entering a **host devshell** replaces a project's **moat container** only when its **moat devshell fingerprint** no longer matches the `nix-moat.devshell-fingerprint` label, which is derived from the existence and content of the **watch files**. **Podman creation options** are not a freshness input: changing them, the **moat image**, or nix-moat itself requires **manual teardown**. The **moat devshell cache** remains keyed by the **moat devshell fingerprint**, independent of container freshness. Existing containers carrying the previous `nix-moat.moat-devshell-fingerprint` label or a `nix-moat.options-fingerprint` label are stale under the current label and are recreated once naturally, without a compatibility fallback. Only the container label is renamed; the cache metadata key, launcher configuration field, and **moat devshell fingerprint** concept keep their existing names. This supersedes the freshness clauses of ADR-0001 and the options-fingerprint consequences of ADR-0011.
 
 ## Considered Options

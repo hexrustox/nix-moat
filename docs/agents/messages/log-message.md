@@ -22,7 +22,7 @@ Write each event as one line in one of these forms:
 
 ## Emission
 
-The configured minimum **Log level** determines which **Log messages** are written; see **Log level** in `GLOSSARY.md` for its accepted values, ordering, scope, central filtering, and when a changed `logLevel` takes effect (**manual teardown**).
+The configured minimum **Log level** determines which **Log messages** are written; see **Log level** in `GLOSSARY.md` for its accepted values, ordering, scope, central filtering, and how a changed `logLevel` follows **moat devshell cache** freshness.
 
 - Write a line only when its level is at or above the configured minimum **Log level**. Do not write filtered lines at all.
 - A condition earns a line independently of the configured minimum **Log level**. Assign its level by cause and let the configured threshold decide whether it is written.
