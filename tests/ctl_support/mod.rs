@@ -1,13 +1,14 @@
 //! Test support harness for the compiled `moat-ctl` black-box lifecycle tests.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +17,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::common::{
-    INVALID_MOAT_DEV_SHELL_SELECTOR_CASES, LAUNCHER_CONFIG_PATH, SERVER_READY_FRAME,
+    CLIENT_HELLO_KIND, CONTAINER_FINGERPRINT_LABEL as SHARED_CONTAINER_FINGERPRINT_LABEL,
+    CONTROL_REQUEST_KIND, CONTROL_RESPONSE_KIND, INVALID_MOAT_DEV_SHELL_SELECTOR_CASES,
+    LAUNCHER_CONFIG_PATH, PROTOCOL_MAGIC, PROTOCOL_VERSION, SERVER_HELLO_KIND, SERVER_READY_FRAME,
     STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
-    launcher_config_json_with_devshell_name, sha256_hex,
+    expected_container_fingerprint, launcher_config_json_with_devshell_name, launcher_state_frame,
+    sha256_hex,
 };
 use crate::support::logged_tool::LoggedTool;
 use crate::support::polling::{wait_until, wait_until_default};
@@ -34,15 +38,43 @@ pub(crate) const IMAGE_REF: &str = "nix-moat:test-image";
 pub(crate) const IMAGE_PATH: &str = "/nix/store/11111111111111111111111111111111-nix-moat-image";
 pub(crate) const IMAGE_DRV: &str = "/nix/store/22222222222222222222222222222222-nix-moat-image.drv";
 pub(crate) const REMOVED_WRAPPER_DIR_ENV: &str = "__NIX_MOAT_COMMAND_WRAPPER_DIR";
+pub(crate) const CONTAINER_FINGERPRINT_LABEL: &str = SHARED_CONTAINER_FINGERPRINT_LABEL;
 pub(crate) const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.devshell-fingerprint";
 pub(crate) const EMPTY_MOAT_DEV_SHELL_FINGERPRINT: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+pub(crate) fn default_container_fingerprint() -> String {
+    expected_container_fingerprint(IMAGE_DRV, IMAGE_PATH, &[])
+}
+
+pub(crate) fn container_fingerprint_for_options(options: &[&str]) -> String {
+    expected_container_fingerprint(IMAGE_DRV, IMAGE_PATH, options)
+}
 
 pub(crate) fn launcher_config_json(fingerprint: Option<&str>, watch_files: &[&str]) -> String {
     launcher_config_json_with_devshell_name("moat", fingerprint, watch_files)
 }
 
 pub(crate) struct ArmedResponder {
+    stop: Arc<AtomicBool>,
+    handle: thread::JoinHandle<()>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerObservation {
+    pub(crate) client_version: u32,
+    pub(crate) desired_fingerprint: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServerReply {
+    Current,
+    RefreshAccepted,
+    RefreshAcceptedWithLauncherState(String),
+    Failed(String),
+}
+
+struct ArmedServer {
     stop: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
 }
@@ -55,6 +87,9 @@ pub(crate) struct Workspace {
     nix_store_env_log: PathBuf,
     held_connections: Arc<Mutex<Vec<UnixStream>>>,
     responder_threads: RefCell<Vec<ArmedResponder>>,
+    server_threads: RefCell<Vec<ArmedServer>>,
+    server_observations: Arc<Mutex<Vec<ServerObservation>>>,
+    server_errors: Arc<Mutex<Vec<String>>>,
     shared: SharedWorkspace,
 }
 
@@ -84,6 +119,9 @@ impl Workspace {
             nix_store_env_log,
             held_connections: Arc::new(Mutex::new(Vec::new())),
             responder_threads: RefCell::new(Vec::new()),
+            server_threads: RefCell::new(Vec::new()),
+            server_observations: Arc::new(Mutex::new(Vec::new())),
+            server_errors: Arc::new(Mutex::new(Vec::new())),
             shared,
         }
     }
@@ -169,14 +207,6 @@ impl Workspace {
         self.base_command(cwd)
             .arg(subcommand)
             .env("__NIX_MOAT_CTL_CONFIG", config)
-    }
-
-    pub(crate) fn command_with_moat_devshell_name(
-        &self,
-        cwd: &Path,
-        moat_dev_shell_name: &str,
-    ) -> PreparedCommand<'_> {
-        self.command_with_moat_devshell_name_and_watch_files(cwd, moat_dev_shell_name, &[])
     }
 
     pub(crate) fn command_with_moat_devshell_name_and_watch_files(
@@ -356,21 +386,21 @@ impl Workspace {
     }
 
     pub(crate) fn set_container_label(&self, name: &str, value: &str) {
-        self.set_container_label_for(name, MOAT_DEV_SHELL_FINGERPRINT_LABEL, value);
+        self.set_container_label_for(name, CONTAINER_FINGERPRINT_LABEL, value);
     }
 
     pub(crate) fn set_current_container(
         &self,
         name: &str,
         running: bool,
-        moat_dev_shell_fingerprint: &str,
+        container_fingerprint: &str,
     ) {
         self.set_container_running(name, running);
-        self.set_container_label(name, moat_dev_shell_fingerprint);
+        self.set_container_label(name, container_fingerprint);
     }
 
     pub(crate) fn container_label(&self, name: &str) -> Option<String> {
-        self.container_label_for(name, MOAT_DEV_SHELL_FINGERPRINT_LABEL)
+        self.container_label_for(name, CONTAINER_FINGERPRINT_LABEL)
     }
 
     pub(crate) fn container_label_for(&self, name: &str, label: &str) -> Option<String> {
@@ -438,6 +468,83 @@ impl Workspace {
             .push(ArmedResponder { stop, handle });
     }
 
+    /// Arms a fake moat server protocol peer that replies `Current` to every
+    /// reconcile request under `project`.
+    pub(crate) fn arm_server_current(&self, project: &Path) {
+        self.arm_server_replies(project, Vec::new());
+    }
+
+    /// Arms a fake moat server protocol peer that replies with `replies` in
+    /// order and then defaults to `Current`, recording every control request.
+    pub(crate) fn arm_server_replies(&self, project: &Path, replies: Vec<ServerReply>) {
+        self.arm_server_with_version(project, replies, PROTOCOL_VERSION);
+    }
+
+    /// Arms a fake moat server protocol peer that advertises `server_version`
+    /// in its protocol hello.
+    pub(crate) fn arm_incompatible_server(&self, project: &Path, server_version: u32) {
+        self.arm_server_with_version(project, Vec::new(), server_version);
+    }
+
+    fn arm_server_with_version(
+        &self,
+        project: &Path,
+        replies: Vec<ServerReply>,
+        server_version: u32,
+    ) {
+        let moat_dir = project.join(".nix-moat");
+        fs::create_dir_all(&moat_dir).unwrap_or_else(|error| {
+            panic!("moat directory {moat_dir:?} should be creatable: {error}")
+        });
+        let socket_path = project.join(".nix-moat/server.sock");
+        match fs::remove_file(&socket_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                panic!("stale fake server socket {socket_path:?} should be removable: {error}")
+            }
+        }
+        let listener = UnixListener::bind(&socket_path).unwrap_or_else(|error| {
+            panic!("fake server socket {socket_path:?} should bind: {error}")
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let observations = Arc::clone(&self.server_observations);
+        let errors = Arc::clone(&self.server_errors);
+        let project = project.to_path_buf();
+        let handle = thread::spawn(move || {
+            run_fake_server(
+                &project,
+                &listener,
+                replies,
+                server_version,
+                &worker_stop,
+                &observations,
+                &errors,
+            );
+        });
+        self.server_threads
+            .borrow_mut()
+            .push(ArmedServer { stop, handle });
+    }
+
+    /// Returns observed fake server control requests and panics on peer errors.
+    pub(crate) fn server_observations(&self) -> Vec<ServerObservation> {
+        let errors = self
+            .server_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            errors.is_empty(),
+            "fake moat server peer recorded protocol errors: {errors:?}"
+        );
+        drop(errors);
+        self.server_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Performs one scripted reaction synchronously against the current
     /// startup socket, for tests that step through ordering-sensitive scenarios
     /// while observing process state.
@@ -472,6 +579,10 @@ impl Drop for Workspace {
         for responder in self.responder_threads.borrow_mut().drain(..) {
             responder.stop.store(true, Ordering::Relaxed);
             let _ = responder.handle.join();
+        }
+        for server in self.server_threads.borrow_mut().drain(..) {
+            server.stop.store(true, Ordering::Relaxed);
+            let _ = server.handle.join();
         }
         if let Ok(mut held_connections) = self.held_connections.lock() {
             held_connections.clear();
@@ -661,6 +772,228 @@ pub(crate) fn hold_connection(stream: UnixStream, held_connections: &Mutex<Vec<U
         .push(stream);
 }
 
+fn protocol_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).expect("fake server payload length fits in u32");
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push(kind);
+    frame.extend_from_slice(&length.to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn read_protocol_frame(stream: &mut UnixStream) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut header = [0_u8; 5];
+    let mut filled = 0;
+    while filled < header.len() {
+        match stream.read(&mut header[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated protocol frame header",
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let kind = header[0];
+    let length = usize::try_from(u32::from_le_bytes([
+        header[1], header[2], header[3], header[4],
+    ]))
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame length does not fit usize",
+        )
+    })?;
+    let mut payload = vec![0_u8; length];
+    stream.read_exact(&mut payload)?;
+    Ok(Some((kind, payload)))
+}
+
+fn write_protocol_frame(stream: &mut UnixStream, kind: u8, payload: &[u8]) -> io::Result<()> {
+    stream.write_all(&protocol_frame(kind, payload))?;
+    stream.flush()
+}
+
+fn decode_control_request_desired(payload: &[u8]) -> Result<Option<String>, String> {
+    match payload {
+        [0] => Ok(None),
+        [1, rest @ ..] => {
+            if rest.len() < 4 {
+                return Err("control request missing fingerprint length".to_owned());
+            }
+            let length = usize::try_from(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))
+                .map_err(|_| "control request fingerprint length does not fit usize".to_owned())?;
+            let bytes = &rest[4..];
+            if bytes.len() != length {
+                return Err(format!(
+                    "control request fingerprint length mismatch: declared {length}, actual {}",
+                    bytes.len()
+                ));
+            }
+            String::from_utf8(bytes.to_vec())
+                .map(Some)
+                .map_err(|_| "control request fingerprint is not UTF-8".to_owned())
+        }
+        _ => Err(format!(
+            "malformed control request fingerprint payload: {payload:?}"
+        )),
+    }
+}
+
+fn control_response_payload(reply: &ServerReply) -> Vec<u8> {
+    match reply {
+        ServerReply::Current => vec![0],
+        ServerReply::RefreshAccepted | ServerReply::RefreshAcceptedWithLauncherState(_) => vec![1],
+        ServerReply::Failed(message) => {
+            let length =
+                u32::try_from(message.len()).expect("test failure message length fits u32");
+            let mut payload = Vec::with_capacity(5 + message.len());
+            payload.push(2);
+            payload.extend_from_slice(&length.to_le_bytes());
+            payload.extend_from_slice(message.as_bytes());
+            payload
+        }
+    }
+}
+
+fn run_fake_server(
+    project: &Path,
+    listener: &UnixListener,
+    replies: Vec<ServerReply>,
+    server_version: u32,
+    stop: &AtomicBool,
+    observations: &Mutex<Vec<ServerObservation>>,
+    errors: &Mutex<Vec<String>>,
+) {
+    listener
+        .set_nonblocking(true)
+        .expect("fake moat server listener should become nonblocking");
+    let mut replies: VecDeque<ServerReply> = replies.into();
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream
+                    .set_nonblocking(false)
+                    .expect("fake moat server connection should become blocking");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                if let Err(error) = handle_fake_server_connection(
+                    project,
+                    &mut stream,
+                    &mut replies,
+                    server_version,
+                    observations,
+                ) {
+                    errors
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(error);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!("fake moat server accept failed: {error}"));
+                return;
+            }
+        }
+    }
+}
+
+fn handle_fake_server_connection(
+    project: &Path,
+    stream: &mut UnixStream,
+    replies: &mut VecDeque<ServerReply>,
+    server_version: u32,
+    observations: &Mutex<Vec<ServerObservation>>,
+) -> Result<(), String> {
+    let (kind, payload) = read_protocol_frame(stream)
+        .map_err(|error| format!("reading client hello failed: {error}"))?
+        .ok_or_else(|| "connection closed before client hello".to_owned())?;
+    if kind != CLIENT_HELLO_KIND {
+        return Err(format!(
+            "expected client hello frame kind {CLIENT_HELLO_KIND:#04x}, got {kind:#04x}"
+        ));
+    }
+    if payload.len() != PROTOCOL_MAGIC.len() + 4
+        || &payload[..PROTOCOL_MAGIC.len()] != PROTOCOL_MAGIC
+    {
+        return Err(format!("invalid client hello payload: {payload:?}"));
+    }
+    let version = u32::from_le_bytes([
+        payload[PROTOCOL_MAGIC.len()],
+        payload[PROTOCOL_MAGIC.len() + 1],
+        payload[PROTOCOL_MAGIC.len() + 2],
+        payload[PROTOCOL_MAGIC.len() + 3],
+    ]);
+    write_protocol_frame(stream, SERVER_HELLO_KIND, &server_version.to_le_bytes())
+        .map_err(|error| format!("writing server hello failed: {error}"))?;
+    let Some((kind, payload)) = read_protocol_frame(stream)
+        .map_err(|error| format!("reading control request failed: {error}"))?
+    else {
+        return Ok(());
+    };
+    if kind != CONTROL_REQUEST_KIND {
+        return Err(format!(
+            "expected control request frame kind {CONTROL_REQUEST_KIND:#04x}, got {kind:#04x}"
+        ));
+    }
+    let desired = decode_control_request_desired(&payload)?;
+    observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(ServerObservation {
+            client_version: version,
+            desired_fingerprint: desired,
+        });
+    let reply = replies.pop_front().unwrap_or(ServerReply::Current);
+    if let ServerReply::RefreshAcceptedWithLauncherState(phrase) = &reply {
+        let startup_path = project.join(STARTUP_SOCKET_PATH);
+        let mut startup = UnixStream::connect(&startup_path).map_err(|error| {
+            format!("connecting fake server to startup socket {startup_path:?} failed: {error}")
+        })?;
+        startup
+            .write_all(&launcher_state_frame(phrase))
+            .map_err(|error| format!("writing fake launcher state failed: {error}"))?;
+        startup
+            .flush()
+            .map_err(|error| format!("flushing fake launcher state failed: {error}"))?;
+    }
+    write_protocol_frame(
+        stream,
+        CONTROL_RESPONSE_KIND,
+        &control_response_payload(&reply),
+    )
+    .map_err(|error| format!("writing control response failed: {error}"))?;
+    if matches!(
+        reply,
+        ServerReply::RefreshAccepted | ServerReply::RefreshAcceptedWithLauncherState(_)
+    ) {
+        let startup_path = project.join(STARTUP_SOCKET_PATH);
+        let mut startup = UnixStream::connect(&startup_path).map_err(|error| {
+            format!(
+                "connecting fake replacement server to startup socket {startup_path:?} failed: {error}"
+            )
+        })?;
+        startup
+            .write_all(SERVER_READY_FRAME)
+            .map_err(|error| format!("writing fake replacement readiness failed: {error}"))?;
+        startup
+            .flush()
+            .map_err(|error| format!("flushing fake replacement readiness failed: {error}"))?;
+    }
+    Ok(())
+}
+
 const FAKE_PODMAN_SCRIPT: &str = r#"
 set -u
 if [ -n "${FAKE_PODMAN_ENV_LOG:-}" ]; then
@@ -724,6 +1057,9 @@ case "$subcommand" in
       '{{.State.Running}}')
         read -r running < "$FAKE_PODMAN_STATE/$name/running"
         printf '%s\n' "$running"
+        ;;
+      '{{index .Config.Labels "nix-moat.container-fingerprint"}}')
+        print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.container-fingerprint"
         ;;
       '{{index .Config.Labels "nix-moat.devshell-fingerprint"}}')
         print_label_file "$FAKE_PODMAN_STATE/$name/label.nix-moat.devshell-fingerprint"
@@ -1093,7 +1429,7 @@ pub(crate) fn shell_quote(value: &str) -> String {
 pub(crate) struct ExpectedCreate<'a> {
     project: &'a Path,
     container: &'a str,
-    moat_dev_shell_fingerprint: Option<&'a str>,
+    container_fingerprint: Option<String>,
     options: &'a [&'a str],
 }
 
@@ -1102,13 +1438,13 @@ impl<'a> ExpectedCreate<'a> {
         Self {
             project,
             container,
-            moat_dev_shell_fingerprint: None,
+            container_fingerprint: None,
             options: &[],
         }
     }
 
-    pub(crate) fn fingerprint(mut self, moat_dev_shell_fingerprint: Option<&'a str>) -> Self {
-        self.moat_dev_shell_fingerprint = moat_dev_shell_fingerprint;
+    pub(crate) fn container_fingerprint(mut self, container_fingerprint: &str) -> Self {
+        self.container_fingerprint = Some(container_fingerprint.to_owned());
         self
     }
 
@@ -1123,9 +1459,11 @@ impl<'a> ExpectedCreate<'a> {
             .to_str()
             .expect("test project path should be UTF-8");
         let volume = format!("{root}:{root}:rw");
-        let moat_dev_shell_fingerprint_label = self
-            .moat_dev_shell_fingerprint
-            .map(|fingerprint| format!("{MOAT_DEV_SHELL_FINGERPRINT_LABEL}={fingerprint}"));
+        let container_fingerprint = self
+            .container_fingerprint
+            .unwrap_or_else(|| container_fingerprint_for_options(self.options));
+        let container_fingerprint_label =
+            format!("{CONTAINER_FINGERPRINT_LABEL}={container_fingerprint}");
         let handshake_label = format!("{STARTUP_HANDSHAKE_LABEL}={STARTUP_HANDSHAKE_VERSION}");
         let mut args = string_args(&[
             "create",
@@ -1138,10 +1476,7 @@ impl<'a> ExpectedCreate<'a> {
             &volume,
         ]);
         args.extend(self.options.iter().map(|option| (*option).to_owned()));
-        if let Some(label) = &moat_dev_shell_fingerprint_label {
-            args.push("--label".to_owned());
-            args.push(label.clone());
-        }
+        args.extend(string_args(&["--label", &container_fingerprint_label]));
         args.extend(string_args(&["--label", &handshake_label]));
         args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
         args

@@ -15,10 +15,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use nix_moat::{
-    Detail, Failure, MOAT_DIR,
+    Detail, Failure, MOAT_DIR, SOCKET_PATH,
+    container_fingerprint::{CONTAINER_FINGERPRINT_LABEL, ContainerFingerprint},
     ctl_config::CtlConfig,
     ensure_gitignore, ensure_moat_dir,
     exit::exit_code_from_status,
+    forwarding,
     host_path::{HostBinPath, compute_host_path, render_path_export},
     launcher_config::LauncherConfig,
     moat_dev_shell_fingerprint::MoatDevShellFingerprint,
@@ -28,15 +30,19 @@ use nix_moat::{
         ContainerName, ProjectIdentity, resolve_management_container, resolve_management_identity,
         resolve_shell_hook,
     },
+    protocol::{
+        self, ClientFrame, ClientFrameWriter, ControlOutcome, ControlRequestFrame, FrameReadError,
+        ProtocolError, ServerFrame,
+    },
     quote, server_start_wait, shell_quote, spawn_failure,
     startup_handshake::{
-        STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, startup_socket_failure,
+        HandshakeOutcome, STARTUP_HANDSHAKE_LABEL, STARTUP_HANDSHAKE_VERSION, STARTUP_SOCKET_PATH,
+        startup_socket_failure,
     },
     watch_files::WatchFiles,
 };
 
 const LAUNCHER_PATH: &str = "/bin/moat-launcher";
-const MOAT_DEV_SHELL_FINGERPRINT_LABEL: &str = "nix-moat.devshell-fingerprint";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -301,18 +307,19 @@ fn run_restart(environment: &OwnedEnvironment) -> Result<(), Failure> {
 fn run_status(environment: &OwnedEnvironment) -> Result<(), Failure> {
     let config = load_control_config(environment)?;
     let identity = resolve_required_identity(environment)?;
-    let fingerprint = compute_fingerprint(&config, identity.project_root())?;
+    let _devshell_fingerprint = compute_fingerprint(&config, identity.project_root())?;
+    let container_fingerprint = compute_container_fingerprint(&config)?;
     let container = identity.container();
     let state = inspect_management_container(container)?;
     let freshness = match state {
         ManagementContainerState::Absent => None,
-        ManagementContainerState::Stopped | ManagementContainerState::Running => {
-            Some(if container_is_current(container, &fingerprint)? {
+        ManagementContainerState::Stopped | ManagementContainerState::Running => Some(
+            if container_is_current(container, &container_fingerprint)? {
                 "current"
             } else {
                 "stale"
-            })
-        }
+            },
+        ),
     };
     let mut output = String::new();
     let _ = writeln!(
@@ -338,20 +345,31 @@ fn compute_fingerprint(config: &Config, root: &Path) -> Result<MoatDevShellFinge
     WatchFiles::new(&config.watch_files)?.fingerprint(root)
 }
 
+fn compute_container_fingerprint(config: &Config) -> Result<ContainerFingerprint, Failure> {
+    ContainerFingerprint::compute(
+        config.derivation.as_os_str(),
+        config.store_path.as_os_str(),
+        &config.podman_create_options,
+    )
+}
+
 struct PreparedContainer {
-    fingerprint: MoatDevShellFingerprint,
+    container_fingerprint: ContainerFingerprint,
+    devshell_fingerprint: MoatDevShellFingerprint,
     launcher_config: LauncherConfig,
 }
 
 fn prepare_container(config: &Config, root: &Path) -> Result<PreparedContainer, Failure> {
-    let fingerprint = compute_fingerprint(config, root)?;
+    let devshell_fingerprint = compute_fingerprint(config, root)?;
+    let container_fingerprint = compute_container_fingerprint(config)?;
     let launcher_config = build_launcher_config(
         &config.moat_dev_shell_name,
         &config.watch_files,
-        &fingerprint,
+        &devshell_fingerprint,
     )?;
     Ok(PreparedContainer {
-        fingerprint,
+        container_fingerprint,
+        devshell_fingerprint,
         launcher_config,
     })
 }
@@ -440,28 +458,12 @@ struct LifecycleDecision {
     action: LifecycleAction,
 }
 
-impl LifecycleDecision {
-    fn handshake(self) -> HandshakeMode {
-        self.action.handshake()
-    }
-}
-
 #[derive(Clone, Copy)]
 enum LifecycleAction {
     Create,
     Recreate { running: bool },
     Start { handshake: HandshakeMode },
-    NoAction,
-}
-
-impl LifecycleAction {
-    fn handshake(self) -> HandshakeMode {
-        match self {
-            Self::Create | Self::Recreate { .. } => HandshakeMode::Required,
-            Self::Start { handshake } => handshake,
-            Self::NoAction => HandshakeMode::None,
-        }
-    }
+    ReconcileServer,
 }
 
 #[derive(Clone, Copy)]
@@ -476,7 +478,7 @@ fn ensure_container(
     container: &ContainerName,
     prepared: &PreparedContainer,
 ) -> Result<(), Failure> {
-    let decision = decide_lifecycle(container, &prepared.fingerprint)?;
+    let decision = decide_lifecycle(container, &prepared.container_fingerprint)?;
     run_lifecycle(config, root, container, prepared, decision)
 }
 
@@ -486,7 +488,7 @@ fn restart_container(
     container: &ContainerName,
     prepared: &PreparedContainer,
 ) -> Result<(), Failure> {
-    let decision = decide_restart_lifecycle(container, &prepared.fingerprint)?;
+    let decision = decide_restart_lifecycle(container, &prepared.container_fingerprint)?;
     run_lifecycle(config, root, container, prepared, decision)
 }
 
@@ -501,7 +503,8 @@ fn run_lifecycle(
         config,
         root,
         container,
-        fingerprint: &prepared.fingerprint,
+        container_fingerprint: &prepared.container_fingerprint,
+        devshell_fingerprint: &prepared.devshell_fingerprint,
         launcher_config: &prepared.launcher_config,
     }
     .run(decision)
@@ -509,7 +512,7 @@ fn run_lifecycle(
 
 fn decide_lifecycle(
     container: &ContainerName,
-    fingerprint: &MoatDevShellFingerprint,
+    container_fingerprint: &ContainerFingerprint,
 ) -> Result<LifecycleDecision, Failure> {
     match inspect_management_container(container)? {
         ManagementContainerState::Absent => Ok(LifecycleDecision {
@@ -518,18 +521,27 @@ fn decide_lifecycle(
         }),
         ManagementContainerState::Stopped => Ok(LifecycleDecision {
             stop_running_first: false,
-            action: decide_existing_container(container, fingerprint, false)?,
+            action: decide_existing_action(container, container_fingerprint, false)?,
         }),
-        ManagementContainerState::Running => Ok(LifecycleDecision {
-            stop_running_first: false,
-            action: decide_existing_container(container, fingerprint, true)?,
-        }),
+        ManagementContainerState::Running => {
+            if container_is_current(container, container_fingerprint)? {
+                Ok(LifecycleDecision {
+                    stop_running_first: false,
+                    action: LifecycleAction::ReconcileServer,
+                })
+            } else {
+                Ok(LifecycleDecision {
+                    stop_running_first: false,
+                    action: LifecycleAction::Recreate { running: true },
+                })
+            }
+        }
     }
 }
 
 fn decide_restart_lifecycle(
     container: &ContainerName,
-    fingerprint: &MoatDevShellFingerprint,
+    container_fingerprint: &ContainerFingerprint,
 ) -> Result<LifecycleDecision, Failure> {
     match inspect_management_container(container)? {
         ManagementContainerState::Absent => Ok(LifecycleDecision {
@@ -538,25 +550,22 @@ fn decide_restart_lifecycle(
         }),
         ManagementContainerState::Stopped => Ok(LifecycleDecision {
             stop_running_first: false,
-            action: decide_existing_container(container, fingerprint, false)?,
+            action: decide_existing_action(container, container_fingerprint, false)?,
         }),
         ManagementContainerState::Running => Ok(LifecycleDecision {
             stop_running_first: true,
-            action: decide_existing_container(container, fingerprint, false)?,
+            action: decide_existing_action(container, container_fingerprint, false)?,
         }),
     }
 }
 
-fn decide_existing_container(
+fn decide_existing_action(
     container: &ContainerName,
-    fingerprint: &MoatDevShellFingerprint,
+    container_fingerprint: &ContainerFingerprint,
     running: bool,
 ) -> Result<LifecycleAction, Failure> {
-    if !container_is_current(container, fingerprint)? {
+    if !container_is_current(container, container_fingerprint)? {
         return Ok(LifecycleAction::Recreate { running });
-    }
-    if running {
-        return Ok(LifecycleAction::NoAction);
     }
     let handshake_version = inspect_label(container, STARTUP_HANDSHAKE_LABEL)?;
     let handshake = if handshake_version.as_deref() == Some(STARTUP_HANDSHAKE_VERSION) {
@@ -569,16 +578,10 @@ fn decide_existing_container(
 
 fn container_is_current(
     container: &ContainerName,
-    fingerprint: &MoatDevShellFingerprint,
+    container_fingerprint: &ContainerFingerprint,
 ) -> Result<bool, Failure> {
-    match fingerprint {
-        MoatDevShellFingerprint::Empty => Ok(false),
-        MoatDevShellFingerprint::Active(moat_dev_shell_fingerprint) => {
-            let current_moat_dev_shell_fingerprint =
-                inspect_label(container, MOAT_DEV_SHELL_FINGERPRINT_LABEL)?;
-            Ok(current_moat_dev_shell_fingerprint.as_deref() == Some(moat_dev_shell_fingerprint))
-        }
-    }
+    let recorded = inspect_label(container, CONTAINER_FINGERPRINT_LABEL)?;
+    Ok(recorded.as_deref() == Some(container_fingerprint.as_str()))
 }
 
 fn inspect_failure(container: &ContainerName, error: podman::Error) -> Failure {
@@ -594,40 +597,59 @@ struct StartTransaction<'a> {
     config: &'a Config,
     root: &'a Path,
     container: &'a ContainerName,
-    fingerprint: &'a MoatDevShellFingerprint,
+    container_fingerprint: &'a ContainerFingerprint,
+    devshell_fingerprint: &'a MoatDevShellFingerprint,
     launcher_config: &'a LauncherConfig,
 }
 
 impl StartTransaction<'_> {
     fn run(&self, decision: LifecycleDecision) -> Result<(), Failure> {
-        let startup = match decision.handshake() {
-            HandshakeMode::Required => Some(StartupSocket::acquire(self.root)?),
-            HandshakeMode::None => None,
-        };
-        if !matches!(decision.action, LifecycleAction::NoAction) {
-            self.launcher_config.write_to_project_root(self.root)?;
-        }
+        let startup = StartupSocket::acquire(self.root)?;
+        self.launcher_config.write_to_project_root(self.root)?;
         if decision.stop_running_first {
             stop_management_container(self.container)?;
         }
 
         match decision.action {
-            LifecycleAction::NoAction => Ok(()),
+            LifecycleAction::ReconcileServer => self.reconcile_server(&startup),
             LifecycleAction::Create => self.mutate_and_wait(
                 &format!("creating moat container {}", quote(self.container)),
-                startup.as_ref(),
+                Some(&startup),
                 || self.create(),
             ),
             LifecycleAction::Recreate { running } => self.mutate_and_wait(
                 &format!("recreating moat container {}", quote(self.container)),
-                startup.as_ref(),
+                Some(&startup),
                 || self.recreate(running),
             ),
-            LifecycleAction::Start { .. } => self.mutate_and_wait(
-                &format!("starting moat container {}", quote(self.container)),
-                startup.as_ref(),
-                || self.start_existing(),
-            ),
+            LifecycleAction::Start { handshake } => {
+                let wait = matches!(handshake, HandshakeMode::Required).then_some(&startup);
+                self.mutate_and_wait(
+                    &format!("starting moat container {}", quote(self.container)),
+                    wait,
+                    || self.start_existing(),
+                )
+            }
+        }
+    }
+
+    fn reconcile_server(&self, startup: &StartupSocket) -> Result<(), Failure> {
+        let (outcome, ready) =
+            request_server_reconcile(self.root, startup.listener(), self.devshell_fingerprint)?;
+        match outcome {
+            ControlOutcome::Current => Ok(()),
+            ControlOutcome::RefreshAccepted => {
+                print_state_message("waiting for moat server");
+                if ready {
+                    return Ok(());
+                }
+                server_start_wait::wait_for_server_start(
+                    self.container.as_str(),
+                    startup.listener(),
+                    print_relayed_launcher_state,
+                )
+            }
+            ControlOutcome::Failed { message } => Err(refresh_failure(message)),
         }
     }
 
@@ -667,17 +689,16 @@ impl StartTransaction<'_> {
             )
         })?;
 
-        let mut labels = Vec::new();
-        if let MoatDevShellFingerprint::Active(fingerprint) = self.fingerprint {
-            labels.push((
-                MOAT_DEV_SHELL_FINGERPRINT_LABEL.to_owned(),
-                fingerprint.clone(),
-            ));
-        }
-        labels.push((
-            STARTUP_HANDSHAKE_LABEL.to_owned(),
-            STARTUP_HANDSHAKE_VERSION.to_owned(),
-        ));
+        let labels = vec![
+            (
+                CONTAINER_FINGERPRINT_LABEL.to_owned(),
+                self.container_fingerprint.as_str().to_owned(),
+            ),
+            (
+                STARTUP_HANDSHAKE_LABEL.to_owned(),
+                STARTUP_HANDSHAKE_VERSION.to_owned(),
+            ),
+        ];
         let environment: Vec<(String, String)> = Vec::new();
         podman::create(&podman::CreateRequest {
             container: self.container.as_str(),
@@ -725,6 +746,177 @@ impl StartTransaction<'_> {
         })?;
         Ok(())
     }
+}
+
+fn request_server_reconcile(
+    root: &Path,
+    listener: &UnixListener,
+    desired_fingerprint: &MoatDevShellFingerprint,
+) -> Result<(ControlOutcome, bool), Failure> {
+    let mut stream = UnixStream::connect(root.join(SOCKET_PATH)).map_err(|error| {
+        Failure::cannot("connect to socket", quote(SOCKET_PATH))
+            .cause(error)
+            .hint("start the host devshell to launch the moat server")
+    })?;
+    let write_stream = stream
+        .try_clone()
+        .map_err(|error| Failure::cannot("prepare", "moat server connection").cause(error))?;
+    let writer = ClientFrameWriter::new(write_stream);
+    writer
+        .send(&ClientFrame::Hello {
+            version: protocol::PROTOCOL_VERSION,
+        })
+        .map_err(|error| protocol_failure("send", "moat-ctl hello", error))?;
+    perform_server_hello(&mut stream)?;
+    writer
+        .send(&ClientFrame::ControlRequest(ControlRequestFrame {
+            desired_fingerprint: desired_fingerprint.clone(),
+        }))
+        .map_err(|error| protocol_failure("send", "moat server control request", error))?;
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| startup_socket_failure("configure").cause(error))?;
+    let mut ready = false;
+    loop {
+        let mut poll_fds = [
+            libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        forwarding::poll_fds(&mut poll_fds, -1).map_err(|error| {
+            Failure::cannot("wait", "for moat server control response").cause(error)
+        })?;
+        if poll_fds[1].revents != 0 {
+            relay_pending_handshakes(listener, &mut ready)?;
+        }
+        if poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return Ok((read_control_response(&mut stream)?, ready));
+        }
+    }
+}
+
+fn perform_server_hello(stream: &mut UnixStream) -> Result<(), Failure> {
+    match protocol::read_server_frame_with_context(stream) {
+        Ok(Some(ServerFrame::Hello { version })) => {
+            if version == protocol::PROTOCOL_VERSION {
+                Ok(())
+            } else {
+                Err(incompatible_server(format!(
+                    "moat server protocol version {version} does not match moat-ctl version {}",
+                    protocol::PROTOCOL_VERSION
+                )))
+            }
+        }
+        Ok(Some(ServerFrame::Error(error))) => Err(incompatible_server(format!(
+            "moat server rejected handshake: {}",
+            error.message
+        ))),
+        Ok(Some(frame)) => Err(incompatible_server(format!(
+            "unexpected frame kind 0x{:02x} during handshake",
+            frame.kind().wire_kind()
+        ))),
+        Ok(None) => Err(incompatible_server(
+            "moat server closed without a valid protocol hello".to_owned(),
+        )),
+        Err(FrameReadError::Framing(ProtocolError::Io(error))) => {
+            Err(Failure::cannot("receive", "moat server hello").cause(error))
+        }
+        Err(FrameReadError::Framing(error)) => Err(incompatible_server(format!(
+            "moat server protocol hello is invalid: {error}"
+        ))),
+        Err(FrameReadError::InvalidFrame { kind, error }) => Err(incompatible_server(format!(
+            "invalid frame kind 0x{:02x} during handshake: {error}",
+            kind.wire_kind()
+        ))),
+    }
+}
+
+fn read_control_response(stream: &mut UnixStream) -> Result<ControlOutcome, Failure> {
+    match protocol::read_server_frame_with_context(stream) {
+        Ok(Some(ServerFrame::ControlResponse(outcome))) => Ok(outcome),
+        Ok(Some(frame)) => Err(
+            Failure::cannot("reconcile", "moat server environment").cause(Detail::new(format!(
+                "unexpected protocol frame kind 0x{:02x}",
+                frame.kind().wire_kind()
+            ))),
+        ),
+        Ok(None) => Err(
+            Failure::cannot("receive", "moat server control response").cause(Detail::new(
+                "moat server closed the connection before responding",
+            )),
+        ),
+        Err(FrameReadError::Framing(error) | FrameReadError::InvalidFrame { error, .. }) => Err(
+            protocol_failure("receive", "moat server control response", error),
+        ),
+    }
+}
+
+fn relay_pending_handshakes(listener: &UnixListener, ready: &mut bool) -> Result<(), Failure> {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => match nix_moat::startup_handshake::receive(stream) {
+                Ok(HandshakeOutcome::State { phrase }) => {
+                    print_relayed_launcher_state(&phrase);
+                }
+                Ok(HandshakeOutcome::Ignored) => {}
+                Ok(HandshakeOutcome::Ready) => *ready = true,
+                Ok(HandshakeOutcome::Invalid { reason }) => {
+                    return Err(Failure::cannot(
+                        "verify",
+                        format!(
+                            "server-start handshake from socket {}",
+                            quote(STARTUP_SOCKET_PATH)
+                        ),
+                    )
+                    .cause(Detail::new(reason)));
+                }
+                Err(nix_moat::startup_handshake::ReceiveError::ConfigureTimeout(error)) => {
+                    return Err(startup_socket_failure("prepare").cause(error));
+                }
+                Err(nix_moat::startup_handshake::ReceiveError::Read(error)) => {
+                    return Err(Failure::cannot(
+                        "read",
+                        format!(
+                            "server-start handshake from socket {}",
+                            quote(STARTUP_SOCKET_PATH)
+                        ),
+                    )
+                    .cause(error));
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(startup_socket_failure("accept").cause(error)),
+        }
+    }
+}
+
+fn incompatible_server(cause: String) -> Failure {
+    Failure::cannot("reconcile", format!("moat server {}", quote(SOCKET_PATH)))
+        .cause(Detail::new(cause))
+        .hint("perform manual teardown to update the moat server")
+}
+
+fn refresh_failure(message: String) -> Failure {
+    let failure = Failure::cannot("refresh", "moat server environment");
+    match message.split_once('\n') {
+        Some((cause, stderr)) => failure
+            .cause(Detail::new(cause))
+            .stderr(format!("{stderr}\n")),
+        None => failure.cause(Detail::new(message)),
+    }
+}
+
+fn protocol_failure(action: &str, object: &str, error: ProtocolError) -> Failure {
+    Failure::cannot(action, object.to_owned()).cause(error)
 }
 
 struct StartupSocket {

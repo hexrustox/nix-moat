@@ -363,8 +363,8 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
 
     let output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
@@ -394,7 +394,7 @@ fn start_failure_for_existing_stopped_container_reports_error_without_image_work
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[
