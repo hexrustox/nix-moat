@@ -596,6 +596,12 @@
           logLevel = "info";
         });
       };
+      logLevelMoatDevShellHooks.${system} = {
+        default = moat.moatDevShell.shellHook;
+        error = (mkFixtureMoat { logLevel = "error"; }).moatDevShell.shellHook;
+        warning = (mkFixtureMoat { logLevel = "warning"; }).moatDevShell.shellHook;
+        info = (mkFixtureMoat { logLevel = "info"; }).moatDevShell.shellHook;
+      };
       commandWrapperConfigs.${system} = {
         default = controlConfigFromMoat moat;
         explicit = controlConfigFromMoat (mkFixtureMoat {
@@ -840,16 +846,16 @@
         defaultImageTag = moat.image.imageTag;
       };
       invalidLogLevelArguments.${system} = {
-        nonString = (mkFixtureMoat { logLevel = 42; }).hostDevShell.shellHook;
-        nullValue = (mkFixtureMoat { logLevel = null; }).hostDevShell.shellHook;
-        listValue = (mkFixtureMoat { logLevel = [ "info" ]; }).hostDevShell.shellHook;
-        empty = (mkFixtureMoat { logLevel = ""; }).hostDevShell.shellHook;
-        uppercase = (mkFixtureMoat { logLevel = "INFO"; }).hostDevShell.shellHook;
-        mixedCase = (mkFixtureMoat { logLevel = "Warning"; }).hostDevShell.shellHook;
-        unsupported = (mkFixtureMoat { logLevel = "debug"; }).hostDevShell.shellHook;
-        leadingWhitespace = (mkFixtureMoat { logLevel = " info"; }).hostDevShell.shellHook;
-        trailingWhitespace = (mkFixtureMoat { logLevel = "warning "; }).hostDevShell.shellHook;
-        context = (mkFixtureMoat { logLevel = "${pkgs.hello}"; }).hostDevShell.shellHook;
+        nonString = (mkFixtureMoat { logLevel = 42; }).moatDevShell.shellHook;
+        nullValue = (mkFixtureMoat { logLevel = null; }).moatDevShell.shellHook;
+        listValue = (mkFixtureMoat { logLevel = [ "info" ]; }).moatDevShell.shellHook;
+        empty = (mkFixtureMoat { logLevel = ""; }).moatDevShell.shellHook;
+        uppercase = (mkFixtureMoat { logLevel = "INFO"; }).moatDevShell.shellHook;
+        mixedCase = (mkFixtureMoat { logLevel = "Warning"; }).moatDevShell.shellHook;
+        unsupported = (mkFixtureMoat { logLevel = "debug"; }).moatDevShell.shellHook;
+        leadingWhitespace = (mkFixtureMoat { logLevel = " info"; }).moatDevShell.shellHook;
+        trailingWhitespace = (mkFixtureMoat { logLevel = "warning "; }).moatDevShell.shellHook;
+        context = (mkFixtureMoat { logLevel = "${pkgs.hello}"; }).moatDevShell.shellHook;
       };
       invalidPlainStringArguments.${system} = {
         forwardEnvNonList =

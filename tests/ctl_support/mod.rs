@@ -1089,7 +1089,6 @@ pub(crate) struct ExpectedCreate<'a> {
     moat_dev_shell_fingerprint: Option<&'a str>,
     options: &'a [&'a str],
     watch_files: &'a [&'a str],
-    log_level: &'a str,
 }
 
 impl<'a> ExpectedCreate<'a> {
@@ -1101,7 +1100,6 @@ impl<'a> ExpectedCreate<'a> {
             moat_dev_shell_fingerprint: None,
             options: &[],
             watch_files: &[],
-            log_level: "info",
         }
     }
 
@@ -1125,11 +1123,6 @@ impl<'a> ExpectedCreate<'a> {
         self
     }
 
-    pub(crate) fn log_level(mut self, log_level: &'a str) -> Self {
-        self.log_level = log_level;
-        self
-    }
-
     pub(crate) fn build(self) -> Vec<String> {
         let root = self
             .project
@@ -1148,7 +1141,6 @@ impl<'a> ExpectedCreate<'a> {
                 self.watch_files
             )
         );
-        let log_level_config = format!("__NIX_MOAT_LOG_LEVEL={}", self.log_level);
         let mut args = string_args(&[
             "create",
             "--name",
@@ -1169,8 +1161,6 @@ impl<'a> ExpectedCreate<'a> {
             &handshake_label,
             "--env",
             &launcher_config,
-            "--env",
-            &log_level_config,
         ]));
         args.extend(string_args(&[IMAGE_REF, "/bin/moat-launcher"]));
         args
@@ -1269,7 +1259,6 @@ pub(crate) fn ctl_config_json_with_name(
         "imageDrv": image_drv,
         "watchFiles": watch_files,
         "moatDevShellName": moat_dev_shell_name,
-        "logLevel": "info",
         "hostBinPaths": [],
         "podmanCreateOptions": podman_create_options,
     })
@@ -1285,7 +1274,6 @@ pub(crate) fn base_ctl_config_value() -> serde_json::Value {
         "imageDrv": IMAGE_DRV,
         "watchFiles": [],
         "moatDevShellName": "moat",
-        "logLevel": "info",
         "hostBinPaths": [],
         "podmanCreateOptions": [],
     })
@@ -1307,35 +1295,28 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
         (
             "duplicate imageRef field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "imageRef",
         ),
         (
             "duplicate watchFiles field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "watchFiles",
         ),
         (
             "duplicate moatDevShellName field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[]}}"#
             )),
             "moatDevShellName",
         ),
         (
-            "duplicate logLevel field",
-            OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","logLevel":"warning","hostBinPaths":[],"podmanCreateOptions":[]}}"#
-            )),
-            "logLevel",
-        ),
-        (
             "unknown field",
             OsString::from(format!(
-                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[],"extra":true}}"#
+                r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":"moat","hostBinPaths":[],"podmanCreateOptions":[],"extra":true}}"#
             )),
             "extra",
         ),
@@ -1357,7 +1338,7 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
             OsString::from_vec(format!(
                 r#"{{"imageRef":"{IMAGE_REF}","imagePath":"{IMAGE_PATH}","imageDrv":"{IMAGE_DRV}","watchFiles":[],"moatDevShellName":""#
             ).into_bytes().into_iter().chain([0xff]).chain(
-                r#"","logLevel":"info","hostBinPaths":[],"podmanCreateOptions":[]}}"#.bytes()
+                r#"","hostBinPaths":[],"podmanCreateOptions":[]}}"#.bytes()
             ).collect()),
             "UTF-8",
         ),
@@ -1368,7 +1349,6 @@ pub(crate) fn invalid_ctl_config_syntax_cases() -> Vec<InvalidCtlConfigCase> {
 pub(crate) fn invalid_ctl_config_schema_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = invalid_ctl_config_missing_field_cases();
     cases.extend(invalid_ctl_config_field_cases());
-    cases.extend(invalid_ctl_config_log_level_cases());
     cases.extend(invalid_ctl_config_host_bin_paths_cases());
     cases.extend(invalid_ctl_config_moat_devshell_name_cases());
     cases
@@ -1425,7 +1405,6 @@ pub(crate) fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCa
         "imageDrv",
         "watchFiles",
         "moatDevShellName",
-        "logLevel",
         "hostBinPaths",
         "podmanCreateOptions",
     ] {
@@ -1439,6 +1418,10 @@ pub(crate) fn invalid_ctl_config_missing_field_cases() -> Vec<InvalidCtlConfigCa
     cases
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "table-driven invalid field cases keep related assertions together"
+)]
 pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
     let mut cases = Vec::new();
     for (label, field, invalid_value, expected_detail) in [
@@ -1532,31 +1515,16 @@ pub(crate) fn invalid_ctl_config_field_cases() -> Vec<InvalidCtlConfigCase> {
             serde_json::json!([]),
             "unknown field `commandWrappers`",
         ),
+        (
+            "removed logLevel field",
+            "logLevel",
+            serde_json::json!("info"),
+            "unknown field `logLevel`",
+        ),
     ] {
         let mut value = base_ctl_config_value();
         value[field] = invalid_value;
         cases.push((label, OsString::from(value.to_string()), expected_detail));
-    }
-    cases
-}
-
-pub(crate) fn invalid_ctl_config_log_level_cases() -> Vec<InvalidCtlConfigCase> {
-    let mut cases = Vec::new();
-    let invalid_log_level = "logLevel must be one of 'error', 'warning', or 'info'";
-    for (label, invalid_value) in [
-        ("wrong logLevel type", serde_json::json!(1)),
-        ("null logLevel", serde_json::json!(null)),
-        ("boolean logLevel", serde_json::json!(true)),
-        ("array logLevel", serde_json::json!(["debug"])),
-        ("object logLevel", serde_json::json!({"level": "debug"})),
-        ("empty logLevel", serde_json::json!("")),
-        ("unsupported logLevel", serde_json::json!("debug")),
-        ("uppercase logLevel", serde_json::json!("INFO")),
-        ("whitespace-padded logLevel", serde_json::json!(" info ")),
-    ] {
-        let mut value = base_ctl_config_value();
-        value["logLevel"] = invalid_value;
-        cases.push((label, OsString::from(value.to_string()), invalid_log_level));
     }
     cases
 }
