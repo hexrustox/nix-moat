@@ -5,6 +5,16 @@ use std::process::{Command, Stdio};
 /// production code, so production path drift fails tests.
 pub(crate) const STARTUP_SOCKET_PATH: &str = ".nix-moat/startup.sock";
 pub(crate) const LAUNCHER_CONFIG_PATH: &str = ".nix-moat/launcher-config.json";
+pub(crate) const CONTAINER_FINGERPRINT_LABEL: &str = "nix-moat.container-fingerprint";
+
+/// Test-owned forwarding protocol wire facts. Tests deliberately do not import
+/// these from production code, so production wire drift fails tests.
+pub(crate) const PROTOCOL_VERSION: u32 = 3;
+pub(crate) const PROTOCOL_MAGIC: &[u8; 8] = b"nix-moat";
+pub(crate) const CLIENT_HELLO_KIND: u8 = 0x01;
+pub(crate) const SERVER_HELLO_KIND: u8 = 0x02;
+pub(crate) const CONTROL_REQUEST_KIND: u8 = 0x0f;
+pub(crate) const CONTROL_RESPONSE_KIND: u8 = 0x10;
 
 /// Test-owned startup handshake wire facts. Tests deliberately do not import
 /// these from production code, so production wire drift fails tests.
@@ -170,6 +180,38 @@ pub(crate) fn expected_moat_dev_shell_fingerprint(entries: &[(&str, Option<&str>
             }
             None => data.push(0),
         }
+    }
+    sha256_hex(&data)
+}
+
+pub(crate) fn expected_container_fingerprint(
+    image_drv: &str,
+    image_path: &str,
+    options: &[&str],
+) -> String {
+    let mut data = Vec::new();
+    for value in [image_drv, image_path] {
+        let bytes = value.as_bytes();
+        data.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("test container input should fit in u32")
+                .to_le_bytes(),
+        );
+        data.extend_from_slice(bytes);
+    }
+    data.extend_from_slice(
+        &u32::try_from(options.len())
+            .expect("test option count should fit in u32")
+            .to_le_bytes(),
+    );
+    for option in options {
+        let bytes = option.as_bytes();
+        data.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("test option should fit in u32")
+                .to_le_bytes(),
+        );
+        data.extend_from_slice(bytes);
     }
     sha256_hex(&data)
 }

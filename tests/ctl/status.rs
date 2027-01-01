@@ -47,7 +47,8 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
     let cache = seed_devshell_cache(&project, &fingerprint);
     let startup_socket = UnixListener::bind(project.join(STARTUP_SOCKET_PATH))
         .expect("active startup listener should bind");
@@ -79,11 +80,11 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
         ],
-        "status must inspect state and the watch-file fingerprint without mutating the container"
+        "status must inspect state and the container fingerprint without mutating the container"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -111,11 +112,12 @@ fn status_reports_running_current_container_without_state_messages_or_server_acc
 }
 
 #[test]
-fn status_reports_stopped_stale_container_for_empty_watch_files() {
+fn status_reports_stopped_current_container_from_container_fingerprint() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
-    workspace.set_current_container(&container, false, EMPTY_MOAT_DEV_SHELL_FINGERPRINT);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
 
     let output = workspace
         .command_for("status", &project, &[])
@@ -123,23 +125,29 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
 
     assert_success(
         &output,
-        "status of a stopped container with empty watch files must succeed with silent stderr",
+        "status of a stopped current container must succeed with silent stderr",
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!(
-            "project_root: {}\ncontainer: {container}\nstate: stopped\nfreshness: stale\n",
+            "project_root: {}\ncontainer: {container}\nstate: stopped\nfreshness: current\n",
             project.display()
         ),
-        "empty watch files must report stale even when labels match empty fingerprints"
+        "container freshness must be reported from the container fingerprint label"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
         vec![
             string_args(&["container", "exists", &container]),
             string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
+                &container,
+            ]),
         ],
-        "empty watch files must be stale without inspecting fingerprint labels"
+        "stopped container freshness must inspect the container fingerprint label without mutating it"
     );
     assert!(
         workspace.nix_store_calls().is_empty(),
@@ -153,14 +161,14 @@ fn status_reports_stopped_stale_container_for_empty_watch_files() {
 }
 
 #[test]
-fn status_reports_stale_when_watch_files_fingerprint_label_is_mismatched_or_missing() {
+fn status_reports_stale_when_container_fingerprint_label_is_mismatched_or_missing() {
     let wrong_fingerprint = "0".repeat(64);
     let cases = [
         (
-            "mismatched moat devshell fingerprint",
+            "mismatched container fingerprint",
             Some(wrong_fingerprint.as_str()),
         ),
-        ("missing moat devshell fingerprint", None),
+        ("missing container fingerprint", None),
     ];
     for (case, label) in cases {
         let workspace = Workspace::new();
@@ -196,11 +204,11 @@ fn status_reports_stale_when_watch_files_fingerprint_label_is_mismatched_or_miss
                 string_args(&[
                     "inspect",
                     "--format",
-                    "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                    "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                     &container,
                 ]),
             ],
-            "{case} must inspect only the watch-file fingerprint label without mutating the container"
+            "{case} must inspect only the container fingerprint label without mutating the container"
         );
     }
 }
@@ -293,9 +301,9 @@ fn status_honors_container_override_and_canonicalized_project_root() {
     let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint = default_container_fingerprint();
     let override_container = "management-target";
-    workspace.set_current_container(override_container, true, &fingerprint);
+    workspace.set_current_container(override_container, true, &container_fingerprint);
 
     let output = workspace
         .command_for("status", &other_project, &["flake.lock"])
@@ -549,9 +557,10 @@ fn status_ignores_configured_podman_create_options_and_legacy_options_label() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint =
+        expected_container_fingerprint(IMAGE_DRV, IMAGE_PATH, &["--read-only"]);
     let options = ["--read-only"];
-    workspace.set_current_container(&container, true, &fingerprint);
+    workspace.set_current_container(&container, true, &container_fingerprint);
     workspace.set_container_label_for(&container, "nix-moat.options-fingerprint", &"0".repeat(64));
 
     let output = workspace
@@ -575,7 +584,7 @@ fn status_ignores_configured_podman_create_options_and_legacy_options_label() {
             "project_root: {}\ncontainer: {container}\nstate: running\nfreshness: current\n",
             project.display()
         ),
-        "status freshness must depend only on the watch-file fingerprint"
+        "status container freshness must include configured Podman creation options"
     );
     assert_eq!(
         workspace.podman_lifecycle_calls(),
@@ -585,7 +594,7 @@ fn status_ignores_configured_podman_create_options_and_legacy_options_label() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
         ],

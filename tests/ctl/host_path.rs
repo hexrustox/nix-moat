@@ -18,8 +18,9 @@ fn seed_current_running_project(workspace: &Workspace, name: &str) -> (PathBuf, 
     let project = workspace.create_project(name);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let container = expected_container_name(name, &project);
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    workspace.arm_server_current(&project);
     (project, container)
 }
 
@@ -449,8 +450,9 @@ fn shell_hook_quotes_shell_sensitive_project_root_assignments() {
     let project = workspace.create_project(name);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let container = expected_container_name("pro-ject-s---touch-pwned-", &project);
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    workspace.arm_server_current(&project);
     let host_bin_paths = ["/host/bin"];
     let default_path = workspace.default_path();
 

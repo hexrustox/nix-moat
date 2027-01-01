@@ -86,8 +86,13 @@ fn fresh_entry_realizes_loads_creates_and_starts_container_and_waits_for_handsha
     );
     assert_eq!(
         workspace.container_label(&container),
+        Some(default_container_fingerprint()),
+        "fresh entry must label the container with the container fingerprint"
+    );
+    assert_eq!(
+        workspace.container_label_for(&container, MOAT_DEV_SHELL_FINGERPRINT_LABEL),
         None,
-        "fresh entry with empty watchFiles must omit the moat devshell fingerprint label"
+        "fresh entry must not write the removed devshell fingerprint container label"
     );
     assert_eq!(
         workspace.container_label_for(&container, "nix-moat.options-fingerprint"),
@@ -160,8 +165,13 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(fingerprint),
-        "created container label must match the fingerprint passed to the launcher"
+        Some(default_container_fingerprint()),
+        "created container label must record the container fingerprint, not the watch-file fingerprint"
+    );
+    assert_eq!(
+        workspace.container_label_for(&container, MOAT_DEV_SHELL_FINGERPRINT_LABEL),
+        None,
+        "created container must not write the removed devshell fingerprint label"
     );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),
@@ -172,19 +182,25 @@ fn fresh_entry_selects_launcher_and_passes_current_moat_dev_shell_fingerprint() 
 }
 
 #[test]
-fn existing_running_container_is_left_untouched() {
+fn existing_running_container_is_reconciled_without_container_mutation() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    workspace.arm_server_current(&project);
 
     let output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
         .run("moat-ctl should run");
 
-    assert_success_with_states(&output, &[], "running container reuse should succeed");
+    assert_success_with_states(
+        &output,
+        &[],
+        "running container with current server reconciliation should succeed silently",
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         expected_stdout(&project, &container, &workspace.default_path()),
@@ -203,20 +219,22 @@ fn existing_running_container_is_left_untouched() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
         ],
-        "reuse must check existence, running state, and moat devshell fingerprint label, leaving the running container untouched"
+        "reuse must check existence, running state, and container fingerprint label, leaving the running container untouched"
     );
     assert!(
         workspace.container_running(&container),
         "reused running container must remain running"
     );
-    assert!(
-        !project.join(".nix-moat").exists(),
-        "reuse must never touch .nix-moat"
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
+        "reuse must write the launcher configuration file before reconciling the server"
     );
+    assert_startup_socket_removed(&project, "running container reconciliation");
 }
 
 #[test]
@@ -225,8 +243,8 @@ fn existing_stopped_container_is_started_without_image_work() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
 
     let output = workspace
         .command_with_watch_files(&project, &["flake.lock"])
@@ -255,7 +273,7 @@ fn existing_stopped_container_is_started_without_image_work() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[
@@ -336,7 +354,7 @@ fn manual_teardown_preserves_cached_devshell_and_next_entry_recreates_container(
 }
 
 #[test]
-fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
+fn changed_moat_image_recreates_container_and_preserves_cache() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
@@ -358,7 +376,10 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
     let changed_ref = "nix-moat:changed-image";
     let changed_path = "/nix/store/cccccccccccccccccccccccccccccccc-nix-moat-image";
     let changed_drv = "/nix/store/dddddddddddddddddddddddddddddddd-nix-moat-image.drv";
+    let changed_container_fingerprint =
+        expected_container_fingerprint(changed_drv, changed_path, &[]);
 
+    workspace.arm_ready_once(&project);
     let second = workspace
         .command_with_config(
             &project,
@@ -371,33 +392,40 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
         .run("moat-ctl should run");
     assert_success_with_states(
         &second,
-        &[],
-        "changed image arguments should leave a matching container untouched",
+        &[
+            &format!("recreating moat container '{container}'"),
+            "waiting for moat server",
+        ],
+        "changed image identity must recreate the running container",
     );
     assert_eq!(
-        workspace.podman_lifecycle_calls(),
-        vec![
-            string_args(&["container", "exists", &container]),
-            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
-            string_args(&[
-                "inspect",
-                "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
-                &container,
-            ]),
-        ],
-        "changing only the image must not stop, remove, or recreate a matching container"
+        workspace.nix_store_calls(),
+        vec![string_args(&["--realise", changed_drv])],
+        "changed image must realize the new image derivation"
+    );
+    let calls = workspace.podman_lifecycle_calls();
+    let create = calls
+        .iter()
+        .find(|call| call.first().is_some_and(|argument| argument == "create"))
+        .unwrap_or_else(|| panic!("changed image must create a container; calls: {calls:?}"));
+    assert!(
+        create.contains(&changed_ref.to_owned()),
+        "recreated container must use the changed image reference; actual create args: {create:?}"
     );
     assert!(
-        workspace.nix_store_calls().is_empty(),
-        "changed image must not be realized when the matching container is reused; actual: {:?}",
-        workspace.nix_store_calls()
+        create.iter().any(|argument| argument
+            == &format!("{CONTAINER_FINGERPRINT_LABEL}={changed_container_fingerprint}")),
+        "recreated container must record the changed container fingerprint; actual create args: {create:?}"
     );
-    cache.assert_intact("changed image with reused container");
-    fs::remove_dir_all(workspace.state_dir.join(&container))
-        .expect("simulated manual teardown should remove the container");
+    assert_eq!(
+        workspace.container_label(&container),
+        Some(changed_container_fingerprint),
+        "recreated container must carry the changed container fingerprint"
+    );
+    cache.assert_intact("changed image recreation");
+
     workspace.clear_logs();
-    workspace.arm_ready_once(&project);
+    workspace.arm_server_current(&project);
     let third = workspace
         .command_with_config(
             &project,
@@ -408,27 +436,26 @@ fn changed_moat_image_arguments_leave_matching_container_and_cache_untouched() {
             &[],
         )
         .run("moat-ctl should run");
-
     assert_success_with_states(
         &third,
-        &[&creating, "waiting for moat server"],
-        "fresh container after manual teardown should use the changed image",
+        &[],
+        "unchanged changed-image container must be reused and reconciled silently",
     );
     assert_eq!(
-        workspace.nix_store_calls(),
-        vec![string_args(&["--realise", changed_drv])],
-        "fresh container must realize the changed image derivation"
+        workspace.podman_lifecycle_calls(),
+        vec![
+            string_args(&["container", "exists", &container]),
+            string_args(&["inspect", "--format", "{{.State.Running}}", &container]),
+            string_args(&[
+                "inspect",
+                "--format",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
+                &container,
+            ]),
+        ],
+        "matching container after image change must not be recreated again"
     );
-    let create = workspace
-        .podman_lifecycle_calls()
-        .into_iter()
-        .find(|call| call.first().is_some_and(|argument| argument == "create"))
-        .expect("fresh container creation must be recorded");
-    assert!(
-        create.contains(&changed_ref.to_owned()),
-        "fresh container must use the changed image reference; actual create args: {create:?}"
-    );
-    cache.assert_intact("fresh container with changed image after manual teardown");
+    cache.assert_intact("reused container after image change");
 }
 
 #[test]
@@ -528,10 +555,8 @@ if [ "$__NIX_MOAT_CTL_CONFIG" != "$second" ]; then
   exit 1
 fi
 "#;
-    workspace.arm_reactions(
-        &project,
-        [HandshakeReaction::Ready, HandshakeReaction::Ready],
-    );
+    workspace.arm_ready_once(&project);
+    workspace.arm_server_replies(&project, vec![ServerReply::Current]);
     let shell = find_program_on_path("sh").expect("test environment should provide sh");
     let output = workspace
         .base_command_with_program(&shell, &project)
@@ -550,8 +575,6 @@ fi
         &[
             &format!("creating moat container '{container}'"),
             "waiting for moat server",
-            &format!("recreating moat container '{container}'"),
-            "waiting for moat server",
         ],
         "exported __NIX_MOAT_CTL_CONFIG must survive moat-ctl invocations and be refreshed by re-exporting",
     );
@@ -562,19 +585,30 @@ fi
         .count();
     assert_eq!(
         create_count,
-        2,
-        "re-exporting refreshed configuration with a new watch file must recreate the container; calls: {:?}",
+        1,
+        "re-exporting refreshed watch files must reconcile the server without recreating the container; calls: {:?}",
         workspace.podman_lifecycle_calls()
     );
     assert_eq!(
         workspace.container_label(&container),
-        Some(fingerprint.clone()),
-        "second manual invocation must use the refreshed watch-files configuration"
+        Some(default_container_fingerprint()),
+        "watch-file change must leave the container fingerprint label intact"
     );
     assert_eq!(
         Workspace::launcher_config(&project),
         Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
         "second manual invocation must write the refreshed launcher configuration file"
+    );
+    let observations = workspace.server_observations();
+    assert_eq!(
+        observations.len(),
+        1,
+        "second manual invocation must reconcile the running server once"
+    );
+    assert_eq!(
+        observations[0].desired_fingerprint,
+        Some(fingerprint),
+        "second manual invocation must send the refreshed watch-file fingerprint"
     );
     assert_eq!(
         workspace.container_env(&container, "__NIX_MOAT_LAUNCHER_CONFIG"),

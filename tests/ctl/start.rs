@@ -47,13 +47,15 @@ fn start_creates_absent_container_waits_for_handshake_and_prints_nothing_to_stdo
 }
 
 #[test]
-fn start_reuses_running_current_container_silently_without_exporting_identity() {
+fn start_reuses_running_current_container_and_reconciles_server_without_exporting_identity() {
     let workspace = Workspace::new();
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, true, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, true, &container_fingerprint);
+    workspace.arm_server_current(&project);
     let cache = seed_devshell_cache(&project, &fingerprint);
 
     let output = workspace
@@ -63,7 +65,7 @@ fn start_reuses_running_current_container_silently_without_exporting_identity() 
     assert_success_with_states(
         &output,
         &[],
-        "start of a running current container must succeed without state messages",
+        "start of a running current container with a current server must succeed without state messages",
     );
     assert_stdout_empty(
         &output,
@@ -82,15 +84,37 @@ fn start_reuses_running_current_container_silently_without_exporting_identity() 
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
         ],
         "start must leave a running current container untouched"
     );
+    let observations = workspace.server_observations();
+    assert_eq!(
+        observations.len(),
+        1,
+        "start must reconcile the running server once; actual observations: {observations:?}"
+    );
+    assert_eq!(
+        observations[0].desired_fingerprint,
+        Some(fingerprint),
+        "start must request reconciliation with the current moat devshell fingerprint"
+    );
+    assert_eq!(
+        Workspace::launcher_config(&project),
+        Some(launcher_config_json(
+            Some(&expected_moat_dev_shell_fingerprint(&[(
+                "flake.lock",
+                Some("locked")
+            )])),
+            &["flake.lock"]
+        )),
+        "start must write the current launcher configuration before reconciliation"
+    );
     assert!(
         !project.join(".nix-moat").join("startup.sock").exists(),
-        "start no-op must not create the startup handshake socket"
+        "current-server reconciliation must remove the startup handshake socket"
     );
     cache.assert_intact("start no-op on a running current container");
 }
@@ -102,7 +126,6 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "new-lock").expect("watch file should be writable");
     workspace.set_current_container(&container, true, &"0".repeat(64));
-    let expected = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("new-lock"))]);
 
     workspace.arm_ready_once(&project);
     let output = workspace
@@ -126,15 +149,13 @@ fn start_recreates_stale_running_container_and_waits_for_handshake() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
             string_args(&["stop", &container]),
             string_args(&["rm", &container]),
             string_args(&["load", "-i", IMAGE_PATH]),
-            ExpectedCreate::new(&project, &container)
-                .fingerprint(Some(&expected))
-                .build(),
+            ExpectedCreate::new(&project, &container).build(),
             string_args(&["start", &container]),
         ],
         "start must stop, remove, recreate, and start a stale running container"
@@ -194,8 +215,8 @@ fn start_starts_stopped_current_v2_container_and_waits_for_handshake() {
     let project = workspace.create_project("project");
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
     workspace.set_container_label_for(
         &container,
         STARTUP_HANDSHAKE_LABEL,
@@ -232,7 +253,7 @@ fn start_starts_stopped_current_v2_container_and_waits_for_handshake() {
             string_args(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"nix-moat.devshell-fingerprint\"}}",
+                "{{index .Config.Labels \"nix-moat.container-fingerprint\"}}",
                 &container,
             ]),
             string_args(&[
@@ -259,7 +280,8 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
     let container = expected_container_name("project", &project);
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
     let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
-    workspace.set_current_container(&container, false, &fingerprint);
+    let container_fingerprint = default_container_fingerprint();
+    workspace.set_current_container(&container, false, &container_fingerprint);
 
     let output = workspace
         .command_for("start", &project, &["flake.lock"])
@@ -268,10 +290,10 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
     assert_success_with_states(
         &output,
         &[&format!("starting moat container '{container}'")],
-        "start of a stopped legacy container must start without waiting",
+        "start of a stopped current container without a handshake label must start without waiting",
     );
     assert_stdout_empty(&output, "start must not print exports");
-    assert_no_podman_wait_call(&workspace, "start of a stopped legacy container");
+    assert_no_podman_wait_call(&workspace, "start of a stopped container without handshake");
     assert_eq!(
         Workspace::launcher_config(&project),
         Some(launcher_config_json(Some(&fingerprint), &["flake.lock"])),
@@ -279,7 +301,7 @@ fn start_starts_stopped_current_legacy_container_without_waiting() {
     );
     assert!(
         !project.join(STARTUP_SOCKET_PATH).exists(),
-        "start without a handshake must not create the startup handshake socket"
+        "start without a handshake must not leave the startup handshake socket"
     );
     assert!(
         workspace.container_running(&container),
@@ -361,11 +383,12 @@ fn start_honors_container_override_and_canonicalized_project_root() {
     let link = workspace.root().join("project-link");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink should be creatable");
     fs::write(project.join("flake.lock"), "locked").expect("watch file should be writable");
-    let fingerprint = expected_moat_dev_shell_fingerprint(&[("flake.lock", Some("locked"))]);
+    let container_fingerprint = default_container_fingerprint();
     let derived_container = expected_container_name("project", &project);
     let override_container = "management-target";
-    workspace.set_current_container(&derived_container, true, &fingerprint);
-    workspace.set_current_container(override_container, true, &fingerprint);
+    workspace.set_current_container(&derived_container, true, &container_fingerprint);
+    workspace.set_current_container(override_container, true, &container_fingerprint);
+    workspace.arm_server_current(&project);
 
     let output = workspace
         .command_for("start", &other_project, &["flake.lock"])
