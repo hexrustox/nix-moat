@@ -74,6 +74,36 @@ impl Server {
         server
     }
 
+    pub(crate) fn start_program_with(
+        workspace: &Workspace,
+        root: &Path,
+        program: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+    ) -> Self {
+        let mut server = Self::spawn_program_with(workspace, root, program, envs, stdin);
+        server.wait_until_ready();
+        server
+    }
+
+    pub(crate) fn spawn_program_with(
+        workspace: &Workspace,
+        root: &Path,
+        program: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+    ) -> Self {
+        Self::spawn_program_configured_with_stderr(
+            workspace,
+            root,
+            program,
+            envs,
+            stdin,
+            None,
+            |_| {},
+        )
+    }
+
     pub(crate) fn spawn_with(
         workspace: &Workspace,
         root: &Path,
@@ -111,6 +141,26 @@ impl Server {
         stderr: Option<Stdio>,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
+        Self::spawn_program_configured_with_stderr(
+            workspace,
+            root,
+            Path::new(SERVER_BIN),
+            envs,
+            stdin,
+            stderr,
+            configure,
+        )
+    }
+
+    fn spawn_program_configured_with_stderr(
+        workspace: &Workspace,
+        root: &Path,
+        program: &Path,
+        envs: &[(&str, &str)],
+        stdin: Stdio,
+        stderr: Option<Stdio>,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         static NEXT_SERVER: AtomicU64 = AtomicU64::new(0);
         let serial = NEXT_SERVER.fetch_add(1, Ordering::Relaxed);
         let log_dir = root.parent().expect("project root should have a parent");
@@ -120,7 +170,13 @@ impl Server {
         let stdout_file = File::create(&stdout_log).expect("server stdout log should be creatable");
         let stderr_file = File::create(&stderr_log).expect("server stderr log should be creatable");
         let stderr = stderr.unwrap_or_else(|| Stdio::from(stderr_file));
-        let mut prepared = workspace.prepare_command(SERVER_BIN, root);
+        let mut prepared = workspace.prepare_command(program, root);
+        prepared = prepared
+            .env(
+                "__NIX_MOAT_LOADED_DEVSHELL_FINGERPRINT",
+                r#"{"state":"empty"}"#,
+            )
+            .env("__NIX_MOAT_BASE_ENVIRONMENT", "AAAAAA==");
         for (key, value) in envs {
             prepared = prepared.env(key, value);
         }

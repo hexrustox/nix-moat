@@ -29,6 +29,8 @@ mod harness;
 mod probes;
 #[path = "forwarding/pty_harness.rs"]
 mod pty_harness;
+#[path = "forwarding/server_environment_refresh.rs"]
+mod server_environment_refresh;
 #[path = "forwarding/server_forwarding.rs"]
 mod server_forwarding;
 #[path = "forwarding/server_log_level.rs"]

@@ -5,6 +5,10 @@
 //! Startup handshake responses are armed explicitly per test through the
 //! scripted responder in `ctl_support`.
 
+#[expect(
+    dead_code,
+    reason = "tests/common is shared across integration test crates that each use a subset"
+)]
 mod common;
 mod ctl_support;
 #[expect(

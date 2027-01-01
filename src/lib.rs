@@ -117,6 +117,7 @@ pub mod ctl_config;
 pub mod devshell_cache;
 pub mod devshell_name;
 pub mod env_spec;
+pub mod environment_snapshot;
 pub mod evaluation_snapshot;
 pub mod exit;
 pub mod failure;
