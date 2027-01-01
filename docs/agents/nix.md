@@ -1,52 +1,40 @@
 # Nix
 
-Manuals:
+Before changing Nix expressions, flakes, commands, flags, or configuration,
+verify the relevant syntax and behavior against the documentation.
 
-- Nix reference manual — commands, language, flakes: https://nix.dev/manual/nix/latest/
-- Nixpkgs manual — packages, `lib`, stdenv, language builders: https://nixos.org/manual/nixpkgs/stable/
+## Sources
 
-Read the relevant manual page before changing Nix expressions, `flake.nix`, `flake.lock`, `nix` commands or flags, or Nix/flake configuration. Use the manuals for syntax and behavior over recalled details.
+Prefer local documentation for the installed version.
+
+- Commands and flags: run the exact subcommand with `--help`.
+- Configuration: consult `man nix.conf`.
+- Nixpkgs packages, `lib`, and builders: inspect the source pinned by
+  the relevant flake.
+
+When local documentation is insufficient, consult the official manuals:
+
+- [Nix reference manual](https://nix.dev/manual/nix/latest/) — language,
+  commands, flakes, and configuration.
+- [Nixpkgs manual](https://nixos.org/manual/nixpkgs/stable/) — packages,
+  `lib`, stdenv, and builders.
 
 ## Pinned Nixpkgs source
 
-To inspect `lib` in the pinned Nixpkgs (for example `lib/types.nix`), resolve the `nixpkgs` input in `dev/flake.nix` to its store path:
+Resolve the Nixpkgs source used by the development flake from the repository root:
 
 ```sh
 nix eval --raw --impure --expr '(builtins.getFlake (toString ./dev)).inputs.nixpkgs.outPath'
 ```
 
-## Common pages
+## What belongs here
 
-Paths are relative to the Nix reference manual URL above.
+Keep an addition only if it changes how an agent works and meets at least
+one of these criteria:
 
-### Commands
+- It identifies an authoritative source or explains how to reach it.
+- It records a repository-specific convention or gotcha that is hard to
+  discover from the repository or local documentation.
 
-- `command-ref/new-cli/nix` — `nix` command index
-- `command-ref/new-cli/nix3-build` — `nix build`
-- `command-ref/new-cli/nix3-develop` — `nix develop`
-- `command-ref/new-cli/nix3-eval` — `nix eval`
-- `command-ref/new-cli/nix3-repl` — `nix repl`
-- `command-ref/new-cli/nix3-run` — `nix run`
-- `command-ref/new-cli/nix3-flake` — `nix flake`
-  - `command-ref/new-cli/nix3-flake-lock` — `nix flake lock`
-  - `command-ref/new-cli/nix3-flake-update` — `nix flake update`
-  - `command-ref/new-cli/nix3-flake-show` — `nix flake show`
-  - `command-ref/new-cli/nix3-flake-metadata` — `nix flake metadata`
-  - `command-ref/new-cli/nix3-flake-check` — `nix flake check`
-- `command-ref/new-cli/nix3-config-show` — `nix config show`
-- `command-ref/new-cli/nix3-path-info` — `nix path-info`
-- `command-ref/new-cli/nix3-store-gc` — `nix store gc`
-
-### Language
-
-- `language/syntax` — syntax and semantics
-- `language/builtins` — built-in functions and constants
-- `language/derivations` — derivations
-- `language/string-context` — string context
-
-### Configuration
-
-- `command-ref/conf-file` — `nix.conf` settings, including flake and experimental-feature settings
-- `development/experimental-features` — experimental features; flakes require `flakes` and `nix-command`
-- `command-ref/opt-common` — common CLI options
-- `command-ref/env-common` — common environment variables
+Leave command inventories, flag descriptions, and language reference to
+the upstream documentation.
