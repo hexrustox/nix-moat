@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::ctl_support::{ServerCommandStatus, ServerFailure};
+
 #[test]
 fn legacy_label_container_is_recreated_once_and_preserves_cache() {
     let workspace = Workspace::new();
@@ -134,11 +136,14 @@ fn refresh_failure_reports_host_error_and_leaves_container_unchanged() {
     fs::write(project.join("flake.lock"), "new-content").expect("watch file should be writable");
     let container_fingerprint = default_container_fingerprint();
     workspace.set_current_container(&container, true, &container_fingerprint);
+    let launcher_stderr = b"  refusing cache preparation\n\xffraw\n".to_vec();
     workspace.arm_server_replies(
         &project,
-        vec![ServerReply::Failed(
-            "'/bin/moat-launcher' exited with status 1: refusing cache preparation".to_owned(),
-        )],
+        vec![ServerReply::Failed(ServerFailure::Command {
+            program: "/bin/moat-launcher".to_owned(),
+            status: ServerCommandStatus::Exited(1),
+            stderr: launcher_stderr.clone(),
+        })],
     );
 
     let output = workspace
@@ -149,10 +154,14 @@ fn refresh_failure_reports_host_error_and_leaves_container_unchanged() {
         &output,
         "failed server refresh must fail the host entry without taking down the container",
     );
+    let expected_stderr = [
+        b"moat-ctl: cannot refresh moat devshell environment: '/bin/moat-launcher' exited with status 1\n".as_slice(),
+        launcher_stderr.as_slice(),
+    ]
+    .concat();
     assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "moat-ctl: cannot refresh moat server environment: '/bin/moat-launcher' exited with status 1: refusing cache preparation\n",
-        "cache-regeneration failure must report the server failure from the host entry"
+        output.stderr, expected_stderr,
+        "cache-regeneration failure must report the command failure cause and preserve raw launcher stderr bytes verbatim"
     );
     let calls = workspace.podman_lifecycle_calls();
     assert_eq!(
@@ -208,6 +217,51 @@ fn refresh_failure_reports_host_error_and_leaves_container_unchanged() {
         )])),
         "failed refresh must request the current moat devshell fingerprint"
     );
+}
+
+#[test]
+fn refresh_failure_reports_plain_detail_and_signal_causes() {
+    let cases = [
+        (
+            "plain detail",
+            ServerFailure::Detail(
+                "cannot run '/bin/moat-launcher': No such file or directory".to_owned(),
+            ),
+            "moat-ctl: cannot refresh moat devshell environment: cannot run '/bin/moat-launcher': No such file or directory\n",
+        ),
+        (
+            "signal termination",
+            ServerFailure::Command {
+                program: "/bin/moat-launcher".to_owned(),
+                status: ServerCommandStatus::Signaled(9),
+                stderr: Vec::new(),
+            },
+            "moat-ctl: cannot refresh moat devshell environment: '/bin/moat-launcher' terminated by signal 9\n",
+        ),
+    ];
+    for (label, failure, expected) in cases {
+        let workspace = Workspace::new();
+        let project = workspace.create_project("project");
+        let container = expected_container_name("project", &project);
+        fs::write(project.join("flake.lock"), "new-content")
+            .expect("watch file should be writable");
+        workspace.set_current_container(&container, true, &default_container_fingerprint());
+        workspace.arm_server_replies(&project, vec![ServerReply::Failed(failure)]);
+
+        let output = workspace
+            .command_with_watch_files(&project, &["flake.lock"])
+            .run(&format!("{label}: moat-ctl should run"));
+
+        assert_failure(
+            &output,
+            &format!("{label}: refresh failure must fail host entry"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            expected,
+            "{label}: refresh failure must render the structured cause"
+        );
+    }
 }
 
 #[test]

@@ -53,7 +53,7 @@ Then classify the result:
 | `container-freshness: current` | The container matches the configured moat image and Podman creation options. If entry succeeded, go to step 4. If a devshell change was ignored, go to step 5. |
 | `container-freshness: stale` | The next entry, `moat-ctl start`, or `moat-ctl restart` recreates the container and discards its filesystem state. The cache is separate and preserved when still valid. If the complaint is lost container state, this explains it. |
 | `devshell-cache-freshness: current` | The cache matches the configured watch files. A running server whose loaded fingerprint matches needs no refresh. |
-| `devshell-cache-freshness: stale` | The next entry, `moat-ctl start`, or `moat-ctl restart` regenerates the cache and updates a running server's devshell environment in place without recreating the container; container state survives. |
+| `devshell-cache-freshness: stale` | The next entry, `moat-ctl start`, or `moat-ctl restart` regenerates the cache and updates the moat devshell environment of a running server in place without recreating the container; container state survives. |
 
 You are done when you know the project identity, container state, and whether container recreation or devshell cache refresh is pending.
 
@@ -65,16 +65,16 @@ When entry failed or the container is not ready, run:
 moat-ctl start
 ```
 
-It reconciles container freshness, refreshes a running server's devshell environment in place when the cache fingerprint changed, waits for the server, and prints state messages. If `status` reported `container-freshness: stale`, this recreates the container and discards its state; a stale devshell cache alone refreshes the server without recreating the container. Run it as a probe only when container loss is acceptable.
+It reconciles container freshness, refreshes the moat devshell environment of a running server in place when the cache fingerprint changed, waits for the server, and prints state messages. If `status` reported `container-freshness: stale`, this recreates the container and discards its state; a stale devshell cache alone refreshes the server without recreating the container. Run it as a probe only when container loss is acceptable.
 
 Use the first state message or error to find the failing layer:
 
 - **A state message naming a container action (`creating`, `recreating`, `starting`, `stopping`, or `removing`), or an error naming the container, image, or Podman option:** the failure is in container creation or start. Read the captured stderr and fix that operation first. Podman availability, image loading, and creation options are the usual causes.
 - **After `generating moat devshell cache`, with a Nix error:** the launcher is evaluating the project flake. The error names the failed evaluation, snapshot, or cache step and preserves the underlying `nix` stderr. The fault is in the project flake, lock file, watch files, or Nix access. During a live refresh, a failure is reported back to the host and the old server keeps serving the old environment.
-- **An error saying `cannot refresh moat server environment`:** cache regeneration during a live refresh failed. The old server and its active commands are untouched; fix the reported launcher or Nix error and re-enter the host devshell.
+- **An error saying `cannot refresh moat devshell environment`:** cache regeneration during a live refresh failed. The old server and its active commands are untouched; fix the reported launcher or Nix error and re-enter the host devshell.
 - **At `waiting for moat server`, or the container exits before readiness:** the launcher finished or failed before the server became ready. This can follow either a container start or an accepted live refresh. Run `moat-ctl log --tail 200` to read the container's stderr. The launcher's error there names the cache, profile, or wrapper step that failed.
 
-A successful `moat-ctl start` means the container is current and running and the server is ready with the current devshell environment.
+A successful `moat-ctl start` means the container is current and running and the server is ready with the current moat devshell environment.
 
 You are done when startup succeeds or the first broken stage and its underlying error are identified.
 
@@ -115,12 +115,12 @@ The host devshell snapshots configuration at entry, so re-enter it after editing
 | Change | What makes it take effect |
 | --- | --- |
 | Host packages or `forwardEnv` | Re-enter the host devshell. The container and cache are unaffected. |
-| Moat devshell packages, shell hook, or command-wrapper packages | List the changed files in `watchFiles` so the next entry or `moat-ctl start` regenerates the cache and refreshes the running server environment in place; container state survives. Without watched inputs, stop the container, delete the cache, and start again. Re-enter the host devshell for explicit wrapper changes. |
-| `watchFiles` content or list | Re-enter after editing the list. The next entry or `moat-ctl start` regenerates the cache and refreshes a running server environment in place when the fingerprint changes; the container is not recreated. |
+| Moat devshell packages, shell hook, or command-wrapper packages | List the changed files in `watchFiles` so the next entry or `moat-ctl start` regenerates the cache and refreshes the moat devshell environment of a running server in place; container state survives. Without watched inputs, stop the container, delete the cache, and start again. Re-enter the host devshell for explicit wrapper changes. |
+| `watchFiles` content or list | Re-enter after editing the list. The next entry or `moat-ctl start` regenerates the cache and refreshes the moat devshell environment of a running server in place when the fingerprint changes; the container is not recreated. |
 | `podmanOptions`, `image`, or nix-moat itself | Re-enter the host devshell or run `moat-ctl start`; the changed container fingerprint recreates the container automatically, discarding container state and preserving a valid cache. `moat-ctl status` shows `container-freshness: stale` until then. |
 | `logLevel` | If its source file is in `watchFiles`, re-enter the host devshell so the cache refreshes and the running server adopts the new log threshold in place. Otherwise stop the container, delete the cache, and start again. Manual teardown is not required. |
 | `moatDevShellName` | Stop the container, delete the cache, and start again. The name is part of neither the container fingerprint nor the cache key, so the container is reused. |
-| No `watchFiles` configured | Every entry treats the devshell cache as stale and refreshes the running server environment in place; the container stays current and is reused. This is expected; configure watch files when the cached environment should survive. |
+| No `watchFiles` configured | Every entry treats the devshell cache as stale and refreshes the moat devshell environment of a running server in place; the container stays current and is reused. This is expected; configure watch files when the cached environment should survive. |
 
 Manual teardown with `moat-ctl teardown` removes only the container, preserving the cache. Use it as the escape hatch to discard container state or to replace an incompatible server, not for image, `podmanOptions`, or `logLevel` changes. To delete the cache, stop the container, remove the project's `.nix-moat/` directory, and start or enter again. This discards the cache, its GC root, generated runtime wrappers, and the launcher configuration file; they are recreated. It removes no other project files and leaves the container in place. Treat teardown, cache deletion, and container recreation as remedies after diagnosis because they discard state.
 

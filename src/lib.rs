@@ -112,6 +112,7 @@ pub fn shell_quote(bytes: &[u8]) -> Vec<u8> {
 mod config_json;
 
 pub mod client_config;
+pub mod client_connection;
 pub mod command_wrappers;
 pub mod container_fingerprint;
 pub mod ctl_config;

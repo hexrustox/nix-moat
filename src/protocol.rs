@@ -21,8 +21,12 @@ pub const PROTOCOL_MAGIC: &[u8; 8] = b"nix-moat";
 /// Fixed frame header length: one kind byte plus a little-endian `u32` length.
 const FRAME_HEADER_BYTES: usize = 5;
 
-/// Maximum payload size for data and control frames.
+/// Maximum payload size for data and control request frames.
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Maximum payload size for control responses, which carry captured
+/// external-command stderr bytes.
+pub const MAX_CONTROL_RESPONSE_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 /// Maximum total size of a command frame, including its header.
 const MAX_COMMAND_FRAME_BYTES: usize = 1024 * 1024;
@@ -111,10 +115,35 @@ pub enum ControlOutcome {
     /// The server prepared the requested environment and accepted a refresh.
     RefreshAccepted,
     /// The server could not prepare the requested environment.
-    Failed {
+    Failed(ControlFailure),
+}
+
+/// Structured failure reported by a server control response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlFailure {
+    /// A plain cause without captured external-command output.
+    Detail {
         /// Human-readable cause of the failed preparation.
         message: String,
     },
+    /// An external command invoked by the server ended unsuccessfully.
+    Command {
+        /// Invoked program name or path.
+        program: String,
+        /// How the program ended.
+        status: ControlCommandStatus,
+        /// Raw captured stderr bytes from the program.
+        stderr: Vec<u8>,
+    },
+}
+
+/// How an external command invoked by the server ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlCommandStatus {
+    /// The command exited with this status code.
+    Exited(i32),
+    /// The command was terminated by this signal number.
+    Signaled(i32),
 }
 
 /// A client request to reconcile the server's loaded moat devshell fingerprint.
@@ -688,8 +717,8 @@ impl ServerFrame {
         }
     }
 
-    fn encode_wire_payload(&self) -> (FrameKind, Cow<'_, [u8]>) {
-        match self {
+    fn encode_wire_payload(&self) -> Result<(FrameKind, Cow<'_, [u8]>), ProtocolError> {
+        Ok(match self {
             Self::Hello { version } => (
                 FrameKind::ServerHello,
                 Cow::Owned(version.to_le_bytes().to_vec()),
@@ -702,13 +731,13 @@ impl ServerFrame {
             Self::Credit(bytes) => (FrameKind::Credit, Cow::Owned(bytes.to_le_bytes().to_vec())),
             Self::ControlResponse(outcome) => (
                 FrameKind::ControlResponse,
-                Cow::Owned(encode_control_response(outcome)),
+                Cow::Owned(encode_control_response(outcome)?),
             ),
-        }
+        })
     }
 
     fn encode_validated(&self) -> Result<(&'static WireEntry, Cow<'_, [u8]>), ProtocolError> {
-        let (frame_kind, payload) = self.encode_wire_payload();
+        let (frame_kind, payload) = self.encode_wire_payload()?;
         let entry = wire_entry_for_frame(frame_kind, Direction::ServerToClient)?;
         entry.validate(&payload)?;
         Ok((entry, payload))
@@ -1112,7 +1141,7 @@ static WIRE_TABLE: &[WireEntry] = &[
     WireEntry {
         kind: 0x10,
         frame_kind: FrameKind::ControlResponse,
-        max_payload: MAX_FRAME_PAYLOAD_BYTES,
+        max_payload: MAX_CONTROL_RESPONSE_PAYLOAD_BYTES,
         codec: PayloadCodec::Server {
             validate: Some(validate_control_response),
             decode: decode_server_control_response,
@@ -1317,8 +1346,49 @@ fn decode_client_window_size(payload: Vec<u8>) -> Result<ClientFrame, ProtocolEr
     Ok(ClientFrame::WindowSize(size))
 }
 
-fn control_frame_error(message: &'static str) -> ProtocolError {
-    ProtocolError::Malformed(message.to_owned())
+fn control_frame_error(message: impl Into<String>) -> ProtocolError {
+    ProtocolError::Malformed(message.into())
+}
+
+fn push_length_prefixed(
+    payload: &mut Vec<u8>,
+    bytes: &[u8],
+    too_long: &'static str,
+) -> Result<(), ProtocolError> {
+    let length = u32::try_from(bytes.len()).map_err(|_| control_frame_error(too_long))?;
+    payload.extend_from_slice(&length.to_le_bytes());
+    payload.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_length_prefixed<'a>(
+    bytes: &'a [u8],
+    description: &str,
+) -> Result<(&'a [u8], &'a [u8]), ProtocolError> {
+    if bytes.len() < 4 {
+        return Err(control_frame_error(format!(
+            "{description} length is missing"
+        )));
+    }
+    let length = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let length = usize::try_from(length)
+        .map_err(|_| control_frame_error(format!("{description} is too large")))?;
+    let content = &bytes[4..];
+    if content.len() < length {
+        return Err(control_frame_error(format!("{description} is truncated")));
+    }
+    let (value, rest) = content.split_at(length);
+    Ok((value, rest))
+}
+
+fn read_control_string<'a>(
+    bytes: &'a [u8],
+    description: &str,
+) -> Result<(&'a str, &'a [u8]), ProtocolError> {
+    let (value, rest) = read_length_prefixed(bytes, description)?;
+    let value = std::str::from_utf8(value)
+        .map_err(|_| control_frame_error(format!("{description} is not UTF-8")))?;
+    Ok((value, rest))
 }
 
 fn encode_control_request(request: &ControlRequestFrame) -> Result<Vec<u8>, ProtocolError> {
@@ -1330,12 +1400,13 @@ fn encode_control_request(request: &ControlRequestFrame) -> Result<Vec<u8>, Prot
                     "control request fingerprint is invalid",
                 ));
             }
-            let length = u32::try_from(fingerprint.len())
-                .map_err(|_| control_frame_error("control request fingerprint is too long"))?;
             let mut payload = Vec::with_capacity(5 + fingerprint.len());
             payload.push(1);
-            payload.extend_from_slice(&length.to_le_bytes());
-            payload.extend_from_slice(fingerprint.as_bytes());
+            push_length_prefixed(
+                &mut payload,
+                fingerprint.as_bytes(),
+                "control request fingerprint is too long",
+            )?;
             Ok(payload)
         }
     }
@@ -1355,27 +1426,12 @@ fn decode_control_request_value(payload: &[u8]) -> Result<MoatDevShellFingerprin
             Ok(MoatDevShellFingerprint::Empty)
         }
         1 => {
-            if rest.len() < 4 {
-                return Err(control_frame_error(
-                    "control request fingerprint length is missing",
-                ));
-            }
-            let length = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let length = usize::try_from(length)
-                .map_err(|_| control_frame_error("control request fingerprint is too large"))?;
-            let bytes = &rest[4..];
-            if bytes.len() < length {
-                return Err(control_frame_error(
-                    "control request fingerprint is truncated",
-                ));
-            }
-            if bytes.len() > length {
+            let (fingerprint, rest) = read_control_string(rest, "control request fingerprint")?;
+            if !rest.is_empty() {
                 return Err(control_frame_error(
                     "control request fingerprint has trailing bytes",
                 ));
             }
-            let fingerprint = std::str::from_utf8(bytes)
-                .map_err(|_| control_frame_error("control request fingerprint is not UTF-8"))?;
             if fingerprint.is_empty() || fingerprint.contains(['\r', '\n']) {
                 return Err(control_frame_error(
                     "control request fingerprint is invalid",
@@ -1401,17 +1457,69 @@ fn decode_client_control_request(payload: Vec<u8>) -> Result<ClientFrame, Protoc
     }))
 }
 
-fn encode_control_response(outcome: &ControlOutcome) -> Vec<u8> {
+fn encode_control_response(outcome: &ControlOutcome) -> Result<Vec<u8>, ProtocolError> {
     match outcome {
-        ControlOutcome::Current => vec![0],
-        ControlOutcome::RefreshAccepted => vec![1],
-        ControlOutcome::Failed { message } => {
-            let length = u32::try_from(message.len()).unwrap_or(u32::MAX);
-            let mut payload = Vec::with_capacity(5 + message.len());
-            payload.push(2);
-            payload.extend_from_slice(&length.to_le_bytes());
-            payload.extend_from_slice(message.as_bytes());
-            payload
+        ControlOutcome::Current => Ok(vec![0]),
+        ControlOutcome::RefreshAccepted => Ok(vec![1]),
+        ControlOutcome::Failed(failure) => {
+            let mut payload = vec![2];
+            match failure {
+                ControlFailure::Detail { message } => {
+                    if message.is_empty() {
+                        return Err(control_frame_error(
+                            "control response failure message is empty",
+                        ));
+                    }
+                    payload.push(0);
+                    push_length_prefixed(
+                        &mut payload,
+                        message.as_bytes(),
+                        "control response failure message is too long",
+                    )?;
+                }
+                ControlFailure::Command {
+                    program,
+                    status,
+                    stderr,
+                } => {
+                    if program.is_empty() {
+                        return Err(control_frame_error(
+                            "control response failure program is empty",
+                        ));
+                    }
+                    let (kind, value) = match status {
+                        ControlCommandStatus::Exited(code) => {
+                            if !(0..=255).contains(code) {
+                                return Err(control_frame_error(
+                                    "control response failure exit code is invalid",
+                                ));
+                            }
+                            (1_u8, *code)
+                        }
+                        ControlCommandStatus::Signaled(signal) => {
+                            if !(1..=127).contains(signal) {
+                                return Err(control_frame_error(
+                                    "control response failure signal is invalid",
+                                ));
+                            }
+                            (2_u8, *signal)
+                        }
+                    };
+                    payload.push(kind);
+                    push_length_prefixed(
+                        &mut payload,
+                        program.as_bytes(),
+                        "control response failure program is too long",
+                    )?;
+                    payload.extend_from_slice(&value.to_le_bytes());
+                    push_length_prefixed(
+                        &mut payload,
+                        stderr,
+                        "control response failure stderr is too long",
+                    )?;
+                }
+            }
+            Ok(payload)
         }
     }
 }
@@ -1438,37 +1546,76 @@ fn decode_control_response_value(payload: &[u8]) -> Result<ControlOutcome, Proto
             Ok(ControlOutcome::RefreshAccepted)
         }
         2 => {
-            if rest.len() < 4 {
+            let Some((&kind, rest)) = rest.split_first() else {
                 return Err(control_frame_error(
-                    "control response failure message length is missing",
+                    "control response failure cause is missing",
                 ));
+            };
+            match kind {
+                0 => {
+                    let (message, rest) =
+                        read_control_string(rest, "control response failure message")?;
+                    if !rest.is_empty() {
+                        return Err(control_frame_error(
+                            "control response failure has trailing bytes",
+                        ));
+                    }
+                    if message.is_empty() {
+                        return Err(control_frame_error(
+                            "control response failure message is empty",
+                        ));
+                    }
+                    Ok(ControlOutcome::Failed(ControlFailure::Detail {
+                        message: message.to_owned(),
+                    }))
+                }
+                1 | 2 => {
+                    let (program, rest) =
+                        read_control_string(rest, "control response failure program")?;
+                    if program.is_empty() {
+                        return Err(control_frame_error(
+                            "control response failure program is empty",
+                        ));
+                    }
+                    if rest.len() < 4 {
+                        return Err(control_frame_error(
+                            "control response failure status is missing",
+                        ));
+                    }
+                    let value = i32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                    let rest = &rest[4..];
+                    let status = if kind == 1 {
+                        if !(0..=255).contains(&value) {
+                            return Err(control_frame_error(
+                                "control response failure exit code is invalid",
+                            ));
+                        }
+                        ControlCommandStatus::Exited(value)
+                    } else {
+                        if !(1..=127).contains(&value) {
+                            return Err(control_frame_error(
+                                "control response failure signal is invalid",
+                            ));
+                        }
+                        ControlCommandStatus::Signaled(value)
+                    };
+                    let (stderr, rest) =
+                        read_length_prefixed(rest, "control response failure stderr")?;
+                    if !rest.is_empty() {
+                        return Err(control_frame_error(
+                            "control response failure has trailing bytes",
+                        ));
+                    }
+                    Ok(ControlOutcome::Failed(ControlFailure::Command {
+                        program: program.to_owned(),
+                        status,
+                        stderr: stderr.to_vec(),
+                    }))
+                }
+                _ => Err(control_frame_error(
+                    "unknown control response failure cause",
+                )),
             }
-            let length = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let length = usize::try_from(length).map_err(|_| {
-                control_frame_error("control response failure message is too large")
-            })?;
-            let bytes = &rest[4..];
-            if bytes.len() < length {
-                return Err(control_frame_error(
-                    "control response failure message is truncated",
-                ));
-            }
-            if bytes.len() > length {
-                return Err(control_frame_error(
-                    "control response failure message has trailing bytes",
-                ));
-            }
-            let message = std::str::from_utf8(bytes).map_err(|_| {
-                control_frame_error("control response failure message is not UTF-8")
-            })?;
-            if message.is_empty() {
-                return Err(control_frame_error(
-                    "control response failure message is empty",
-                ));
-            }
-            Ok(ControlOutcome::Failed {
-                message: message.to_owned(),
-            })
         }
         _ => Err(control_frame_error("unknown control response outcome")),
     }
@@ -1690,12 +1837,12 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        ClientFrame, ClientFrameWriter, CommandFrame, ControlOutcome, ControlRequestFrame,
-        EnvOverride, ErrorFrame, ExitStatusFrame, FRAME_HEADER_BYTES, ForwardErrorKind, FrameKind,
-        FrameReadError, MAX_COMMAND_PAYLOAD_BYTES, MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_MAGIC,
-        ProtocolError, ServerFrame, ServerFrameWriter, WindowSize, read_client_frame,
-        read_client_frame_with_context, read_server_frame, read_server_frame_with_context,
-        write_frame,
+        ClientFrame, ClientFrameWriter, CommandFrame, ControlCommandStatus, ControlFailure,
+        ControlOutcome, ControlRequestFrame, EnvOverride, ErrorFrame, ExitStatusFrame,
+        FRAME_HEADER_BYTES, ForwardErrorKind, FrameKind, FrameReadError, MAX_COMMAND_PAYLOAD_BYTES,
+        MAX_FRAME_PAYLOAD_BYTES, PROTOCOL_MAGIC, ProtocolError, ServerFrame, ServerFrameWriter,
+        WindowSize, read_client_frame, read_client_frame_with_context, read_server_frame,
+        read_server_frame_with_context, write_frame,
     };
     use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 
@@ -2484,10 +2631,26 @@ mod tests {
                 b"\x10\x01\x00\x00\x00\x01".as_slice(),
             ),
             (
-                ServerFrame::ControlResponse(ControlOutcome::Failed {
+                ServerFrame::ControlResponse(ControlOutcome::Failed(ControlFailure::Detail {
                     message: "refused".to_owned(),
-                }),
-                b"\x10\x0c\x00\x00\x00\x02\x07\x00\x00\x00refused".as_slice(),
+                })),
+                b"\x10\x0d\x00\x00\x00\x02\x00\x07\x00\x00\x00refused".as_slice(),
+            ),
+            (
+                ServerFrame::ControlResponse(ControlOutcome::Failed(ControlFailure::Command {
+                    program: "/bin/tool".to_owned(),
+                    status: ControlCommandStatus::Exited(1),
+                    stderr: b"raw\xff\n".to_vec(),
+                })),
+                b"\x10\x1c\x00\x00\x00\x02\x01\x09\x00\x00\x00/bin/tool\x01\x00\x00\x00\x05\x00\x00\x00raw\xff\n".as_slice(),
+            ),
+            (
+                ServerFrame::ControlResponse(ControlOutcome::Failed(ControlFailure::Command {
+                    program: "/bin/tool".to_owned(),
+                    status: ControlCommandStatus::Signaled(9),
+                    stderr: Vec::new(),
+                })),
+                b"\x10\x17\x00\x00\x00\x02\x02\x09\x00\x00\x00/bin/tool\x09\x00\x00\x00\x00\x00\x00\x00".as_slice(),
             ),
         ];
         for (frame, expected) in server_cases {
@@ -2536,11 +2699,32 @@ mod tests {
             ("unknown outcome", b"\x03"),
             ("current trailing bytes", b"\x00\x00"),
             ("refresh trailing bytes", b"\x01\x00"),
-            ("failure missing length", b"\x02\x00"),
-            ("failure truncated message", b"\x02\x03\x00\x00\x00ab"),
-            ("failure trailing bytes", b"\x02\x02\x00\x00\x00abc"),
-            ("failure empty message", b"\x02\x00\x00\x00\x00"),
-            ("failure non-UTF-8 message", b"\x02\x01\x00\x00\x00\xff"),
+            ("failure missing cause", b"\x02"),
+            ("unknown failure cause", b"\x02\x03"),
+            ("detail missing length", b"\x02\x00\x00"),
+            ("detail truncated message", b"\x02\x00\x03\x00\x00\x00ab"),
+            ("detail trailing bytes", b"\x02\x00\x02\x00\x00\x00abc"),
+            ("detail empty message", b"\x02\x00\x00\x00\x00\x00"),
+            ("detail non-UTF-8 message", b"\x02\x00\x01\x00\x00\x00\xff"),
+            ("command missing program length", b"\x02\x01\x00"),
+            ("command truncated program", b"\x02\x01\x03\x00\x00\x00ab"),
+            ("command missing status", b"\x02\x01\x01\x00\x00\x00a"),
+            (
+                "command invalid exit code",
+                b"\x02\x01\x01\x00\x00\x00a\x00\x01\x00\x00",
+            ),
+            (
+                "command invalid signal",
+                b"\x02\x02\x01\x00\x00\x00a\x00\x00\x00\x00",
+            ),
+            (
+                "command missing stderr length",
+                b"\x02\x01\x01\x00\x00\x00a\x09\x00\x00\x00",
+            ),
+            (
+                "command trailing bytes after stderr",
+                b"\x02\x01\x01\x00\x00\x00a\x09\x00\x00\x00\x00\x00\x00\x00\x00",
+            ),
         ];
         for (label, payload) in malformed_responses {
             let result = read_server_frame(&mut Cursor::new(raw_frame_bytes(0x10, payload)));
@@ -2580,9 +2764,10 @@ mod tests {
             "input: invalid control request; expected: no wire bytes; actual: {bytes:?}"
         );
 
-        let invalid_response = ServerFrame::ControlResponse(ControlOutcome::Failed {
-            message: String::new(),
-        });
+        let invalid_response =
+            ServerFrame::ControlResponse(ControlOutcome::Failed(ControlFailure::Detail {
+                message: String::new(),
+            }));
         let result = ServerFrameWriter::new(&mut bytes).send(&invalid_response);
         assert!(
             matches!(result, Err(ProtocolError::Malformed(_))),

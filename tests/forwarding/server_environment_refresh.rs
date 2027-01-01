@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -13,9 +14,9 @@ use crate::common::{
 };
 use crate::harness::{
     ProcessGuard, RunningClient, SERVER_BIN, Server, WAIT_TIMEOUT,
-    assert_log_lines_timestamp_order, assert_success, client, count_occurrences, frame, host_shell,
-    process_exists, raw_handshake, read_test_frame, server_hello_payload, wait_for_path,
-    wait_for_server_exit, wait_for_stderr_contains,
+    assert_log_lines_timestamp_order, assert_success, client, command_payload, count_occurrences,
+    frame, host_shell, process_exists, raw_handshake, read_test_frame, server_hello_payload,
+    wait_for_path, wait_for_server_exit, wait_for_stderr_contains,
 };
 use crate::support::polling::wait_until;
 use crate::support::process::run_command as run_test_command;
@@ -86,10 +87,44 @@ fn install_fake_launcher(server_bin: &Path, body: &str) -> PathBuf {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum TestCommandStatus {
+    Exited(i32),
+    Signaled(i32),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TestFailureCause {
+    Detail(String),
+    Command {
+        program: String,
+        status: TestCommandStatus,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum TestControlOutcome {
     Current,
     RefreshAccepted,
-    Failed(String),
+    Failed {
+        cause: TestFailureCause,
+        stderr: Vec<u8>,
+    },
+}
+
+fn read_test_field<'a>(bytes: &'a [u8], description: &str) -> (&'a [u8], &'a [u8]) {
+    assert!(
+        bytes.len() >= 4,
+        "{description} length missing; remaining payload: {bytes:?}"
+    );
+    let length = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let length = usize::try_from(length).expect("test field length should fit usize");
+    let rest = &bytes[4..];
+    assert!(
+        rest.len() >= length,
+        "{description} truncated; declared length {length}, remaining {}",
+        rest.len()
+    );
+    rest.split_at(length)
 }
 
 fn parse_control_response(payload: &[u8]) -> TestControlOutcome {
@@ -112,17 +147,51 @@ fn parse_control_response(payload: &[u8]) -> TestControlOutcome {
             TestControlOutcome::RefreshAccepted
         }
         2 => {
-            assert!(rest.len() >= 4, "failure response missing length: {rest:?}");
-            let length = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            let length = usize::try_from(length).expect("failure message length should fit usize");
-            assert_eq!(
-                rest.len() - 4,
-                length,
-                "failure response message length mismatch"
-            );
-            let message = String::from_utf8(rest[4..].to_vec())
-                .expect("failure response message should be UTF-8");
-            TestControlOutcome::Failed(message)
+            let Some((&causes, rest)) = rest.split_first() else {
+                panic!("failure response missing cause kind");
+            };
+            match causes {
+                0 => {
+                    let (message, trailing) = read_test_field(rest, "failure message");
+                    assert!(
+                        trailing.is_empty(),
+                        "failure detail response had trailing bytes: {trailing:?}"
+                    );
+                    TestControlOutcome::Failed {
+                        cause: TestFailureCause::Detail(
+                            String::from_utf8(message.to_vec())
+                                .expect("failure detail message should be UTF-8"),
+                        ),
+                        stderr: Vec::new(),
+                    }
+                }
+                1 | 2 => {
+                    let (program, rest) = read_test_field(rest, "failure program");
+                    let program = String::from_utf8(program.to_vec())
+                        .expect("failure program should be UTF-8");
+                    assert!(
+                        rest.len() >= 4,
+                        "failure response missing command status: {rest:?}"
+                    );
+                    let value = i32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                    let rest = &rest[4..];
+                    let status = if causes == 1 {
+                        TestCommandStatus::Exited(value)
+                    } else {
+                        TestCommandStatus::Signaled(value)
+                    };
+                    let (stderr, trailing) = read_test_field(rest, "failure stderr");
+                    assert!(
+                        trailing.is_empty(),
+                        "failure command response had trailing bytes: {trailing:?}"
+                    );
+                    TestControlOutcome::Failed {
+                        cause: TestFailureCause::Command { program, status },
+                        stderr: stderr.to_vec(),
+                    }
+                }
+                other => panic!("unknown failure response cause kind {other}"),
+            }
         }
         other => panic!("unknown control response status {other}"),
     }
@@ -275,7 +344,7 @@ fn failed_preparation_logs_one_error_and_preserves_old_server_and_active_command
         &server_bin,
         &format!(
             r#"if [ "${{1-}}" = "--prepare-cache" ]; then
-  printf 'refusing cache preparation\n' >&2
+  printf '  refusing cache preparation\n\377raw\n' >&2
   : > {}
   exit 1
 fi
@@ -329,15 +398,34 @@ printf 'finished\n'"#,
     let outcome = read_control_response(&mut stream);
     drop(stream);
 
-    let failure_message = match &outcome {
-        TestControlOutcome::Failed(message) => message.clone(),
-        other => panic!("{context}; expected: failure response; actual: {other:?}"),
-    };
-    assert!(
-        failure_message.contains("refusing cache preparation")
-            && failure_message.contains("exited with status 1"),
-        "{context}; expected: failure response carries launcher stderr and status; actual: {failure_message:?}"
-    );
+    let expected_program = server_bin
+        .with_file_name("moat-launcher")
+        .to_string_lossy()
+        .into_owned();
+    let expected_stderr = b"  refusing cache preparation\n\xffraw\n".to_vec();
+    match &outcome {
+        TestControlOutcome::Failed {
+            cause: TestFailureCause::Command { program, status },
+            stderr,
+        } => {
+            assert_eq!(
+                program, &expected_program,
+                "{context}; expected: failed command program {expected_program:?}; actual: {program:?}"
+            );
+            assert_eq!(
+                status,
+                &TestCommandStatus::Exited(1),
+                "{context}; expected: launcher exited with status 1; actual: {status:?}"
+            );
+            assert_eq!(
+                stderr, &expected_stderr,
+                "{context}; expected: raw launcher stderr bytes preserved verbatim without trimming or lossy UTF-8"
+            );
+        }
+        other => panic!(
+            "{context}; expected: structured command failure with raw stderr; actual: {other:?}"
+        ),
+    }
     assert!(
         prep_marker.exists(),
         "{context}; expected: cache-preparation invocation occurred"
@@ -399,6 +487,7 @@ printf 'finished\n'"#,
         "failed to refresh moat devshell environment",
         context,
     );
+    let stderr_bytes = server.stderr_bytes();
     let stderr = server.stderr_text();
     assert_eq!(
         count_occurrences(
@@ -414,13 +503,130 @@ printf 'finished\n'"#,
     );
     assert!(
         stderr.contains("ERROR moat-server: failed to refresh moat devshell environment:")
-            && stderr.contains("refusing cache preparation"),
-        "{context}; expected: ERROR log includes failure cause; actual stderr: {stderr:?}"
+            && stderr.contains(&format!("'{expected_program}' exited with status 1")),
+        "{context}; expected: ERROR log includes the command failure cause; actual stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr_bytes
+            .windows(b"refusing cache preparation".len())
+            .any(|window| window == b"refusing cache preparation"),
+        "{context}; expected: ERROR log must not include captured launcher stderr; actual stderr bytes: {stderr_bytes:?}"
     );
     for line in stderr.lines() {
         crate::harness::assert_log_line_format(line);
     }
     assert_log_lines_timestamp_order(&stderr);
+}
+
+#[test]
+fn failed_preparation_preserves_launcher_stderr_larger_than_previous_cap_and_signal_status() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let server_bin = install_copied_server(&workspace);
+    install_fake_launcher(
+        &server_bin,
+        r#"if [ "${1-}" = "--prepare-cache" ]; then
+  printf 'BEGIN' >&2
+  i=0
+  while [ "$i" -lt 40 ]; do
+    printf '%1024s' '' >&2
+    i=$((i + 1))
+  done
+  printf 'END' >&2
+  exit 1
+fi
+exit 0"#,
+    );
+    let base = encode_base_environment(&[(b"BASE_MARKER".as_slice(), b"base-value".as_slice())]);
+    let loaded = active_fingerprint_json("loaded-fingerprint");
+    let _server = Server::start_program_with(
+        &workspace,
+        &root,
+        &server_bin,
+        &[(LOADED_ENV, &loaded), (BASE_ENV, &base)],
+        Stdio::null(),
+    );
+    let context = "input: failed preparation with launcher stderr larger than 32 KiB";
+
+    let mut stream = open_control_request(&root, Some("new-fingerprint"));
+    let outcome = read_control_response(&mut stream);
+    drop(stream);
+
+    let expected_stderr = {
+        let mut bytes = b"BEGIN".to_vec();
+        bytes.extend(std::iter::repeat_n(b' ', 40 * 1024));
+        bytes.extend_from_slice(b"END");
+        bytes
+    };
+    match outcome {
+        TestControlOutcome::Failed {
+            cause:
+                TestFailureCause::Command {
+                    status: TestCommandStatus::Exited(1),
+                    ..
+                },
+            stderr,
+        } => {
+            assert_eq!(
+                stderr.len(),
+                expected_stderr.len(),
+                "{context}; expected: complete {}-byte stderr without a silent cap; actual length: {}",
+                expected_stderr.len(),
+                stderr.len()
+            );
+            assert_eq!(
+                stderr, expected_stderr,
+                "{context}; expected: launcher stderr preserved verbatim end to end"
+            );
+        }
+        other => panic!("{context}; expected: command failure with full stderr; actual: {other:?}"),
+    }
+}
+
+#[test]
+fn failed_preparation_reports_signal_termination() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let server_bin = install_copied_server(&workspace);
+    install_fake_launcher(
+        &server_bin,
+        r#"if [ "${1-}" = "--prepare-cache" ]; then
+  kill -9 $$
+fi
+exit 0"#,
+    );
+    let base = encode_base_environment(&[(b"BASE_MARKER".as_slice(), b"base-value".as_slice())]);
+    let loaded = active_fingerprint_json("loaded-fingerprint");
+    let _server = Server::start_program_with(
+        &workspace,
+        &root,
+        &server_bin,
+        &[(LOADED_ENV, &loaded), (BASE_ENV, &base)],
+        Stdio::null(),
+    );
+    let context = "input: launcher terminated by SIGKILL during cache preparation";
+
+    let mut stream = open_control_request(&root, Some("new-fingerprint"));
+    let outcome = read_control_response(&mut stream);
+    drop(stream);
+
+    match outcome {
+        TestControlOutcome::Failed {
+            cause: TestFailureCause::Command { status, .. },
+            stderr,
+        } => {
+            assert_eq!(
+                status,
+                TestCommandStatus::Signaled(9),
+                "{context}; expected: signaled status 9; actual: {status:?}"
+            );
+            assert!(
+                stderr.is_empty(),
+                "{context}; expected: empty stderr; actual: {stderr:?}"
+            );
+        }
+        other => panic!("{context}; expected: signaled command failure; actual: {other:?}"),
+    }
 }
 
 #[test]
@@ -789,6 +995,164 @@ exec {} -i BASE_MARKER=base-value {}={} {}={} {}"#,
     assert_eq!(
         output.stdout, b"replacement-serving\n",
         "{context}; replacement server command stdout mismatch"
+    );
+}
+
+#[test]
+fn server_requires_loaded_fingerprint_and_base_environment_handoff() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let base = encode_base_environment(&[(b"BASE_MARKER".as_slice(), b"base-value".as_slice())]);
+    let loaded = active_fingerprint_json("loaded-fingerprint");
+    let cases = [
+        (
+            "missing loaded fingerprint",
+            vec![(BASE_ENV, base.as_str())],
+            "read loaded moat devshell fingerprint configuration",
+        ),
+        (
+            "missing base environment",
+            vec![(LOADED_ENV, loaded.as_str())],
+            "read base environment configuration",
+        ),
+    ];
+    for (label, envs, expected_operation) in cases {
+        let context = format!("input: server started without {label}");
+        let mut command = workspace.prepare_command(SERVER_BIN, &root);
+        for (key, value) in &envs {
+            command = command.env(key, value);
+        }
+        let output = command.run(&context);
+        assert!(
+            !output.status.success(),
+            "{context}; expected startup failure; stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = format!(
+            "ERROR moat-server: failed to start moat server: {expected_operation}: value is not set"
+        );
+        assert!(
+            stderr.contains(&expected),
+            "{context}; expected startup log containing {expected:?}; actual stderr: {stderr:?}"
+        );
+        assert!(
+            !root.join(".nix-moat").exists(),
+            "{context}; expected no runtime state created before handoff validation fails"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one workflow verifies refresh acceptance rejects a held command and preserves active-command cleanup"
+)]
+fn accepted_refresh_rejects_new_command_after_acceptance() {
+    let workspace = Workspace::new();
+    let root = workspace.create_project("project");
+    let server_bin = install_copied_server(&workspace);
+    install_fake_launcher(
+        &server_bin,
+        r#"if [ "${1-}" = "--prepare-cache" ]; then
+  exit 0
+fi
+exit 0"#,
+    );
+    let base = encode_base_environment(&[(b"BASE_MARKER".as_slice(), b"base-value".as_slice())]);
+    let loaded = active_fingerprint_json("loaded-fingerprint");
+    let mut server = Server::start_program_with(
+        &workspace,
+        &root,
+        &server_bin,
+        &[(LOADED_ENV, &loaded), (BASE_ENV, &base)],
+        Stdio::null(),
+    );
+    let context = "input: new command sent after refresh acceptance";
+    let release_marker = root.join("new-command-ran");
+    let new_command = workspace.install_script_in(
+        &root,
+        "new-command",
+        &host_shell(),
+        &format!("printf 'ran\\n' > {}", sh_quote(&release_marker)),
+    );
+
+    let active_script = workspace.install_script_in(
+        &root,
+        "active-shutdown-command",
+        &host_shell(),
+        r#"trap 'exit 0' TERM
+printf '%s' "$$" > active.pid
+: > active.started
+while :; do sleep 0.05; done"#,
+    );
+    let mut active_command = client(&workspace, &root);
+    active_command.current_dir(&root).arg(&active_script);
+    let active = RunningClient::spawn(active_command, context);
+    wait_for_path(&root.join("active.started"), context);
+    let active_pid = fs::read_to_string(root.join("active.pid"))
+        .expect("active pid file should be readable")
+        .trim()
+        .parse::<u32>()
+        .expect("active pid should be numeric");
+    let _guard = ProcessGuard::new(active_pid);
+
+    let (mut held_stream, (held_kind, held_payload)) = raw_handshake(&root, wire::VERSION);
+    assert_eq!(
+        held_kind,
+        wire::KIND_SERVER_HELLO,
+        "{context}; expected held connection server hello; actual kind 0x{held_kind:02x}"
+    );
+    assert_eq!(
+        held_payload,
+        server_hello_payload(wire::VERSION),
+        "{context}; expected matching held connection server hello"
+    );
+
+    let mut stream = open_control_request(&root, Some("new-fingerprint"));
+    assert_eq!(
+        read_control_response(&mut stream),
+        TestControlOutcome::RefreshAccepted,
+        "{context}; expected old server to accept refresh after preparation"
+    );
+    held_stream
+        .write_all(&frame(
+            wire::KIND_COMMAND,
+            &command_payload(
+                &[new_command.as_os_str().as_bytes()],
+                root.as_os_str().as_bytes(),
+                &[],
+            ),
+        ))
+        .expect("command frame after refresh acceptance should be writable");
+    let (response_kind, response_payload) = read_test_frame(&mut held_stream)
+        .expect("held connection should receive a response after refresh acceptance")
+        .expect("server must respond to a rejected command instead of dropping it");
+    assert_eq!(
+        response_kind,
+        wire::KIND_ERROR,
+        "{context}; expected structured rejection error frame; actual kind 0x{response_kind:02x}"
+    );
+    let response_text = String::from_utf8_lossy(&response_payload[1..]);
+    assert!(
+        response_text.contains("shutting down"),
+        "{context}; expected command rejection explaining the server is no longer accepting commands; actual: {response_text:?}"
+    );
+    assert!(
+        !release_marker.exists(),
+        "{context}; command must not start in the old environment after refresh acceptance"
+    );
+
+    let active_result = active.wait(Instant::now() + Duration::from_secs(5), context);
+    assert_success(
+        &active_result,
+        &format!("{context}; active command should end through shutdown cleanup"),
+    );
+    let status = wait_for_server_exit(&mut server, Duration::from_secs(5), context);
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{context}; expected replacement launcher to exit 0; actual: {status:?}"
     );
 }
 

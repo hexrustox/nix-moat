@@ -184,15 +184,21 @@ impl LauncherConfig {
 }
 
 fn write_atomic(destination: &Path, contents: &[u8]) -> Result<(), Failure> {
-    let parent = destination.parent().ok_or_else(|| {
-        Failure::cannot(
-            "write",
-            format!(
-                "launcher configuration file {}",
-                quote(destination.display())
-            ),
+    let destination_path = format!(
+        "launcher configuration file {}",
+        quote(destination.display())
+    );
+    let staging_path = |staging: &Path| {
+        format!(
+            "launcher configuration staging file {}",
+            quote(staging.display())
         )
-        .cause(Detail::new("path has no parent directory"))
+    };
+    let destination_failure = |action: &str| Failure::cannot(action, destination_path.clone());
+    let staging_failure =
+        |action: &str, staging: &Path| Failure::cannot(action, staging_path(staging));
+    let parent = destination.parent().ok_or_else(|| {
+        destination_failure("write").cause(Detail::new("path has no parent directory"))
     })?;
     let file_name = destination.file_name().map_or_else(
         || "launcher-config".to_owned(),
@@ -212,49 +218,21 @@ fn write_atomic(destination: &Path, contents: &[u8]) -> Result<(), Failure> {
                 drop(file);
                 if let Err(error) = write_result {
                     let _ = fs::remove_file(&staging);
-                    return Err(Failure::cannot(
-                        "write",
-                        format!(
-                            "launcher configuration staging file {}",
-                            quote(staging.display())
-                        ),
-                    )
-                    .cause(error));
+                    return Err(staging_failure("write", &staging).cause(error));
                 }
                 if let Err(error) = fs::rename(&staging, destination) {
                     let _ = fs::remove_file(&staging);
-                    return Err(Failure::cannot(
-                        "publish",
-                        format!(
-                            "launcher configuration file {}",
-                            quote(destination.display())
-                        ),
-                    )
-                    .cause(error));
+                    return Err(destination_failure("publish").cause(error));
                 }
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
-                return Err(Failure::cannot(
-                    "create",
-                    format!(
-                        "launcher configuration staging file {}",
-                        quote(staging.display())
-                    ),
-                )
-                .cause(error));
+                return Err(staging_failure("create", &staging).cause(error));
             }
         }
     }
-    Err(Failure::cannot(
-        "write",
-        format!(
-            "launcher configuration file {}",
-            quote(destination.display())
-        ),
-    )
-    .cause(Detail::new("could not create a unique staging file")))
+    Err(destination_failure("write").cause(Detail::new("could not create a unique staging file")))
 }
 
 #[derive(Deserialize)]
@@ -322,7 +300,7 @@ mod tests {
     use crate::failure::quote;
     use crate::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
     use crate::test_support::{
-        NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES,
+        NESTED_SELECTOR_CANONICALIZATION_CASES, ROOT_SELECTOR_CANONICALIZATION_CASES, TempDir,
     };
 
     const TEST_PATH: &str = "/project/.nix-moat/launcher-config.json";
@@ -775,7 +753,7 @@ mod tests {
 
     #[test]
     fn launcher_config_round_trips_through_project_local_file() {
-        let temp = TempProject::new("round-trip");
+        let temp = TempDir::new();
         let config = LauncherConfig::new(
             "my-moat".to_owned(),
             active("fingerprint"),
@@ -825,7 +803,7 @@ mod tests {
 
     #[test]
     fn launcher_config_reports_file_oriented_read_and_validation_errors() {
-        let temp = TempProject::new("errors");
+        let temp = TempDir::new();
         let path = launcher_config_path(&temp.path);
 
         let missing = LauncherConfig::load(&temp.path).expect_err("missing file must fail");
@@ -855,35 +833,5 @@ mod tests {
             "input: malformed {}; expected: file-oriented failure without environment wording; actual: {malformed}",
             path.display()
         );
-    }
-
-    struct TempProject {
-        path: std::path::PathBuf,
-    }
-
-    impl TempProject {
-        fn new(label: &str) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let base = std::env::temp_dir();
-            for _ in 0..1_000 {
-                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let path = base.join(format!(
-                    "nix-moat-launcher-config-{label}-{}-{id}",
-                    std::process::id()
-                ));
-                match fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => panic!("failed to create temp project root: {error}"),
-                }
-            }
-            panic!("failed to create unique temp project root");
-        }
-    }
-
-    impl Drop for TempProject {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
     }
 }

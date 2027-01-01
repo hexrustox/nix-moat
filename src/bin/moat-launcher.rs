@@ -49,10 +49,9 @@ fn main() -> ExitCode {
         publish_runtime_wrappers(&environment)
     } else {
         match launch_request() {
-            LaunchRequest::PrepareCache(project_root) => {
-                prepare_cache_only(project_root.as_deref())
-            }
-            LaunchRequest::Run => run(&environment),
+            Ok(LaunchRequest::PrepareCache(project_root)) => prepare_cache_only(&project_root),
+            Ok(LaunchRequest::Run) => run(&environment),
+            Err(failure) => Err(failure),
         }
     };
     match result {
@@ -67,21 +66,22 @@ fn main() -> ExitCode {
 
 enum LaunchRequest {
     Run,
-    PrepareCache(Option<PathBuf>),
+    PrepareCache(PathBuf),
 }
 
-fn launch_request() -> LaunchRequest {
+fn launch_request() -> Result<LaunchRequest, Failure> {
     let mut arguments = env::args_os().skip(1);
     let Some(first) = arguments.next() else {
-        return LaunchRequest::Run;
+        return Ok(LaunchRequest::Run);
     };
-    let is_prepare = first == CACHE_PREPARATION_ARG
-        || first == "prepare-cache"
-        || first == "--cache-preparation";
-    if !is_prepare {
-        return LaunchRequest::Run;
+    if first != CACHE_PREPARATION_ARG {
+        return Ok(LaunchRequest::Run);
     }
-    LaunchRequest::PrepareCache(arguments.next().map(PathBuf::from))
+    let project_root = arguments.next().ok_or_else(|| {
+        Failure::cannot("prepare", "moat devshell cache")
+            .cause(Detail::new("missing project root argument"))
+    })?;
+    Ok(LaunchRequest::PrepareCache(PathBuf::from(project_root)))
 }
 
 fn internal_publish_requested() -> bool {
@@ -144,14 +144,9 @@ fn run(environment: &OwnedEnvironment) -> Result<(), Failure> {
     )
 }
 
-fn prepare_cache_only(project_root: Option<&Path>) -> Result<(), Failure> {
-    let root = match project_root {
-        Some(root) => root.to_path_buf(),
-        None => env::current_dir()
-            .map_err(|error| Failure::cannot("read", "project root").cause(error))?,
-    };
-    let config = parse_config(&root)?;
-    prepare_cache(&root, &config).map(|_usable| ())
+fn prepare_cache_only(project_root: &Path) -> Result<(), Failure> {
+    let config = parse_config(project_root)?;
+    prepare_cache(project_root, &config).map(|_usable| ())
 }
 
 fn capture_base_environment() -> EnvironmentSnapshot {

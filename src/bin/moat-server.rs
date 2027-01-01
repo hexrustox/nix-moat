@@ -43,9 +43,9 @@ use nix_moat::log_level::LogLevel;
 use nix_moat::moat_dev_shell_fingerprint::MoatDevShellFingerprint;
 use nix_moat::owned_environment::{OwnedEnvironment, OwnedVariable, Owner, PresenceFailure};
 use nix_moat::protocol::{
-    self, ClientFrame, CommandFrame, ControlOutcome, ControlRequestFrame, ErrorFrame,
-    ExitStatusFrame, ForwardErrorKind, FrameKind, FrameReadError, ProtocolError, ServerFrame,
-    ServerFrameWriter,
+    self, ClientFrame, CommandFrame, ControlCommandStatus, ControlFailure, ControlOutcome,
+    ControlRequestFrame, ErrorFrame, ExitStatusFrame, ForwardErrorKind, FrameKind, FrameReadError,
+    ProtocolError, ServerFrame, ServerFrameWriter,
 };
 use nix_moat::{
     MOAT_DIR, SOCKET_PATH, ensure_gitignore, ensure_moat_dir, quote,
@@ -53,11 +53,11 @@ use nix_moat::{
 };
 
 const CACHE_PREPARATION_ARG: &str = "--prepare-cache";
-const MAX_LAUNCHER_STDERR_BYTES: usize = 32 * 1024;
 
 static SHUTDOWN_SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 static RECEIVED_SHUTDOWN_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static REFRESH_ACCEPTED: AtomicBool = AtomicBool::new(false);
+static REFRESH_DRAINING: AtomicBool = AtomicBool::new(false);
 
 enum StartupCause {
     Io(io::Error),
@@ -208,10 +208,7 @@ fn loaded_fingerprint_from_configuration(
 ) -> Result<MoatDevShellFingerprint, StartupFailure> {
     let operation = "read loaded moat devshell fingerprint configuration";
     let value = environment
-        .default_when_unset(
-            OwnedVariable::LoadedMoatDevShellFingerprint,
-            OsStr::new(r#"{"state":"empty"}"#),
-        )
+        .required(OwnedVariable::LoadedMoatDevShellFingerprint)
         .map_err(|failure| StartupFailure {
             operation,
             cause: StartupCause::Presence(failure),
@@ -230,12 +227,12 @@ fn base_environment_from_configuration(
 ) -> Result<EnvironmentSnapshot, StartupFailure> {
     let operation = "read base environment configuration";
     let value = environment
-        .default_when_unset(OwnedVariable::BaseEnvironment, OsStr::new("AAAAAA=="))
+        .required(OwnedVariable::BaseEnvironment)
         .map_err(|failure| StartupFailure {
             operation,
             cause: StartupCause::Presence(failure),
         })?;
-    EnvironmentSnapshot::decode(&value).map_err(|error| StartupFailure {
+    EnvironmentSnapshot::decode(value).map_err(|error| StartupFailure {
         operation,
         cause: StartupCause::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -263,9 +260,10 @@ impl RefreshRuntime {
         )
     }
 
-    fn prepare_cache(&self) -> Result<(), String> {
+    fn prepare_cache(&self) -> Result<(), ControlFailure> {
         let launcher = sibling_launcher_path();
-        let launcher_display = quote(launcher.to_string_lossy());
+        let program = launcher.to_string_lossy().into_owned();
+        let launcher_display = quote(&program);
         let mut command = Command::new(&launcher);
         command
             .arg(CACHE_PREPARATION_ARG)
@@ -275,39 +273,41 @@ impl RefreshRuntime {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         self.base_environment.apply_cleared(&mut command);
-        let (mut child, status_receiver) = self
-            .reaper
-            .spawn(&mut command)
-            .map_err(|error| format!("cannot run {launcher_display}: {error}"))?;
+        let (mut child, status_receiver) =
+            self.reaper
+                .spawn(&mut command)
+                .map_err(|error| ControlFailure::Detail {
+                    message: format!("cannot run {launcher_display}: {error}"),
+                })?;
         let stderr = child.stderr.take();
         drop(child);
         let reader = thread::Builder::new()
             .name("moat-refresh-launcher-stderr".to_owned())
             .spawn(move || read_launcher_stderr(stderr));
         let reader = reader.ok();
-        let status = status_receiver
-            .recv()
-            .map_err(|_| format!("process reaper stopped before {launcher_display} exited"))?;
+        let status = status_receiver.recv().map_err(|_| ControlFailure::Detail {
+            message: format!("process reaper stopped before {launcher_display} exited"),
+        })?;
         let stderr = reader
             .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
         if status.success() {
             return Ok(());
         }
-        let stderr_text = String::from_utf8_lossy(&stderr);
-        let stderr_text = stderr_text.trim_end();
-        let outcome = match status.code() {
-            Some(code) => format!("exited with status {code}"),
-            None => match status.signal() {
-                Some(signal) => format!("terminated by signal {signal}"),
-                None => "ended unsuccessfully".to_owned(),
-            },
+        let Some(status) = status
+            .code()
+            .map(ControlCommandStatus::Exited)
+            .or_else(|| status.signal().map(ControlCommandStatus::Signaled))
+        else {
+            return Err(ControlFailure::Detail {
+                message: format!("{launcher_display} ended unsuccessfully"),
+            });
         };
-        if stderr_text.is_empty() {
-            Err(format!("{launcher_display} {outcome}"))
-        } else {
-            Err(format!("{launcher_display} {outcome}: {stderr_text}"))
-        }
+        Err(ControlFailure::Command {
+            program,
+            status,
+            stderr,
+        })
     }
 }
 
@@ -333,19 +333,7 @@ fn read_launcher_stderr(stderr: Option<std::process::ChildStderr>) -> Vec<u8> {
         return Vec::new();
     };
     let mut captured = Vec::new();
-    let mut buffer = [0_u8; 4096];
-    loop {
-        match stderr.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(bytes_read) => {
-                let remaining = MAX_LAUNCHER_STDERR_BYTES.saturating_sub(captured.len());
-                let take = remaining.min(bytes_read);
-                captured.extend_from_slice(&buffer[..take]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
+    let _ = stderr.read_to_end(&mut captured);
     captured
 }
 
@@ -356,6 +344,10 @@ fn wake_refresh_accepted() {
 
 fn refresh_accepted() -> bool {
     REFRESH_ACCEPTED.load(Ordering::SeqCst)
+}
+
+fn refresh_draining() -> bool {
+    REFRESH_DRAINING.load(Ordering::SeqCst)
 }
 
 fn exec_sibling_launcher(runtime: &RefreshRuntime) {
@@ -548,6 +540,10 @@ fn serve(
                             drop(stream);
                             return Ok(ServeOutcome::RefreshAccepted);
                         }
+                        if refresh_draining() {
+                            drop(stream);
+                            continue;
+                        }
                         if let Err(error) = spawn_connection(
                             stream,
                             Arc::clone(reaper),
@@ -666,6 +662,11 @@ impl CommandRegistry {
             }),
             empty: Condvar::new(),
         }
+    }
+
+    fn stop_accepting(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.shutting_down.get_or_insert(libc::SIGTERM);
     }
 
     fn accept_command(&self) -> Option<CommandId> {
@@ -1026,7 +1027,9 @@ fn handle_connection(
                 log(
                     LogLevel::Warning,
                     None,
-                    format_args!("rejected connection: read timed out waiting for command frame"),
+                    format_args!(
+                        "rejected connection: read timed out waiting for command or control request frame"
+                    ),
                 );
             } else {
                 log_rejected_protocol_error(&error);
@@ -1040,7 +1043,9 @@ fn handle_connection(
                 log(
                     LogLevel::Warning,
                     None,
-                    format_args!("rejected connection: malformed frame: expected command frame"),
+                    format_args!(
+                        "rejected connection: malformed frame: expected command or control request frame"
+                    ),
                 );
             }
             return;
@@ -1062,13 +1067,15 @@ fn handle_connection(
             execute_forwarded_command(stream, &writer, &command, reaper, registry, probe_timeout);
         }
         ClientFrame::ControlRequest(request) => {
-            handle_control_request(&writer, &request, runtime);
+            handle_control_request(&writer, &request, runtime, registry);
         }
         _ => {
             log(
                 LogLevel::Warning,
                 None,
-                format_args!("rejected connection: malformed frame: expected command frame"),
+                format_args!(
+                    "rejected connection: malformed frame: expected command or control request frame"
+                ),
             );
         }
     }
@@ -1078,6 +1085,7 @@ fn handle_control_request(
     writer: &ServerFrameWriter<UnixStream>,
     request: &ControlRequestFrame,
     runtime: &RefreshRuntime,
+    registry: &CommandRegistry,
 ) {
     let _guard = runtime
         .reconcile
@@ -1086,7 +1094,9 @@ fn handle_control_request(
     if refresh_accepted() {
         send_control_failure(
             writer,
-            "moat devshell environment refresh is already accepted".to_owned(),
+            ControlFailure::Detail {
+                message: "moat devshell environment refresh is already accepted".to_owned(),
+            },
         );
         return;
     }
@@ -1101,29 +1111,50 @@ fn handle_control_request(
                 None,
                 format_args!("accepted moat devshell environment refresh"),
             );
+            registry.stop_accepting();
+            REFRESH_DRAINING.store(true, Ordering::SeqCst);
             let _ = writer.send(&ServerFrame::ControlResponse(
                 ControlOutcome::RefreshAccepted,
             ));
             wake_refresh_accepted();
         }
-        Err(detail) => {
+        Err(failure) => {
             log(
                 LogLevel::Error,
                 None,
                 format_args!(
                     "failed to refresh moat devshell environment: {}",
-                    log_text(&detail)
+                    log_control_failure(&failure)
                 ),
             );
-            send_control_failure(writer, detail);
+            send_control_failure(writer, failure);
         }
     }
 }
 
-fn send_control_failure(writer: &ServerFrameWriter<UnixStream>, message: String) {
-    let _ = writer.send(&ServerFrame::ControlResponse(ControlOutcome::Failed {
-        message,
-    }));
+fn log_control_failure(failure: &ControlFailure) -> String {
+    match failure {
+        ControlFailure::Detail { message } => log_text(message),
+        ControlFailure::Command {
+            program,
+            status,
+            stderr: _,
+        } => {
+            let outcome = match status {
+                ControlCommandStatus::Exited(code) => format!("exited with status {code}"),
+                ControlCommandStatus::Signaled(signal) => {
+                    format!("terminated by signal {signal}")
+                }
+            };
+            format!("{} {outcome}", log_quoted(program.as_bytes()))
+        }
+    }
+}
+
+fn send_control_failure(writer: &ServerFrameWriter<UnixStream>, failure: ControlFailure) {
+    let _ = writer.send(&ServerFrame::ControlResponse(ControlOutcome::Failed(
+        failure,
+    )));
 }
 
 fn log_rejected_protocol_error(error: &ProtocolError) {
