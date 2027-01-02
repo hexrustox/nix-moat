@@ -1,0 +1,44 @@
+name: Prepare release environment
+description: Install Nix and import the release devshell binary cache
+inputs:
+  verify:
+    description: Require an exact cache hit and a successful import
+    default: 'false'
+outputs:
+  key:
+    description: Primary cache key for the current release devshell
+    value: ${{ steps.cache.outputs.cache-primary-key }}
+  hit:
+    description: Whether the primary key was restored
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - uses: nixbuild/nix-quick-install-action@v36
+      with:
+        nix_conf: |
+          experimental-features = nix-command flakes
+
+    - id: cache
+      uses: actions/cache/restore@v6
+      continue-on-error: ${{ inputs.verify != 'true' }}
+      with:
+        path: ${{ runner.temp }}/release-cache
+        key: nix-moat-release-binary-cache-v1-${{ runner.os }}-${{ hashFiles('release/flake.lock', 'lib/rust-version.nix') }}
+        restore-keys: |
+          nix-moat-release-binary-cache-v1-${{ runner.os }}-
+
+    - name: Require exact cache hit
+      if: inputs.verify == 'true'
+      shell: bash
+      run: test "${{ steps.cache.outputs.cache-hit }}" = true
+
+    - name: Import release devshell
+      if: steps.cache.outputs.cache-matched-key != ''
+      continue-on-error: ${{ inputs.verify != 'true' }}
+      shell: bash
+      # Only the main branch warmer saves this cache, including locally built Rust paths.
+      run: |
+        cache="$RUNNER_TEMP/release-cache"
+        profile=$(cat "$cache/profile")
+        nix copy --no-check-sigs --from "file://$cache" "$profile"

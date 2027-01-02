@@ -5,6 +5,8 @@ on:
     branches:
       - main
     paths:
+      - '.github/workflows/cache-warmer.yml'
+      - '.github/actions/prepare-release/action.yml'
       - 'lib/rust-version.nix'
       - 'release/flake.lock'
 
@@ -17,24 +19,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install Nix
-        uses: nixbuild/nix-quick-install-action@v36
+      - id: prepare
+        uses: ./.github/actions/prepare-release
+
+      - name: Export current release devshell
+        if: steps.prepare.outputs.hit != 'true'
+        run: |
+          profile="$RUNNER_TEMP/release-profile"
+          cache="$RUNNER_TEMP/release-cache"
+          nix develop ./release --profile "$profile" --command true
+          # Discard any fallback cache so old toolchains don't accumulate.
+          rm -rf "$cache"
+          nix copy --to "file://$cache?compression=zstd" "$profile"
+          readlink -f "$profile" > "$cache/profile"
+
+      - name: Save release devshell
+        if: steps.prepare.outputs.hit != 'true'
+        uses: actions/cache/save@v6
         with:
-          nix_conf: |
-            experimental-features = nix-command flakes
+          path: ${{ runner.temp }}/release-cache
+          key: ${{ steps.prepare.outputs.key }}
 
-      - name: Restore and save Nix cache
-        uses: actions/cache@v4
+  verify-release-devshell:
+    name: Verify release devshell cache
+    needs: warm-release-devshell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/prepare-release
         with:
-          path: |
-            /home/runner/.cache/nix
-            /nix/store
-            /nix/var/nix/db
-          key: nix-moat-release-nix-store-v1-${{ runner.os }}-${{ hashFiles('release/flake.lock', 'lib/rust-version.nix') }}
-          restore-keys: |
-            nix-moat-release-nix-store-v1-${{ runner.os }}-
-
-      - name: Warm release devshell
-        run: nix develop ./release --command true
+          verify: 'true'
+      - name: Run Rust from the restored profile
+        run: nix develop "$(cat "$RUNNER_TEMP/release-cache/profile")" --command rustc --version
